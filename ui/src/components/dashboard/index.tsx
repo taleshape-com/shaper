@@ -43,7 +43,7 @@ function measureTextWidth (text: string, font: string): number {
 export interface DashboardProps {
   id?: string;
   vars: VarsParamSchema;
-  getJwt: () => Promise<string>;
+  getJwt: (force?: boolean) => Promise<string>;
   baseUrl?: string;
   onVarsChanged: (newVars: VarsParamSchema) => void;
   hash?: string;
@@ -948,19 +948,29 @@ const fetchDashboard = async (
   id: string,
   vars: VarsParamSchema,
   baseUrl: string,
-  getJwt: () => Promise<string>,
+  getJwt: (force?: boolean) => Promise<string>,
   signal?: AbortSignal,
 ): Promise<Result> => {
   const jwt = await getJwt();
   const searchParams = getSearchParamString(vars);
   const isTemporary = id.startsWith("shaper-tmp.");
-  const res = await fetchWithRetry(`${baseUrl}api/dashboards/${id}?${searchParams}`, {
+  let res = await fetchWithRetry(`${baseUrl}api/dashboards/${id}?${searchParams}`, {
     headers: {
       "Content-Type": "application/json",
       Authorization: jwt,
     },
     signal,
   }, isTemporary ? { maxRetries: 0 } : undefined);
+  if (res.status === 401) {
+    const refreshedJwt = await getJwt(true);
+    res = await fetchWithRetry(`${baseUrl}api/dashboards/${id}?${searchParams}`, {
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: refreshedJwt,
+      },
+      signal,
+    }, isTemporary ? { maxRetries: 0 } : undefined);
+  }
   const json = await res.json();
   if (res.status !== 200) {
     throw new Error(

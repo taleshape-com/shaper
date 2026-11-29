@@ -191,8 +191,8 @@ export function EmbedComponent ({
     }
   };
 
-  const handleGetJwt = useCallback(async () => {
-    if (jwtRef.current != null) {
+  const handleGetJwt = useCallback(async (force = false) => {
+    if (jwtRef.current != null && !force) {
       try {
         const claims = parseJwt(jwtRef.current);
         // Check if the JWT is still valid for at least 30 seconds to prevent race conditions
@@ -202,8 +202,8 @@ export function EmbedComponent ({
       } catch {
         // Ignore invalid JWT format
       }
-      jwtRef.current = null;
     }
+    jwtRef.current = null;
 
     if (!getJwt) {
       const visibility = await getVisibility(baseUrl, props.dashboardId);

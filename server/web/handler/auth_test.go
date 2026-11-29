@@ -445,6 +445,110 @@ func TestTokenAuth_DashboardIDRestriction(t *testing.T) {
 			t.Errorf("expected status 400 when API key requests longLived token, got %d: %s", rec.Code, rec.Body.String())
 		}
 	})
+
+	t.Run("long-lived token is rejected for API key JWT in Authorization header", func(t *testing.T) {
+		// Create an API key with jwt permission, but test JWT-header branch with no dashboardId
+		// (ValidateAPIKeyActor now rejects unscoped apiKeyId JWTs with 401; also verify ActorNoAuth when LoginRequired=true is rejected)
+		apiKeyJWT := createJWT(jwt.MapClaims{
+			"apiKeyId": "embedkey1",
+			"exp":      time.Now().Add(time.Hour).Unix(),
+		})
+		body, _ := json.Marshal(map[string]any{"longLived": true})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+apiKeyJWT)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("expected status 401 for unscoped API key JWT, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("long-lived token is rejected when session token in body includes dashboardId", func(t *testing.T) {
+		sessID := "sess-ll-dash"
+		sessToken := "shapersession." + sessID + ".testsuffix1234567890123456789012"
+		salt := "testsalt123456789012345678901234"
+		mac := hmac.New(sha256.New, []byte(salt))
+		mac.Write([]byte(sessToken))
+		sessHash := hex.EncodeToString(mac.Sum(nil))
+		if _, err := app.Sqlite.Exec(
+			`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES (?, 'user-123', ?, ?, ?)`,
+			sessID, sessHash, salt, time.Now().UTC(),
+		); err != nil {
+			t.Fatalf("failed to insert session: %v", err)
+		}
+
+		body, _ := json.Marshal(map[string]any{
+			"token":       sessToken,
+			"dashboardId": "dash-456",
+			"longLived":   true,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected status 400 when session token requests longLived with dashboardId, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("JWT missing exp or signed with HS512 is rejected", func(t *testing.T) {
+		noExpTok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"userId":    "user-123",
+			"sessionId": "session-123",
+			"pwdRev":    pwdRev,
+		})
+		noExpJWT, err := noExpTok.SignedString(secret)
+		if err != nil {
+			t.Fatalf("failed to sign no-exp token: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Authorization", "Bearer "+noExpJWT)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		appWithAuth := *app
+		appWithAuth.LoginRequired = true
+		if err := TokenAuth(&appWithAuth)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("expected status 401 for JWT missing exp, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		hs512Tok := jwt.NewWithClaims(jwt.SigningMethodHS512, jwt.MapClaims{
+			"userId":    "user-123",
+			"sessionId": "session-123",
+			"pwdRev":    pwdRev,
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		hs512JWT, err := hs512Tok.SignedString(secret)
+		if err != nil {
+			t.Fatalf("failed to sign HS512 token: %v", err)
+		}
+
+		req2 := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader([]byte(`{}`)))
+		req2.Header.Set("Authorization", "Bearer "+hs512JWT)
+		req2.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec2 := httptest.NewRecorder()
+		c2 := e.NewContext(req2, rec2)
+		if err := TokenAuth(&appWithAuth)(c2); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec2.Code != http.StatusUnauthorized {
+			t.Errorf("expected status 401 for HS512 JWT, got %d: %s", rec2.Code, rec2.Body.String())
+		}
+	})
 }
 
 func TestResetJWTSecret_DashboardIDRestriction(t *testing.T) {

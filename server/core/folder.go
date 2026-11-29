@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jmoiron/sqlx"
 )
 
 type CreateFolderRequest struct {
@@ -440,24 +441,57 @@ func HandleDeleteFolder(app *App, data []byte) bool {
 		return false
 	}
 
-	// Delete the folder - CASCADE constraints will automatically delete:
-	// - All apps in this folder and subfolders (via folder_id FK)
-	// - All subfolders recursively (via parent_folder_id FK)
-	result, err := app.Sqlite.Exec(`DELETE FROM folders WHERE id = $1`, payload.ID)
+	tx, err := app.Sqlite.Beginx()
 	if err != nil {
+		app.Logger.Error("failed to begin transaction for folder deletion", slog.Any("error", err))
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var folderIDs []string
+	err = tx.Select(&folderIDs, `
+		WITH RECURSIVE folder_tree(id) AS (
+			SELECT id FROM folders WHERE id = $1
+			UNION ALL
+			SELECT f.id FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
+		)
+		SELECT id FROM folder_tree
+	`, payload.ID)
+	if err != nil {
+		app.Logger.Error("failed to query folder tree for deletion", slog.Any("error", err))
+		return false
+	}
+	if len(folderIDs) == 0 {
+		app.Logger.Warn("folder not found for deletion", slog.String("folderId", payload.ID))
+		return true // Not an error, just already deleted
+	}
+
+	// Explicitly delete child apps and subfolders inside the transaction so revocation
+	// never depends solely on connection-level ON DELETE CASCADE state.
+	delAppsQuery, delAppsArgs, err := sqlx.In(`DELETE FROM apps WHERE folder_id IN (?)`, folderIDs)
+	if err != nil {
+		app.Logger.Error("failed to build delete apps query", slog.Any("error", err))
+		return false
+	}
+	if _, err := tx.Exec(tx.Rebind(delAppsQuery), delAppsArgs...); err != nil {
+		app.Logger.Error("failed to delete apps in folder", slog.Any("error", err))
+		return false
+	}
+
+	// Delete the root folder (and any remaining child folders if FK cascade did not already remove them)
+	delFoldersQuery, delFoldersArgs, err := sqlx.In(`DELETE FROM folders WHERE id IN (?)`, folderIDs)
+	if err != nil {
+		app.Logger.Error("failed to build delete folders query", slog.Any("error", err))
+		return false
+	}
+	if _, err := tx.Exec(tx.Rebind(delFoldersQuery), delFoldersArgs...); err != nil {
 		app.Logger.Error("failed to delete folder from DB", slog.Any("error", err))
 		return false
 	}
 
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		app.Logger.Error("failed to get rows affected", slog.Any("error", err))
+	if err := tx.Commit(); err != nil {
+		app.Logger.Error("failed to commit folder deletion", slog.Any("error", err))
 		return false
-	}
-
-	if rowsAffected == 0 {
-		app.Logger.Warn("folder not found for deletion", slog.String("folderId", payload.ID))
-		return true // Not an error, just already deleted
 	}
 
 	// Find orphaned task_runs (those without matching apps) and unschedule them

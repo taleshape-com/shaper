@@ -143,23 +143,33 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 		// Check if the request is already authenticated via a valid JWT for a user and refresh if it is.
 		// If a non-JWT session or API key token is explicitly sent in the body, prefer validating that token
 		// from the database so refreshed JWTs pick up updated user names and password revisions.
+		// When external SSO is configured (SSOLoginURL != ""), built-in session tokens are disabled and ignored.
 		authHeader := c.Request().Header.Get("Authorization")
 		tokenString := ""
 		if loginRequest.Token != "" && strings.HasPrefix(loginRequest.Token, "ey") && len(strings.Split(loginRequest.Token, ".")) == 3 {
 			// Old CLI clients might send JWTs as token in the body instead of as headers. Handle to support them
 			tokenString = loginRequest.Token
-		} else if loginRequest.Token == "" && authHeader != "" {
-			tokenString = strings.TrimPrefix(authHeader, "Bearer ")
-			tokenString = strings.TrimSpace(tokenString)
+		} else if (loginRequest.Token == "" || (app.SSOLoginURL != "" && strings.HasPrefix(loginRequest.Token, core.SESSION_TOKEN_PREFIX))) && authHeader != "" {
+			trimmed := strings.TrimSpace(authHeader)
+			if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "bearer ") {
+				tokenString = strings.TrimSpace(trimmed[7:])
+			} else {
+				tokenString = trimmed
+			}
 		}
 
 		if tokenString != "" {
-			token, err := jwt.Parse(tokenString, func(t *jwt.Token) (any, error) {
-				if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-					return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-				}
-				return app.JWTSecret, nil
-			})
+			token, err := jwt.Parse(
+				tokenString,
+				func(t *jwt.Token) (any, error) {
+					if t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+						return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+					}
+					return app.JWTSecret, nil
+				},
+				jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+				jwt.WithExpirationRequired(),
+			)
 			if err == nil && token.Valid {
 				if claims, ok := token.Claims.(jwt.MapClaims); ok {
 					// Double check: dashboard-scoped JWTs cannot be used to exchange for new tokens.
@@ -185,7 +195,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 								Error string `json:"error"`
 							}{Error: "Cannot generate a long-lived token from a long-lived token"}, "  ")
 						}
-						if actor.Type != core.ActorUser || loginRequest.DashboardID != "" {
+						if (actor.Type != core.ActorUser && (app.LoginRequired || actor.Type != core.ActorNoAuth)) || loginRequest.DashboardID != "" {
 							return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are only supported for user tokens without dashboardId"})
 						}
 					}
@@ -248,7 +258,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Missing required permission: " + core.PermissionGenerateJWT})
 		}
 
-		if loginRequest.LongLived && (!authInfo.IsUser || loginRequest.DashboardID != "") {
+		if loginRequest.LongLived && ((!authInfo.IsUser && (app.LoginRequired || authInfo.APIKeyID != "")) || loginRequest.DashboardID != "") {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are only supported for user tokens without dashboardId"})
 		}
 

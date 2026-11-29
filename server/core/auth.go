@@ -166,7 +166,7 @@ func ValidateUserSession(app *App, ctx context.Context, userID string, sessionID
 	if err != nil {
 		return false
 	}
-	if app.SessionExp > 0 && time.Since(row.CreatedAt) > app.SessionExp {
+	if time.Since(row.CreatedAt) > app.SessionExp {
 		return false
 	}
 	expectedPwdRev := ""
@@ -177,7 +177,7 @@ func ValidateUserSession(app *App, ctx context.Context, userID string, sessionID
 }
 
 func ValidateAPIKeyActor(app *App, ctx context.Context, apiKeyID string, dashboardID string) bool {
-	if app == nil || app.Sqlite == nil || apiKeyID == "" || app.NoAPIKeys {
+	if app == nil || app.Sqlite == nil || apiKeyID == "" || dashboardID == "" || app.NoAPIKeys {
 		return false
 	}
 	var exists bool
@@ -189,16 +189,13 @@ func ValidateAPIKeyActor(app *App, ctx context.Context, apiKeyID string, dashboa
 		return false
 	}
 	actor := Actor{Type: ActorAPIKey, ID: apiKeyID}
-	if dashboardID != "" {
-		if strings.HasPrefix(dashboardID, TMP_DASHBOARD_PREFIX) {
-			return actor.HasPermission(ctx, app.Sqlite, PermissionGenerateJWT) ||
-				actor.HasPermission(ctx, app.Sqlite, PermissionReadDashboard) ||
-				actor.HasPermission(ctx, app.Sqlite, PermissionQueryData)
-		}
+	if strings.HasPrefix(dashboardID, TMP_DASHBOARD_PREFIX) {
 		return actor.HasPermission(ctx, app.Sqlite, PermissionGenerateJWT) ||
-			actor.HasPermission(ctx, app.Sqlite, PermissionReadDashboard)
+			actor.HasPermission(ctx, app.Sqlite, PermissionReadDashboard) ||
+			actor.HasPermission(ctx, app.Sqlite, PermissionQueryData)
 	}
-	return true
+	return actor.HasPermission(ctx, app.Sqlite, PermissionGenerateJWT) ||
+		actor.HasPermission(ctx, app.Sqlite, PermissionReadDashboard)
 }
 
 func ValidatePublicShareToken(app *App, ctx context.Context, dashboardID string, shareMode string, shareRev string) bool {
@@ -491,8 +488,8 @@ func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
 		return AuthInfo{Valid: true}, nil
 	}
 
-	// Check session token first
-	if strings.HasPrefix(token, SESSION_TOKEN_PREFIX) {
+	// Check session token first (only when built-in auth is active)
+	if app.SSOLoginURL == "" && strings.HasPrefix(token, SESSION_TOKEN_PREFIX) {
 		sessionID := strings.Split(strings.TrimPrefix(token, SESSION_TOKEN_PREFIX), ".")[0]
 		var user struct {
 			ID           string  `db:"id"`

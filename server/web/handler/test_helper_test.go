@@ -53,6 +53,7 @@ func setupTestApp(t *testing.T) *core.App {
 		DuckDB:      duckdb,
 		JWTSecret:   []byte("test-secret-key-32-bytes-long!"),
 		JWTExp:      time.Hour,
+		SessionExp:  30 * 24 * time.Hour,
 		ConfigKV:    &MockKV{data: make(map[string][]byte)},
 		DownloadsKv: &MockKV{data: make(map[string][]byte)},
 		Logger:      slog.Default(),

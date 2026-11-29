@@ -4,11 +4,17 @@ package core
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
 
@@ -158,7 +164,6 @@ func TestListAPIKeysLegacyMigration(t *testing.T) {
 	}
 
 	// List keys before migration
-	// Wait, ListAPIKeys we changed to return empty list for empty/null permissions
 	keys, err := ListAPIKeys(app, ctx)
 	if err != nil {
 		t.Fatalf("ListAPIKeys failed: %v", err)
@@ -183,4 +188,111 @@ func TestListAPIKeysLegacyMigration(t *testing.T) {
 	if len(keys.Keys[0].PermissionsList) != len(AllPermissions) {
 		t.Errorf("expected %d permissions after migration, got %d", len(AllPermissions), len(keys.Keys[0].PermissionsList))
 	}
+}
+
+func TestStateAwareValidationGuards(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, InitSQLite(sdb))
+
+	pwHashBytes, err := bcrypt.GenerateFromPassword([]byte("Pass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+	pwHash := string(pwHashBytes)
+	pwdRev := ComputePasswordRevision(pwHash)
+
+	sessID := "sess-active"
+	sessToken := SESSION_TOKEN_PREFIX + sessID + ".0123456789abcdef0123456789abcdef"
+	salt := "saltsaltsaltsaltsaltsaltsaltsalt"
+	mac := hmac.New(sha256.New, []byte(salt))
+	mac.Write([]byte(sessToken))
+	sessHash := hex.EncodeToString(mac.Sum(nil))
+
+	now := time.Now().UTC()
+	_, err = sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('u1', 'u1@example.com', 'User 1', ?, ?, ?)`, pwHash, now, now)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES (?, 'u1', ?, ?, ?)`, sessID, sessHash, salt, now.Add(-2*time.Hour))
+	require.NoError(t, err)
+
+	t.Run("ValidateUserSession enforces SessionExp expiry and matches validateSessionToken on zero SessionExp", func(t *testing.T) {
+		appValid := &App{
+			LoginRequired: true,
+			SessionExp:    3 * time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.True(t, ValidateUserSession(appValid, t.Context(), "u1", sessID, pwdRev))
+
+		appExpired := &App{
+			LoginRequired: true,
+			SessionExp:    time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.False(t, ValidateUserSession(appExpired, t.Context(), "u1", sessID, pwdRev))
+
+		appZeroExp := &App{
+			LoginRequired: true,
+			SessionExp:    0,
+			Sqlite:        sdb,
+		}
+		info, err := ValidToken(appZeroExp, t.Context(), sessToken)
+		require.NoError(t, err)
+		assert.False(t, info.Valid)
+		assert.False(t, ValidateUserSession(appZeroExp, t.Context(), "u1", sessID, pwdRev))
+	})
+
+	t.Run("ValidateUserSession and ValidToken reject soft-deleted user even if session row remains", func(t *testing.T) {
+		delSessID := "sess-soft-deleted"
+		delSessToken := SESSION_TOKEN_PREFIX + delSessID + ".fedcba9876543210fedcba9876543210"
+		delMac := hmac.New(sha256.New, []byte(salt))
+		delMac.Write([]byte(delSessToken))
+		delHash := hex.EncodeToString(delMac.Sum(nil))
+
+		_, err := sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at, deleted_at) VALUES ('u-del', 'del@example.com', 'Deleted', ?, ?, ?, ?)`, pwHash, now, now, now)
+		require.NoError(t, err)
+		_, err = sdb.Exec(`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES (?, 'u-del', ?, ?, ?)`, delSessID, delHash, salt, now)
+		require.NoError(t, err)
+
+		app := &App{
+			LoginRequired: true,
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.False(t, ValidateUserSession(app, t.Context(), "u-del", delSessID, pwdRev))
+
+		info, err := ValidToken(app, t.Context(), delSessToken)
+		require.NoError(t, err)
+		assert.False(t, info.Valid)
+	})
+
+	t.Run("ValidateAPIKeyActor scopes data:query permission strictly to TMP_DASHBOARD_PREFIX and rejects empty dashboardID", func(t *testing.T) {
+		_, err := sdb.Exec(
+			`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at) VALUES ('key-query-only', 'h', 's', 'Query Key', '["data:query"]', ?, ?)`,
+			now, now,
+		)
+		require.NoError(t, err)
+
+		app := &App{
+			LoginRequired: true,
+			Sqlite:        sdb,
+		}
+		assert.False(t, ValidateAPIKeyActor(app, t.Context(), "key-query-only", ""), "empty dashboardID must fail closed")
+		assert.False(t, ValidateAPIKeyActor(app, t.Context(), "key-query-only", "regular-dash-id"), "data:query key must not validate on regular dashboard")
+		assert.True(t, ValidateAPIKeyActor(app, t.Context(), "key-query-only", TMP_DASHBOARD_PREFIX+"123"), "data:query key is valid on temporary SQL download dashboard")
+	})
+
+	t.Run("ValidatePublicShareToken rejects password-protected share when password_hash is NULL or empty", func(t *testing.T) {
+		_, err := sdb.Exec(
+			`INSERT INTO apps (id, name, content, created_at, updated_at, visibility, password_hash, type) VALUES ('dash-no-pw', 'No PW Dash', 'SELECT 1;', ?, ?, 'password-protected', NULL, 'dashboard')`,
+			now, now,
+		)
+		require.NoError(t, err)
+
+		app := &App{
+			LoginRequired: true,
+			Sqlite:        sdb,
+		}
+		dash, err := GetDashboardInfo(app, t.Context(), "dash-no-pw")
+		require.NoError(t, err)
+		assert.False(t, ValidatePublicShareToken(app, t.Context(), "dash-no-pw", "password-protected", dash.ShareRevision))
+	})
 }

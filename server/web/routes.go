@@ -291,7 +291,12 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 			if len(tokenString) >= 7 && strings.EqualFold(tokenString[:7], "bearer ") {
 				tokenString = strings.TrimSpace(tokenString[7:])
 			}
-			token, err := jwt.Parse(tokenString, GetJWTKeyfunc(app))
+			token, err := jwt.Parse(
+				tokenString,
+				GetJWTKeyfunc(app),
+				jwt.WithValidMethods([]string{echojwt.AlgorithmHS256}),
+				jwt.WithExpirationRequired(),
+			)
 			if err != nil {
 				return nil, err
 			}
@@ -398,11 +403,11 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		apiWithAuth.POST("/tasks/:id/name", handler.SaveTaskName(app))
 		apiWithAuth.POST("/run/task", handler.RunTask(app))
 	}
-	apiWithAuth.GET("/users", handler.ListUsers(app))
-	apiWithAuth.POST("/users/:id/password", handler.UpdatePassword(app))
-	apiWithAuth.POST("/users/:id/name", handler.UpdateName(app))
-	apiWithAuth.DELETE("/users/:id", handler.DeleteUser(app))
 	if app.SSOLoginURL == "" {
+		apiWithAuth.GET("/users", handler.ListUsers(app))
+		apiWithAuth.POST("/users/:id/password", handler.UpdatePassword(app))
+		apiWithAuth.POST("/users/:id/name", handler.UpdateName(app))
+		apiWithAuth.DELETE("/users/:id", handler.DeleteUser(app))
 		apiWithAuth.DELETE("/invites/:email", handler.DeleteInvite(app))
 		apiWithAuth.POST("/invites", handler.CreateInvite(app))
 	}

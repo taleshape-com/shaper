@@ -197,6 +197,7 @@ export const getJwt = async (force = false) => {
   const vars = getVariables(getVariablesString());
   const newJwt = await refreshJwt(token || "", vars);
   if (newJwt == null) {
+    localStorage.removeItem(localStorageJwtKey);
     throw goToLoginPage();
   }
   return newJwt;
@@ -212,6 +213,12 @@ export const testLogin = async () => {
   if (!jwt && !token) {
     return false;
   }
+  let vars: Variables;
+  try {
+    vars = getVariables(getVariablesString());
+  } catch {
+    vars = {};
+  }
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (jwt) {
     headers["Authorization"] = jwt.startsWith("Bearer ") ? jwt : `Bearer ${jwt}`;
@@ -220,7 +227,10 @@ export const testLogin = async () => {
     const response = await fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ token: token || undefined }),
+      body: JSON.stringify({
+        token: token || undefined,
+        variables: vars,
+      }),
     });
     if (response.status === 200) {
       const res = await response.json();

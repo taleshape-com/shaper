@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v4"
 )
@@ -86,6 +87,38 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			}
 			if rec.Code == http.StatusUnauthorized {
 				t.Errorf("expected non-401 status, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("does not leak password_hash or share revision fields in JSON", func(t *testing.T) {
+			now := time.Now().UTC()
+			_, err := app.Sqlite.Exec(`
+				INSERT INTO apps (id, name, content, created_at, updated_at, visibility, password_hash, share_updated_at, type)
+				VALUES ('dash-secret-info', 'Secret Info Dash', 'SELECT 1;', ?, ?, 'password-protected', '$2a$10$supersecrethashvalue', ?, 'dashboard')
+			`, now, now, now)
+			if err != nil {
+				t.Fatalf("failed to seed dashboard: %v", err)
+			}
+
+			token := createUserToken()
+			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-secret-info/info", nil)
+			rec := httptest.NewRecorder()
+			c := newContextWithUser(e, req, rec, token)
+			c.SetParamNames("id")
+			c.SetParamValues("dash-secret-info")
+
+			h := GetDashboardInfo(app)
+			if err := h(c); err != nil {
+				t.Fatalf("handler failed: %v", err)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			bodyStr := rec.Body.String()
+			for _, forbidden := range []string{"supersecrethashvalue", "password_hash", "PasswordHash", "share_updated_at", "ShareUpdatedAt", "shareRev", "ShareRevision"} {
+				if bytes.Contains([]byte(bodyStr), []byte(forbidden)) {
+					t.Errorf("GetDashboardInfo leaked %q in response: %s", forbidden, bodyStr)
+				}
 			}
 		})
 	})
