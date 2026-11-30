@@ -269,8 +269,9 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 		sessionID, _ := claims["sessionId"].(string)
 		_, hasSessionKey := claims["sessionId"]
 		if app.SSOLoginURL != "" {
-			// Built-in session JWTs are never accepted when external SSO is active.
-			if hasSessionKey {
+			// Built-in Shaper session JWTs (carrying both sessionId and pwdRev) are never accepted
+			// when external SSO is active, while still allowing external IdPs that include their own sessionId claim.
+			if _, hasPwdRev := claims["pwdRev"]; hasSessionKey && hasPwdRev {
 				return nil
 			}
 		} else {
@@ -546,7 +547,7 @@ func IsAPIKeyToken(token string) bool {
 }
 
 func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
-	if !app.LoginRequired && token == "" {
+	if !app.LoginRequired && (token == "" || strings.HasPrefix(token, SESSION_TOKEN_PREFIX)) {
 		return AuthInfo{Valid: true}, nil
 	}
 

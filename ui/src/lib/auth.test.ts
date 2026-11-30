@@ -168,4 +168,51 @@ describe("auth", () => {
     expect(res.token).toBe("eyJ.abc.def");
     expect(res.cleanUrl).toBe("/dashboards?foo=1#bar=2");
   });
+
+  it("reloadSystemConfig clears stale shaper-session-token and shaper-jwt when switching to no-auth or SSO mode", async () => {
+    const reloadMock = vi.fn();
+    vi.stubGlobal("window", {
+      shaper: { defaultBaseUrl: "/" },
+      location: { reload: reloadMock, search: "", hash: "", pathname: "/" },
+    });
+
+    for (const nextConfig of [
+      { ...systemConfig, loginRequired: false },
+      { ...systemConfig, loginRequired: true, ssoLoginUrl: "https://sso.example.com/login" },
+    ]) {
+      reloadMock.mockClear();
+      storage.set(localStorageSystemConfigKey, JSON.stringify(systemConfig));
+      storage.set(localStorageJwtKey, "stale-jwt");
+      storage.set(localStorageTokenKey, "shapersession.stale.secret");
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(JSON.stringify(nextConfig), { status: 200 })),
+      );
+
+      const { loadSystemConfig, reloadSystemConfig } = await import("./system");
+      await loadSystemConfig();
+      await reloadSystemConfig();
+
+      expect(storage.has(localStorageTokenKey)).toBe(false);
+      expect(storage.has(localStorageJwtKey)).toBe(false);
+      expect(reloadMock).toHaveBeenCalled();
+    }
+  });
+
+  it("fetchSystemConfig clears leftover shaper-session-token when loginRequired is already false", async () => {
+    const noAuthConfig = { ...systemConfig, loginRequired: false };
+    storage.set(localStorageSystemConfigKey, JSON.stringify(noAuthConfig));
+    storage.set(localStorageTokenKey, "shapersession.stale.secret");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(noAuthConfig), { status: 200 })),
+    );
+
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+
+    expect(storage.has(localStorageTokenKey)).toBe(false);
+  });
 });

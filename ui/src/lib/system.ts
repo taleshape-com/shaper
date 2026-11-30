@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { localStorageJwtKey } from "./auth";
+import { localStorageJwtKey, localStorageTokenKey } from "./auth";
 
 export interface ISystemConfig {
   loginRequired: boolean;
@@ -46,6 +46,9 @@ export const fetchSystemConfig = async () => {
   }
   systemConfig = data;
   localStorage.setItem(localStorageSystemConfigKey, JSON.stringify(data));
+  if (!data.loginRequired || data.ssoLoginUrl) {
+    localStorage.removeItem(localStorageTokenKey);
+  }
 };
 
 const configChanged = (existingSystemConfig: ISystemConfig) => {

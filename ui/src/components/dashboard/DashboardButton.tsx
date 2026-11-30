@@ -61,7 +61,6 @@ function DashboardButton ({
   const handleDownload = async () => {
     setIsLoading(true);
     let writableStream: WritableStream | null = null;
-    let streamClosed = false;
 
     try {
       const isStreamableLargeFile = extension === "csv" || extension === "json";
@@ -106,25 +105,26 @@ function DashboardButton ({
         }
       }
 
-      const response = await fetchDownloadWithJwtRetry(`${baseUrl}${relativeUrl}`, getJwt);
+      let response: Response;
+      try {
+        response = await fetchDownloadWithJwtRetry(`${baseUrl}${relativeUrl}`, getJwt);
+      } catch (authErr) {
+        onError?.(authErr as Error);
+        throw authErr;
+      }
 
       if (!response.ok) {
-        if (writableStream) {
-          streamClosed = true;
-          try {
-            await writableStream.abort("Download failed on server");
-          } catch {
-            // Ignore abort error
-          }
-        }
         const json = await response.json().catch(() => ({ error: response.statusText }));
-        throw new Error(json.error || `Download failed: ${response.statusText}`);
+        const err = new Error(json.error || `Download failed: ${response.statusText}`);
+        if (response.status === 401) {
+          onError?.(err);
+        }
+        throw err;
       }
 
       if (writableStream && response.body) {
         // Stream directly to disk
         await response.body.pipeTo(writableStream);
-        streamClosed = true;
       } else {
         // Buffer to Blob (PDF, XLSX, PNG, and Safari/Firefox fallback for CSV/JSON)
         const blob = await response.blob();
@@ -139,23 +139,20 @@ function DashboardButton ({
         URL.revokeObjectURL(downloadUrl);
       }
     } catch (error: unknown) {
-      if (writableStream && !streamClosed) {
+      if (writableStream) {
         try {
           await writableStream.abort("Download aborted");
         } catch {
           // Ignore abort error
         }
       }
-      if ((error as DOMException)?.name !== "AbortError") {
-        onError?.(error as Error);
-        if (!isRedirect(error)) {
-          console.error("Download error:", error);
-          toast({
-            title: "Download failed",
-            description: (error as Error).message || "An unexpected error occurred during download.",
-            variant: "error",
-          });
-        }
+      if ((error as DOMException)?.name !== "AbortError" && !isRedirect(error)) {
+        console.error("Download error:", error);
+        toast({
+          title: "Download failed",
+          description: (error as Error).message || "An unexpected error occurred during download.",
+          variant: "error",
+        });
       }
     } finally {
       setTimeout(() => {

@@ -394,7 +394,8 @@ func TestStateAwareValidationGuards(t *testing.T) {
 			"userId": "external-tenant-user-42",
 		}))
 
-		// In SSO mode, built-in session JWTs (carrying sessionId) are rejected
+		// In SSO mode, built-in Shaper session JWTs (carrying sessionId + pwdRev) are rejected,
+		// while external SSO JWTs (even if the IdP includes its own sessionId) are allowed.
 		ssoApp := &App{
 			LoginRequired: true,
 			SSOLoginURL:   "https://sso.example.com/login",
@@ -407,7 +408,8 @@ func TestStateAwareValidationGuards(t *testing.T) {
 			"pwdRev":    pwdRev,
 		}))
 		assert.NotNil(t, ValidateJWTClaims(ssoApp, t.Context(), map[string]any{
-			"userId": "sso-user-99",
+			"userId":    "sso-user-99",
+			"sessionId": "external-idp-session-id",
 		}))
 	})
 

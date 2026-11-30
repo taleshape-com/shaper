@@ -130,7 +130,9 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
       if (isEqual(vars, getVariables(getVariablesString()))) {
         return true;
       }
-      const token = localStorage.getItem(localStorageTokenKey);
+      const token = getSystemConfig().loginRequired
+        ? localStorage.getItem(localStorageTokenKey)
+        : "";
       return await updateJwtWithVars(token ?? "", vars);
     } catch (error) {
       console.error(error);

@@ -1727,6 +1727,38 @@ func TestTokenAuth_DevLoginLongLivedWorksWhenLoginNotRequired(t *testing.T) {
 	rec3 := httptest.NewRecorder()
 	e.ServeHTTP(rec3, req3)
 	assert.Equal(t, http.StatusBadRequest, rec3.Code)
+
+	// Setting variables with no token or a stale built-in session token from an earlier login-enabled run succeeds when LoginRequired is false
+	for _, body := range []string{
+		`{"variables":{"env":"dev"}}`,
+		`{"token":"shapersession.stale-id.0123456789abcdef","variables":{"env":"dev"}}`,
+	} {
+		reqVars := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(body))
+		reqVars.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recVars := httptest.NewRecorder()
+		e.ServeHTTP(recVars, reqVars)
+		require.Equal(t, http.StatusOK, recVars.Code)
+
+		var resp struct {
+			JWT string `json:"jwt"`
+		}
+		require.NoError(t, json.Unmarshal(recVars.Body.Bytes(), &resp))
+		parsed, err := jwt.Parse(resp.JWT, func(t *jwt.Token) (any, error) {
+			return app.JWTSecret, nil
+		})
+		require.NoError(t, err)
+		claims := parsed.Claims.(jwt.MapClaims)
+		vars, ok := claims["variables"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "dev", vars["env"])
+	}
+
+	// Invalid API keys are still rejected even when LoginRequired is false
+	reqBadKey := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"token":"shaperkey.bad.secret","dashboardId":"d1"}`))
+	reqBadKey.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recBadKey := httptest.NewRecorder()
+	e.ServeHTTP(recBadKey, reqBadKey)
+	assert.Equal(t, http.StatusUnauthorized, recBadKey.Code)
 }
 
 func TestRoutes_SSOModeStatelessJWTAndSessionRejection(t *testing.T) {
