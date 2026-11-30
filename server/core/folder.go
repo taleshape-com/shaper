@@ -258,7 +258,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			err := app.Sqlite.GetContext(ctx, &isCircular, `
 				WITH RECURSIVE folder_ancestors(id) AS (
 					SELECT parent_folder_id FROM folders WHERE id = ?
-					UNION ALL
+					UNION
 					SELECT f.parent_folder_id FROM folders f
 					JOIN folder_ancestors fa ON f.id = fa.id
 					WHERE f.parent_folder_id IS NOT NULL
