@@ -1815,5 +1815,44 @@ func TestRoutes_SSOModeStatelessJWTAndSessionRejection(t *testing.T) {
 	parsedSSO, err := jwt.Parse(ssoRes.JWT, GetJWTKeyfunc(app))
 	require.NoError(t, err)
 	assert.Equal(t, "sso-user-1", parsedSSO.Claims.(jwt.MapClaims)["userId"])
+
+	// Built-in session JWT (carrying sessionId) is rejected on apiWithAuth when SSO is enabled
+	builtInJWT := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"userId":    "old-u1",
+		"sessionId": sessID,
+		"pwdRev":    core.ComputePasswordRevision(string(pwHashBytes)),
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	builtInJWTStr, err := builtInJWT.SignedString(secret)
+	require.NoError(t, err)
+	reqBuiltIn := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	reqBuiltIn.Header.Set("Authorization", "Bearer "+builtInJWTStr)
+	recBuiltIn := httptest.NewRecorder()
+	e.ServeHTTP(recBuiltIn, reqBuiltIn)
+	assert.Equal(t, http.StatusUnauthorized, recBuiltIn.Code)
+
+	// apiWithAuth enforces WithExpirationRequired and HS256 signing method
+	noExpSSO := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"userId": "sso-user-1",
+	})
+	noExpStr, err := noExpSSO.SignedString(secret)
+	require.NoError(t, err)
+	reqNoExp := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	reqNoExp.Header.Set("Authorization", "Bearer "+noExpStr)
+	recNoExp := httptest.NewRecorder()
+	e.ServeHTTP(recNoExp, reqNoExp)
+	assert.Equal(t, http.StatusUnauthorized, recNoExp.Code)
+
+	hs384SSO := jwt.NewWithClaims(jwt.SigningMethodHS384, jwt.MapClaims{
+		"userId": "sso-user-1",
+		"exp":    time.Now().Add(time.Hour).Unix(),
+	})
+	hs384Str, err := hs384SSO.SignedString(secret)
+	require.NoError(t, err)
+	reqHS384 := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	reqHS384.Header.Set("Authorization", "Bearer "+hs384Str)
+	recHS384 := httptest.NewRecorder()
+	e.ServeHTTP(recHS384, reqHS384)
+	assert.Equal(t, http.StatusUnauthorized, recHS384.Code)
 }
 

@@ -211,14 +211,32 @@ func ValidatePublicShareToken(app *App, ctx context.Context, dashboardID string,
 	if app.NoPasswordProtectedSharing && shareMode == "password-protected" {
 		return false
 	}
-	dashboard, err := GetDashboardInfo(app, ctx, dashboardID)
-	if err != nil || dashboard.Visibility == nil || *dashboard.Visibility != shareMode {
+	var row struct {
+		Visibility     *string    `db:"visibility"`
+		PasswordHash   *string    `db:"password_hash"`
+		ShareUpdatedAt *time.Time `db:"share_updated_at"`
+	}
+	err := app.Sqlite.GetContext(ctx, &row,
+		`SELECT visibility, password_hash, share_updated_at
+		 FROM apps
+		 WHERE id = $1 AND type = 'dashboard'`,
+		dashboardID,
+	)
+	if err != nil {
 		return false
 	}
-	if shareMode == "password-protected" && (dashboard.PasswordHash == nil || *dashboard.PasswordHash == "") {
+	visibility := "private"
+	if row.Visibility != nil {
+		visibility = *row.Visibility
+	}
+	if visibility != shareMode {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(dashboard.ShareRevision), []byte(shareRev)) == 1
+	if shareMode == "password-protected" && (row.PasswordHash == nil || *row.PasswordHash == "") {
+		return false
+	}
+	expectedRev := ComputeShareRevision(visibility, row.PasswordHash, row.ShareUpdatedAt)
+	return subtle.ConstantTimeCompare([]byte(expectedRev), []byte(shareRev)) == 1
 }
 
 // ValidateJWTClaims validates the claims of a parsed JWT against current server state
@@ -226,15 +244,51 @@ func ValidatePublicShareToken(app *App, ctx context.Context, dashboardID string,
 // and permissions, or public dashboard share visibility and share revision) and returns
 // the resolved Actor if valid.
 func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Actor {
-	if userID, ok := claims["userId"].(string); ok {
-		if userID == "" {
+	if app == nil {
+		return nil
+	}
+
+	if rawDashID, hasDashID := claims["dashboardId"]; hasDashID {
+		dashID, ok := rawDashID.(string)
+		if !ok || dashID == "" {
 			return nil
 		}
-		if app.SSOLoginURL == "" {
-			sessionID, _ := claims["sessionId"].(string)
-			pwdRev, _ := claims["pwdRev"].(string)
-			if !ValidateUserSession(app, ctx, userID, sessionID, pwdRev) {
+	}
+	if rawShareDashID, hasShareDashID := claims["shareDashboardId"]; hasShareDashID {
+		shareDashID, ok := rawShareDashID.(string)
+		if !ok || shareDashID == "" {
+			return nil
+		}
+	}
+
+	if rawUser, hasUser := claims["userId"]; hasUser {
+		userID, ok := rawUser.(string)
+		if !ok || userID == "" {
+			return nil
+		}
+		sessionID, _ := claims["sessionId"].(string)
+		_, hasSessionKey := claims["sessionId"]
+		if app.SSOLoginURL != "" {
+			// Built-in session JWTs are never accepted when external SSO is active.
+			if hasSessionKey {
 				return nil
+			}
+		} else {
+			requiresDBSession := true
+			if !hasSessionKey && app.JWTSecretStatic && app.Sqlite != nil {
+				// Allow external backends using --jwt-secret (without --sso-login-url) to sign
+				// stateless JWTs directly for external user IDs, while still enforcing full
+				// session + password-revision checks for every built-in SQLite user (active or deleted).
+				var isBuiltInUser bool
+				if err := app.Sqlite.GetContext(ctx, &isBuiltInUser, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, userID); err == nil && !isBuiltInUser {
+					requiresDBSession = false
+				}
+			}
+			if requiresDBSession {
+				pwdRev, _ := claims["pwdRev"].(string)
+				if !ValidateUserSession(app, ctx, userID, sessionID, pwdRev) {
+					return nil
+				}
 			}
 		}
 		return &Actor{
@@ -243,8 +297,9 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 		}
 	}
 
-	if apiKeyID, ok := claims["apiKeyId"].(string); ok {
-		if apiKeyID == "" || app.NoAPIKeys {
+	if rawAPIKey, hasAPIKey := claims["apiKeyId"]; hasAPIKey {
+		apiKeyID, ok := rawAPIKey.(string)
+		if !ok || apiKeyID == "" || app.NoAPIKeys {
 			return nil
 		}
 		dashboardID, _ := claims["dashboardId"].(string)
@@ -257,8 +312,15 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 		}
 	}
 
-	if shareMode, ok := claims["public"].(string); ok {
+	if rawPublic, hasPublic := claims["public"]; hasPublic {
+		shareMode, ok := rawPublic.(string)
+		if !ok {
+			return nil
+		}
 		dashboardID, _ := claims["dashboardId"].(string)
+		if dashboardID == "" {
+			return nil
+		}
 		if shareDashID, ok := claims["shareDashboardId"].(string); ok && shareDashID != "" {
 			dashboardID = shareDashID
 		}

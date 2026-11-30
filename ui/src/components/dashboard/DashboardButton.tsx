@@ -12,7 +12,9 @@ import { Column, Result } from "../../lib/types";
 import { Button } from "../tremor/Button";
 import { Label } from "../tremor/Label";
 import { useState } from "react";
+import { isRedirect } from "@tanstack/react-router";
 import { cx } from "../../lib/utils";
+import { fetchDownloadWithJwtRetry } from "../../lib/dashboardFetch";
 import { toCssId } from "../../lib/render";
 import { useToast } from "../../hooks/useToast";
 
@@ -21,7 +23,8 @@ type ButtonProps = {
   headers: Column[];
   data: Result["sections"][0]["queries"][0]["rows"];
   baseUrl?: string;
-  getJwt: () => Promise<string>;
+  getJwt: (force?: boolean) => Promise<string>;
+  onError?: (error: Error) => void;
   idPrefix: string;
   className?: string;
 };
@@ -43,6 +46,7 @@ function DashboardButton ({
   headers,
   baseUrl = "",
   getJwt,
+  onError,
   idPrefix,
   className,
 }: ButtonProps) {
@@ -57,6 +61,7 @@ function DashboardButton ({
   const handleDownload = async () => {
     setIsLoading(true);
     let writableStream: WritableStream | null = null;
+    let streamClosed = false;
 
     try {
       const isStreamableLargeFile = extension === "csv" || extension === "json";
@@ -101,15 +106,11 @@ function DashboardButton ({
         }
       }
 
-      const jwt = await getJwt();
-      const response = await fetch(`${baseUrl}${relativeUrl}`, {
-        headers: {
-          Authorization: jwt,
-        },
-      });
+      const response = await fetchDownloadWithJwtRetry(`${baseUrl}${relativeUrl}`, getJwt);
 
       if (!response.ok) {
         if (writableStream) {
+          streamClosed = true;
           try {
             await writableStream.abort("Download failed on server");
           } catch {
@@ -123,6 +124,7 @@ function DashboardButton ({
       if (writableStream && response.body) {
         // Stream directly to disk
         await response.body.pipeTo(writableStream);
+        streamClosed = true;
       } else {
         // Buffer to Blob (PDF, XLSX, PNG, and Safari/Firefox fallback for CSV/JSON)
         const blob = await response.blob();
@@ -137,13 +139,23 @@ function DashboardButton ({
         URL.revokeObjectURL(downloadUrl);
       }
     } catch (error: unknown) {
+      if (writableStream && !streamClosed) {
+        try {
+          await writableStream.abort("Download aborted");
+        } catch {
+          // Ignore abort error
+        }
+      }
       if ((error as DOMException)?.name !== "AbortError") {
-        console.error("Download error:", error);
-        toast({
-          title: "Download failed",
-          description: (error as Error).message || "An unexpected error occurred during download.",
-          variant: "error",
-        });
+        onError?.(error as Error);
+        if (!isRedirect(error)) {
+          console.error("Download error:", error);
+          toast({
+            title: "Download failed",
+            description: (error as Error).message || "An unexpected error occurred during download.",
+            variant: "error",
+          });
+        }
       }
     } finally {
       setTimeout(() => {

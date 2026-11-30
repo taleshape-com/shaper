@@ -239,10 +239,12 @@ export const testLogin = async () => {
       }
       return true;
     }
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      localStorage.removeItem(localStorageJwtKey);
+      localStorage.removeItem(localStorageTokenKey);
+    }
+    return false;
   } catch {
     return false;
   }
-  localStorage.removeItem(localStorageJwtKey);
-  localStorage.removeItem(localStorageTokenKey);
-  return false;
 };

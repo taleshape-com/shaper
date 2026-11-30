@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jmoiron/sqlx"
 )
 
 type CreateFolderRequest struct {
@@ -448,45 +447,40 @@ func HandleDeleteFolder(app *App, data []byte) bool {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var folderIDs []string
-	err = tx.Select(&folderIDs, `
+	// Execute DELETE as the first statement in the transaction so SQLite immediately acquires
+	// a write lock (honoring busy_timeout instead of risking a DEFERRED read-to-write
+	// SQLITE_BUSY_SNAPSHOT), and use a single bound parameter instead of sqlx.In.
+	if _, err := tx.Exec(`
 		WITH RECURSIVE folder_tree(id) AS (
 			SELECT id FROM folders WHERE id = $1
 			UNION ALL
 			SELECT f.id FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
 		)
-		SELECT id FROM folder_tree
-	`, payload.ID)
-	if err != nil {
-		app.Logger.Error("failed to query folder tree for deletion", slog.Any("error", err))
-		return false
-	}
-	if len(folderIDs) == 0 {
-		app.Logger.Warn("folder not found for deletion", slog.String("folderId", payload.ID))
-		return true // Not an error, just already deleted
-	}
-
-	// Explicitly delete child apps and subfolders inside the transaction so revocation
-	// never depends solely on connection-level ON DELETE CASCADE state.
-	delAppsQuery, delAppsArgs, err := sqlx.In(`DELETE FROM apps WHERE folder_id IN (?)`, folderIDs)
-	if err != nil {
-		app.Logger.Error("failed to build delete apps query", slog.Any("error", err))
-		return false
-	}
-	if _, err := tx.Exec(tx.Rebind(delAppsQuery), delAppsArgs...); err != nil {
+		DELETE FROM apps WHERE folder_id IN (SELECT id FROM folder_tree)
+	`, payload.ID); err != nil {
 		app.Logger.Error("failed to delete apps in folder", slog.Any("error", err))
 		return false
 	}
 
-	// Delete the root folder (and any remaining child folders if FK cascade did not already remove them)
-	delFoldersQuery, delFoldersArgs, err := sqlx.In(`DELETE FROM folders WHERE id IN (?)`, folderIDs)
+	result, err := tx.Exec(`
+		WITH RECURSIVE folder_tree(id) AS (
+			SELECT id FROM folders WHERE id = $1
+			UNION ALL
+			SELECT f.id FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
+		)
+		DELETE FROM folders WHERE id IN (SELECT id FROM folder_tree)
+	`, payload.ID)
 	if err != nil {
-		app.Logger.Error("failed to build delete folders query", slog.Any("error", err))
-		return false
-	}
-	if _, err := tx.Exec(tx.Rebind(delFoldersQuery), delFoldersArgs...); err != nil {
 		app.Logger.Error("failed to delete folder from DB", slog.Any("error", err))
 		return false
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		app.Logger.Error("failed to get rows affected for folder deletion", slog.Any("error", err))
+		return false
+	}
+	if rowsAffected == 0 {
+		app.Logger.Warn("folder not found for deletion", slog.String("folderId", payload.ID))
 	}
 
 	if err := tx.Commit(); err != nil {

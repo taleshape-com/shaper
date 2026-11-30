@@ -27,11 +27,14 @@ func init() {
 
 // SQLiteDSN appends standard connection-level _pragma parameters for modernc.org/sqlite.
 func SQLiteDSN(filePath string) string {
+	if filePath == "" {
+		return ""
+	}
 	sep := "?"
 	if strings.Contains(filePath, "?") {
 		sep = "&"
 	}
-	return filePath + sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	return filePath + sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 }
 
 // TODO: The DB init costs us ~12ms on startup. Does it make sense to not do this every time?

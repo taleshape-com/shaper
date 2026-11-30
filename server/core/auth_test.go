@@ -8,6 +8,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -294,5 +297,141 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		dash, err := GetDashboardInfo(app, t.Context(), "dash-no-pw")
 		require.NoError(t, err)
 		assert.False(t, ValidatePublicShareToken(app, t.Context(), "dash-no-pw", "password-protected", dash.ShareRevision))
+	})
+
+	t.Run("SQLiteDSN guards empty path and enables INCREMENTAL auto_vacuum on new DB", func(t *testing.T) {
+		assert.Equal(t, "", SQLiteDSN(""))
+
+		p := filepath.Join(t.TempDir(), "fresh.sqlite")
+		freshDB, err := sqlx.Connect("sqlite", SQLiteDSN(p))
+		require.NoError(t, err)
+		defer freshDB.Close()
+		require.NoError(t, InitSQLite(freshDB))
+
+		var autoVacuum int
+		require.NoError(t, freshDB.Get(&autoVacuum, "PRAGMA auto_vacuum"))
+		assert.Equal(t, 2, autoVacuum, "expected PRAGMA auto_vacuum = 2 (INCREMENTAL)")
+	})
+
+	t.Run("ValidateJWTClaims fails closed on malformed claim types and unscoped shareDashboardId", func(t *testing.T) {
+		noLoginApp := &App{
+			LoginRequired: false,
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"userId": 123}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"userId": ""}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"apiKeyId": 123}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"public": true}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"dashboardId": 123}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"dashboardId": ""}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"shareDashboardId": 123}))
+
+		// Public token with shareDashboardId but missing dashboardId must fail closed
+		nowShare := time.Now().UTC()
+		_, err := sdb.Exec(
+			`INSERT INTO apps (id, name, content, created_at, updated_at, visibility, share_updated_at, type) VALUES ('dash-pub-1', 'Pub Dash', 'SELECT 1;', ?, ?, 'public', ?, 'dashboard')`,
+			nowShare, nowShare, nowShare,
+		)
+		require.NoError(t, err)
+		rev := ComputeShareRevision("public", nil, &nowShare)
+		assert.Nil(t, ValidateJWTClaims(&App{LoginRequired: true, Sqlite: sdb}, t.Context(), map[string]any{
+			"public":           "public",
+			"shareDashboardId": "dash-pub-1",
+			"shareRev":         rev,
+		}))
+		act := ValidateJWTClaims(&App{LoginRequired: true, Sqlite: sdb}, t.Context(), map[string]any{
+			"public":           "public",
+			"dashboardId":      "target-pdf-dash",
+			"shareDashboardId": "dash-pub-1",
+			"shareRev":         rev,
+		})
+		require.NotNil(t, act)
+		assert.Equal(t, ActorPublic, act.Type)
+	})
+
+	t.Run("ValidateJWTClaims supports stateless external userId with JWTSecretStatic while enforcing DB session for built-in users and rejecting sessionId in SSO mode", func(t *testing.T) {
+		staticApp := &App{
+			LoginRequired:   true,
+			JWTSecretStatic: true,
+			SessionExp:      24 * time.Hour,
+			Sqlite:          sdb,
+		}
+		// External userId not in SQLite users table and without sessionId succeeds when JWTSecretStatic is true
+		extActor := ValidateJWTClaims(staticApp, t.Context(), map[string]any{
+			"userId":      "external-tenant-user-42",
+			"dashboardId": "dash-pub-1",
+		})
+		require.NotNil(t, extActor)
+		assert.Equal(t, ActorUser, extActor.Type)
+		assert.Equal(t, "external-tenant-user-42", extActor.ID)
+
+		// Built-in SQLite user (active or soft-deleted) WITHOUT sessionId is rejected even when JWTSecretStatic is true
+		assert.Nil(t, ValidateJWTClaims(staticApp, t.Context(), map[string]any{"userId": "u1"}))
+		assert.Nil(t, ValidateJWTClaims(staticApp, t.Context(), map[string]any{"userId": "u-del"}))
+
+		// Built-in SQLite user WITH valid sessionId and pwdRev succeeds, and fails on wrong pwdRev
+		validBuiltIn := ValidateJWTClaims(staticApp, t.Context(), map[string]any{
+			"userId":    "u1",
+			"sessionId": sessID,
+			"pwdRev":    pwdRev,
+		})
+		require.NotNil(t, validBuiltIn)
+		assert.Nil(t, ValidateJWTClaims(staticApp, t.Context(), map[string]any{
+			"userId":    "u1",
+			"sessionId": sessID,
+			"pwdRev":    "stale-rev",
+		}))
+
+		// When JWTSecretStatic is false, external userId without session is rejected
+		dynamicApp := &App{
+			LoginRequired:   true,
+			JWTSecretStatic: false,
+			SessionExp:      24 * time.Hour,
+			Sqlite:          sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(dynamicApp, t.Context(), map[string]any{
+			"userId": "external-tenant-user-42",
+		}))
+
+		// In SSO mode, built-in session JWTs (carrying sessionId) are rejected
+		ssoApp := &App{
+			LoginRequired: true,
+			SSOLoginURL:   "https://sso.example.com/login",
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(ssoApp, t.Context(), map[string]any{
+			"userId":    "u1",
+			"sessionId": sessID,
+			"pwdRev":    pwdRev,
+		}))
+		assert.NotNil(t, ValidateJWTClaims(ssoApp, t.Context(), map[string]any{
+			"userId": "sso-user-99",
+		}))
+	})
+
+	t.Run("HandleDeleteFolder deletes nested folders and child apps atomically and is idempotent", func(t *testing.T) {
+		silentLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		folderApp := &App{Sqlite: sdb, Logger: silentLogger}
+		_, err := sdb.Exec(`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('f-root', NULL, 'Root', ?, ?)`, now, now)
+		require.NoError(t, err)
+		_, err = sdb.Exec(`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('f-child', 'f-root', 'Child', ?, ?)`, now, now)
+		require.NoError(t, err)
+		_, err = sdb.Exec(`INSERT INTO apps (id, folder_id, name, content, created_at, updated_at, visibility, type) VALUES ('app-in-child', 'f-child', 'Child Dash', 'SELECT 1;', ?, ?, 'public', 'dashboard')`, now, now)
+		require.NoError(t, err)
+
+		delBytes, err := json.Marshal(DeleteFolderPayload{ID: "f-root", Timestamp: now, DeletedBy: "user:u1"})
+		require.NoError(t, err)
+		require.True(t, HandleDeleteFolder(folderApp, delBytes))
+
+		var remaining int
+		require.NoError(t, sdb.Get(&remaining, `SELECT COUNT(*) FROM apps WHERE id = 'app-in-child'`))
+		assert.Equal(t, 0, remaining)
+		require.NoError(t, sdb.Get(&remaining, `SELECT COUNT(*) FROM folders WHERE id IN ('f-root', 'f-child')`))
+		assert.Equal(t, 0, remaining)
+
+		// Repeating delete on already-deleted folder remains idempotent
+		require.True(t, HandleDeleteFolder(folderApp, delBytes))
 	})
 }

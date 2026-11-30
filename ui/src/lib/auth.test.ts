@@ -138,6 +138,31 @@ describe("auth", () => {
     expect(storage.has(localStorageTokenKey)).toBe(false);
   });
 
+  it("testLogin preserves shaper-jwt and shaper-session-token on transient 502/503/429 responses", async () => {
+    for (const status of [502, 503, 429]) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(systemConfig), { status: 200 });
+          }
+          return new Response("Bad Gateway", { status });
+        }),
+      );
+
+      const { loadSystemConfig } = await import("./system");
+      await loadSystemConfig();
+
+      storage.set(localStorageJwtKey, "valid-jwt");
+      storage.set(localStorageTokenKey, "shapersession.valid.secret");
+
+      const ok = await testLogin();
+      expect(ok).toBe(false);
+      expect(storage.get(localStorageJwtKey)).toBe("valid-jwt");
+      expect(storage.get(localStorageTokenKey)).toBe("shapersession.valid.secret");
+    }
+  });
+
   it("extractAndClearTokenFromUrl extracts hash token and strips it from URL", () => {
     const res = extractAndClearTokenFromUrl("?foo=1", "#token=eyJ.abc.def&bar=2", "/dashboards");
     expect(res.token).toBe("eyJ.abc.def");

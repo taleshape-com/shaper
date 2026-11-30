@@ -330,8 +330,8 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		idParam := c.Param("id")
 		variables := map[string]any{}
-		if vars, hasVariables := claims["variables"]; hasVariables {
-			variables = vars.(map[string]any)
+		if vars, ok := claims["variables"].(map[string]any); ok {
+			variables = vars
 		}
 		idClaim, hasId := claims["dashboardId"]
 		if hasId && idClaim != idParam {
@@ -450,11 +450,16 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		}
 
 		if idClaim, hasId := claims["dashboardId"]; hasId && idClaim != idParam {
-			sourceDashboardId := idClaim.(string)
+			sourceDashboardId, ok := idClaim.(string)
+			if !ok {
+				return c.JSONPretty(http.StatusUnauthorized, struct {
+					Error string `json:"error"`
+				}{Error: "Unauthorized"}, "  ")
+			}
 			if strings.ToLower(fileType) == "pdf" && !strings.HasPrefix(sourceDashboardId, core.TMP_DASHBOARD_PREFIX) {
 				variables := map[string]any{}
-				if vars, hasVariables := claims["variables"]; hasVariables {
-					variables = vars.(map[string]any)
+				if vars, ok := claims["variables"].(map[string]any); ok {
+					variables = vars
 				}
 				allowed, err := core.ValidateDashboardDownload(app, c.Request().Context(), sourceDashboardId, idParam, varsAsQueryParams, variables)
 				if err != nil {
@@ -761,8 +766,8 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 		}{Error: "Unauthorized"}, "  ")
 	}
 	variables := map[string]any{}
-	if vars, hasVariables := claims["variables"]; hasVariables {
-		variables = vars.(map[string]any)
+	if vars, ok := claims["variables"].(map[string]any); ok {
+		variables = vars
 	}
 
 	// Set headers based on type
