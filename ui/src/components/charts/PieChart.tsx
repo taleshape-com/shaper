@@ -12,6 +12,7 @@ import {
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column } from "../../lib/types";
 import { formatValue, echartsEncode } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
@@ -51,6 +52,7 @@ const PieChart = (props: PieChartProps) => {
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
   const { isDarkMode } = React.useContext(DarkModeContext);
+  const dateFormats = useDateFormats();
   const isPercent = valueType === "percent";
   const otherLabel = translate("Other");
   const breakdownLabel = translate("Breakdown");
@@ -229,7 +231,7 @@ const PieChart = (props: PieChartProps) => {
                   const [value, columnType] = valueData;
                   tooltipContent += `<div class="flex justify-between space-x-2">
                     <span>${echartsEncode(key)}</span>
-                    <span>${echartsEncode(formatValue(value, columnType, true))}</span>
+                    <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
                   </div>`;
                 } else {
                   tooltipContent += `<div class="flex justify-between space-x-2">
@@ -250,7 +252,7 @@ const PieChart = (props: PieChartProps) => {
                   const [value, columnType] = valueData;
                   tooltipContent += `<div class="flex justify-between space-x-2">
                     <span class="font-medium">${echartsEncode(key)}</span>
-                    <span>${echartsEncode(formatValue(value, columnType, true))}</span>
+                    <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
                   </div>`;
                 } else {
                   tooltipContent += `<div class="flex justify-between space-x-2">
@@ -284,6 +286,7 @@ const PieChart = (props: PieChartProps) => {
     breakdownLabel,
     isPercent,
     chartId,
+    dateFormats,
   ]);
 
   const handleChartReady = useCallback((chart: ECharts) => {

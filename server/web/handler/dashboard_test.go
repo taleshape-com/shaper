@@ -612,3 +612,142 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 	})
 }
 
+func TestDashboard_RenderModeVariable(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+
+	now := time.Now().UTC()
+	_, err := app.Sqlite.Exec(`
+		INSERT INTO apps (id, name, content, created_at, updated_at, visibility, type)
+		VALUES ('dash-render-mode', 'Render Mode Dash', 'SELECT getvariable(''_shaper_render_mode'') AS mode;', ?, ?, 'public', 'dashboard')
+	`, now, now)
+	if err != nil {
+		t.Fatalf("failed to seed dashboard: %v", err)
+	}
+
+	t.Run("GetDashboard defaults _shaper_render_mode to interactive and ignores spoofed variable", func(t *testing.T) {
+		tok := createDashboardScopedToken("dash-render-mode")
+		tok.Claims.(jwt.MapClaims)["variables"] = map[string]any{
+			"_shaper_render_mode": "pdf",
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-render-mode", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, tok)
+		c.SetParamNames("id")
+		c.SetParamValues("dash-render-mode")
+
+		if err := GetDashboard(app)(c); err != nil {
+			t.Fatalf("GetDashboard failed: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var res struct {
+			Sections []struct {
+				Queries []struct {
+					Rows [][]any `json:"rows"`
+				} `json:"queries"`
+			} `json:"sections"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		if got := res.Sections[0].Queries[0].Rows[0][0]; got != "interactive" {
+			t.Errorf("expected mode 'interactive', got %v", got)
+		}
+	})
+
+	t.Run("GetDashboard uses renderMode claim from download JWT", func(t *testing.T) {
+		tok := createDashboardScopedToken("dash-render-mode")
+		tok.Claims.(jwt.MapClaims)["renderMode"] = "pdf"
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-render-mode", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, tok)
+		c.SetParamNames("id")
+		c.SetParamValues("dash-render-mode")
+
+		if err := GetDashboard(app)(c); err != nil {
+			t.Fatalf("GetDashboard failed: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var res struct {
+			Sections []struct {
+				Queries []struct {
+					Rows [][]any `json:"rows"`
+				} `json:"queries"`
+			} `json:"sections"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		if got := res.Sections[0].Queries[0].Rows[0][0]; got != "pdf" {
+			t.Errorf("expected mode 'pdf', got %v", got)
+		}
+	})
+
+	t.Run("RequestDashboardDownload embeds renderMode claim in download JWT", func(t *testing.T) {
+		tok := createDashboardScopedToken("dash-render-mode")
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-render-mode/download/report.pdf?mode=url", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, tok)
+		c.SetParamNames("id", "filename")
+		c.SetParamValues("dash-render-mode", "report.pdf")
+
+		if err := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
+			t.Fatalf("RequestDashboardDownload failed: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		// URL format: /api/download/<key>/report.pdf
+		parts := bytes.Split([]byte(resp.URL), []byte("/"))
+		key := string(parts[len(parts)-2])
+		entry, err := app.DownloadsKv.Get(context.Background(), key)
+		if err != nil {
+			t.Fatalf("failed to get download intent from KV: %v", err)
+		}
+		var intent DownloadIntent
+		if err := json.Unmarshal(entry.Value(), &intent); err != nil {
+			t.Fatalf("failed to unmarshal intent: %v", err)
+		}
+		parsed, err := jwt.Parse(intent.JWTToken, func(t *jwt.Token) (any, error) {
+			return app.JWTSecret, nil
+		})
+		if err != nil || !parsed.Valid {
+			t.Fatalf("failed to parse download JWT: %v", err)
+		}
+		claims := parsed.Claims.(jwt.MapClaims)
+		if claims["renderMode"] != "pdf" {
+			t.Errorf("expected renderMode 'pdf' in download JWT, got %v", claims["renderMode"])
+		}
+	})
+
+	t.Run("CSV download sets _shaper_render_mode to csv", func(t *testing.T) {
+		tok := createDashboardScopedToken("dash-render-mode")
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-render-mode/download/report.csv", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, tok)
+		c.SetParamNames("id", "filename")
+		c.SetParamValues("dash-render-mode", "report.csv")
+
+		if err := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
+			t.Fatalf("RequestDashboardDownload failed: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		expected := "mode\ncsv\n"
+		if rec.Body.String() != expected {
+			t.Errorf("expected CSV %q, got %q", expected, rec.Body.String())
+		}
+	})
+}
+

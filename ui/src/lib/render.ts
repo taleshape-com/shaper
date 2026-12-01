@@ -2,6 +2,40 @@
 
 import { Column } from "./types";
 import * as echarts from "echarts/core";
+import { getComputedCssValue } from "./chartUtils";
+import { formatDatePattern } from "./dateUtils";
+
+export type DateFormatOptions = {
+  dateFormat?: string;
+  datetimeFormat?: string;
+};
+
+export function parseCssFormatValue (raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("var(--")) return undefined;
+  let unquoted = trimmed;
+  if (
+    (unquoted.startsWith("\"") && unquoted.endsWith("\"") && unquoted.length >= 2) ||
+    (unquoted.startsWith("'") && unquoted.endsWith("'") && unquoted.length >= 2)
+  ) {
+    unquoted = unquoted.slice(1, -1);
+  }
+  const normalized = unquoted.trim();
+  if (!normalized || normalized.toLowerCase() === "none" || normalized.toLowerCase() === "auto") {
+    return undefined;
+  }
+  return unquoted;
+}
+
+export function getComputedDateFormats (target?: Element | string | null): DateFormatOptions {
+  if (typeof document === "undefined") {
+    return {};
+  }
+  const dateFormat = parseCssFormatValue(getComputedCssValue("--shaper-date-format", target));
+  const datetimeFormat = parseCssFormatValue(getComputedCssValue("--shaper-datetime-format", target));
+  return { dateFormat, datetimeFormat };
+}
 
 // We interpret the dates as local time to disaply them the same way no matter which timezone a user is in.
 // Two people in the same company should be looking at the same timestamps, no matter where they are right now.
@@ -24,7 +58,13 @@ export function formatFractionPart (str: string): string {
   return parts.join("\u2009");
 }
 
-export const formatValue = (value: string | number | boolean | null | undefined | Record<string, any>, columnType: Column["type"], shouldFormatNumbers?: boolean, shortFormat?: boolean | number): string | number => {
+export const formatValue = (
+  value: string | number | boolean | null | undefined | Record<string, any>,
+  columnType: Column["type"],
+  shouldFormatNumbers?: boolean,
+  shortFormat?: boolean | number,
+  dateFormats?: DateFormatOptions,
+): string | number => {
   if (value === null || value === undefined) {
     return "";
   }
@@ -42,12 +82,34 @@ export const formatValue = (value: string | number | boolean | null | undefined 
     return d.toLocaleString(navigator.languages, { year: "numeric", month: "short", timeZone: "UTC" });
   }
   if (columnType === "date") {
+    const { dateFormat } = dateFormats ?? getComputedDateFormats();
+    if (dateFormat && !isNaN(d.getTime())) {
+      return formatDatePattern(d, dateFormat);
+    }
     return d.toLocaleString(navigator.languages, { year: "numeric", month: shortFormat ? "numeric" : "short", day: "numeric", timeZone: "UTC", weekday: shortFormat ? undefined : "short" });
   }
   if (columnType === "hour") {
+    const { dateFormat, datetimeFormat } = dateFormats ?? getComputedDateFormats();
+    if (!isNaN(d.getTime())) {
+      if (datetimeFormat) {
+        return formatDatePattern(d, datetimeFormat);
+      }
+      if (dateFormat) {
+        return formatDatePattern(d, `${dateFormat} HH:mm`);
+      }
+    }
     return d.toLocaleString(navigator.languages, { year: shortFormat ? undefined : "numeric", month: shortFormat ? "numeric" : "short", day: "numeric", hour: "numeric", minute: shortFormat ? undefined : "2-digit", timeZone: "UTC", weekday: shortFormat ? undefined : "short" });
   }
   if (columnType === "timestamp") {
+    const { dateFormat, datetimeFormat } = dateFormats ?? getComputedDateFormats();
+    if (!isNaN(d.getTime())) {
+      if (datetimeFormat) {
+        return formatDatePattern(d, datetimeFormat);
+      }
+      if (dateFormat) {
+        return formatDatePattern(d, shortFormat ? `${dateFormat} HH:mm` : `${dateFormat} HH:mm:ss`);
+      }
+    }
     return d.toLocaleString(navigator.languages, { year: "numeric", month: shortFormat ? "numeric" : "short", day: "numeric", hour: "numeric", minute: "2-digit", second: shortFormat ? undefined : "2-digit", hourCycle: "h24", timeZone: "UTC" });
   }
   if (columnType === "duration" && !value) {

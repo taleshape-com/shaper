@@ -19,6 +19,7 @@ import {
 import { cx } from "../../lib/utils";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column, isDatableType, MarkLine } from "../../lib/types";
 import { formatValue, echartsEncode } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
@@ -81,6 +82,7 @@ const Boxplot = (props: BoxplotProps) => {
     React.useContext(ChartHoverContext);
 
   const { isDarkMode } = React.useContext(DarkModeContext);
+  const dateFormats = useDateFormats();
   const isHovering = React.useMemo(() => {
     if (hoveredIndex != null && hoveredIndexType === indexType && hoveredChartId != null && hoveredChartId !== chartId) {
       return isDatableType(indexType)
@@ -361,7 +363,7 @@ const Boxplot = (props: BoxplotProps) => {
                 const [value, columnType] = valueData;
                 tooltipContent += `<div class="flex justify-between space-x-2">
                   <span class="font-medium">${echartsEncode(key)}</span>
-                  <span>${echartsEncode(formatValue(value, columnType, true))}</span>
+                  <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
                 </div>`;
               }
             });
@@ -542,6 +544,7 @@ const Boxplot = (props: BoxplotProps) => {
     subtitle,
     markLines,
     chartId,
+    dateFormats,
   ]);
 
   useEffect(() => {

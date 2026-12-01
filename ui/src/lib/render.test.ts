@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, it, expect } from "vitest";
-import { formatValue, scopeDashboardCSS } from "./render";
+import { describe, it, expect, afterEach } from "vitest";
+import { formatValue, scopeDashboardCSS, parseCssFormatValue, getComputedDateFormats } from "./render";
+import { formatDatePattern } from "./dateUtils";
 
 describe("formatValue with numbers", () => {
   const columnType = "number";
@@ -123,5 +124,134 @@ describe("scopeDashboardCSS", () => {
     expect(scoped).toContain("& { background: #121212; }");
     expect(scoped).toContain("& { font-size: 16px; }");
     expect(scoped).toContain("& { --accent: blue; }");
+  });
+
+  it("should scope @media print with :root rules", () => {
+    const css = `:root { --shaper-date-format: "DD.MM.YYYY"; }
+@media print {
+  :root { --shaper-date-format: "YYYY-MM-DD"; }
+}`;
+    const scoped = scopeDashboardCSS(css, "shaper-instance-print");
+    expect(scoped).toContain("@media print {\n  :scope { --shaper-date-format: \"YYYY-MM-DD\"; }");
+    expect(scoped).toContain("@media print {\n  & { --shaper-date-format: \"YYYY-MM-DD\"; }");
+  });
+});
+
+describe("formatDatePattern and custom CSS date/datetime formats", () => {
+  const sampleDate = new Date("2026-01-05T15:04:09.007Z"); // Monday
+
+  it("formats common Moment/Day.js date and datetime tokens in UTC", () => {
+    expect(formatDatePattern(sampleDate, "YYYY-MM-DD")).toBe("2026-01-05");
+    expect(formatDatePattern(sampleDate, "DD.MM.YYYY")).toBe("05.01.2026");
+    expect(formatDatePattern(sampleDate, "MM/DD/YYYY")).toBe("01/05/2026");
+    expect(formatDatePattern(sampleDate, "yyyy-MM-dd")).toBe("2026-01-05");
+    expect(formatDatePattern(sampleDate, "YY-M-D")).toBe("26-1-5");
+    expect(formatDatePattern(sampleDate, "D MMM YYYY")).toBe("5 Jan 2026");
+    expect(formatDatePattern(sampleDate, "MMMM D, YYYY")).toBe("January 5, 2026");
+    expect(formatDatePattern(sampleDate, "ddd, MMM D, YYYY")).toBe("Mon, Jan 5, 2026");
+    expect(formatDatePattern(sampleDate, "dddd")).toBe("Monday");
+    expect(formatDatePattern(sampleDate, "YYYY-MM-DD HH:mm:ss")).toBe("2026-01-05 15:04:09");
+    expect(formatDatePattern(sampleDate, "YYYY-MM-DD hh:mm:ss A")).toBe("2026-01-05 03:04:09 PM");
+    expect(formatDatePattern(sampleDate, "h:m:s a")).toBe("3:4:9 pm");
+    expect(formatDatePattern(sampleDate, "YYYY-MM-DD[T]HH:mm:ss.SSS[Z]")).toBe("2026-01-05T15:04:09.007Z");
+  });
+
+  it("handles midnight and noon in 12-hour format", () => {
+    expect(formatDatePattern(new Date("2026-01-05T00:05:00Z"), "HH:mm / hh:mm A")).toBe("00:05 / 12:05 AM");
+    expect(formatDatePattern(new Date("2026-01-05T12:05:00Z"), "HH:mm / hh:mm A")).toBe("12:05 / 12:05 PM");
+  });
+
+  it("formats strftime-style specifiers", () => {
+    expect(formatDatePattern(sampleDate, "%Y-%m-%d")).toBe("2026-01-05");
+    expect(formatDatePattern(sampleDate, "%d.%m.%Y %H:%M:%S")).toBe("05.01.2026 15:04:09");
+    expect(formatDatePattern(sampleDate, "%a, %b %e, %Y %I:%M %p %%")).toBe("Mon, Jan 5, 2026 03:04 PM %");
+  });
+
+  it("applies dateFormat and datetimeFormat in formatValue", () => {
+    const ts = Date.UTC(2026, 0, 5, 15, 4, 9);
+    expect(formatValue(ts, "date", true, false, { dateFormat: "YYYY-MM-DD" })).toBe("2026-01-05");
+    expect(formatValue(ts, "date", true, true, { dateFormat: "DD/MM/YYYY" })).toBe("05/01/2026");
+    expect(formatValue(ts, "timestamp", true, false, { datetimeFormat: "YYYY-MM-DD HH:mm:ss" })).toBe("2026-01-05 15:04:09");
+    expect(formatValue(ts, "hour", true, false, { datetimeFormat: "YYYY-MM-DD HH:mm" })).toBe("2026-01-05 15:04");
+
+    // When only dateFormat is set, timestamp and hour derive deterministic UTC formats
+    expect(formatValue(ts, "timestamp", true, false, { dateFormat: "YYYY-MM-DD" })).toBe("2026-01-05 15:04:09");
+    expect(formatValue(ts, "timestamp", true, true, { dateFormat: "YYYY-MM-DD" })).toBe("2026-01-05 15:04");
+    expect(formatValue(ts, "hour", true, false, { dateFormat: "DD.MM.YYYY" })).toBe("05.01.2026 15:04");
+
+    // Explicit datetimeFormat takes precedence over dateFormat for timestamp
+    expect(formatValue(ts, "timestamp", true, false, {
+      dateFormat: "YYYY-MM-DD",
+      datetimeFormat: "DD.MM.YYYY HH:mm",
+    })).toBe("05.01.2026 15:04");
+  });
+
+  it("parses CSS custom property values with or without quotes and keywords", () => {
+    expect(parseCssFormatValue("YYYY-MM-DD")).toBe("YYYY-MM-DD");
+    expect(parseCssFormatValue(" \"YYYY-MM-DD\" ")).toBe("YYYY-MM-DD");
+    expect(parseCssFormatValue("'DD.MM.YYYY HH:mm'")).toBe("DD.MM.YYYY HH:mm");
+    expect(parseCssFormatValue("")).toBeUndefined();
+    expect(parseCssFormatValue("\"\"")).toBeUndefined();
+    expect(parseCssFormatValue("none")).toBeUndefined();
+    expect(parseCssFormatValue("AUTO")).toBeUndefined();
+    expect(parseCssFormatValue("var(--shaper-date-format)")).toBeUndefined();
+  });
+
+  describe("reading --shaper-date-format and --shaper-datetime-format from computed CSS", () => {
+    const origDocument = global.document;
+    const origWindow = global.window;
+
+    afterEach(() => {
+      global.document = origDocument;
+      global.window = origWindow;
+    });
+
+    it("reads scoped CSS variables and allows resetting with auto", () => {
+      const mockRoot = { id: "root" } as any;
+      const mockScope = {
+        id: "scope",
+        closest: (sel: string) => (sel === ".shaper-scope" ? mockScope : null),
+      } as any;
+
+      global.document = {
+        documentElement: mockRoot,
+        querySelector: (sel: string) => (sel.includes(".shaper-scope") ? mockScope : null),
+      } as any;
+
+      let scopeDateFmt = "\"DD.MM.YYYY\"";
+      let scopeDatetimeFmt = "\"DD.MM.YYYY HH:mm\"";
+      global.window = {
+        getComputedStyle: (el: any) => ({
+          getPropertyValue: (prop: string) => {
+            if (el === mockScope) {
+              if (prop === "--shaper-date-format") return scopeDateFmt;
+              if (prop === "--shaper-datetime-format") return scopeDatetimeFmt;
+            }
+            if (el === mockRoot) {
+              if (prop === "--shaper-date-format") return "\"YYYY-MM-DD\"";
+            }
+            return "";
+          },
+        }),
+      } as any;
+
+      expect(getComputedDateFormats(mockScope)).toEqual({
+        dateFormat: "DD.MM.YYYY",
+        datetimeFormat: "DD.MM.YYYY HH:mm",
+      });
+
+      const ts = Date.UTC(2026, 0, 5, 15, 4, 9);
+      // Fallback call to formatValue without explicit dateFormats reads computed CSS
+      expect(formatValue(ts, "date")).toBe("05.01.2026");
+      expect(formatValue(ts, "timestamp")).toBe("05.01.2026 15:04");
+
+      // Scoped auto resets even when :root has a value
+      scopeDateFmt = "auto";
+      scopeDatetimeFmt = "none";
+      expect(getComputedDateFormats(mockScope)).toEqual({
+        dateFormat: undefined,
+        datetimeFormat: undefined,
+      });
+    });
   });
 });

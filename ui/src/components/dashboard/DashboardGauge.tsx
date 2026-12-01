@@ -6,6 +6,7 @@ import { EChart } from "../charts/EChart";
 import type { ECharts } from "echarts/core";
 import { getThemeColors, getChartFont, AvailableEChartsColors, getEChartsColor, getDisplayFont, toSingleLine } from "../../lib/chartUtils";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { formatValue } from "../../lib/render";
 
 type DashboardGaugeProps = {
@@ -29,6 +30,7 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
 }) => {
   const chartRef = useRef<ECharts | null>(null);
   const { isDarkMode } = React.useContext(DarkModeContext);
+  const dateFormats = useDateFormats();
   const [chartSize, setChartSize] = React.useState<{ width: number, height: number }>({ width: 0, height: 0 });
 
   const chartOptions = React.useMemo(() => {
@@ -80,7 +82,7 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
 
     // axisLabel formatter: only show value at boundaries
     function valueLabelFormatter (v: number) {
-      return isBoundary(v) ? toSingleLine(formatValue(v, valueHeader.type, true).toString()) : "";
+      return isBoundary(v) ? toSingleLine(formatValue(v, valueHeader.type, true, undefined, dateFormats).toString()) : "";
     }
 
     // Helper to calculate GCD
@@ -231,7 +233,7 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
             color: theme.textColor,
             fontWeight: 500,
             formatter: function (v: number) {
-              return formatValue(v, valueHeader.type, true).toString();
+              return formatValue(v, valueHeader.type, true, undefined, dateFormats).toString();
             },
           },
         },
@@ -247,6 +249,7 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
     subtitle,
     chartSize,
     chartId,
+    dateFormats,
   ]);
 
   const handleChartReady = useCallback((chart: ECharts) => {

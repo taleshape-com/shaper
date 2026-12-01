@@ -202,7 +202,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 
 					newClaims := jwt.MapClaims{}
 					for k, v := range claims {
-						if k != "exp" {
+						if k != "exp" && k != "renderMode" {
 							newClaims[k] = v
 						}
 					}

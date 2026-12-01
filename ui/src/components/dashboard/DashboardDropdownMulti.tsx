@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "../tremor/DropdownMenu";
 import { formatValue, toCssId } from "../../lib/render";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { translate } from "../../lib/translate";
 import { cx } from "../../lib/utils";
 
@@ -59,6 +60,7 @@ function DashboardDropdownMulti ({
   const allSelected = data.length > 0 && selectedValArr.length === data.length;
   const noneSelected = selectedValArr.length === 0;
 
+  const dateFormats = useDateFormats();
   const [isOpen, setIsOpen] = useState(false);
 
   return (
@@ -105,6 +107,8 @@ function DashboardDropdownMulti ({
                       row[hintIndex],
                       headers[hintIndex].type,
                       true,
+                      undefined,
+                      dateFormats,
                     ).toString()
                     : undefined
                 }

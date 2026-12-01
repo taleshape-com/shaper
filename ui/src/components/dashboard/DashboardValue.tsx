@@ -5,6 +5,7 @@ import { RiArrowRightUpLine, RiArrowRightDownLine } from "@remixicon/react";
 import { Column } from "../../lib/types";
 
 import { formatValue, isJSONType } from "../../lib/render";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { isDatableType } from "../../lib/types";
 import { cx, getNameIfSet } from "../../lib/utils";
 import TextWithLinks from "../TextWithLinks";
@@ -50,6 +51,7 @@ const getComparePercent = (
 };
 
 function DashboardStandardValue ({ headers, data }: ValueProps) {
+  const dateFormats = useDateFormats();
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(0);
 
@@ -78,7 +80,7 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
   const compareHeader = compareIndex !== -1 ? headers[compareIndex] : undefined;
   const compareValue = compareIndex !== -1 ? data[0][compareIndex] : undefined;
   const percent = getComparePercent(value, compareValue);
-  const formattedValue = formatValue(value, valueHeader.type, true).toString();
+  const formattedValue = formatValue(value, valueHeader.type, true, undefined, dateFormats).toString();
   const label = getNameIfSet(valueHeader.name);
   const hasLabel = !!label && label !== (value ?? "").toString() && label !== formattedValue && label !== `'${value}'`;
 
@@ -138,7 +140,7 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
             {getNameIfSet(compareHeader.name) && (
               <span>{getNameIfSet(compareHeader.name)}:</span>
             )}
-            <span className="ml-1">{formatValue(compareValue, valueHeader.type, true)}</span>
+            <span className="ml-1">{formatValue(compareValue, valueHeader.type, true, undefined, dateFormats)}</span>
             {percent !== undefined && <div
               className={cx(
                 "ml-2 rounded px-1 py-1 text-sm font-medium text-ctexti dark:text-dtexti",

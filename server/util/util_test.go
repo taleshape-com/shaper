@@ -27,6 +27,7 @@ func TestIsValidVariableName(t *testing.T) {
 		"varName",
 		"var_name_123",
 		"_123",
+		"_shaper_render_mode",
 		"VARIABLE",
 		"a1b2c3",
 		strings.Repeat("a", 64),

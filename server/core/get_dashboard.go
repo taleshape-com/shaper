@@ -20,7 +20,26 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
-const QUERY_MAX_ROWS = 3000
+const (
+	QUERY_MAX_ROWS        = 3000
+	RenderModeVarName     = "_shaper_render_mode"
+	RenderModeInteractive = "interactive"
+)
+
+func withDefaultRenderMode(variables map[string]any) map[string]any {
+	res := make(map[string]any, len(variables)+1)
+	hasRenderMode := false
+	for k, v := range variables {
+		res[k] = v
+		if strings.EqualFold(k, RenderModeVarName) {
+			hasRenderMode = true
+		}
+	}
+	if !hasRenderMode {
+		res[RenderModeVarName] = RenderModeInteractive
+	}
+	return res
+}
 
 var (
 	getVariableRegex        = regexp.MustCompile(`(?i)getvariable\s*\(\s*'([^']+)'\s*\)`)
@@ -68,6 +87,7 @@ func QueryDashboard(app *App, ctx context.Context, dashboardQuery DashboardQuery
 		return result, err
 	}
 
+	variables = withDefaultRenderMode(variables)
 	singleVars, multiVars, err := getTokenVars(variables)
 	if err != nil {
 		return result, err
@@ -130,7 +150,9 @@ func QueryDashboard(app *App, ctx context.Context, dashboardQuery DashboardQuery
 		for _, m := range resetMatches {
 			if len(m) > 1 {
 				varName := strings.ToLower(m[1])
-				delete(definedVars, varName)
+				if varName != RenderModeVarName {
+					delete(definedVars, varName)
+				}
 				delete(sqlDefaultVars, varName)
 			}
 		}
@@ -552,6 +574,7 @@ func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId 
 		return false, err
 	}
 
+	variables = withDefaultRenderMode(variables)
 	singleVars, multiVars, err := getTokenVars(variables)
 	if err != nil {
 		return false, err

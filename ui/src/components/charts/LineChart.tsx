@@ -16,6 +16,7 @@ import {
 import { cx, getNameIfSet } from "../../lib/utils";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column, isDatableType, MarkLine } from "../../lib/types";
 import { formatValue, echartsEncode } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
@@ -94,6 +95,7 @@ const LineChart = (props: LineChartProps) => {
     React.useContext(ChartHoverContext);
 
   const { isDarkMode } = React.useContext(DarkModeContext);
+  const dateFormats = useDateFormats();
   const isHovering = React.useMemo(() => {
     if (hoveredIndex != null && hoveredIndexType === indexType && hoveredChartId != null && hoveredChartId !== chartId) {
       return hoveredIndex;
@@ -466,7 +468,7 @@ const LineChart = (props: LineChartProps) => {
                   Object.entries(fieldsObj).forEach(([fieldName, valueData]) => {
                     if (Array.isArray(valueData) && valueData.length >= 2) {
                       const [value, columnType] = valueData;
-                      const formatted = formatValue(value, columnType, true).toString();
+                      const formatted = formatValue(value, columnType, true, undefined, dateFormats).toString();
                       if (!fieldValuesAcrossCategories[fieldName]) {
                         fieldValuesAcrossCategories[fieldName] = [];
                         fieldRawData[fieldName] = valueData as [any, Column["type"]];
@@ -506,7 +508,7 @@ const LineChart = (props: LineChartProps) => {
                     hasGlobalExtra = true;
                     globalExtraContent += `<div class="flex justify-between space-x-2">
                       <span class="font-medium">${echartsEncode(fieldName)}</span>
-                      <span>${echartsEncode(formatValue(value, columnType, true))}</span>
+                      <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
                     </div>`;
                   }
                 }
@@ -519,7 +521,7 @@ const LineChart = (props: LineChartProps) => {
                     hasGlobalExtra = true;
                     globalExtraContent += `<div class="flex justify-between space-x-2">
                       <span class="font-medium">${echartsEncode(key)}</span>
-                      <span>${echartsEncode(formatValue(value, columnType, true))}</span>
+                      <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
                     </div>`;
                   }
                 }
@@ -603,7 +605,7 @@ const LineChart = (props: LineChartProps) => {
                   }
                   tooltipContent += `<div class="flex items-center justify-between space-x-2 pl-4 text-xs text-muted-foreground opacity-80 mt-0.5">
                     <span>${echartsEncode(key)}</span>
-                    <span class="font-medium">${echartsEncode(formatValue(value, columnType, true))}</span>
+                    <span class="font-medium">${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
                   </div>`;
                 }
               });
@@ -832,6 +834,7 @@ const LineChart = (props: LineChartProps) => {
     bandLowerName,
     bandUpperName,
     chartId,
+    dateFormats,
   ]);
 
   useEffect(() => {

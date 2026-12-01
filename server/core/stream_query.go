@@ -755,6 +755,7 @@ func createStyle(xlsx *excelize.File, style *excelize.Style) int {
 func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []string, queryParams url.Values, variables map[string]any) (string, string, error) {
 	nextIsDownload := false
 	// TODO: currently variables have to be defined in the order they are used. create a dependency graph for queryies instead
+	variables = withDefaultRenderMode(variables)
 	singleVars, multiVars, err := getTokenVars(variables)
 	if err != nil {
 		return "", "", err

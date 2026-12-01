@@ -1288,4 +1288,53 @@ SELECT 0.33::FLOAT AS plain_float, 'NaN'::FLOAT AS nan_float, 'Infinity'::FLOAT 
 		assert.Equal(t, "initial query", resInputCleared.Sections[0].Queries[0].Render.DefaultValue)
 		assert.Equal(t, "", resInputCleared.Sections[1].Queries[0].Rows[0][0])
 	})
+
+	t.Run("_shaper_render_mode built-in variable", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT getvariable('_shaper_render_mode') AS mode;
+			`,
+			ID: "test-render-mode",
+		}
+
+		// Default is interactive and not reported as unset
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.Empty(t, res.UnsetVariables)
+		assert.Equal(t, "interactive", res.Sections[0].Queries[0].Rows[0][0])
+
+		// Explicit pdf mode via variables
+		resPdf, err := QueryDashboard(app, ctx, dq, url.Values{}, map[string]any{RenderModeVarName: "pdf"})
+		assert.NoError(t, err)
+		assert.Empty(t, resPdf.UnsetVariables)
+		assert.Equal(t, "pdf", resPdf.Sections[0].Queries[0].Rows[0][0])
+
+		// Cannot be overridden by URL query params or dropdown named _shaper_render_mode
+		dqOverride := DashboardQuery{
+			Content: `
+				SELECT 'interactive'::DROPDOWN AS _shaper_render_mode UNION ALL SELECT 'pdf';
+				SELECT getvariable('_shaper_render_mode') AS mode;
+			`,
+			ID: "test-render-mode-protected",
+		}
+		resProtected, err := QueryDashboard(app, ctx, dqOverride, url.Values{"_shaper_render_mode": []string{"pdf"}}, nil)
+		assert.NoError(t, err)
+		assert.Empty(t, resProtected.UnsetVariables)
+		assert.Equal(t, "interactive", resProtected.Sections[1].Queries[0].Rows[0][0])
+
+		// Conditional date formatting based on _shaper_render_mode
+		dqDate := DashboardQuery{
+			Content: `
+				SELECT strftime(DATE '2026-12-01', CASE WHEN getvariable('_shaper_render_mode') = 'pdf' THEN '%Y-%m-%d' ELSE getvariable('date_fmt') END) AS formatted;
+			`,
+			ID: "test-render-mode-date",
+		}
+		resScreenDate, err := QueryDashboard(app, ctx, dqDate, url.Values{}, map[string]any{"date_fmt": "%d.%m.%Y"})
+		assert.NoError(t, err)
+		assert.Equal(t, "01.12.2026", resScreenDate.Sections[0].Queries[0].Rows[0][0])
+
+		resPdfDate, err := QueryDashboard(app, ctx, dqDate, url.Values{}, map[string]any{"date_fmt": "%d.%m.%Y", RenderModeVarName: "pdf"})
+		assert.NoError(t, err)
+		assert.Equal(t, "2026-12-01", resPdfDate.Sections[0].Queries[0].Rows[0][0])
+	})
 }
