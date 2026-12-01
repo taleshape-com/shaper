@@ -2,6 +2,7 @@
 
 import { Column } from "../../lib/types";
 import { formatValue, formatCellValue } from "../../lib/render";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { PieChart } from "../charts/PieChart";
 import { useCallback, useMemo } from "react";
 import { getNameIfSet } from "../../lib/utils";
@@ -25,6 +26,7 @@ const DashboardPieChart = ({
   data,
   isDonut = false,
 }: PieProps) => {
+  const dateFormats = useDateFormats();
   const valueIndex = headers.findIndex((c) => c.tag === "value");
   if (valueIndex === -1) {
     throw new Error("No column with tag 'value'");
@@ -192,8 +194,8 @@ const DashboardPieChart = ({
   }, [data, valueHeader, categoryIndex, colorIndex, valueIndex]);
 
   const valueFormatter = useCallback(
-    (n: number) => formatValue(n, valueHeader.type, true).toString(),
-    [valueHeader.type],
+    (n: number) => formatValue(n, valueHeader.type, true, undefined, dateFormats).toString(),
+    [valueHeader.type, dateFormats],
   );
 
   return (

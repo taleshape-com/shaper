@@ -2,8 +2,9 @@
 
 import { ErrorBoundary } from "react-error-boundary";
 import { Result } from "../../lib/types";
-import { queryTypeToCardCssClass, toCssId, scopeDashboardCSS } from "../../lib/render";
+import { queryTypeToCardCssClass, toCssId, scopeDashboardCSS, getComputedDateFormats, type DateFormatOptions } from "../../lib/render";
 import { ChartHoverProvider } from "../providers/ChartHoverProvider";
+import { DateFormatContext } from "../../contexts/DateFormatContext";
 import { cx, VarsParamSchema, getRenderMode, copyToClipboard } from "../../lib/utils";
 import { fetchDashboard } from "../../lib/dashboardFetch";
 import DashboardDropdown from "./DashboardDropdown";
@@ -418,7 +419,62 @@ const DataView = ({
     return scopeDashboardCSS(sanitized, scopeClass);
   }, [data.css, scopeClass]);
 
-  return (<ChartHoverProvider>
+  const [dateFormats, setDateFormats] = useState<DateFormatOptions>(() => getComputedDateFormats());
+
+  const refreshDateFormats = useCallback(() => {
+    const next = getComputedDateFormats(containerRef.current);
+    setDateFormats((prev) =>
+      prev.dateFormat === next.dateFormat && prev.datetimeFormat === next.datetimeFormat
+        ? prev
+        : next,
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    refreshDateFormats();
+  }, [safeCSS, scopeClass, refreshDateFormats]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mediaQuery = window.matchMedia?.("print");
+    const handleChange = () => refreshDateFormats();
+
+    if (mediaQuery) {
+      if (mediaQuery.addEventListener) {
+        mediaQuery.addEventListener("change", handleChange);
+      } else if (mediaQuery.addListener) {
+        mediaQuery.addListener(handleChange);
+      }
+    }
+    window.addEventListener("beforeprint", handleChange);
+    window.addEventListener("afterprint", handleChange);
+
+    const customCssLink = document.getElementById("shaper-custom-css") as HTMLLinkElement | null;
+    if (customCssLink) {
+      if (customCssLink.sheet) {
+        refreshDateFormats();
+      } else {
+        customCssLink.addEventListener("load", handleChange);
+      }
+    }
+
+    return () => {
+      if (mediaQuery) {
+        if (mediaQuery.removeEventListener) {
+          mediaQuery.removeEventListener("change", handleChange);
+        } else if (mediaQuery.removeListener) {
+          mediaQuery.removeListener(handleChange);
+        }
+      }
+      window.removeEventListener("beforeprint", handleChange);
+      window.removeEventListener("afterprint", handleChange);
+      if (customCssLink) {
+        customCssLink.removeEventListener("load", handleChange);
+      }
+    };
+  }, [refreshDateFormats]);
+
+  return (<DateFormatContext.Provider value={dateFormats}><ChartHoverProvider>
     <div ref={containerRef} className={cx("relative w-full h-full shaper-scope min-h-0", scopeClass, { "overflow-hidden max-h-screen": !!fullscreenId })}>
       {safeCSS && (
         <style dangerouslySetInnerHTML={{ __html: safeCSS }} />
@@ -840,7 +896,7 @@ const DataView = ({
         </div>
       )}
     </div>
-  </ChartHoverProvider >);
+  </ChartHoverProvider></DateFormatContext.Provider>);
 };
 
 const renderContent = (

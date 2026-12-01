@@ -3,6 +3,7 @@
 import { Column, isTimeType, MarkLine } from "../../lib/types";
 import { LineChart } from "../charts/LineChart";
 import { formatValue, formatCellValue } from "../../lib/render";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { getNameIfSet } from "../../lib/utils";
 import { toSingleLine } from "../../lib/chartUtils";
 
@@ -26,6 +27,7 @@ const DashboardLineChart = ({
   data,
   markLines,
 }: LineProps) => {
+  const dateFormats = useDateFormats();
   const valueAxisIndex = headers.findIndex((c) => c.tag === "value");
   if (valueAxisIndex === -1) {
     throw new Error("No  header with tag 'value'");
@@ -141,10 +143,10 @@ const DashboardLineChart = ({
       categories={Array.from(categories)}
       colorsByCategory={colorsByCategory}
       valueFormatter={(n: number, shortFormat?: boolean | number) => {
-        return formatValue(n, valueAxisHeader.type, true, shortFormat).toString();
+        return formatValue(n, valueAxisHeader.type, true, shortFormat, dateFormats).toString();
       }}
       indexFormatter={(n: number | string, shortFormat?: boolean | number) => {
-        return toSingleLine(formatValue(n, indexType, true, shortFormat).toString());
+        return toSingleLine(formatValue(n, indexType, true, shortFormat, dateFormats).toString());
       }}
       xAxisLabel={toSingleLine(getNameIfSet(indexAxisHeader.name))}
       yAxisLabel={toSingleLine(getNameIfSet(valueAxisName))}

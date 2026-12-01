@@ -3,7 +3,8 @@
 import { useMemo } from "react";
 import { RiArrowRightUpLine, RiArrowRightDownLine, RiBarChartFill } from "@remixicon/react";
 import { Column } from "../../lib/types";
-import { formatValue, isJSONType } from "../../lib/render";
+import { formatValue, isJSONType, type DateFormatOptions } from "../../lib/render";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { translate } from "../../lib/translate";
 import {
   Table,
@@ -23,6 +24,7 @@ type TableProps = {
 };
 
 export function PivotedTable ({ entries }: { entries: [string, any][] }) {
+  const dateFormats = useDateFormats();
   const isSmall = useMemo(() => {
     return entries.some(([key, item]) => {
       const fieldType: Column["type"] =
@@ -38,9 +40,9 @@ export function PivotedTable ({ entries }: { entries: [string, any][] }) {
         type: fieldType,
         nullable: true,
         tag: "",
-      });
+      }, dateFormats);
     });
-  }, [entries]);
+  }, [entries, dateFormats]);
 
   return (
     <TableRoot className="h-full overflow-auto">
@@ -78,7 +80,7 @@ export function PivotedTable ({ entries }: { entries: [string, any][] }) {
                     { "text-xs": isSmall },
                   )}
                 >
-                  {renderCellContent(header, item, true, isSmall)}
+                  {renderCellContent(header, item, true, isSmall, dateFormats)}
                 </TableCell>
               </TableRow>
             );
@@ -90,11 +92,12 @@ export function PivotedTable ({ entries }: { entries: [string, any][] }) {
 }
 
 function DashboardTable ({ headers, data }: TableProps) {
+  const dateFormats = useDateFormats();
   const isSmall = useMemo(() => {
     return data.some((row) =>
-      row?.some((item, index) => isCellLong(item, headers[index])),
+      row?.some((item, index) => isCellLong(item, headers[index], dateFormats)),
     );
-  }, [data, headers]);
+  }, [data, headers, dateFormats]);
 
   return (
     <TableRoot className="h-full overflow-auto flex flex-col">
@@ -127,7 +130,7 @@ function DashboardTable ({ headers, data }: TableProps) {
                           "text-xs": isSmall,
                         })}
                       >
-                        {renderCellContent(header, item, false, isSmall)}
+                        {renderCellContent(header, item, false, isSmall, dateFormats)}
                       </TableCell>
                     );
                   })}
@@ -157,12 +160,13 @@ function DashboardTable ({ headers, data }: TableProps) {
 const isCellLong = (
   item: string | number | boolean | null | undefined | Record<string, any>,
   header?: Column,
+  dateFormats?: DateFormatOptions,
 ) => {
   if (!header) return false;
   if (header.tag === "trend" && typeof item === "number") {
     return false;
   }
-  const formattedValue = formatValue(item, header.type, true).toString();
+  const formattedValue = formatValue(item, header.type, true, undefined, dateFormats).toString();
   return formattedValue.length > 30;
 };
 
@@ -171,6 +175,7 @@ const renderCellContent = (
   item: string | number | boolean | null | undefined | Record<string, any>,
   isPivoted?: boolean,
   isSmall?: boolean,
+  dateFormats?: DateFormatOptions,
 ) => {
   let percent = undefined;
   let percentDisplay = undefined;
@@ -198,7 +203,7 @@ const renderCellContent = (
   const formattedValue =
     percent !== undefined
       ? ""
-      : formatValue(item, header.type, true).toString();
+      : formatValue(item, header.type, true, undefined, dateFormats).toString();
 
   if (percent !== undefined) {
     if (percent === 0) return "-";

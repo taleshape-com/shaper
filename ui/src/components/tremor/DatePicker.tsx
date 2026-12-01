@@ -26,6 +26,7 @@ import { cx, focusInput, focusRing, getUTCDate, hasErrorInput } from "../../lib/
 import { Calendar as CalendarPrimitive, type Matcher } from "./Calendar";
 import { Button } from "./Button";
 import { formatValue } from "../../lib/render";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 
 //#region TimeInput
 // ============================================================================
@@ -552,13 +553,14 @@ const SingleDatePicker = ({
     setDate(newDate);
   };
 
+  const dateFormats = useDateFormats();
   const formattedDate = React.useMemo(() => {
     if (!date) {
       return null;
     }
 
-    return formatValue(getUTCDate(date).getTime(), showTimePicker ? "timestamp" : "date", false, true);
-  }, [date, showTimePicker]);
+    return formatValue(getUTCDate(date).getTime(), showTimePicker ? "timestamp" : "date", false, true, dateFormats);
+  }, [date, showTimePicker, dateFormats]);
 
   React.useEffect(() => {
     setDate(value ?? defaultValue ?? undefined);
@@ -844,14 +846,15 @@ const RangeDatePicker = ({
     );
   }, [value, defaultValue]);
 
+  const dateFormats = useDateFormats();
   const displayRange = React.useMemo(() => {
     if (!range) {
       return null;
     }
 
-    return `${range.from ? formatValue(getUTCDate(range.from).getTime(), showTimePicker ? "timestamp" : "date", false, true) : ""} - ${range.to ? formatValue(getUTCDate(range.to).getTime(), showTimePicker ? "timestamp" : "date", false, true) : ""
+    return `${range.from ? formatValue(getUTCDate(range.from).getTime(), showTimePicker ? "timestamp" : "date", false, true, dateFormats) : ""} - ${range.to ? formatValue(getUTCDate(range.to).getTime(), showTimePicker ? "timestamp" : "date", false, true, dateFormats) : ""
     }`;
-  }, [range, showTimePicker]);
+  }, [range, showTimePicker, dateFormats]);
 
   return (
     <PopoverPrimitives.Root

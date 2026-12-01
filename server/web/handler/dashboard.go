@@ -325,14 +325,29 @@ func SaveDashboardQuery(app *core.App) echo.HandlerFunc {
 	}
 }
 
+func extractDashboardVariables(claims jwt.MapClaims, renderMode string) map[string]any {
+	variables := map[string]any{}
+	if vars, ok := claims["variables"].(map[string]any); ok {
+		for k, v := range vars {
+			if strings.EqualFold(k, core.RenderModeVarName) {
+				continue
+			}
+			variables[k] = v
+		}
+	}
+	if renderMode == "" {
+		renderMode = core.RenderModeInteractive
+	}
+	variables[core.RenderModeVarName] = renderMode
+	return variables
+}
+
 func GetDashboard(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		idParam := c.Param("id")
-		variables := map[string]any{}
-		if vars, ok := claims["variables"].(map[string]any); ok {
-			variables = vars
-		}
+		renderMode, _ := claims["renderMode"].(string)
+		variables := extractDashboardVariables(claims, renderMode)
 		idClaim, hasId := claims["dashboardId"]
 		if hasId && idClaim != idParam {
 			return c.JSONPretty(http.StatusUnauthorized, struct {
@@ -457,10 +472,7 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 				}{Error: "Unauthorized"}, "  ")
 			}
 			if strings.ToLower(fileType) == "pdf" && !strings.HasPrefix(sourceDashboardId, core.TMP_DASHBOARD_PREFIX) {
-				variables := map[string]any{}
-				if vars, ok := claims["variables"].(map[string]any); ok {
-					variables = vars
-				}
+				variables := extractDashboardVariables(claims, core.RenderModeInteractive)
 				allowed, err := core.ValidateDashboardDownload(app, c.Request().Context(), sourceDashboardId, idParam, varsAsQueryParams, variables)
 				if err != nil {
 					c.Logger().Error("error validating dashboard download:", slog.Any("error", err))
@@ -505,6 +517,7 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		}
 		newClaims["exp"] = time.Now().Add(app.JWTExp).Unix()
 		newClaims["dashboardId"] = idParam
+		newClaims["renderMode"] = strings.ToLower(fileType)
 		downloadJWT := jwt.NewWithClaims(jwt.SigningMethodHS256, newClaims)
 		downloadJWTStr, err := downloadJWT.SignedString(app.JWTSecret)
 		if err != nil {
@@ -668,6 +681,7 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 
 		claims["exp"] = time.Now().Add(app.JWTExp).Unix()
 		claims["dashboardId"] = id
+		claims["renderMode"] = strings.ToLower(fileType)
 		downloadJWT := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 		downloadJWTStr, err := downloadJWT.SignedString(app.JWTSecret)
 		if err != nil {
@@ -765,10 +779,7 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 			Error string `json:"error"`
 		}{Error: "Unauthorized"}, "  ")
 	}
-	variables := map[string]any{}
-	if vars, ok := claims["variables"].(map[string]any); ok {
-		variables = vars
-	}
+	variables := extractDashboardVariables(claims, strings.ToLower(intent.Type))
 
 	// Set headers based on type
 	contentType := "application/octet-stream"
