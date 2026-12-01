@@ -68,29 +68,7 @@ func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 				}{Error: "Unauthorized"}, "  ")
 			}
 
-			var actor *core.Actor
-			if userID, ok := claims["userId"].(string); ok {
-				actor = &core.Actor{
-					Type: core.ActorUser,
-					ID:   userID,
-				}
-			} else if apiKeyID, ok := claims["apiKeyId"].(string); ok {
-				if !app.NoAPIKeys {
-					actor = &core.Actor{
-						Type: core.ActorAPIKey,
-						ID:   apiKeyID,
-					}
-				}
-			} else if _, ok := claims["public"]; ok {
-				actor = &core.Actor{
-					Type: core.ActorPublic,
-				}
-			} else if !app.LoginRequired {
-				actor = &core.Actor{
-					Type: core.ActorNoAuth,
-				}
-			}
-
+			actor := core.ValidateJWTClaims(app, c.Request().Context(), claims)
 			if actor == nil {
 				return c.JSONPretty(http.StatusUnauthorized, struct {
 					Error string `json:"error"`
@@ -313,7 +291,12 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 			if len(tokenString) >= 7 && strings.EqualFold(tokenString[:7], "bearer ") {
 				tokenString = strings.TrimSpace(tokenString[7:])
 			}
-			token, err := jwt.Parse(tokenString, GetJWTKeyfunc(app))
+			token, err := jwt.Parse(
+				tokenString,
+				GetJWTKeyfunc(app),
+				jwt.WithValidMethods([]string{echojwt.AlgorithmHS256}),
+				jwt.WithExpirationRequired(),
+			)
 			if err != nil {
 				return nil, err
 			}
@@ -420,11 +403,11 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		apiWithAuth.POST("/tasks/:id/name", handler.SaveTaskName(app))
 		apiWithAuth.POST("/run/task", handler.RunTask(app))
 	}
-	apiWithAuth.GET("/users", handler.ListUsers(app))
-	apiWithAuth.POST("/users/:id/password", handler.UpdatePassword(app))
-	apiWithAuth.POST("/users/:id/name", handler.UpdateName(app))
-	apiWithAuth.DELETE("/users/:id", handler.DeleteUser(app))
 	if app.SSOLoginURL == "" {
+		apiWithAuth.GET("/users", handler.ListUsers(app))
+		apiWithAuth.POST("/users/:id/password", handler.UpdatePassword(app))
+		apiWithAuth.POST("/users/:id/name", handler.UpdateName(app))
+		apiWithAuth.DELETE("/users/:id", handler.DeleteUser(app))
 		apiWithAuth.DELETE("/invites/:email", handler.DeleteInvite(app))
 		apiWithAuth.POST("/invites", handler.CreateInvite(app))
 	}

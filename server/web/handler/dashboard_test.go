@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 )
 
@@ -86,6 +88,38 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			}
 			if rec.Code == http.StatusUnauthorized {
 				t.Errorf("expected non-401 status, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("does not leak password_hash or share revision fields in JSON", func(t *testing.T) {
+			now := time.Now().UTC()
+			_, err := app.Sqlite.Exec(`
+				INSERT INTO apps (id, name, content, created_at, updated_at, visibility, password_hash, share_updated_at, type)
+				VALUES ('dash-secret-info', 'Secret Info Dash', 'SELECT 1;', ?, ?, 'password-protected', '$2a$10$supersecrethashvalue', ?, 'dashboard')
+			`, now, now, now)
+			if err != nil {
+				t.Fatalf("failed to seed dashboard: %v", err)
+			}
+
+			token := createUserToken()
+			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-secret-info/info", nil)
+			rec := httptest.NewRecorder()
+			c := newContextWithUser(e, req, rec, token)
+			c.SetParamNames("id")
+			c.SetParamValues("dash-secret-info")
+
+			h := GetDashboardInfo(app)
+			if err := h(c); err != nil {
+				t.Fatalf("handler failed: %v", err)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+			}
+			bodyStr := rec.Body.String()
+			for _, forbidden := range []string{"supersecrethashvalue", "password_hash", "PasswordHash", "share_updated_at", "ShareUpdatedAt", "shareRev", "ShareRevision"} {
+				if bytes.Contains([]byte(bodyStr), []byte(forbidden)) {
+					t.Errorf("GetDashboardInfo leaked %q in response: %s", forbidden, bodyStr)
+				}
 			}
 		})
 	})
@@ -475,6 +509,104 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			}
 			if rec.Code == http.StatusUnauthorized {
 				t.Errorf("expected non-401 status for matching dashboardId, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("jwt missing exp or using HS384 in intent is rejected with 401", func(t *testing.T) {
+			noExpTok := createDashboardScopedToken("dash-target")
+			delete(noExpTok.Claims.(jwt.MapClaims), "exp")
+			noExpSigned, err := noExpTok.SignedString(app.JWTSecret)
+			if err != nil {
+				t.Fatalf("sign failed: %v", err)
+			}
+			hs384Claims := jwt.MapClaims{}
+			for k, v := range createDashboardScopedToken("dash-target").Claims.(jwt.MapClaims) {
+				hs384Claims[k] = v
+			}
+			hs384Tok := jwt.NewWithClaims(jwt.SigningMethodHS384, hs384Claims)
+			hs384Signed, err := hs384Tok.SignedString(app.JWTSecret)
+			if err != nil {
+				t.Fatalf("sign failed: %v", err)
+			}
+
+			for idx, badJWT := range []string{noExpSigned, hs384Signed} {
+				key := "dl-bad-jwt-" + string(rune('0'+idx))
+				intentJSON, _ := json.Marshal(DownloadIntent{
+					Type:        "csv",
+					DashboardID: "dash-target",
+					QueryID:     -1,
+					JWTToken:    badJWT,
+				})
+				_, _ = app.DownloadsKv.Put(context.Background(), key, intentJSON)
+
+				req := httptest.NewRequest(http.MethodGet, "/api/download/"+key+"/report.csv", nil)
+				rec := httptest.NewRecorder()
+				c := e.NewContext(req, rec)
+				c.SetParamNames("key", "filename")
+				c.SetParamValues(key, "report.csv")
+
+				if err := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
+					t.Fatalf("handler failed: %v", err)
+				}
+				if rec.Code != http.StatusUnauthorized {
+					t.Errorf("case %d: expected 401, got %d: %s", idx, rec.Code, rec.Body.String())
+				}
+			}
+		})
+
+		t.Run("null or non-map variables and non-string dashboardId do not panic", func(t *testing.T) {
+			// GetDashboard with variables: null
+			tokNullVars := createUserToken()
+			tokNullVars.Claims.(jwt.MapClaims)["variables"] = nil
+			reqGet := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-nonexistent", nil)
+			recGet := httptest.NewRecorder()
+			cGet := newContextWithUser(e, reqGet, recGet, tokNullVars)
+			cGet.SetParamNames("id")
+			cGet.SetParamValues("dash-nonexistent")
+			if err := GetDashboard(app)(cGet); err != nil {
+				t.Fatalf("GetDashboard failed: %v", err)
+			}
+			if recGet.Code != http.StatusNotFound {
+				t.Errorf("expected 404 for nonexistent dashboard with null variables, got %d", recGet.Code)
+			}
+
+			// RequestDashboardDownload with non-string dashboardId returns 401 without panicking
+			tokBadID := createUserToken()
+			tokBadID.Claims.(jwt.MapClaims)["dashboardId"] = 12345
+			tokBadID.Claims.(jwt.MapClaims)["variables"] = nil
+			reqDl := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-other/download/report.pdf", nil)
+			recDl := httptest.NewRecorder()
+			cDl := newContextWithUser(e, reqDl, recDl, tokBadID)
+			cDl.SetParamNames("id", "filename")
+			cDl.SetParamValues("dash-other", "report.pdf")
+			if err := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")(cDl); err != nil {
+				t.Fatalf("RequestDashboardDownload failed: %v", err)
+			}
+			if recDl.Code != http.StatusUnauthorized {
+				t.Errorf("expected 401 for non-string dashboardId, got %d", recDl.Code)
+			}
+
+			// streamFile (DownloadFileByKey) with variables: null does not panic
+			tokStream := createDashboardScopedToken("dash-nonexistent")
+			tokStream.Claims.(jwt.MapClaims)["variables"] = nil
+			signedStream := signToken(tokStream, app.JWTSecret)
+			intentJSON, _ := json.Marshal(DownloadIntent{
+				Type:        "csv",
+				DashboardID: "dash-nonexistent",
+				QueryID:     0,
+				JWTToken:    signedStream,
+			})
+			_, _ = app.DownloadsKv.Put(context.Background(), "dl-null-vars", intentJSON)
+			reqStream := httptest.NewRequest(http.MethodGet, "/api/download/dl-null-vars/report.csv", nil)
+			recStream := httptest.NewRecorder()
+			cStream := e.NewContext(reqStream, recStream)
+			cStream.SetParamNames("key", "filename")
+			cStream.SetParamValues("dl-null-vars", "report.csv")
+			if err := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")(cStream); err != nil {
+				t.Fatalf("DownloadFileByKey failed: %v", err)
+			}
+			if recStream.Code == http.StatusUnauthorized {
+				t.Errorf("expected non-401 for valid token with null variables, got %d", recStream.Code)
 			}
 		})
 	})

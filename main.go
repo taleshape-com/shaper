@@ -1033,7 +1033,7 @@ func Run(cfg Config) func(context.Context) {
 		os.Exit(1)
 	}
 
-	sqliteDbx, err := sqlx.Connect("sqlite", sqliteDBxFile)
+	sqliteDbx, err := sqlx.Connect("sqlite", core.SQLiteDSN(sqliteDBxFile))
 	if err != nil {
 		logger.Error("Failed to connect to SQLite", slog.String("file", sqliteDBxFile), slog.Any("error", err))
 		os.Exit(1)

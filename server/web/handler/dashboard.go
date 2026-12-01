@@ -330,8 +330,8 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		idParam := c.Param("id")
 		variables := map[string]any{}
-		if vars, hasVariables := claims["variables"]; hasVariables {
-			variables = vars.(map[string]any)
+		if vars, ok := claims["variables"].(map[string]any); ok {
+			variables = vars
 		}
 		idClaim, hasId := claims["dashboardId"]
 		if hasId && idClaim != idParam {
@@ -450,11 +450,16 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		}
 
 		if idClaim, hasId := claims["dashboardId"]; hasId && idClaim != idParam {
-			sourceDashboardId := idClaim.(string)
+			sourceDashboardId, ok := idClaim.(string)
+			if !ok {
+				return c.JSONPretty(http.StatusUnauthorized, struct {
+					Error string `json:"error"`
+				}{Error: "Unauthorized"}, "  ")
+			}
 			if strings.ToLower(fileType) == "pdf" && !strings.HasPrefix(sourceDashboardId, core.TMP_DASHBOARD_PREFIX) {
 				variables := map[string]any{}
-				if vars, hasVariables := claims["variables"]; hasVariables {
-					variables = vars.(map[string]any)
+				if vars, ok := claims["variables"].(map[string]any); ok {
+					variables = vars
 				}
 				allowed, err := core.ValidateDashboardDownload(app, c.Request().Context(), sourceDashboardId, idParam, varsAsQueryParams, variables)
 				if err != nil {
@@ -490,6 +495,13 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		newClaims := jwt.MapClaims{}
 		for k, v := range claims {
 			newClaims[k] = v
+		}
+		if idClaim, hasId := claims["dashboardId"]; hasId && idClaim != idParam {
+			if _, isPublic := claims["public"]; isPublic {
+				if _, hasShareID := newClaims["shareDashboardId"]; !hasShareID {
+					newClaims["shareDashboardId"] = idClaim
+				}
+			}
 		}
 		newClaims["exp"] = time.Now().Add(app.JWTExp).Unix()
 		newClaims["dashboardId"] = idParam
@@ -716,38 +728,17 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 }
 
 func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat string, intent DownloadIntent, filename string) error {
-	// Set headers based on type
-	contentType := "application/octet-stream"
-	switch strings.ToLower(intent.Type) {
-	case "pdf":
-		contentType = "application/pdf"
-	case "png":
-		contentType = "image/png"
-	case "csv":
-		contentType = "text/csv"
-	case "json":
-		contentType = "application/json"
-	case "xlsx":
-		contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-	}
-
-	c.Response().Header().Set(echo.HeaderContentType, contentType)
-	c.Response().Header().Set(echo.HeaderContentDisposition, fmt.Sprintf("attachment; filename=%q", filename))
-	// Disable response buffering
-	c.Response().Header().Set("X-Content-Type-Options", "nosniff")
-	c.Response().Header().Set("Transfer-Encoding", "chunked")
-	// Disable caching so CDNSs and such doesn't cache the one-time download URL including the token in the URL
-	c.Response().Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
-
-	// Create a writer that writes to the response
-	writer := c.Response().Writer
-
-	token, err := jwt.Parse(intent.JWTToken, func(token *jwt.Token) (any, error) {
-		if token.Method.Alg() != echojwt.AlgorithmHS256 {
-			return nil, &echojwt.TokenError{Token: token, Err: fmt.Errorf("unexpected jwt signing method=%v", token.Header["alg"])}
-		}
-		return app.JWTSecret, nil
-	})
+	token, err := jwt.Parse(
+		intent.JWTToken,
+		func(token *jwt.Token) (any, error) {
+			if token.Method.Alg() != echojwt.AlgorithmHS256 {
+				return nil, &echojwt.TokenError{Token: token, Err: fmt.Errorf("unexpected jwt signing method=%v", token.Header["alg"])}
+			}
+			return app.JWTSecret, nil
+		},
+		jwt.WithValidMethods([]string{echojwt.AlgorithmHS256}),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil || !token.Valid {
 		c.Logger().Error("invalid JWT token in download intent:", slog.Any("error", err))
 		errMsg := "Unauthorized"
@@ -769,10 +760,41 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 			Error string `json:"error"`
 		}{Error: errMsg}, "  ")
 	}
-	variables := map[string]any{}
-	if vars, hasVariables := claims["variables"]; hasVariables {
-		variables = vars.(map[string]any)
+	if core.ValidateJWTClaims(app, c.Request().Context(), claims) == nil {
+		return c.JSONPretty(http.StatusUnauthorized, struct {
+			Error string `json:"error"`
+		}{Error: "Unauthorized"}, "  ")
 	}
+	variables := map[string]any{}
+	if vars, ok := claims["variables"].(map[string]any); ok {
+		variables = vars
+	}
+
+	// Set headers based on type
+	contentType := "application/octet-stream"
+	switch strings.ToLower(intent.Type) {
+	case "pdf":
+		contentType = "application/pdf"
+	case "png":
+		contentType = "image/png"
+	case "csv":
+		contentType = "text/csv"
+	case "json":
+		contentType = "application/json"
+	case "xlsx":
+		contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	}
+
+	c.Response().Header().Set(echo.HeaderContentType, contentType)
+	c.Response().Header().Set(echo.HeaderContentDisposition, fmt.Sprintf("attachment; filename=%q", filename))
+	// Disable response buffering
+	c.Response().Header().Set("X-Content-Type-Options", "nosniff")
+	c.Response().Header().Set("Transfer-Encoding", "chunked")
+	// Disable caching so CDNs and browsers never cache authenticated download responses or one-time URLs
+	c.Response().Header().Set("Cache-Control", "private, no-store")
+
+	// Create a writer that writes to the response
+	writer := c.Response().Writer
 
 	var streamErr error
 	switch strings.ToLower(intent.Type) {

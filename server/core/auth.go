@@ -129,14 +129,218 @@ type DeleteSessionPayload struct {
 }
 
 type AuthInfo struct {
-	Valid      bool
-	IsUser     bool
-	UserID     string
-	UserEmail  string
-	UserName   string
-	SessionID  string
-	APIKeyID   string
-	APIKeyName string
+	Valid       bool
+	IsUser      bool
+	UserID      string
+	UserEmail   string
+	UserName    string
+	SessionID   string
+	PasswordRev string
+	APIKeyID    string
+	APIKeyName  string
+}
+
+func ComputePasswordRevision(passwordHash string) string {
+	if passwordHash == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(passwordHash))
+	return hex.EncodeToString(h[:16])
+}
+
+func ValidateUserSession(app *App, ctx context.Context, userID string, sessionID string, pwdRev string) bool {
+	if app == nil || app.Sqlite == nil || userID == "" || sessionID == "" {
+		return false
+	}
+	var row struct {
+		CreatedAt    time.Time `db:"created_at"`
+		PasswordHash *string   `db:"password_hash"`
+	}
+	err := app.Sqlite.GetContext(ctx, &row,
+		`SELECT s.created_at, u.password_hash
+		 FROM sessions s
+		 JOIN users u ON s.user_id = u.id
+		 WHERE s.id = $1 AND u.id = $2 AND u.deleted_at IS NULL`,
+		sessionID, userID,
+	)
+	if err != nil {
+		return false
+	}
+	if time.Since(row.CreatedAt) > app.SessionExp {
+		return false
+	}
+	expectedPwdRev := ""
+	if row.PasswordHash != nil {
+		expectedPwdRev = ComputePasswordRevision(*row.PasswordHash)
+	}
+	return subtle.ConstantTimeCompare([]byte(expectedPwdRev), []byte(pwdRev)) == 1
+}
+
+func ValidateAPIKeyActor(app *App, ctx context.Context, apiKeyID string, dashboardID string) bool {
+	if app == nil || app.Sqlite == nil || apiKeyID == "" || dashboardID == "" || app.NoAPIKeys {
+		return false
+	}
+	var exists bool
+	err := app.Sqlite.GetContext(ctx, &exists,
+		`SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = $1)`,
+		apiKeyID,
+	)
+	if err != nil || !exists {
+		return false
+	}
+	actor := Actor{Type: ActorAPIKey, ID: apiKeyID}
+	if strings.HasPrefix(dashboardID, TMP_DASHBOARD_PREFIX) {
+		return actor.HasPermission(ctx, app.Sqlite, PermissionGenerateJWT) ||
+			actor.HasPermission(ctx, app.Sqlite, PermissionReadDashboard) ||
+			actor.HasPermission(ctx, app.Sqlite, PermissionQueryData)
+	}
+	return actor.HasPermission(ctx, app.Sqlite, PermissionGenerateJWT) ||
+		actor.HasPermission(ctx, app.Sqlite, PermissionReadDashboard)
+}
+
+func ValidatePublicShareToken(app *App, ctx context.Context, dashboardID string, shareMode string, shareRev string) bool {
+	if app == nil || app.Sqlite == nil || dashboardID == "" || shareRev == "" {
+		return false
+	}
+	if shareMode != "public" && shareMode != "password-protected" {
+		return false
+	}
+	if app.NoPublicSharing && shareMode == "public" {
+		return false
+	}
+	if app.NoPasswordProtectedSharing && shareMode == "password-protected" {
+		return false
+	}
+	var row struct {
+		Visibility     *string    `db:"visibility"`
+		PasswordHash   *string    `db:"password_hash"`
+		ShareUpdatedAt *time.Time `db:"share_updated_at"`
+	}
+	err := app.Sqlite.GetContext(ctx, &row,
+		`SELECT visibility, password_hash, share_updated_at
+		 FROM apps
+		 WHERE id = $1 AND type = 'dashboard'`,
+		dashboardID,
+	)
+	if err != nil {
+		return false
+	}
+	visibility := "private"
+	if row.Visibility != nil {
+		visibility = *row.Visibility
+	}
+	if visibility != shareMode {
+		return false
+	}
+	if shareMode == "password-protected" && (row.PasswordHash == nil || *row.PasswordHash == "") {
+		return false
+	}
+	expectedRev := ComputeShareRevision(visibility, row.PasswordHash, row.ShareUpdatedAt)
+	return subtle.ConstantTimeCompare([]byte(expectedRev), []byte(shareRev)) == 1
+}
+
+// ValidateJWTClaims validates the claims of a parsed JWT against current server state
+// (user existence and password revision, session existence and expiry, API key existence
+// and permissions, or public dashboard share visibility and share revision) and returns
+// the resolved Actor if valid.
+func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Actor {
+	if app == nil {
+		return nil
+	}
+
+	if rawDashID, hasDashID := claims["dashboardId"]; hasDashID {
+		dashID, ok := rawDashID.(string)
+		if !ok || dashID == "" {
+			return nil
+		}
+	}
+	if rawShareDashID, hasShareDashID := claims["shareDashboardId"]; hasShareDashID {
+		shareDashID, ok := rawShareDashID.(string)
+		if !ok || shareDashID == "" {
+			return nil
+		}
+	}
+
+	if rawUser, hasUser := claims["userId"]; hasUser {
+		userID, ok := rawUser.(string)
+		if !ok || userID == "" {
+			return nil
+		}
+		sessionID, _ := claims["sessionId"].(string)
+		_, hasSessionKey := claims["sessionId"]
+		if app.SSOLoginURL != "" {
+			// Built-in Shaper session JWTs (carrying both sessionId and pwdRev) are never accepted
+			// when external SSO is active, while still allowing external IdPs that include their own sessionId claim.
+			if _, hasPwdRev := claims["pwdRev"]; hasSessionKey && hasPwdRev {
+				return nil
+			}
+		} else {
+			requiresDBSession := true
+			if !hasSessionKey && app.JWTSecretStatic && app.Sqlite != nil {
+				// Allow external backends using --jwt-secret (without --sso-login-url) to sign
+				// stateless JWTs directly for external user IDs, while still enforcing full
+				// session + password-revision checks for every built-in SQLite user (active or deleted).
+				var isBuiltInUser bool
+				if err := app.Sqlite.GetContext(ctx, &isBuiltInUser, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, userID); err == nil && !isBuiltInUser {
+					requiresDBSession = false
+				}
+			}
+			if requiresDBSession {
+				pwdRev, _ := claims["pwdRev"].(string)
+				if !ValidateUserSession(app, ctx, userID, sessionID, pwdRev) {
+					return nil
+				}
+			}
+		}
+		return &Actor{
+			Type: ActorUser,
+			ID:   userID,
+		}
+	}
+
+	if rawAPIKey, hasAPIKey := claims["apiKeyId"]; hasAPIKey {
+		apiKeyID, ok := rawAPIKey.(string)
+		if !ok || apiKeyID == "" || app.NoAPIKeys {
+			return nil
+		}
+		dashboardID, _ := claims["dashboardId"].(string)
+		if !ValidateAPIKeyActor(app, ctx, apiKeyID, dashboardID) {
+			return nil
+		}
+		return &Actor{
+			Type: ActorAPIKey,
+			ID:   apiKeyID,
+		}
+	}
+
+	if rawPublic, hasPublic := claims["public"]; hasPublic {
+		shareMode, ok := rawPublic.(string)
+		if !ok {
+			return nil
+		}
+		dashboardID, _ := claims["dashboardId"].(string)
+		if dashboardID == "" {
+			return nil
+		}
+		if shareDashID, ok := claims["shareDashboardId"].(string); ok && shareDashID != "" {
+			dashboardID = shareDashID
+		}
+		shareRev, _ := claims["shareRev"].(string)
+		if !ValidatePublicShareToken(app, ctx, dashboardID, shareMode, shareRev) {
+			return nil
+		}
+		return &Actor{
+			Type: ActorPublic,
+		}
+	}
+
+	if !app.LoginRequired {
+		return &Actor{
+			Type: ActorNoAuth,
+		}
+	}
+
+	return nil
 }
 
 func deleteExpiredSessions(app *App, userID string) (int64, error) {
@@ -343,36 +547,42 @@ func IsAPIKeyToken(token string) bool {
 }
 
 func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
-	if !app.LoginRequired && token == "" {
+	if !app.LoginRequired && (token == "" || strings.HasPrefix(token, SESSION_TOKEN_PREFIX)) {
 		return AuthInfo{Valid: true}, nil
 	}
 
-	// Check session token first
-	if strings.HasPrefix(token, SESSION_TOKEN_PREFIX) {
+	// Check session token first (only when built-in auth is active)
+	if app.SSOLoginURL == "" && strings.HasPrefix(token, SESSION_TOKEN_PREFIX) {
 		sessionID := strings.Split(strings.TrimPrefix(token, SESSION_TOKEN_PREFIX), ".")[0]
 		var user struct {
-			ID    string `db:"id"`
-			Email string `db:"email"`
-			Name  string `db:"name"`
+			ID           string  `db:"id"`
+			Email        string  `db:"email"`
+			Name         string  `db:"name"`
+			PasswordHash *string `db:"password_hash"`
 		}
 		err := app.Sqlite.GetContext(ctx, &user,
-			`SELECT u.id, u.email, u.name
+			`SELECT u.id, u.email, u.name, u.password_hash
 			 FROM sessions s
 			 JOIN users u ON s.user_id = u.id
-			 WHERE s.id = $1`, sessionID)
+			 WHERE s.id = $1 AND u.deleted_at IS NULL`, sessionID)
 		if err == nil {
 			ok, err := validateSessionToken(app, ctx, token)
 			if err != nil {
 				return AuthInfo{}, err
 			}
 			if ok {
+				pwdRev := ""
+				if user.PasswordHash != nil {
+					pwdRev = ComputePasswordRevision(*user.PasswordHash)
+				}
 				return AuthInfo{
-					Valid:     true,
-					IsUser:    true,
-					UserID:    user.ID,
-					UserEmail: user.Email,
-					UserName:  user.Name,
-					SessionID: sessionID,
+					Valid:       true,
+					IsUser:      true,
+					UserID:      user.ID,
+					UserEmail:   user.Email,
+					UserName:    user.Name,
+					SessionID:   sessionID,
+					PasswordRev: pwdRev,
 				}, nil
 			}
 		}

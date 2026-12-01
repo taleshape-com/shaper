@@ -4,11 +4,20 @@ package core
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
 
@@ -158,7 +167,6 @@ func TestListAPIKeysLegacyMigration(t *testing.T) {
 	}
 
 	// List keys before migration
-	// Wait, ListAPIKeys we changed to return empty list for empty/null permissions
 	keys, err := ListAPIKeys(app, ctx)
 	if err != nil {
 		t.Fatalf("ListAPIKeys failed: %v", err)
@@ -183,4 +191,249 @@ func TestListAPIKeysLegacyMigration(t *testing.T) {
 	if len(keys.Keys[0].PermissionsList) != len(AllPermissions) {
 		t.Errorf("expected %d permissions after migration, got %d", len(AllPermissions), len(keys.Keys[0].PermissionsList))
 	}
+}
+
+func TestStateAwareValidationGuards(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, InitSQLite(sdb))
+
+	pwHashBytes, err := bcrypt.GenerateFromPassword([]byte("Pass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+	pwHash := string(pwHashBytes)
+	pwdRev := ComputePasswordRevision(pwHash)
+
+	sessID := "sess-active"
+	sessToken := SESSION_TOKEN_PREFIX + sessID + ".0123456789abcdef0123456789abcdef"
+	salt := "saltsaltsaltsaltsaltsaltsaltsalt"
+	mac := hmac.New(sha256.New, []byte(salt))
+	mac.Write([]byte(sessToken))
+	sessHash := hex.EncodeToString(mac.Sum(nil))
+
+	now := time.Now().UTC()
+	_, err = sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('u1', 'u1@example.com', 'User 1', ?, ?, ?)`, pwHash, now, now)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES (?, 'u1', ?, ?, ?)`, sessID, sessHash, salt, now.Add(-2*time.Hour))
+	require.NoError(t, err)
+
+	t.Run("ValidateUserSession enforces SessionExp expiry and matches validateSessionToken on zero SessionExp", func(t *testing.T) {
+		appValid := &App{
+			LoginRequired: true,
+			SessionExp:    3 * time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.True(t, ValidateUserSession(appValid, t.Context(), "u1", sessID, pwdRev))
+
+		appExpired := &App{
+			LoginRequired: true,
+			SessionExp:    time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.False(t, ValidateUserSession(appExpired, t.Context(), "u1", sessID, pwdRev))
+
+		appZeroExp := &App{
+			LoginRequired: true,
+			SessionExp:    0,
+			Sqlite:        sdb,
+		}
+		info, err := ValidToken(appZeroExp, t.Context(), sessToken)
+		require.NoError(t, err)
+		assert.False(t, info.Valid)
+		assert.False(t, ValidateUserSession(appZeroExp, t.Context(), "u1", sessID, pwdRev))
+	})
+
+	t.Run("ValidateUserSession and ValidToken reject soft-deleted user even if session row remains", func(t *testing.T) {
+		delSessID := "sess-soft-deleted"
+		delSessToken := SESSION_TOKEN_PREFIX + delSessID + ".fedcba9876543210fedcba9876543210"
+		delMac := hmac.New(sha256.New, []byte(salt))
+		delMac.Write([]byte(delSessToken))
+		delHash := hex.EncodeToString(delMac.Sum(nil))
+
+		_, err := sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at, deleted_at) VALUES ('u-del', 'del@example.com', 'Deleted', ?, ?, ?, ?)`, pwHash, now, now, now)
+		require.NoError(t, err)
+		_, err = sdb.Exec(`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES (?, 'u-del', ?, ?, ?)`, delSessID, delHash, salt, now)
+		require.NoError(t, err)
+
+		app := &App{
+			LoginRequired: true,
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.False(t, ValidateUserSession(app, t.Context(), "u-del", delSessID, pwdRev))
+
+		info, err := ValidToken(app, t.Context(), delSessToken)
+		require.NoError(t, err)
+		assert.False(t, info.Valid)
+	})
+
+	t.Run("ValidateAPIKeyActor scopes data:query permission strictly to TMP_DASHBOARD_PREFIX and rejects empty dashboardID", func(t *testing.T) {
+		_, err := sdb.Exec(
+			`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at) VALUES ('key-query-only', 'h', 's', 'Query Key', '["data:query"]', ?, ?)`,
+			now, now,
+		)
+		require.NoError(t, err)
+
+		app := &App{
+			LoginRequired: true,
+			Sqlite:        sdb,
+		}
+		assert.False(t, ValidateAPIKeyActor(app, t.Context(), "key-query-only", ""), "empty dashboardID must fail closed")
+		assert.False(t, ValidateAPIKeyActor(app, t.Context(), "key-query-only", "regular-dash-id"), "data:query key must not validate on regular dashboard")
+		assert.True(t, ValidateAPIKeyActor(app, t.Context(), "key-query-only", TMP_DASHBOARD_PREFIX+"123"), "data:query key is valid on temporary SQL download dashboard")
+	})
+
+	t.Run("ValidatePublicShareToken rejects password-protected share when password_hash is NULL or empty", func(t *testing.T) {
+		_, err := sdb.Exec(
+			`INSERT INTO apps (id, name, content, created_at, updated_at, visibility, password_hash, type) VALUES ('dash-no-pw', 'No PW Dash', 'SELECT 1;', ?, ?, 'password-protected', NULL, 'dashboard')`,
+			now, now,
+		)
+		require.NoError(t, err)
+
+		app := &App{
+			LoginRequired: true,
+			Sqlite:        sdb,
+		}
+		dash, err := GetDashboardInfo(app, t.Context(), "dash-no-pw")
+		require.NoError(t, err)
+		assert.False(t, ValidatePublicShareToken(app, t.Context(), "dash-no-pw", "password-protected", dash.ShareRevision))
+	})
+
+	t.Run("SQLiteDSN guards empty path and enables INCREMENTAL auto_vacuum on new DB", func(t *testing.T) {
+		assert.Equal(t, "", SQLiteDSN(""))
+
+		p := filepath.Join(t.TempDir(), "fresh.sqlite")
+		freshDB, err := sqlx.Connect("sqlite", SQLiteDSN(p))
+		require.NoError(t, err)
+		defer freshDB.Close()
+		require.NoError(t, InitSQLite(freshDB))
+
+		var autoVacuum int
+		require.NoError(t, freshDB.Get(&autoVacuum, "PRAGMA auto_vacuum"))
+		assert.Equal(t, 2, autoVacuum, "expected PRAGMA auto_vacuum = 2 (INCREMENTAL)")
+	})
+
+	t.Run("ValidateJWTClaims fails closed on malformed claim types and unscoped shareDashboardId", func(t *testing.T) {
+		noLoginApp := &App{
+			LoginRequired: false,
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"userId": 123}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"userId": ""}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"apiKeyId": 123}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"public": true}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"dashboardId": 123}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"dashboardId": ""}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"shareDashboardId": 123}))
+
+		// Public token with shareDashboardId but missing dashboardId must fail closed
+		nowShare := time.Now().UTC()
+		_, err := sdb.Exec(
+			`INSERT INTO apps (id, name, content, created_at, updated_at, visibility, share_updated_at, type) VALUES ('dash-pub-1', 'Pub Dash', 'SELECT 1;', ?, ?, 'public', ?, 'dashboard')`,
+			nowShare, nowShare, nowShare,
+		)
+		require.NoError(t, err)
+		rev := ComputeShareRevision("public", nil, &nowShare)
+		assert.Nil(t, ValidateJWTClaims(&App{LoginRequired: true, Sqlite: sdb}, t.Context(), map[string]any{
+			"public":           "public",
+			"shareDashboardId": "dash-pub-1",
+			"shareRev":         rev,
+		}))
+		act := ValidateJWTClaims(&App{LoginRequired: true, Sqlite: sdb}, t.Context(), map[string]any{
+			"public":           "public",
+			"dashboardId":      "target-pdf-dash",
+			"shareDashboardId": "dash-pub-1",
+			"shareRev":         rev,
+		})
+		require.NotNil(t, act)
+		assert.Equal(t, ActorPublic, act.Type)
+	})
+
+	t.Run("ValidateJWTClaims supports stateless external userId with JWTSecretStatic while enforcing DB session for built-in users and rejecting sessionId in SSO mode", func(t *testing.T) {
+		staticApp := &App{
+			LoginRequired:   true,
+			JWTSecretStatic: true,
+			SessionExp:      24 * time.Hour,
+			Sqlite:          sdb,
+		}
+		// External userId not in SQLite users table and without sessionId succeeds when JWTSecretStatic is true
+		extActor := ValidateJWTClaims(staticApp, t.Context(), map[string]any{
+			"userId":      "external-tenant-user-42",
+			"dashboardId": "dash-pub-1",
+		})
+		require.NotNil(t, extActor)
+		assert.Equal(t, ActorUser, extActor.Type)
+		assert.Equal(t, "external-tenant-user-42", extActor.ID)
+
+		// Built-in SQLite user (active or soft-deleted) WITHOUT sessionId is rejected even when JWTSecretStatic is true
+		assert.Nil(t, ValidateJWTClaims(staticApp, t.Context(), map[string]any{"userId": "u1"}))
+		assert.Nil(t, ValidateJWTClaims(staticApp, t.Context(), map[string]any{"userId": "u-del"}))
+
+		// Built-in SQLite user WITH valid sessionId and pwdRev succeeds, and fails on wrong pwdRev
+		validBuiltIn := ValidateJWTClaims(staticApp, t.Context(), map[string]any{
+			"userId":    "u1",
+			"sessionId": sessID,
+			"pwdRev":    pwdRev,
+		})
+		require.NotNil(t, validBuiltIn)
+		assert.Nil(t, ValidateJWTClaims(staticApp, t.Context(), map[string]any{
+			"userId":    "u1",
+			"sessionId": sessID,
+			"pwdRev":    "stale-rev",
+		}))
+
+		// When JWTSecretStatic is false, external userId without session is rejected
+		dynamicApp := &App{
+			LoginRequired:   true,
+			JWTSecretStatic: false,
+			SessionExp:      24 * time.Hour,
+			Sqlite:          sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(dynamicApp, t.Context(), map[string]any{
+			"userId": "external-tenant-user-42",
+		}))
+
+		// In SSO mode, built-in Shaper session JWTs (carrying sessionId + pwdRev) are rejected,
+		// while external SSO JWTs (even if the IdP includes its own sessionId) are allowed.
+		ssoApp := &App{
+			LoginRequired: true,
+			SSOLoginURL:   "https://sso.example.com/login",
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(ssoApp, t.Context(), map[string]any{
+			"userId":    "u1",
+			"sessionId": sessID,
+			"pwdRev":    pwdRev,
+		}))
+		assert.NotNil(t, ValidateJWTClaims(ssoApp, t.Context(), map[string]any{
+			"userId":    "sso-user-99",
+			"sessionId": "external-idp-session-id",
+		}))
+	})
+
+	t.Run("HandleDeleteFolder deletes nested folders and child apps atomically and is idempotent", func(t *testing.T) {
+		silentLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		folderApp := &App{Sqlite: sdb, Logger: silentLogger}
+		_, err := sdb.Exec(`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('f-root', NULL, 'Root', ?, ?)`, now, now)
+		require.NoError(t, err)
+		_, err = sdb.Exec(`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('f-child', 'f-root', 'Child', ?, ?)`, now, now)
+		require.NoError(t, err)
+		_, err = sdb.Exec(`INSERT INTO apps (id, folder_id, name, content, created_at, updated_at, visibility, type) VALUES ('app-in-child', 'f-child', 'Child Dash', 'SELECT 1;', ?, ?, 'public', 'dashboard')`, now, now)
+		require.NoError(t, err)
+
+		delBytes, err := json.Marshal(DeleteFolderPayload{ID: "f-root", Timestamp: now, DeletedBy: "user:u1"})
+		require.NoError(t, err)
+		require.True(t, HandleDeleteFolder(folderApp, delBytes))
+
+		var remaining int
+		require.NoError(t, sdb.Get(&remaining, `SELECT COUNT(*) FROM apps WHERE id = 'app-in-child'`))
+		assert.Equal(t, 0, remaining)
+		require.NoError(t, sdb.Get(&remaining, `SELECT COUNT(*) FROM folders WHERE id IN ('f-root', 'f-child')`))
+		assert.Equal(t, 0, remaining)
+
+		// Repeating delete on already-deleted folder remains idempotent
+		require.True(t, HandleDeleteFolder(folderApp, delBytes))
+	})
 }

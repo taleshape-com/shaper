@@ -12,7 +12,9 @@ import { Column, Result } from "../../lib/types";
 import { Button } from "../tremor/Button";
 import { Label } from "../tremor/Label";
 import { useState } from "react";
+import { isRedirect } from "@tanstack/react-router";
 import { cx } from "../../lib/utils";
+import { fetchDownloadWithJwtRetry } from "../../lib/dashboardFetch";
 import { toCssId } from "../../lib/render";
 import { useToast } from "../../hooks/useToast";
 
@@ -21,7 +23,8 @@ type ButtonProps = {
   headers: Column[];
   data: Result["sections"][0]["queries"][0]["rows"];
   baseUrl?: string;
-  getJwt: () => Promise<string>;
+  getJwt: (force?: boolean) => Promise<string>;
+  onError?: (error: Error) => void;
   idPrefix: string;
   className?: string;
 };
@@ -43,6 +46,7 @@ function DashboardButton ({
   headers,
   baseUrl = "",
   getJwt,
+  onError,
   idPrefix,
   className,
 }: ButtonProps) {
@@ -101,23 +105,21 @@ function DashboardButton ({
         }
       }
 
-      const jwt = await getJwt();
-      const response = await fetch(`${baseUrl}${relativeUrl}`, {
-        headers: {
-          Authorization: jwt,
-        },
-      });
+      let response: Response;
+      try {
+        response = await fetchDownloadWithJwtRetry(`${baseUrl}${relativeUrl}`, getJwt);
+      } catch (authErr) {
+        onError?.(authErr as Error);
+        throw authErr;
+      }
 
       if (!response.ok) {
-        if (writableStream) {
-          try {
-            await writableStream.abort("Download failed on server");
-          } catch {
-            // Ignore abort error
-          }
-        }
         const json = await response.json().catch(() => ({ error: response.statusText }));
-        throw new Error(json.error || `Download failed: ${response.statusText}`);
+        const err = new Error(json.error || `Download failed: ${response.statusText}`);
+        if (response.status === 401) {
+          onError?.(err);
+        }
+        throw err;
       }
 
       if (writableStream && response.body) {
@@ -137,7 +139,14 @@ function DashboardButton ({
         URL.revokeObjectURL(downloadUrl);
       }
     } catch (error: unknown) {
-      if ((error as DOMException)?.name !== "AbortError") {
+      if (writableStream) {
+        try {
+          await writableStream.abort("Download aborted");
+        } catch {
+          // Ignore abort error
+        }
+      }
+      if ((error as DOMException)?.name !== "AbortError" && !isRedirect(error)) {
         console.error("Download error:", error);
         toast({
           title: "Download failed",

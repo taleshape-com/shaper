@@ -4,8 +4,8 @@ import { ErrorBoundary } from "react-error-boundary";
 import { Result } from "../../lib/types";
 import { queryTypeToCardCssClass, toCssId, scopeDashboardCSS } from "../../lib/render";
 import { ChartHoverProvider } from "../providers/ChartHoverProvider";
-import { cx, getSearchParamString, VarsParamSchema, getRenderMode, copyToClipboard } from "../../lib/utils";
-import { fetchWithRetry } from "../../lib/fetchWithRetry";
+import { cx, VarsParamSchema, getRenderMode, copyToClipboard } from "../../lib/utils";
+import { fetchDashboard } from "../../lib/dashboardFetch";
 import DashboardDropdown from "./DashboardDropdown";
 import DashboardDropdownMulti from "./DashboardDropdownMulti";
 import DashboardButton from "./DashboardButton";
@@ -43,7 +43,7 @@ function measureTextWidth (text: string, font: string): number {
 export interface DashboardProps {
   id?: string;
   vars: VarsParamSchema;
-  getJwt: () => Promise<string>;
+  getJwt: (force?: boolean) => Promise<string>;
   baseUrl?: string;
   onVarsChanged: (newVars: VarsParamSchema) => void;
   hash?: string;
@@ -246,6 +246,7 @@ export function Dashboard ({
         vars={vars}
         baseUrl={baseUrl}
         getJwt={getJwt}
+        onError={onError}
         loading={loading || isFetching}
       />
     </ErrorBoundary>
@@ -277,8 +278,9 @@ const DataView = ({
   vars,
   baseUrl,
   getJwt,
+  onError,
   loading,
-}: (Pick<DashboardProps, "onVarsChanged" | "menuButton" | "vars" | "baseUrl" | "getJwt">) & { data: Result; loading: boolean }) => {
+}: (Pick<DashboardProps, "onVarsChanged" | "menuButton" | "vars" | "baseUrl" | "getJwt" | "onError">) & { data: Result; loading: boolean }) => {
   const [fullscreenId, setFullscreenId] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const savedScrollRef = useRef<{
@@ -552,6 +554,7 @@ const DataView = ({
                             data={rows as (string | number | boolean)[][]}
                             baseUrl={baseUrl}
                             getJwt={getJwt}
+                            onError={onError}
                           />
                         );
                       }
@@ -942,30 +945,4 @@ const renderContent = (
     return <DashboardValue headers={query.columns} data={query.rows} />;
   }
   return <DashboardTable headers={query.columns} data={query.rows} />;
-};
-
-const fetchDashboard = async (
-  id: string,
-  vars: VarsParamSchema,
-  baseUrl: string,
-  getJwt: () => Promise<string>,
-  signal?: AbortSignal,
-): Promise<Result> => {
-  const jwt = await getJwt();
-  const searchParams = getSearchParamString(vars);
-  const isTemporary = id.startsWith("shaper-tmp.");
-  const res = await fetchWithRetry(`${baseUrl}api/dashboards/${id}?${searchParams}`, {
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: jwt,
-    },
-    signal,
-  }, isTemporary ? { maxRetries: 0 } : undefined);
-  const json = await res.json();
-  if (res.status !== 200) {
-    throw new Error(
-      (json?.error ?? json?.Error?.Msg ?? json?.Error ?? json?.message ?? json).toString(),
-    );
-  }
-  return json;
 };

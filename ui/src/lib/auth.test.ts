@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  testLogin,
+  localStorageJwtKey,
+  localStorageTokenKey,
+  localStorageVariablesKey,
+  extractAndClearTokenFromUrl,
+} from "./auth";
+import { localStorageSystemConfigKey } from "./system";
+
+describe("auth", () => {
+  const storage = new Map<string, string>();
+  const systemConfig = {
+    loginRequired: true,
+    tasksEnabled: true,
+    editEnabled: true,
+    apiKeysEnabled: true,
+    ingestEnabled: true,
+    publicSharingEnabled: true,
+    passwordProtectedSharingEnabled: true,
+  };
+
+  beforeEach(() => {
+    storage.clear();
+    vi.stubGlobal("window", {
+      shaper: { defaultBaseUrl: "/" },
+      location: { reload: vi.fn(), search: "", hash: "", pathname: "/" },
+    });
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        storage.set(key, val);
+      },
+      removeItem: (key: string) => {
+        storage.delete(key);
+      },
+      clear: () => {
+        storage.clear();
+      },
+    });
+    storage.set(localStorageSystemConfigKey, JSON.stringify(systemConfig));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("testLogin includes stored preview variables when refreshing via session token", async () => {
+    const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        fetchCalls.push({ url, init });
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(systemConfig), { status: 200 });
+        }
+        return new Response(JSON.stringify({ jwt: "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ1MSJ9.sig" }), {
+          status: 200,
+        });
+      }),
+    );
+
+    // Initialize in-memory systemConfig first
+    const { loadSystemConfig } = await import("./system");
+    await loadSystemConfig();
+    fetchCalls.length = 0;
+
+    storage.set(localStorageTokenKey, "shapersession.sess1.secret");
+    storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "acme", region: ["eu", "us"] }));
+
+    const ok = await testLogin();
+    expect(ok).toBe(true);
+
+    const tokenCall = fetchCalls.find((c) => c.url.endsWith("api/auth/token"));
+    expect(tokenCall).toBeDefined();
+    const parsedBody = JSON.parse(tokenCall!.init!.body as string);
+    expect(parsedBody).toEqual({
+      token: "shapersession.sess1.secret",
+      variables: { tenant: "acme", region: ["eu", "us"] },
+    });
+    expect(storage.get(localStorageJwtKey)).toBe("eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ1MSJ9.sig");
+  });
+
+  it("testLogin falls back to empty variables when shaper-variables contains invalid JSON", async () => {
+    const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        fetchCalls.push({ url, init });
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(systemConfig), { status: 200 });
+        }
+        return new Response(JSON.stringify({ jwt: "new-jwt" }), { status: 200 });
+      }),
+    );
+
+    const { loadSystemConfig } = await import("./system");
+    await loadSystemConfig();
+    fetchCalls.length = 0;
+
+    storage.set(localStorageTokenKey, "shapersession.sess1.secret");
+    storage.set(localStorageVariablesKey, "{corrupt-json");
+
+    const ok = await testLogin();
+    expect(ok).toBe(true);
+
+    const tokenCall = fetchCalls.find((c) => c.url.endsWith("api/auth/token"));
+    const parsedBody = JSON.parse(tokenCall!.init!.body as string);
+    expect(parsedBody).toEqual({
+      token: "shapersession.sess1.secret",
+      variables: {},
+    });
+  });
+
+  it("testLogin clears shaper-jwt and shaper-session-token when server returns 401", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(systemConfig), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+      }),
+    );
+
+    const { loadSystemConfig } = await import("./system");
+    await loadSystemConfig();
+
+    storage.set(localStorageJwtKey, "revoked-jwt");
+    storage.set(localStorageTokenKey, "shapersession.revoked.secret");
+
+    const ok = await testLogin();
+    expect(ok).toBe(false);
+    expect(storage.has(localStorageJwtKey)).toBe(false);
+    expect(storage.has(localStorageTokenKey)).toBe(false);
+  });
+
+  it("testLogin preserves shaper-jwt and shaper-session-token on transient 502/503/429 responses", async () => {
+    for (const status of [502, 503, 429]) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(systemConfig), { status: 200 });
+          }
+          return new Response("Bad Gateway", { status });
+        }),
+      );
+
+      const { loadSystemConfig } = await import("./system");
+      await loadSystemConfig();
+
+      storage.set(localStorageJwtKey, "valid-jwt");
+      storage.set(localStorageTokenKey, "shapersession.valid.secret");
+
+      const ok = await testLogin();
+      expect(ok).toBe(false);
+      expect(storage.get(localStorageJwtKey)).toBe("valid-jwt");
+      expect(storage.get(localStorageTokenKey)).toBe("shapersession.valid.secret");
+    }
+  });
+
+  it("extractAndClearTokenFromUrl extracts hash token and strips it from URL", () => {
+    const res = extractAndClearTokenFromUrl("?foo=1", "#token=eyJ.abc.def&bar=2", "/dashboards");
+    expect(res.token).toBe("eyJ.abc.def");
+    expect(res.cleanUrl).toBe("/dashboards?foo=1#bar=2");
+  });
+
+  it("reloadSystemConfig clears stale shaper-session-token and shaper-jwt when switching to no-auth or SSO mode", async () => {
+    const reloadMock = vi.fn();
+    vi.stubGlobal("window", {
+      shaper: { defaultBaseUrl: "/" },
+      location: { reload: reloadMock, search: "", hash: "", pathname: "/" },
+    });
+
+    for (const nextConfig of [
+      { ...systemConfig, loginRequired: false },
+      { ...systemConfig, loginRequired: true, ssoLoginUrl: "https://sso.example.com/login" },
+    ]) {
+      reloadMock.mockClear();
+      storage.set(localStorageSystemConfigKey, JSON.stringify(systemConfig));
+      storage.set(localStorageJwtKey, "stale-jwt");
+      storage.set(localStorageTokenKey, "shapersession.stale.secret");
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(JSON.stringify(nextConfig), { status: 200 })),
+      );
+
+      const { loadSystemConfig, reloadSystemConfig } = await import("./system");
+      await loadSystemConfig();
+      await reloadSystemConfig();
+
+      expect(storage.has(localStorageTokenKey)).toBe(false);
+      expect(storage.has(localStorageJwtKey)).toBe(false);
+      expect(reloadMock).toHaveBeenCalled();
+    }
+  });
+
+  it("fetchSystemConfig clears leftover shaper-session-token when loginRequired is already false", async () => {
+    const noAuthConfig = { ...systemConfig, loginRequired: false };
+    storage.set(localStorageSystemConfigKey, JSON.stringify(noAuthConfig));
+    storage.set(localStorageTokenKey, "shapersession.stale.secret");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(noAuthConfig), { status: 200 })),
+    );
+
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+
+    expect(storage.has(localStorageTokenKey)).toBe(false);
+  });
+});

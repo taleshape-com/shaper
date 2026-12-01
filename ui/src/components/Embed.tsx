@@ -139,6 +139,7 @@ export function EmbedComponent ({
   const jwtRef = useRef<string | null>(null);
   const [showPasswordDialog, setShowPasswordDialog] = useState(false);
   const [passwordError, setPasswordError] = useState<string>("");
+  const waitingForPasswordPromiseRef = useRef<Promise<string> | null>(null);
   const waitingForJwtCallbackRef = useRef<((jwt: string) => void) | null>(null);
 
   let baseUrl = props.baseUrl ?? window.shaper.defaultBaseUrl;
@@ -157,9 +158,12 @@ export function EmbedComponent ({
 
   const waitForPassword = useCallback(() => {
     setShowPasswordDialog(true);
-    return new Promise<string>((resolve) => {
-      waitingForJwtCallbackRef.current = resolve;
-    });
+    if (!waitingForPasswordPromiseRef.current) {
+      waitingForPasswordPromiseRef.current = new Promise<string>((resolve) => {
+        waitingForJwtCallbackRef.current = resolve;
+      });
+    }
+    return waitingForPasswordPromiseRef.current;
   }, []);
 
   const handleVarsChanged = useCallback((vars: VarsParamSchema) => {
@@ -175,6 +179,10 @@ export function EmbedComponent ({
     }
   }, [onTitleChanged]);
 
+  const handleError = useCallback(() => {
+    jwtRef.current = null;
+  }, []);
+
   const handlePasswordSubmit = async (password: string) => {
     // Try to get JWT with the password - verification happens server-side
     const jwt = await getPublicJwt(baseUrl, props.dashboardId, password);
@@ -183,6 +191,8 @@ export function EmbedComponent ({
       setShowPasswordDialog(false);
       setPasswordError("");
       const resolveJwt = waitingForJwtCallbackRef.current;
+      waitingForPasswordPromiseRef.current = null;
+      waitingForJwtCallbackRef.current = null;
       if (resolveJwt) {
         resolveJwt(jwt);
       }
@@ -191,8 +201,8 @@ export function EmbedComponent ({
     }
   };
 
-  const handleGetJwt = useCallback(async () => {
-    if (jwtRef.current != null) {
+  const handleGetJwt = useCallback(async (force = false) => {
+    if (jwtRef.current != null && !force) {
       try {
         const claims = parseJwt(jwtRef.current);
         // Check if the JWT is still valid for at least 30 seconds to prevent race conditions
@@ -202,8 +212,8 @@ export function EmbedComponent ({
       } catch {
         // Ignore invalid JWT format
       }
-      jwtRef.current = null;
     }
+    jwtRef.current = null;
 
     if (!getJwt) {
       const visibility = await getVisibility(baseUrl, props.dashboardId);
@@ -239,12 +249,15 @@ export function EmbedComponent ({
         getJwt={handleGetJwt}
         onVarsChanged={handleVarsChanged}
         onDataChange={handleDataChanged}
+        onError={handleError}
       />
-      <PasswordDialog
-        open={showPasswordDialog}
-        onSubmit={handlePasswordSubmit}
-        error={passwordError}
-      />
+      {showPasswordDialog && (
+        <PasswordDialog
+          open={showPasswordDialog}
+          onSubmit={handlePasswordSubmit}
+          error={passwordError}
+        />
+      )}
     </DarkModeProvider>
   );
 }

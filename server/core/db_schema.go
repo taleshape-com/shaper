@@ -3,11 +3,39 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/jmoiron/sqlx"
+	"modernc.org/sqlite"
 )
+
+func init() {
+	// Ensure per-connection SQLite pragmas (foreign_keys, busy_timeout, synchronous)
+	// are applied to every physical connection opened by database/sql's pool.
+	sqlite.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, _ string) error {
+		_, err := conn.ExecContext(context.Background(), `
+			PRAGMA foreign_keys = on;
+			PRAGMA busy_timeout = 5000;
+			PRAGMA synchronous = NORMAL;
+		`, nil)
+		return err
+	})
+}
+
+// SQLiteDSN appends standard connection-level _pragma parameters for modernc.org/sqlite.
+func SQLiteDSN(filePath string) string {
+	if filePath == "" {
+		return ""
+	}
+	sep := "?"
+	if strings.Contains(filePath, "?") {
+		sep = "&"
+	}
+	return filePath + sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+}
 
 // TODO: The DB init costs us ~12ms on startup. Does it make sense to not do this every time?
 func InitSQLite(sdb *sqlx.DB) error {
@@ -53,6 +81,7 @@ func InitSQLite(sdb *sqlx.DB) error {
 			visibility TEXT,
 			type TEXT NOT NULL,
 			password_hash TEXT,
+			share_updated_at DATETIME,
 			folder_id TEXT,
 			FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE
 		)
@@ -62,6 +91,7 @@ func InitSQLite(sdb *sqlx.DB) error {
 	}
 	// Ignore errors if column already exists
 	_, _ = sdb.Exec(`ALTER TABLE apps ADD COLUMN folder_id TEXT REFERENCES folders(id) ON DELETE CASCADE`)
+	_, _ = sdb.Exec(`ALTER TABLE apps ADD COLUMN share_updated_at DATETIME`)
 	// Ignore errors if column does not exist
 	_, _ = sdb.Exec(`ALTER TABLE apps DROP COLUMN path`)
 

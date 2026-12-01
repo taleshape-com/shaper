@@ -4,9 +4,14 @@ package web
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"shaper/server/core"
 	"strings"
 	"testing"
@@ -19,6 +24,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/time/rate"
 	_ "modernc.org/sqlite"
 )
@@ -406,6 +412,7 @@ func TestRoutes_PublicAuthRateLimiterIntegration(t *testing.T) {
 			created_by TEXT,
 			updated_by TEXT,
 			visibility TEXT,
+			share_updated_at DATETIME,
 			type TEXT NOT NULL,
 			password_hash TEXT,
 			folder_id TEXT
@@ -573,6 +580,19 @@ func TestRoutes_DownloadRateLimiterIntegration(t *testing.T) {
 }
 
 func TestRoutes_DeployDashboardIDRestriction(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	_, err = sdb.Exec(`
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('user-123', 'user123@example.com', 'User 123', 'test-password-hash', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO sessions (id, user_id, hash, salt, created_at)
+		VALUES ('session-123', 'user-123', 'hash123', 'salt123', CURRENT_TIMESTAMP);
+	`)
+	require.NoError(t, err)
+
 	e := echo.New()
 	secret := []byte("test-secret-key-32-bytes-long!")
 	app := &core.App{
@@ -580,6 +600,8 @@ func TestRoutes_DeployDashboardIDRestriction(t *testing.T) {
 		NoTasks:       true,
 		JWTSecret:     secret,
 		JWTExp:        time.Hour,
+		SessionExp:    30 * 24 * time.Hour,
+		Sqlite:        sdb,
 	}
 
 	mockFS := fstest.MapFS{
@@ -589,6 +611,10 @@ func TestRoutes_DeployDashboardIDRestriction(t *testing.T) {
 	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
 
 	createJWT := func(claims jwt.MapClaims) string {
+		if _, hasUser := claims["userId"]; hasUser {
+			claims["sessionId"] = "session-123"
+			claims["pwdRev"] = core.ComputePasswordRevision("test-password-hash")
+		}
 		token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 		signed, err := token.SignedString(secret)
 		require.NoError(t, err)
@@ -648,6 +674,10 @@ func TestRoutes_PublicActorRestrictions(t *testing.T) {
 	_, err = sdb.Exec(`
 		INSERT INTO apps (id, name, content, created_at, updated_at, visibility, type)
 		VALUES ('test-dash-id', 'Test Dashboard', 'SELECT 1;', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'public', 'dashboard');
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('user-123', 'user123@example.com', 'User 123', 'test-password-hash', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO sessions (id, user_id, hash, salt, created_at)
+		VALUES ('session-123', 'user-123', 'hash123', 'salt123', CURRENT_TIMESTAMP);
 	`)
 	require.NoError(t, err)
 
@@ -658,6 +688,7 @@ func TestRoutes_PublicActorRestrictions(t *testing.T) {
 		NoTasks:       false,
 		JWTSecret:     secret,
 		JWTExp:        time.Hour,
+		SessionExp:    30 * 24 * time.Hour,
 		Sqlite:        sdb,
 		DuckDB:        ddb,
 	}
@@ -669,15 +700,23 @@ func TestRoutes_PublicActorRestrictions(t *testing.T) {
 	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
 
 	createJWT := func(claims jwt.MapClaims) string {
+		if _, hasUser := claims["userId"]; hasUser {
+			claims["sessionId"] = "session-123"
+			claims["pwdRev"] = core.ComputePasswordRevision("test-password-hash")
+		}
 		token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 		signed, err := token.SignedString(secret)
 		require.NoError(t, err)
 		return signed
 	}
 
+	dashInfo, err := core.GetDashboardInfo(app, context.Background(), "test-dash-id")
+	require.NoError(t, err)
+
 	publicToken := createJWT(jwt.MapClaims{
 		"dashboardId": "test-dash-id",
 		"public":      "public",
+		"shareRev":    dashInfo.ShareRevision,
 		"exp":         time.Now().Add(time.Hour).Unix(),
 	})
 
@@ -1078,5 +1117,774 @@ func TestRoutes_SetupRejectedWhenAdminEmailSet(t *testing.T) {
 	var res map[string]string
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
 	assert.Equal(t, "User setup already completed", res["error"])
+}
+
+type memKVEntry struct {
+	value []byte
+}
+
+func (e *memKVEntry) Bucket() string                  { return "" }
+func (e *memKVEntry) Key() string                     { return "" }
+func (e *memKVEntry) Value() []byte                   { return e.value }
+func (e *memKVEntry) Revision() uint64                { return 0 }
+func (e *memKVEntry) Created() time.Time              { return time.Now() }
+func (e *memKVEntry) Delta() uint64                   { return 0 }
+func (e *memKVEntry) Operation() jetstream.KeyValueOp { return jetstream.KeyValuePut }
+
+type memKV struct {
+	jetstream.KeyValue
+	data map[string][]byte
+}
+
+func (m *memKV) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	if m.data == nil {
+		m.data = make(map[string][]byte)
+	}
+	m.data[key] = value
+	return 0, nil
+}
+
+func (m *memKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	if v, ok := m.data[key]; ok {
+		return &memKVEntry{value: v}, nil
+	}
+	return nil, jetstream.ErrKeyNotFound
+}
+
+func TestRoutes_StateAwareTokenRevocation(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	ddb, err := sqlx.Open("duckdb", "")
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	downloadsKV := &memKV{data: make(map[string][]byte)}
+	secret := []byte("test-secret-key-32-bytes-long!")
+	app := &core.App{
+		LoginRequired: true,
+		NoTasks:       true,
+		JWTSecret:     secret,
+		JWTExp:        15 * time.Minute,
+		SessionExp:    30 * 24 * time.Hour,
+		Sqlite:        sdb,
+		DuckDB:        ddb,
+		DownloadsKv:   downloadsKV,
+		Logger:        slog.Default(),
+	}
+
+	e := echo.New()
+	mockFS := fstest.MapFS{
+		"dist/index.html": &fstest.MapFile{Data: []byte("<html></html>")},
+	}
+	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+	_, err = sdb.Exec(`
+		INSERT INTO apps (id, name, content, created_at, updated_at, visibility, type)
+		VALUES ('share-dash', 'Share Dashboard', 'SELECT ''SECRET_MARKER'' as marker;', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'public', 'dashboard');
+	`)
+	require.NoError(t, err)
+
+	mintPublicJWT := func(password string) (int, string) {
+		body := map[string]string{"dashboardId": "share-dash"}
+		if password != "" {
+			body["password"] = password
+		}
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/public", strings.NewReader(string(b)))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			return rec.Code, ""
+		}
+		var res struct {
+			JWT string `json:"jwt"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		return rec.Code, res.JWT
+	}
+
+	setVisibility := func(visibility string) {
+		payload, err := json.Marshal(core.UpdateDashboardVisibilityPayload{
+			ID:         "share-dash",
+			TimeStamp:  time.Now().UTC(),
+			Visibility: visibility,
+			UpdatedBy:  "user:owner",
+		})
+		require.NoError(t, err)
+		require.True(t, core.HandleUpdateDashboardVisibility(app, payload))
+	}
+
+	setPassword := func(password string) {
+		hashBytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
+		require.NoError(t, err)
+		payload, err := json.Marshal(core.UpdateDashboardPasswordPayload{
+			ID:           "share-dash",
+			TimeStamp:    time.Now().UTC(),
+			PasswordHash: string(hashBytes),
+			UpdatedBy:    "user:owner",
+		})
+		require.NoError(t, err)
+		require.True(t, core.HandleUpdateDashboardPassword(app, payload))
+	}
+
+	t.Run("public share token is immediately revoked on unpublish and stays revoked on republish", func(t *testing.T) {
+		code, pubJWT := mintPublicJWT("")
+		require.Equal(t, http.StatusOK, code)
+		require.NotEmpty(t, pubJWT)
+
+		// Works while public
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		req.Header.Set("Authorization", "Bearer "+pubJWT)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "SECRET_MARKER")
+
+		// Request a download URL while public
+		reqDlUrl := httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash/download/export.csv?query_id=0&mode=url", nil)
+		reqDlUrl.Header.Set("Authorization", "Bearer "+pubJWT)
+		recDlUrl := httptest.NewRecorder()
+		e.ServeHTTP(recDlUrl, reqDlUrl)
+		require.Equal(t, http.StatusOK, recDlUrl.Code)
+		var dlRes struct {
+			URL string `json:"url"`
+		}
+		require.NoError(t, json.Unmarshal(recDlUrl.Body.Bytes(), &dlRes))
+		require.NotEmpty(t, dlRes.URL)
+
+		// Unpublish (set to private)
+		setVisibility("private")
+
+		// Old public JWT is rejected on GET /api/dashboards/:id
+		req = httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		req.Header.Set("Authorization", "Bearer "+pubJWT)
+		rec = httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+		// Old public JWT is rejected on GET /api/dashboards/:id/download/:filename
+		reqDl := httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash/download/export.csv?query_id=0", nil)
+		reqDl.Header.Set("Authorization", "Bearer "+pubJWT)
+		recDl := httptest.NewRecorder()
+		e.ServeHTTP(recDl, reqDl)
+		assert.Equal(t, http.StatusUnauthorized, recDl.Code)
+
+		// Previously minted one-time download URL (streamFile) is also rejected
+		reqStream := httptest.NewRequest(http.MethodGet, dlRes.URL, nil)
+		recStream := httptest.NewRecorder()
+		e.ServeHTTP(recStream, reqStream)
+		assert.Equal(t, http.StatusUnauthorized, recStream.Code)
+
+		// Republishing to public generates a new share revision; old token remains invalid
+		time.Sleep(2 * time.Millisecond)
+		setVisibility("public")
+		req = httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		req.Header.Set("Authorization", "Bearer "+pubJWT)
+		rec = httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
+	t.Run("password-protected share token is immediately revoked on password rotation or visibility change", func(t *testing.T) {
+		setPassword("PasswordA")
+		setVisibility("password-protected")
+
+		code, pwJWT := mintPublicJWT("PasswordA")
+		require.Equal(t, http.StatusOK, code)
+		require.NotEmpty(t, pwJWT)
+
+		// Works with PasswordA token
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		req.Header.Set("Authorization", "Bearer "+pwJWT)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		// Rotate password to PasswordB
+		time.Sleep(2 * time.Millisecond)
+		setPassword("PasswordB")
+
+		// Token minted with PasswordA is immediately rejected on render and download
+		req = httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		req.Header.Set("Authorization", "Bearer "+pwJWT)
+		rec = httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+		reqDl := httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash/download/export.csv?query_id=0", nil)
+		reqDl.Header.Set("Authorization", "Bearer "+pwJWT)
+		recDl := httptest.NewRecorder()
+		e.ServeHTTP(recDl, reqDl)
+		assert.Equal(t, http.StatusUnauthorized, recDl.Code)
+
+		// Minting with PasswordA fails, minting with PasswordB succeeds
+		codeA, _ := mintPublicJWT("PasswordA")
+		assert.Equal(t, http.StatusUnauthorized, codeA)
+		codeB, pwJWTB := mintPublicJWT("PasswordB")
+		require.Equal(t, http.StatusOK, codeB)
+
+		// Changing visibility to private revokes PasswordB token
+		time.Sleep(2 * time.Millisecond)
+		setVisibility("private")
+		req = httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		req.Header.Set("Authorization", "Bearer "+pwJWTB)
+		rec = httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
+	t.Run("API key embed token works on private dashboards, disallows longLived, and is revoked when key is deleted or loses permission", func(t *testing.T) {
+		setVisibility("private")
+
+		apiKeyID := "embedkey99"
+		apiKeyToken := "shaperkey." + apiKeyID + ".testsuffix1234567890123456789012"
+		salt := "testsalt123456789012345678901234"
+		mac := hmac.New(sha256.New, []byte(salt))
+		mac.Write([]byte(apiKeyToken))
+		keyHash := hex.EncodeToString(mac.Sum(nil))
+		payloadBytes, err := json.Marshal(core.CreateAPIKeyPayload{
+			ID:          apiKeyID,
+			Timestamp:   time.Now().UTC(),
+			Name:        "Embed Key",
+			Hash:        keyHash,
+			Salt:        salt,
+			Permissions: []string{core.PermissionGenerateJWT},
+			CreatedBy:   "user:owner",
+		})
+		require.NoError(t, err)
+		require.True(t, core.HandleCreateAPIKey(app, payloadBytes))
+
+		// Rejects longLived: true
+		reqLL := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"token":"`+apiKeyToken+`","dashboardId":"share-dash","longLived":true}`))
+		reqLL.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recLL := httptest.NewRecorder()
+		e.ServeHTTP(recLL, reqLL)
+		assert.Equal(t, http.StatusBadRequest, recLL.Code)
+
+		// Mints short-lived embed token
+		reqMint := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"token":"`+apiKeyToken+`","dashboardId":"share-dash"}`))
+		reqMint.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recMint := httptest.NewRecorder()
+		e.ServeHTTP(recMint, reqMint)
+		require.Equal(t, http.StatusOK, recMint.Code)
+		var mintRes struct {
+			JWT string `json:"jwt"`
+		}
+		require.NoError(t, json.Unmarshal(recMint.Body.Bytes(), &mintRes))
+
+		// Embed token works on private dashboard
+		reqDash := httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		reqDash.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+		recDash := httptest.NewRecorder()
+		e.ServeHTTP(recDash, reqDash)
+		require.Equal(t, http.StatusOK, recDash.Code)
+
+		// Removing jwt permission immediately revokes outstanding embed token
+		permPayload, err := json.Marshal(core.UpdateAPIKeyPermissionsPayload{
+			ID:          apiKeyID,
+			Timestamp:   time.Now().UTC(),
+			Permissions: []string{},
+			UpdatedBy:   "user:owner",
+		})
+		require.NoError(t, err)
+		require.True(t, core.HandleUpdateAPIKeyPermissions(app, permPayload))
+
+		reqDash = httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		reqDash.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+		recDash = httptest.NewRecorder()
+		e.ServeHTTP(recDash, reqDash)
+		assert.Equal(t, http.StatusUnauthorized, recDash.Code)
+
+		// Restoring permission re-allows, then deleting API key permanently revokes
+		permPayloadRestore, _ := json.Marshal(core.UpdateAPIKeyPermissionsPayload{
+			ID:          apiKeyID,
+			Timestamp:   time.Now().UTC(),
+			Permissions: []string{core.PermissionGenerateJWT},
+			UpdatedBy:   "user:owner",
+		})
+		require.True(t, core.HandleUpdateAPIKeyPermissions(app, permPayloadRestore))
+
+		delPayload, _ := json.Marshal(core.DeleteAPIKeyPayload{
+			ID:        apiKeyID,
+			TimeStamp: time.Now().UTC(),
+		})
+		require.True(t, core.HandleDeleteAPIKey(app, delPayload))
+
+		reqDash = httptest.NewRequest(http.MethodGet, "/api/dashboards/share-dash", nil)
+		reqDash.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+		recDash = httptest.NewRecorder()
+		e.ServeHTTP(recDash, reqDash)
+		assert.Equal(t, http.StatusUnauthorized, recDash.Code)
+	})
+
+	t.Run("user JWTs (short-lived and 30d long-lived) are immediately revoked on logout, password change, and user deletion", func(t *testing.T) {
+		pwHashABytes, err := bcrypt.GenerateFromPassword([]byte("UserPassA"), bcrypt.MinCost)
+		require.NoError(t, err)
+		pwHashA := string(pwHashABytes)
+		_, err = sdb.Exec(`
+			INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+			VALUES ('user-rev', 'rev@example.com', 'Rev User', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+			INSERT INTO sessions (id, user_id, hash, salt, created_at)
+			VALUES ('sess-rev-1', 'user-rev', 'hash1', 'salt1', CURRENT_TIMESTAMP);
+		`, pwHashA)
+		require.NoError(t, err)
+
+		makeUserJWT := func(sessionID string, pwHash string, longLived bool) string {
+			exp := time.Now().Add(15 * time.Minute).Unix()
+			if longLived {
+				exp = time.Now().Add(30 * 24 * time.Hour).Unix()
+			}
+			claims := jwt.MapClaims{
+				"userId":    "user-rev",
+				"sessionId": sessionID,
+				"pwdRev":    core.ComputePasswordRevision(pwHash),
+				"exp":       exp,
+			}
+			if longLived {
+				claims["longLived"] = true
+			}
+			tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+			signed, err := tok.SignedString(secret)
+			require.NoError(t, err)
+			return signed
+		}
+
+		shortJWT := makeUserJWT("sess-rev-1", pwHashA, false)
+		longJWT := makeUserJWT("sess-rev-1", pwHashA, true)
+
+		// Both work before logout
+		for _, tok := range []string{shortJWT, longJWT} {
+			req := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+		}
+
+		// Delete session (simulating logout)
+		delSessPayload, _ := json.Marshal(core.DeleteSessionPayload{
+			ID:        "sess-rev-1",
+			Timestamp: time.Now().UTC(),
+		})
+		require.True(t, core.HandleDeleteSession(app, delSessPayload))
+
+		// Both short-lived and 30d long-lived JWTs are immediately rejected on API routes and /api/auth/token
+		for _, tok := range []string{shortJWT, longJWT} {
+			req := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+			reqRefresh := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{}`))
+			reqRefresh.Header.Set("Authorization", "Bearer "+tok)
+			reqRefresh.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			recRefresh := httptest.NewRecorder()
+			e.ServeHTTP(recRefresh, reqRefresh)
+			assert.Equal(t, http.StatusUnauthorized, recRefresh.Code)
+		}
+
+		// New session, then password change (preserving sess-rev-2 via ExcludeSessionID)
+		_, err = sdb.Exec(`
+			INSERT INTO sessions (id, user_id, hash, salt, created_at)
+			VALUES ('sess-rev-2', 'user-rev', 'hash2', 'salt2', CURRENT_TIMESTAMP);
+		`)
+		require.NoError(t, err)
+		jwtBeforePwChange := makeUserJWT("sess-rev-2", pwHashA, true)
+
+		pwHashBBytes, err := bcrypt.GenerateFromPassword([]byte("UserPassB"), bcrypt.MinCost)
+		require.NoError(t, err)
+		pwHashB := string(pwHashBBytes)
+		updPwPayload, _ := json.Marshal(core.UpdateUserPasswordPayload{
+			UserID:           "user-rev",
+			PasswordHash:     pwHashB,
+			Timestamp:        time.Now().UTC(),
+			UpdatedBy:        "user:user-rev",
+			ExcludeSessionID: "sess-rev-2",
+		})
+		require.True(t, core.HandleUpdateUserPassword(app, updPwPayload))
+
+		// Token with old pwdRev is immediately rejected
+		req := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+		req.Header.Set("Authorization", "Bearer "+jwtBeforePwChange)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+		// Token with updated pwdRev works until user is deleted
+		jwtAfterPwChange := makeUserJWT("sess-rev-2", pwHashB, true)
+		req = httptest.NewRequest(http.MethodGet, "/api/version", nil)
+		req.Header.Set("Authorization", "Bearer "+jwtAfterPwChange)
+		rec = httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		// Soft-delete user
+		delUserPayload, _ := json.Marshal(core.DeleteUserPayload{
+			ID:        "user-rev",
+			Timestamp: time.Now().UTC(),
+			DeletedBy: "user:admin",
+		})
+		require.True(t, core.HandleDeleteUser(app, delUserPayload))
+
+		req = httptest.NewRequest(http.MethodGet, "/api/version", nil)
+		req.Header.Set("Authorization", "Bearer "+jwtAfterPwChange)
+		rec = httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
+	t.Run("cross-dashboard PDF download from public share propagates shareDashboardId and is revoked on unpublish", func(t *testing.T) {
+		app.DuckDBDSN = ":memory:"
+		now := time.Now().UTC()
+		_, err := sdb.Exec(`
+			INSERT INTO apps (id, name, content, created_at, updated_at, visibility, type)
+			VALUES ('source-pdf-dash', 'Source PDF Dash', 'SELECT ''target-pdf-dash''::ID, ''Download PDF''::DOWNLOAD_PDF;', ?, ?, 'public', 'dashboard')
+		`, now, now)
+		require.NoError(t, err)
+		_, err = sdb.Exec(`
+			INSERT INTO apps (id, name, content, created_at, updated_at, visibility, type)
+			VALUES ('target-pdf-dash', 'Target PDF Dash', 'SELECT 1;', ?, ?, 'private', 'dashboard')
+		`, now, now)
+		require.NoError(t, err)
+
+		reqPub := httptest.NewRequest(http.MethodPost, "/api/auth/public", strings.NewReader(`{"dashboardId":"source-pdf-dash"}`))
+		reqPub.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recPub := httptest.NewRecorder()
+		e.ServeHTTP(recPub, reqPub)
+		require.Equal(t, http.StatusOK, recPub.Code)
+		var pubRes struct {
+			JWT string `json:"jwt"`
+		}
+		require.NoError(t, json.Unmarshal(recPub.Body.Bytes(), &pubRes))
+
+		reqDlUrl := httptest.NewRequest(http.MethodGet, "/api/dashboards/target-pdf-dash/download/report.pdf?mode=url", nil)
+		reqDlUrl.Header.Set("Authorization", "Bearer "+pubRes.JWT)
+		recDlUrl := httptest.NewRecorder()
+		e.ServeHTTP(recDlUrl, reqDlUrl)
+		require.Equal(t, http.StatusOK, recDlUrl.Code)
+		var dlRes struct {
+			URL string `json:"url"`
+		}
+		require.NoError(t, json.Unmarshal(recDlUrl.Body.Bytes(), &dlRes))
+		require.NotEmpty(t, dlRes.URL)
+
+		// Extract download key from /api/download/<key>/report.pdf and verify intent JWT validates via shareDashboardId
+		parts := strings.Split(strings.TrimPrefix(dlRes.URL, "/api/download/"), "/")
+		require.GreaterOrEqual(t, len(parts), 2)
+		entry, err := downloadsKV.Get(t.Context(), parts[0])
+		require.NoError(t, err)
+		var storedIntent struct {
+			JWTToken string `json:"jwtToken"`
+		}
+		require.NoError(t, json.Unmarshal(entry.Value(), &storedIntent))
+		parsedIntentTok, err := jwt.Parse(storedIntent.JWTToken, GetJWTKeyfunc(app))
+		require.NoError(t, err)
+		intentClaims := parsedIntentTok.Claims.(jwt.MapClaims)
+		assert.Equal(t, "target-pdf-dash", intentClaims["dashboardId"])
+		assert.Equal(t, "source-pdf-dash", intentClaims["shareDashboardId"])
+		actor := core.ValidateJWTClaims(app, t.Context(), intentClaims)
+		require.NotNil(t, actor, "cross-dashboard download JWT must validate while source dashboard is shared")
+		assert.Equal(t, core.ActorPublic, actor.Type)
+
+		// Unpublish source-pdf-dash -> streamFile rejects one-time download URL with 401 and no attachment header
+		unpubBytes, err := json.Marshal(core.UpdateDashboardVisibilityPayload{
+			ID:         "source-pdf-dash",
+			TimeStamp:  time.Now().UTC(),
+			Visibility: "private",
+			UpdatedBy:  "user:owner",
+		})
+		require.NoError(t, err)
+		require.True(t, core.HandleUpdateDashboardVisibility(app, unpubBytes))
+
+		reqStream := httptest.NewRequest(http.MethodGet, dlRes.URL, nil)
+		recStream := httptest.NewRecorder()
+		e.ServeHTTP(recStream, reqStream)
+		assert.Equal(t, http.StatusUnauthorized, recStream.Code)
+		assert.Empty(t, recStream.Header().Get(echo.HeaderContentDisposition))
+	})
+}
+
+func TestRoutes_FolderDeleteRevokesPublicShareAcrossPooledSQLiteConnections(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "shaper.sqlite")
+	sdb, err := sqlx.Connect("sqlite", core.SQLiteDSN(dbPath))
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	ddb, err := sqlx.Open("duckdb", "")
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	secret := []byte("test-secret-key-32-bytes-long!")
+	app := &core.App{
+		LoginRequired: true,
+		NoTasks:       true,
+		JWTSecret:     secret,
+		JWTExp:        15 * time.Minute,
+		SessionExp:    30 * 24 * time.Hour,
+		Sqlite:        sdb,
+		DuckDB:        ddb,
+		Logger:        slog.Default(),
+	}
+	e := echo.New()
+	mockFS := fstest.MapFS{"dist/index.html": &fstest.MapFile{Data: []byte("<html></html>")}}
+	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+	now := time.Now().UTC()
+	_, err = sdb.Exec(`INSERT INTO folders (id, name, created_at, updated_at) VALUES ('f-root', 'Root Folder', ?, ?)`, now, now)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('f-sub', 'f-root', 'Sub Folder', ?, ?)`, now, now)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO apps (id, folder_id, name, content, created_at, updated_at, visibility, type) VALUES ('d-folder', 'f-sub', 'Folder Dash', 'SELECT 42 as secret;', ?, ?, 'public', 'dashboard')`, now, now)
+	require.NoError(t, err)
+
+	reqPub := httptest.NewRequest(http.MethodPost, "/api/auth/public", strings.NewReader(`{"dashboardId":"d-folder"}`))
+	reqPub.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recPub := httptest.NewRecorder()
+	e.ServeHTTP(recPub, reqPub)
+	require.Equal(t, http.StatusOK, recPub.Code)
+	var pubRes struct {
+		JWT string `json:"jwt"`
+	}
+	require.NoError(t, json.Unmarshal(recPub.Body.Bytes(), &pubRes))
+
+	// Hold Conn #1 busy so secondary pooled connection is exercised
+	conn1, err := sdb.Connx(t.Context())
+	require.NoError(t, err)
+	var fkConn2, busyTimeoutConn2 int
+	require.NoError(t, sdb.Get(&fkConn2, `PRAGMA foreign_keys`))
+	require.NoError(t, sdb.Get(&busyTimeoutConn2, `PRAGMA busy_timeout`))
+	assert.Equal(t, 1, fkConn2)
+	assert.Equal(t, 5000, busyTimeoutConn2)
+
+	delFolderBytes, err := json.Marshal(core.DeleteFolderPayload{
+		ID:        "f-root",
+		Timestamp: time.Now().UTC(),
+		DeletedBy: "user:admin",
+	})
+	require.NoError(t, err)
+	require.True(t, core.HandleDeleteFolder(app, delFolderBytes))
+	_ = conn1.Close()
+
+	reqDash := httptest.NewRequest(http.MethodGet, "/api/dashboards/d-folder", nil)
+	reqDash.Header.Set("Authorization", "Bearer "+pubRes.JWT)
+	recDash := httptest.NewRecorder()
+	e.ServeHTTP(recDash, reqDash)
+	assert.Equal(t, http.StatusUnauthorized, recDash.Code)
+
+	reqPubAfter := httptest.NewRequest(http.MethodPost, "/api/auth/public", strings.NewReader(`{"dashboardId":"d-folder"}`))
+	reqPubAfter.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recPubAfter := httptest.NewRecorder()
+	e.ServeHTTP(recPubAfter, reqPubAfter)
+	assert.Equal(t, http.StatusNotFound, recPubAfter.Code)
+}
+
+func TestTokenAuth_DevLoginLongLivedWorksWhenLoginNotRequired(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	app := &core.App{
+		LoginRequired: false,
+		NoTasks:       true,
+		JWTSecret:     []byte{},
+		JWTExp:        15 * time.Minute,
+		SessionExp:    30 * 24 * time.Hour,
+		Sqlite:        sdb,
+	}
+	e := echo.New()
+	mockFS := fstest.MapFS{"dist/index.html": &fstest.MapFile{Data: []byte("<html></html>")}}
+	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+	req1 := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"longLived":true}`))
+	req1.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec1 := httptest.NewRecorder()
+	e.ServeHTTP(rec1, req1)
+	assert.Equal(t, http.StatusOK, rec1.Code)
+
+	noAuthTok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"exp": time.Now().Add(15 * time.Minute).Unix(),
+	})
+	noAuthJWT, err := noAuthTok.SignedString(app.JWTSecret)
+	require.NoError(t, err)
+
+	req2 := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"longLived":true}`))
+	req2.Header.Set("Authorization", "Bearer "+noAuthJWT)
+	req2.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec2 := httptest.NewRecorder()
+	e.ServeHTTP(rec2, req2)
+	assert.Equal(t, http.StatusOK, rec2.Code)
+
+	req3 := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"dashboardId":"d1","longLived":true}`))
+	req3.Header.Set("Authorization", "Bearer "+noAuthJWT)
+	req3.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec3 := httptest.NewRecorder()
+	e.ServeHTTP(rec3, req3)
+	assert.Equal(t, http.StatusBadRequest, rec3.Code)
+
+	// Setting variables with no token or a stale built-in session token from an earlier login-enabled run succeeds when LoginRequired is false
+	for _, body := range []string{
+		`{"variables":{"env":"dev"}}`,
+		`{"token":"shapersession.stale-id.0123456789abcdef","variables":{"env":"dev"}}`,
+	} {
+		reqVars := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(body))
+		reqVars.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recVars := httptest.NewRecorder()
+		e.ServeHTTP(recVars, reqVars)
+		require.Equal(t, http.StatusOK, recVars.Code)
+
+		var resp struct {
+			JWT string `json:"jwt"`
+		}
+		require.NoError(t, json.Unmarshal(recVars.Body.Bytes(), &resp))
+		parsed, err := jwt.Parse(resp.JWT, func(t *jwt.Token) (any, error) {
+			return app.JWTSecret, nil
+		})
+		require.NoError(t, err)
+		claims := parsed.Claims.(jwt.MapClaims)
+		vars, ok := claims["variables"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "dev", vars["env"])
+	}
+
+	// Invalid API keys are still rejected even when LoginRequired is false
+	reqBadKey := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"token":"shaperkey.bad.secret","dashboardId":"d1"}`))
+	reqBadKey.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recBadKey := httptest.NewRecorder()
+	e.ServeHTTP(recBadKey, reqBadKey)
+	assert.Equal(t, http.StatusUnauthorized, recBadKey.Code)
+}
+
+func TestRoutes_SSOModeStatelessJWTAndSessionRejection(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	pwHashBytes, err := bcrypt.GenerateFromPassword([]byte("Pass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+	sessID := "old-builtin-sess"
+	sessToken := "shapersession." + sessID + ".0123456789abcdef0123456789abcdef"
+	salt := "saltsaltsaltsaltsaltsaltsaltsalt"
+	mac := hmac.New(sha256.New, []byte(salt))
+	mac.Write([]byte(sessToken))
+	sessHash := hex.EncodeToString(mac.Sum(nil))
+	now := time.Now().UTC()
+	_, err = sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('old-u1', 'old@example.com', 'Old User', ?, ?, ?)`, string(pwHashBytes), now, now)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES (?, 'old-u1', ?, ?, ?)`, sessID, sessHash, salt, now)
+	require.NoError(t, err)
+
+	secret := []byte("sso-shared-secret-32-bytes-long!")
+	app := &core.App{
+		LoginRequired: true,
+		SSOLoginURL:   "https://sso.example.com/login",
+		NoTasks:       true,
+		JWTSecret:     secret,
+		JWTExp:        15 * time.Minute,
+		SessionExp:    30 * 24 * time.Hour,
+		Sqlite:        sdb,
+	}
+	e := echo.New()
+	mockFS := fstest.MapFS{"dist/index.html": &fstest.MapFile{Data: []byte("<html></html>")}}
+	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+	// Built-in /api/users management routes are not registered in SSO mode
+	registeredPaths := make(map[string]bool)
+	for _, r := range e.Routes() {
+		registeredPaths[r.Method+" "+r.Path] = true
+	}
+	assert.False(t, registeredPaths[http.MethodGet+" /api/users"])
+	assert.False(t, registeredPaths[http.MethodDelete+" /api/users/:id"])
+
+	// Stateless external SSO JWT (no sessionId, no pwdRev, not in SQLite users) succeeds on API routes and /dev-login
+	ssoTok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"userId":    "sso-user-1",
+		"userEmail": "sso@example.com",
+		"userName":  "SSO User",
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	ssoJWT, err := ssoTok.SignedString(secret)
+	require.NoError(t, err)
+
+	reqVer := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	reqVer.Header.Set("Authorization", "Bearer "+ssoJWT)
+	recVer := httptest.NewRecorder()
+	e.ServeHTTP(recVer, reqVer)
+	assert.Equal(t, http.StatusOK, recVer.Code)
+
+	reqLL := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"longLived":true}`))
+	reqLL.Header.Set("Authorization", "Bearer "+ssoJWT)
+	reqLL.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recLL := httptest.NewRecorder()
+	e.ServeHTTP(recLL, reqLL)
+	assert.Equal(t, http.StatusOK, recLL.Code)
+
+	// Pre-migration built-in session token is rejected in SSO mode
+	reqOld := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"token":"`+sessToken+`","longLived":true}`))
+	reqOld.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recOld := httptest.NewRecorder()
+	e.ServeHTTP(recOld, reqOld)
+	assert.Equal(t, http.StatusUnauthorized, recOld.Code)
+
+	// Valid SSO Authorization header ignores leftover shapersession.* body token
+	reqSSO := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"token":"`+sessToken+`"}`))
+	reqSSO.Header.Set("Authorization", "Bearer "+ssoJWT)
+	reqSSO.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recSSO := httptest.NewRecorder()
+	e.ServeHTTP(recSSO, reqSSO)
+	require.Equal(t, http.StatusOK, recSSO.Code)
+	var ssoRes struct {
+		JWT string `json:"jwt"`
+	}
+	require.NoError(t, json.Unmarshal(recSSO.Body.Bytes(), &ssoRes))
+	parsedSSO, err := jwt.Parse(ssoRes.JWT, GetJWTKeyfunc(app))
+	require.NoError(t, err)
+	assert.Equal(t, "sso-user-1", parsedSSO.Claims.(jwt.MapClaims)["userId"])
+
+	// Built-in session JWT (carrying sessionId) is rejected on apiWithAuth when SSO is enabled
+	builtInJWT := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"userId":    "old-u1",
+		"sessionId": sessID,
+		"pwdRev":    core.ComputePasswordRevision(string(pwHashBytes)),
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	builtInJWTStr, err := builtInJWT.SignedString(secret)
+	require.NoError(t, err)
+	reqBuiltIn := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	reqBuiltIn.Header.Set("Authorization", "Bearer "+builtInJWTStr)
+	recBuiltIn := httptest.NewRecorder()
+	e.ServeHTTP(recBuiltIn, reqBuiltIn)
+	assert.Equal(t, http.StatusUnauthorized, recBuiltIn.Code)
+
+	// apiWithAuth enforces WithExpirationRequired and HS256 signing method
+	noExpSSO := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"userId": "sso-user-1",
+	})
+	noExpStr, err := noExpSSO.SignedString(secret)
+	require.NoError(t, err)
+	reqNoExp := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	reqNoExp.Header.Set("Authorization", "Bearer "+noExpStr)
+	recNoExp := httptest.NewRecorder()
+	e.ServeHTTP(recNoExp, reqNoExp)
+	assert.Equal(t, http.StatusUnauthorized, recNoExp.Code)
+
+	hs384SSO := jwt.NewWithClaims(jwt.SigningMethodHS384, jwt.MapClaims{
+		"userId": "sso-user-1",
+		"exp":    time.Now().Add(time.Hour).Unix(),
+	})
+	hs384Str, err := hs384SSO.SignedString(secret)
+	require.NoError(t, err)
+	reqHS384 := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+	reqHS384.Header.Set("Authorization", "Bearer "+hs384Str)
+	recHS384 := httptest.NewRecorder()
+	e.ServeHTTP(recHS384, reqHS384)
+	assert.Equal(t, http.StatusUnauthorized, recHS384.Code)
 }
 
