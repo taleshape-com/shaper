@@ -176,9 +176,9 @@ export const DashboardTooltip: React.FC<DashboardTooltipProps> = ({
         >
           <TextWithLinks text={content} />
           <PopoverPrimitives.Arrow
-            className="border-none fill-cbgi dark:fill-dbgi"
+            className="border-none fill-cbgi dark:fill-dbgi -translate-y-px"
             width={12}
-            height={7}
+            height={8}
             aria-hidden="true"
           />
         </PopoverPrimitives.Content>

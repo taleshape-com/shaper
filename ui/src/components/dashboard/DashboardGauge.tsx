@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useCallback, useRef } from "react";
-import { Column, GaugeCategory, Result } from "../../lib/types";
+import { Column, ContentSection, GaugeCategory } from "../../lib/types";
 import { EChart } from "../charts/EChart";
 import type { ECharts } from "echarts/core";
 import { getThemeColors, getChartFont, AvailableEChartsColors, getEChartsColor, getDisplayFont, toSingleLine } from "../../lib/chartUtils";
@@ -12,7 +12,7 @@ import { formatValue } from "../../lib/render";
 type DashboardGaugeProps = {
   chartId: string;
   headers: Column[];
-  data: Result["sections"][0]["queries"][0]["rows"];
+  data: ContentSection["queries"][number]["rows"];
   gaugeCategories: GaugeCategory[];
   label?: string;
   subtitle?: string;

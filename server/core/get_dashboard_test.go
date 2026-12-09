@@ -4,6 +4,8 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/url"
@@ -1336,5 +1338,565 @@ SELECT 0.33::FLOAT AS plain_float, 'NaN'::FLOAT AS nan_float, 'Infinity'::FLOAT 
 		resPdfDate, err := QueryDashboard(app, ctx, dqDate, url.Values{}, map[string]any{"date_fmt": "%d.%m.%Y", RenderModeVarName: "pdf"})
 		assert.NoError(t, err)
 		assert.Equal(t, "2026-12-01", resPdfDate.Sections[0].Queries[0].Rows[0][0])
+	})
+
+	t.Run("Tabs - top-level basic, default variable, switching, and multiple sections", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Sales Dashboard'::SECTION;
+				SELECT 'Overview'::TAB;
+				SELECT 100 AS "Orders";
+				SELECT 'Details'::SECTION;
+				SELECT getvariable('current_tab') AS active_tab;
+				SELECT 'Revenue'::TAB;
+				SELECT 200 AS "Revenue";
+			`,
+			ID: "test-tabs-basic",
+		}
+
+		// Default selects first tab ('Overview')
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.Empty(t, res.UnsetVariables)
+		assert.Equal(t, 2, len(res.Sections))
+		assert.Equal(t, "header", res.Sections[0].Type)
+		tabSec := res.Sections[1]
+		assert.Equal(t, "tabs", tabSec.Type)
+		assert.True(t, tabSec.IsTopLevel)
+		assert.Equal(t, "current_tab", tabSec.Variable)
+		assert.Equal(t, "Overview", tabSec.ActiveTab)
+		assert.Equal(t, 2, len(tabSec.Tabs))
+		assert.Equal(t, "Overview", tabSec.Tabs[0].Value)
+		assert.Equal(t, "Revenue", tabSec.Tabs[1].Value)
+		// Overview has 3 inner sections: content(100), header('Details'), content('Overview')
+		assert.Equal(t, 3, len(tabSec.Sections))
+		assert.Equal(t, int32(100), tabSec.Sections[0].Queries[0].Rows[0][0])
+		assert.Equal(t, "Details", *tabSec.Sections[1].Title)
+		assert.Equal(t, "Overview", tabSec.Sections[2].Queries[0].Rows[0][0])
+
+		// Switch to 'Revenue' via URL param
+		resRev, err := QueryDashboard(app, ctx, dq, url.Values{"current_tab": []string{"Revenue"}}, nil)
+		assert.NoError(t, err)
+		assert.Empty(t, resRev.UnsetVariables)
+		tabSecRev := resRev.Sections[1]
+		assert.Equal(t, "Revenue", tabSecRev.ActiveTab)
+		assert.Equal(t, 2, len(tabSecRev.Tabs))
+		assert.Equal(t, 1, len(tabSecRev.Sections))
+		assert.Equal(t, int32(200), tabSecRev.Sections[0].Queries[0].Rows[0][0])
+	})
+
+	t.Run("Tabs - skips inactive tab side effects and queries, and hidden section side effects", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Hidden'::SECTION WHERE FALSE;
+				CREATE TEMP TABLE shared_tmp AS (SELECT 999 AS v);
+				SET VARIABLE hidden_var = 'nope';
+				SELECT * FROM nonexistent_table_in_hidden_section;
+
+				SELECT 'Tab A'::TAB AS view;
+				CREATE TEMP TABLE shared_tmp AS (SELECT 1 AS v);
+				SELECT v FROM shared_tmp;
+
+				SELECT 'Tab B'::TAB AS view;
+				CREATE TEMP TABLE shared_tmp AS (SELECT 2 AS v);
+				SELECT * FROM nonexistent_table_in_tab_b;
+				SELECT v FROM shared_tmp;
+			`,
+			ID: "test-tabs-skip-side-effects",
+		}
+
+		// Tab A active: hidden section's shared_tmp and Tab B's shared_tmp + nonexistent table are skipped
+		resA, err := QueryDashboard(app, ctx, dq, url.Values{"view": []string{"Tab A"}}, nil)
+		assert.NoError(t, err)
+		assert.Empty(t, resA.UnsetVariables)
+		var tabSec *Section
+		for i := range resA.Sections {
+			if resA.Sections[i].Type == "tabs" {
+				tabSec = &resA.Sections[i]
+				break
+			}
+		}
+		assert.NotNil(t, tabSec)
+		assert.Equal(t, "Tab A", tabSec.ActiveTab)
+		assert.Equal(t, int32(1), tabSec.Sections[0].Queries[0].Rows[0][0])
+	})
+
+	t.Run("Tabs - fallback to first tab on unknown URL param or SET VARIABLE, but not JWT", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Alpha'::TAB AS my_tab;
+				SELECT 'alpha_val' AS val, getvariable('my_tab') AS tab_var;
+				SELECT 'Beta'::TAB AS my_tab;
+				SELECT 'beta_val' AS val;
+			`,
+			ID: "test-tabs-fallback",
+		}
+
+		// Stale URL param falls back to first tab ('Alpha')
+		res, err := QueryDashboard(app, ctx, dq, url.Values{"my_tab": []string{"NonExistent"}}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		assert.Equal(t, "Alpha", res.Sections[0].ActiveTab)
+		assert.Equal(t, 2, len(res.Sections[0].Tabs))
+		assert.Equal(t, 1, len(res.Sections[0].Sections))
+		assert.Equal(t, "alpha_val", res.Sections[0].Sections[0].Queries[0].Rows[0][0])
+		assert.Equal(t, "Alpha", res.Sections[0].Sections[0].Queries[0].Rows[0][1])
+
+		// Custom default via SET VARIABLE selects 'Beta'
+		dqDefault := DashboardQuery{
+			Content: `
+				SET VARIABLE my_tab = 'Beta';
+				SELECT 'Alpha'::TAB AS my_tab;
+				SELECT 'alpha_val' AS val;
+				SELECT 'Beta'::TAB AS my_tab;
+				SELECT 'beta_val' AS val;
+			`,
+			ID: "test-tabs-default",
+		}
+		resDef, err := QueryDashboard(app, ctx, dqDefault, url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, "Beta", resDef.Sections[0].ActiveTab)
+		assert.Equal(t, "beta_val", resDef.Sections[0].Sections[0].Queries[0].Rows[0][0])
+
+		// JWT preset variable overrides URL param
+		resJWT, err := QueryDashboard(app, ctx, dq, url.Values{"my_tab": []string{"Alpha"}}, map[string]any{"my_tab": "Beta"})
+		assert.NoError(t, err)
+		assert.Equal(t, "Beta", resJWT.Sections[0].ActiveTab)
+		assert.Equal(t, "beta_val", resJWT.Sections[0].Sections[0].Queries[0].Rows[0][0])
+
+		// JWT preset variable that matches no tab does NOT fall back to first tab
+		resJWTMiss, err := QueryDashboard(app, ctx, dq, url.Values{}, map[string]any{"my_tab": "Unauthorized"})
+		assert.NoError(t, err)
+		assert.Equal(t, "", resJWTMiss.Sections[0].ActiveTab)
+		assert.Equal(t, 0, len(resJWTMiss.Sections[0].Sections))
+	})
+
+	t.Run("Tabs - LABEL, HINT, TOOLTIP, CLASS, and conditional tabs", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'overview'::TAB AS view, 'Overview'::LABEL, '3'::HINT, 'Summary metrics'::TOOLTIP, 'tab-primary, bold'::CLASS;
+				SELECT 1 AS a;
+				SELECT 'admin'::TAB AS view, 'Admin'::LABEL WHERE FALSE;
+				SELECT 999 AS secret;
+				SELECT 'details'::TAB AS view, 'Details'::LABEL, 42::VARCHAR::HINT;
+				SELECT 2 AS b;
+			`,
+			ID: "test-tabs-metadata",
+		}
+
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, nil)
+		assert.NoError(t, err)
+		tabSec := res.Sections[0]
+		assert.Equal(t, 2, len(tabSec.Tabs))
+		assert.Equal(t, "overview", tabSec.Tabs[0].Value)
+		assert.Equal(t, "Overview", tabSec.Tabs[0].Label)
+		assert.NotNil(t, tabSec.Tabs[0].Hint)
+		assert.Equal(t, "3", *tabSec.Tabs[0].Hint)
+		assert.NotNil(t, tabSec.Tabs[0].Tooltip)
+		assert.Equal(t, "Summary metrics", *tabSec.Tabs[0].Tooltip)
+		assert.NotNil(t, tabSec.Tabs[0].Class)
+		assert.Equal(t, "tab-primary bold", *tabSec.Tabs[0].Class)
+
+		assert.Equal(t, "details", tabSec.Tabs[1].Value)
+		assert.Equal(t, "Details", tabSec.Tabs[1].Label)
+		assert.NotNil(t, tabSec.Tabs[1].Hint)
+		assert.Equal(t, "42", *tabSec.Tabs[1].Hint)
+	})
+
+	t.Run("Tabs - multi-row dynamic TAB queries", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'All'::TAB AS region;
+				SELECT 'all_regions' AS result;
+
+				SELECT r::TAB AS region, upper(r)::LABEL
+				FROM (VALUES ('us'), ('eu'), ('apac')) t(r);
+				SELECT 'region:' || getvariable('region') AS result;
+			`,
+			ID: "test-tabs-multirow",
+		}
+
+		// Default picks 'All'
+		resAll, err := QueryDashboard(app, ctx, dq, url.Values{}, nil)
+		assert.NoError(t, err)
+		tabSec := resAll.Sections[0]
+		assert.Equal(t, "All", tabSec.ActiveTab)
+		assert.Equal(t, 4, len(tabSec.Tabs))
+		assert.Equal(t, "US", tabSec.Tabs[1].Label)
+		assert.Equal(t, "all_regions", tabSec.Sections[0].Queries[0].Rows[0][0])
+
+		// Selecting 'eu' activates the multi-row block with region='eu'
+		resEU, err := QueryDashboard(app, ctx, dq, url.Values{"region": []string{"eu"}}, nil)
+		assert.NoError(t, err)
+		tabSecEU := resEU.Sections[0]
+		assert.Equal(t, "eu", tabSecEU.ActiveTab)
+		assert.Equal(t, 4, len(tabSecEU.Tabs))
+		assert.Equal(t, "region:eu", tabSecEU.Sections[0].Queries[0].Rows[0][0])
+
+		// Invalid param falls back to 'All'
+		resFallback, err := QueryDashboard(app, ctx, dq, url.Values{"region": []string{"mars"}}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, "All", resFallback.Sections[0].ActiveTab)
+		assert.Equal(t, "all_regions", resFallback.Sections[0].Sections[0].Queries[0].Rows[0][0])
+	})
+
+	t.Run("Tabs - nested in-page tabs, TAB_END, auto-close, and inactive outer temp table safety", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Dashboard'::SECTION;
+				SELECT 42 AS "KPI";
+
+				SELECT 'Sales'::TAB;
+				CREATE TEMP TABLE sales_regions AS (SELECT r FROM (VALUES ('North'), ('South')) t(r));
+				SELECT r::TAB AS sub_tab FROM sales_regions;
+				SELECT 'sales:' || getvariable('sub_tab') AS val;
+				SELECT ''::TAB_END;
+				SELECT 'After Inline Tabs'::SECTION;
+				SELECT 'footer_in_sales' AS val;
+
+				SELECT 'Customers'::TAB;
+				SELECT 'List'::TAB AS cust_view;
+				SELECT 'cust_list' AS val;
+				SELECT 'Chart'::TAB AS cust_view;
+				SELECT 'cust_chart' AS val;
+			`,
+			ID: "test-tabs-nested",
+		}
+
+		// Sales active (with KPI row above -> still top-level!), sub_tab='South'
+		resSales, err := QueryDashboard(app, ctx, dq, url.Values{"current_tab": []string{"Sales"}, "sub_tab": []string{"South"}}, nil)
+		assert.NoError(t, err)
+		// Root sections: header('Dashboard'), content(KPI 42), tabs(top-level)
+		assert.Equal(t, 3, len(resSales.Sections))
+		topTabs := resSales.Sections[2]
+		assert.Equal(t, "tabs", topTabs.Type)
+		assert.True(t, topTabs.IsTopLevel)
+		assert.Equal(t, "Sales", topTabs.ActiveTab)
+		// Inside Sales: nested tabs, header('After Inline Tabs'), content('footer_in_sales')
+		assert.Equal(t, 3, len(topTabs.Sections))
+		innerTabs := topTabs.Sections[0]
+		assert.Equal(t, "tabs", innerTabs.Type)
+		assert.False(t, innerTabs.IsTopLevel)
+		assert.Equal(t, "sub_tab", innerTabs.Variable)
+		assert.Equal(t, "South", innerTabs.ActiveTab)
+		assert.Equal(t, 2, len(innerTabs.Tabs))
+		assert.Equal(t, "sales:South", innerTabs.Sections[0].Queries[0].Rows[0][0])
+		assert.Equal(t, "footer_in_sales", topTabs.Sections[2].Queries[0].Rows[0][0])
+
+		// Customers active: Sales's sales_regions temp table AND nested dynamic TAB query are skipped without crashing!
+		resCust, err := QueryDashboard(app, ctx, dq, url.Values{"current_tab": []string{"Customers"}, "cust_view": []string{"Chart"}}, nil)
+		assert.NoError(t, err)
+		topTabsCust := resCust.Sections[2]
+		assert.True(t, topTabsCust.IsTopLevel)
+		assert.Equal(t, "Customers", topTabsCust.ActiveTab)
+		assert.Equal(t, 2, len(topTabsCust.Tabs))
+		assert.Equal(t, 1, len(topTabsCust.Sections))
+		assert.Equal(t, "Chart", topTabsCust.Sections[0].ActiveTab)
+		assert.Equal(t, "cust_chart", topTabsCust.Sections[0].Sections[0].Queries[0].Rows[0][0])
+	})
+
+	t.Run("Tabs - isTopLevel rules, synced groups, and max nesting depth error", func(t *testing.T) {
+		// Early close with content after -> NOT top-level
+		dqEarlyClose := DashboardQuery{
+			Content: `
+				SELECT 'A'::TAB;
+				SELECT 1;
+				SELECT 'B'::TAB;
+				SELECT 2;
+				SELECT ''::TAB_END;
+				SELECT 'Always visible'::SECTION;
+				SELECT 3;
+			`,
+			ID: "test-tabs-early-close",
+		}
+		resEarly, err := QueryDashboard(app, ctx, dqEarlyClose, url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, "tabs", resEarly.Sections[0].Type)
+		assert.False(t, resEarly.Sections[0].IsTopLevel)
+		assert.Equal(t, int32(3), resEarly.Sections[2].Queries[0].Rows[0][0])
+
+		// Two sequential tab groups sharing the same variable -> both in-page and synced
+		dqSynced := DashboardQuery{
+			Content: `
+				SELECT 'Day'::TAB AS period;
+				SELECT 'g1_day';
+				SELECT 'Week'::TAB AS period;
+				SELECT 'g1_week';
+				SELECT ''::TAB_END;
+
+				SELECT 'Day'::TAB AS period;
+				SELECT 'g2_day';
+				SELECT 'Week'::TAB AS period;
+				SELECT 'g2_week';
+				SELECT ''::TAB_END;
+			`,
+			ID: "test-tabs-synced",
+		}
+		resSynced, err := QueryDashboard(app, ctx, dqSynced, url.Values{"period": []string{"Week"}}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, 2, len(resSynced.Sections))
+		assert.False(t, resSynced.Sections[0].IsTopLevel)
+		assert.False(t, resSynced.Sections[1].IsTopLevel)
+		assert.Equal(t, "Week", resSynced.Sections[0].ActiveTab)
+		assert.Equal(t, "g1_week", resSynced.Sections[0].Sections[0].Queries[0].Rows[0][0])
+		assert.Equal(t, "Week", resSynced.Sections[1].ActiveTab)
+		assert.Equal(t, "g2_week", resSynced.Sections[1].Sections[0].Queries[0].Rows[0][0])
+
+		// Depth 3 nesting returns error
+		dqDepth3 := DashboardQuery{
+			Content: `
+				SELECT 'L1'::TAB AS t1;
+				SELECT 'L2'::TAB AS t2;
+				SELECT 'L3'::TAB AS t3;
+				SELECT 1;
+			`,
+			ID: "test-tabs-depth3",
+		}
+		_, err = QueryDashboard(app, ctx, dqDepth3, url.Values{}, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "maximum tab nesting depth")
+	})
+
+	t.Run("Tabs - ValidateDashboardDownload respects active tab", func(t *testing.T) {
+		sdb, err := sqlx.Open("sqlite", ":memory:")
+		assert.NoError(t, err)
+		defer sdb.Close()
+		assert.NoError(t, InitSQLite(sdb))
+
+		testApp := &App{
+			Sqlite:    sdb,
+			DuckDBDSN: ":memory:",
+			Logger:    app.Logger,
+		}
+		content := `
+			SELECT 'Tab 1'::TAB;
+			SELECT 'Report 1'::DOWNLOAD_PDF, 'target-dash-1'::ID AS PDF;
+			SELECT 'Tab 2'::TAB;
+			SELECT 'Report 2'::DOWNLOAD_PDF, 'target-dash-2'::ID AS PDF;
+		`
+		_, err = sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
+			VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+			"src-tab-dash", "dashboard", "Tab PDF Source", content, "public")
+		assert.NoError(t, err)
+
+		ok1, err := ValidateDashboardDownload(testApp, ctx, "src-tab-dash", "target-dash-1", url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.True(t, ok1)
+
+		ok2Inactive, err := ValidateDashboardDownload(testApp, ctx, "src-tab-dash", "target-dash-2", url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.False(t, ok2Inactive)
+
+		ok2Active, err := ValidateDashboardDownload(testApp, ctx, "src-tab-dash", "target-dash-2", url.Values{"current_tab": []string{"Tab 2"}}, nil)
+		assert.NoError(t, err)
+		assert.True(t, ok2Active)
+	})
+
+	t.Run("Tabs - string literals, subqueries, and CASE ELSE inside inactive tabs", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Docs'::TAB;
+				SELECT 'Use ::TAB_END to close a tab' AS help_text;
+				SELECT 'Literal ::TAB inside string' AS help_text2;
+				SELECT (SELECT 1 AS tab) AS subq;
+				SELECT CASE WHEN TRUE THEN 'a' ELSE 'b' END::TAB;
+				SELECT 'Other'::TAB;
+				SELECT 'from_other' AS other_val;
+			`,
+			ID: "test-tabs-literals",
+		}
+		res, err := QueryDashboard(app, ctx, dq, url.Values{"current_tab": []string{"Other"}}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		assert.Equal(t, "Other", res.Sections[0].ActiveTab)
+		assert.Equal(t, 1, len(res.Sections[0].Sections))
+		assert.Equal(t, 1, len(res.Sections[0].Sections[0].Queries))
+		assert.Equal(t, "from_other", res.Sections[0].Sections[0].Queries[0].Rows[0][0])
+	})
+
+	t.Run("Tabs - depth-3 nesting inside inactive tab returns error", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'First'::TAB AS t1;
+				SELECT 'first_val';
+				SELECT 'L1'::TAB AS t1;
+				SELECT 'L2'::TAB AS t2;
+				SELECT 'L3'::TAB AS t3;
+				SELECT 'deep';
+				SELECT ''::TAB_END;
+				SELECT ''::TAB_END;
+				SELECT 'LEAKED_FROM_INACTIVE_L1' AS leak;
+				SELECT 'Other'::TAB AS t1;
+				SELECT 'from_other' AS val;
+			`,
+			ID: "test-tabs-depth3-inactive",
+		}
+		_, err := QueryDashboard(app, ctx, dq, url.Values{"t1": []string{"First"}}, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "maximum tab nesting depth")
+	})
+
+	t.Run("Tabs - array JWT variable does not match NULL::TAB", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT NULL::VARCHAR::TAB AS region;
+				SELECT 'MATCHED_NULL_TAB' AS leaked;
+				SELECT 'us'::TAB AS region;
+				SELECT 'us_val' AS v;
+			`,
+			ID: "test-tabs-jwt-array",
+		}
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, map[string]any{"region": []any{"us", "eu"}})
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		assert.Empty(t, res.Sections[0].ActiveTab)
+		assert.Empty(t, res.Sections[0].Sections)
+	})
+
+	t.Run("Tabs - empty tab JSON serializes sections as empty array", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Alpha'::TAB AS my_tab;
+				SELECT 1;
+			`,
+			ID: "test-tabs-empty-json",
+		}
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, map[string]any{"my_tab": "Unauthorized"})
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		raw, err := json.Marshal(res.Sections[0])
+		assert.NoError(t, err)
+		assert.Contains(t, string(raw), `"sections":[]`)
+		assert.Contains(t, string(raw), `"tabs":[`)
+	})
+
+	t.Run("Tabs - hidden section followed by dropdown resets hideNextContentSection", func(t *testing.T) {
+		sdb, err := sqlx.Open("sqlite", ":memory:")
+		assert.NoError(t, err)
+		defer sdb.Close()
+		assert.NoError(t, InitSQLite(sdb))
+
+		testApp := &App{
+			Sqlite:    sdb,
+			DuckDBDSN: ":memory:",
+			Logger:    app.Logger,
+		}
+		content := `
+			SELECT 'Hidden'::SECTION WHERE FALSE;
+			SELECT 'opt1'::DROPDOWN AS filt;
+			CREATE TEMP TABLE after_hidden AS (SELECT 'ok' AS val);
+			SELECT val FROM after_hidden;
+			SELECT 'Report'::DOWNLOAD_PDF, 'target-after-hidden'::ID AS PDF;
+		`
+		_, err = sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
+			VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+			"hidden-reset-dash", "dashboard", "Hidden Reset", content, "public")
+		assert.NoError(t, err)
+
+		res, err := QueryDashboard(testApp, ctx, DashboardQuery{Content: content, ID: "hidden-reset-dash"}, url.Values{}, nil)
+		assert.NoError(t, err)
+		// Content section after dropdown should be present with 'ok'
+		foundContent := false
+		for _, sec := range res.Sections {
+			if sec.Type == "content" && len(sec.Queries) > 0 && len(sec.Queries[0].Rows) > 0 {
+				assert.Equal(t, "ok", sec.Queries[0].Rows[0][0])
+				foundContent = true
+			}
+		}
+		assert.True(t, foundContent, "content section after dropdown following hidden section must render")
+
+		valid, err := ValidateDashboardDownload(testApp, ctx, "hidden-reset-dash", "target-after-hidden", url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.True(t, valid)
+	})
+
+	t.Run("Tabs - ValidateDashboardDownload enforces JWT-locked tab without fallback", func(t *testing.T) {
+		sdb, err := sqlx.Open("sqlite", ":memory:")
+		assert.NoError(t, err)
+		defer sdb.Close()
+		assert.NoError(t, InitSQLite(sdb))
+
+		testApp := &App{
+			Sqlite:    sdb,
+			DuckDBDSN: ":memory:",
+			Logger:    app.Logger,
+		}
+		content := `
+			SELECT 'Admin'::TAB AS view;
+			SELECT 'Admin Report'::DOWNLOAD_PDF, 'secret-admin-pdf'::ID AS PDF;
+			SELECT 'Viewer'::TAB AS view;
+			SELECT 'Viewer Report'::DOWNLOAD_PDF, 'viewer-pdf'::ID AS PDF;
+		`
+		_, err = sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
+			VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+			"jwt-pdf-dash", "dashboard", "JWT PDF", content, "public")
+		assert.NoError(t, err)
+
+		// Unmatched JWT must NOT fall back to Admin tab
+		okMismatch, err := ValidateDashboardDownload(testApp, ctx, "jwt-pdf-dash", "secret-admin-pdf", url.Values{}, map[string]any{"view": "Other"})
+		assert.NoError(t, err)
+		assert.False(t, okMismatch)
+
+		// Matching JWT Viewer must NOT allow Admin PDF, must allow Viewer PDF
+		okViewerAdmin, err := ValidateDashboardDownload(testApp, ctx, "jwt-pdf-dash", "secret-admin-pdf", url.Values{"view": []string{"Admin"}}, map[string]any{"view": "Viewer"})
+		assert.NoError(t, err)
+		assert.False(t, okViewerAdmin)
+
+		okViewerSelf, err := ValidateDashboardDownload(testApp, ctx, "jwt-pdf-dash", "viewer-pdf", url.Values{}, map[string]any{"view": "Viewer"})
+		assert.NoError(t, err)
+		assert.True(t, okViewerSelf)
+	})
+
+	t.Run("Tabs - active JWT-locked tab does not copy protected variable into downloadLinkParams", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Admin'::TAB AS view;
+				SELECT 'export'::DOWNLOAD_CSV AS CSV;
+				SELECT 1 AS a;
+			`,
+			ID: "test-tabs-jwt-download-params",
+		}
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, map[string]any{"view": "Admin"})
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		assert.Equal(t, 1, len(res.Sections[0].Sections))
+		link, ok := res.Sections[0].Sections[0].Queries[0].Rows[0][0].(string)
+		assert.True(t, ok)
+		parsed, err := url.Parse(link)
+		assert.NoError(t, err)
+		varsB64 := parsed.Query().Get("vars")
+		rawVars, err := base64.StdEncoding.DecodeString(varsB64)
+		assert.NoError(t, err)
+		var decoded url.Values
+		assert.NoError(t, json.Unmarshal(rawVars, &decoded))
+		assert.False(t, decoded.Has("view"), "JWT-protected tab variable must not be placed into downloadLinkParams")
+	})
+
+	t.Run("Tabs - disallowed SQL inside inactive tab is rejected", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Tab 1'::TAB;
+				SELECT 1 AS a;
+				SELECT 'Tab 2'::TAB;
+				DROP TABLE some_table;
+			`,
+			ID: "test-tabs-disallowed-inactive",
+		}
+		_, err := QueryDashboard(app, ctx, dq, url.Values{"current_tab": []string{"Tab 1"}}, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "Disallowed SQL statement")
+	})
+
+	t.Run("Tabs - invalid tab variable name is rejected", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Tab 1'::TAB AS "bad-name";
+				SELECT 1 AS a;
+			`,
+			ID: "test-tabs-invalid-varname",
+		}
+		_, err := QueryDashboard(app, ctx, dq, url.Values{}, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid variable name")
 	})
 }

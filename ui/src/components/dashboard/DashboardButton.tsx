@@ -8,7 +8,7 @@ import {
   RiFileTextLine,
   RiLoader3Fill,
 } from "@remixicon/react";
-import { Column, Result } from "../../lib/types";
+import { Column, HeaderSection } from "../../lib/types";
 import { Button } from "../tremor/Button";
 import { Label } from "../tremor/Label";
 import { useState } from "react";
@@ -21,7 +21,7 @@ import { useToast } from "../../hooks/useToast";
 type ButtonProps = {
   label?: string;
   headers: Column[];
-  data: Result["sections"][0]["queries"][0]["rows"];
+  data: HeaderSection["queries"][number]["rows"];
   baseUrl?: string;
   getJwt: (force?: boolean) => Promise<string>;
   onError?: (error: Error) => void;
