@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package core
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"shaper/server/util"
+	"strings"
+
+	"github.com/jmoiron/sqlx"
+)
+
+func isHeaderRenderType(renderType string) bool {
+	return renderType == "dropdown" ||
+		renderType == "dropdownMulti" ||
+		renderType == "button" ||
+		renderType == "datepicker" ||
+		renderType == "daterangePicker" ||
+		renderType == "input"
+}
+
+type sqlExecHooks struct {
+	// onBeforeQuery is invoked after allow-list, tab-skip, and hidden-section
+	// checks, and before nextIsDownload skipping. Returning stop=true halts
+	// execution immediately without executing sqls[queryIndex].
+	onBeforeQuery func(queryIndex int, sqlString string) (stop bool, err error)
+	// onDownloadDataQuery is invoked when a query is skipped by nextIsDownload.
+	onDownloadDataQuery func(queryIndex int, sqlString string)
+	// onActiveSQL is invoked for each non-skipped statement before execution.
+	onActiveSQL func(sqlString string)
+	// onTabActivated is invoked when a tab value becomes active.
+	onTabActivated func(tg *tabGroupState, val string)
+	// onTabGroupClosed is invoked right after a tab group pops from tabStack.
+	onTabGroupClosed func(tg *tabGroupState)
+	// Optional metadata statement hooks.
+	onSection     func(colTypes []*sql.ColumnType, queryRows Rows)
+	onReload      func(queryRows Rows) error
+	onHeaderImage func(queryRows Rows)
+	onFooterLink  func(colTypes []*sql.ColumnType, queryRows Rows)
+	onCSS         func(colTypes []*sql.ColumnType, queryRows Rows)
+	// onRenderQuery handles non-metadata queries. Returning stop=true halts execution.
+	onRenderQuery func(queryIndex int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (stop bool, err error)
+}
+
+// sqlExecRunner is the single canonical execution engine for Shaper dashboard SQL,
+// shared by QueryDashboard, ValidateDashboardDownload, and StreamQuery*.
+type sqlExecRunner struct {
+	app         *App
+	ctx         context.Context
+	conn        *sqlx.Conn
+	dashboardID string
+	queryParams url.Values
+	variables   map[string]any
+	sqls        []string
+	hooks       sqlExecHooks
+
+	singleVars             map[string]string
+	multiVars              map[string][]string
+	definedVars            map[string]bool
+	sqlDefaultVars         map[string]any
+	tabStack               []*tabGroupState
+	nextLabel              string
+	nextSubtitle           string
+	nextTooltip            string
+	nextClass              string
+	nextLink               string
+	nextLinkNewTab         bool
+	hideNextContentSection bool
+	nextIsDownload         bool
+	nextMarkLines          []MarkLine
+	stopped                bool
+}
+
+func newSQLExecRunner(
+	app *App,
+	ctx context.Context,
+	conn *sqlx.Conn,
+	dashboardID string,
+	sqls []string,
+	queryParams url.Values,
+	variables map[string]any,
+	hooks sqlExecHooks,
+) (*sqlExecRunner, error) {
+	variables = withDefaultRenderMode(variables)
+	singleVars, multiVars, err := getTokenVars(variables)
+	if err != nil {
+		return nil, err
+	}
+	definedVars := make(map[string]bool, len(singleVars)+len(multiVars))
+	for k := range singleVars {
+		definedVars[k] = true
+	}
+	for k := range multiVars {
+		definedVars[k] = true
+	}
+	return &sqlExecRunner{
+		app:            app,
+		ctx:            ctx,
+		conn:           conn,
+		dashboardID:    dashboardID,
+		queryParams:    queryParams,
+		variables:      variables,
+		sqls:           sqls,
+		hooks:          hooks,
+		singleVars:     singleVars,
+		multiVars:      multiVars,
+		definedVars:    definedVars,
+		sqlDefaultVars: make(map[string]any),
+		nextMarkLines:  []MarkLine{},
+	}, nil
+}
+
+func (r *sqlExecRunner) resetPendingModifiers() {
+	r.nextLabel = ""
+	r.nextSubtitle = ""
+	r.nextTooltip = ""
+	r.nextClass = ""
+	r.nextLink = ""
+	r.nextLinkNewTab = false
+	r.nextMarkLines = []MarkLine{}
+	r.nextIsDownload = false
+	r.hideNextContentSection = false
+}
+
+func (r *sqlExecRunner) activateTab(tg *tabGroupState, val string) {
+	if !tg.isProtected {
+		r.singleVars[tg.varNameLower] = "'" + util.EscapeSQLString(val) + "'"
+		r.definedVars[tg.varNameLower] = true
+	}
+	if r.hooks.onTabActivated != nil {
+		r.hooks.onTabActivated(tg, val)
+	}
+}
+
+func (r *sqlExecRunner) closeTopTabGroup(endIdx int) error {
+	tg := r.tabStack[len(r.tabStack)-1]
+	if tg.hasFirstTab && tg.firstTabEndIdx == -1 {
+		tg.firstTabEndIdx = endIdx
+	}
+	if !tg.matched && tg.hasFirstTab && !tg.isProtected {
+		tg.active = true
+		tg.matched = true
+		tg.section.ActiveTab = tg.firstTabValue
+		r.activateTab(tg, tg.firstTabValue)
+		r.resetPendingModifiers()
+		if err := r.runRange(tg.firstTabStartIdx, tg.firstTabEndIdx, len(r.tabStack)); err != nil {
+			return err
+		}
+		if r.stopped {
+			return nil
+		}
+	}
+	r.tabStack = r.tabStack[:len(r.tabStack)-1]
+	r.resetPendingModifiers()
+	if r.hooks.onTabGroupClosed != nil {
+		r.hooks.onTabGroupClosed(tg)
+	}
+	return nil
+}
+
+func (r *sqlExecRunner) handleTab(colTypes []*sql.ColumnType, queryRows Rows, queryIndex int) error {
+	varName, options, err := parseTabQuery(colTypes, queryRows)
+	if err != nil {
+		return err
+	}
+	varNameLower := strings.ToLower(varName)
+	r.resetPendingModifiers()
+
+	var tg *tabGroupState
+	if len(r.tabStack) > 0 && r.tabStack[len(r.tabStack)-1].varNameLower == varNameLower {
+		tg = r.tabStack[len(r.tabStack)-1]
+	} else if len(r.tabStack) >= 2 && r.tabStack[len(r.tabStack)-2].varNameLower == varNameLower {
+		// Sibling of outer tab group implicitly closes inner tab group
+		if err := r.closeTopTabGroup(queryIndex); err != nil {
+			return err
+		}
+		if r.stopped {
+			return nil
+		}
+		tg = r.tabStack[len(r.tabStack)-1]
+	} else {
+		if len(r.tabStack) >= MaxTabNestingDepth {
+			return fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
+		}
+		tg = newTabGroupState(varName, r.queryParams, r.variables, r.sqlDefaultVars)
+		r.tabStack = append(r.tabStack, tg)
+	}
+
+	if val, activated := tg.applyTabOptions(options, queryIndex); activated {
+		r.activateTab(tg, val)
+	}
+	return nil
+}
+
+func (r *sqlExecRunner) handleTabEnd(queryIndex int) error {
+	r.resetPendingModifiers()
+	if len(r.tabStack) == 0 {
+		return nil
+	}
+	return r.closeTopTabGroup(queryIndex)
+}
+
+func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error {
+	for queryIndex := startIdx; queryIndex < endIdx; queryIndex++ {
+		if r.stopped {
+			return nil
+		}
+		sqlString := strings.TrimSpace(r.sqls[queryIndex])
+		if sqlString == "" {
+			continue
+		}
+
+		if !IsAllowedStatement(r.app, sqlString) {
+			return fmt.Errorf("Disallowed SQL statement in query %d", queryIndex+1)
+		}
+
+		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString)
+		if err != nil {
+			return err
+		}
+		if skipTab {
+			continue
+		}
+
+		if r.hideNextContentSection && !canStartSection(sqlString) && !isCSSQuery(sqlString) {
+			continue
+		}
+
+		if r.hooks.onBeforeQuery != nil {
+			stop, err := r.hooks.onBeforeQuery(queryIndex, sqlString)
+			if err != nil {
+				return err
+			}
+			if stop {
+				r.stopped = true
+				return nil
+			}
+		}
+
+		if r.nextIsDownload {
+			if r.hooks.onDownloadDataQuery != nil {
+				r.hooks.onDownloadDataQuery(queryIndex, sqlString)
+			}
+			r.nextIsDownload = false
+			continue
+		}
+
+		if r.hooks.onActiveSQL != nil {
+			r.hooks.onActiveSQL(sqlString)
+		}
+
+		// Track SET VARIABLE / RESET VARIABLE statements
+		setMatches := setVariableRegex.FindAllStringSubmatch(sqlString, -1)
+		for _, m := range setMatches {
+			if len(m) > 1 {
+				varName := strings.ToLower(m[1])
+				r.definedVars[varName] = true
+			}
+		}
+		resetMatches := resetVariableRegex.FindAllStringSubmatch(sqlString, -1)
+		for _, m := range resetMatches {
+			if len(m) > 1 {
+				varName := strings.ToLower(m[1])
+				if varName != RenderModeVarName {
+					delete(r.definedVars, varName)
+				}
+				delete(r.sqlDefaultVars, varName)
+			}
+		}
+
+		queryRows, colTypes, err := r.app.runDashboardQuery(r.ctx, r.conn, sqlString, queryIndex, r.dashboardID, r.singleVars, r.multiVars)
+		if err != nil {
+			return err
+		}
+		if len(setMatches) > 0 {
+			if err := readSQLVariables(r.ctx, r.conn, setMatches, r.sqlDefaultVars); err != nil {
+				return err
+			}
+		}
+
+		if isSideEffect(r.app, sqlString) {
+			continue
+		}
+
+		if isTabEnd(colTypes) {
+			if err := r.handleTabEnd(queryIndex); err != nil {
+				return err
+			}
+			if r.stopped {
+				return nil
+			}
+			continue
+		}
+
+		if isTab(colTypes) {
+			if err := r.handleTab(colTypes, queryRows, queryIndex); err != nil {
+				return err
+			}
+			if r.stopped {
+				return nil
+			}
+			continue
+		}
+
+		if isLabel(colTypes, queryRows) {
+			_, labelIndex := findColumnByTag(colTypes, "LABEL")
+			if labelIndex >= 0 {
+				r.nextLabel = getUnionStringValue(queryRows, labelIndex)
+			}
+			_, subtitleIndex := findColumnByTag(colTypes, "SUBTITLE")
+			if subtitleIndex >= 0 {
+				r.nextSubtitle = getUnionStringValue(queryRows, subtitleIndex)
+			}
+			_, tooltipIndex := findColumnByTag(colTypes, "TOOLTIP")
+			if tooltipIndex >= 0 {
+				r.nextTooltip = getUnionStringValue(queryRows, tooltipIndex)
+			}
+			_, classIndex := findColumnByTag(colTypes, "CLASS")
+			if classIndex >= 0 {
+				r.nextClass = formatClasses(getUnionStringValue(queryRows, classIndex))
+			}
+			_, linkIndex := findColumnByTag(colTypes, "LINK")
+			if linkIndex >= 0 {
+				r.nextLink = getUnionStringValue(queryRows, linkIndex)
+				r.nextLinkNewTab = false
+			}
+			_, linkNewTabIndex := findColumnByTag(colTypes, "LINK_NEWTAB")
+			if linkNewTabIndex >= 0 {
+				r.nextLink = getUnionStringValue(queryRows, linkNewTabIndex)
+				r.nextLinkNewTab = true
+			}
+			continue
+		}
+
+		if isSectionTitle(colTypes, queryRows) {
+			r.hideNextContentSection = len(queryRows) == 0
+			if r.hooks.onSection != nil {
+				r.hooks.onSection(colTypes, queryRows)
+			}
+			continue
+		}
+
+		if isReload(colTypes, queryRows) {
+			if r.hooks.onReload != nil {
+				if err := r.hooks.onReload(queryRows); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		if isHeaderImage(colTypes, queryRows) {
+			if r.hooks.onHeaderImage != nil {
+				r.hooks.onHeaderImage(queryRows)
+			}
+			continue
+		}
+
+		if isFooterLink(colTypes, queryRows) {
+			if r.hooks.onFooterLink != nil {
+				r.hooks.onFooterLink(colTypes, queryRows)
+			}
+			continue
+		}
+
+		if isCSS(colTypes) {
+			if r.hooks.onCSS != nil {
+				r.hooks.onCSS(colTypes, queryRows)
+			}
+			continue
+		}
+
+		if lines, ok := getMarkLines(colTypes, queryRows); ok {
+			r.nextMarkLines = append(r.nextMarkLines, lines...)
+			continue
+		}
+
+		rInfo := getRenderInfo(colTypes, queryRows, r.nextLabel, r.nextSubtitle, r.nextTooltip, r.nextMarkLines)
+
+		if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
+			r.nextIsDownload = true
+		}
+
+		if isHeaderRenderType(rInfo.Type) {
+			r.hideNextContentSection = false
+		}
+
+		if r.hooks.onRenderQuery != nil {
+			stop, err := r.hooks.onRenderQuery(queryIndex, sqlString, colTypes, queryRows, rInfo)
+			if err != nil {
+				return err
+			}
+			if stop {
+				r.stopped = true
+				return nil
+			}
+		}
+
+		r.nextLabel = ""
+		r.nextSubtitle = ""
+		r.nextTooltip = ""
+		r.nextClass = ""
+		r.nextLink = ""
+		r.nextLinkNewTab = false
+		r.nextMarkLines = []MarkLine{}
+	}
+
+	for !r.stopped && len(r.tabStack) > baseDepth {
+		if err := r.closeTopTabGroup(endIdx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *sqlExecRunner) collectVarsForQuery(colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (any, error) {
+	columns := make([]Column, 0, len(colTypes))
+	for colIndex, c := range colTypes {
+		columns = append(columns, Column{
+			Name: c.Name(),
+			Tag:  mapTag(colIndex, rInfo),
+		})
+	}
+	defaultVal, err := collectVars(r.singleVars, r.multiVars, r.variables, r.sqlDefaultVars, rInfo.Type, r.queryParams, columns, queryRows)
+	if err != nil {
+		return nil, err
+	}
+	for k := range r.singleVars {
+		r.definedVars[k] = true
+	}
+	for k := range r.multiVars {
+		r.definedVars[k] = true
+	}
+	return defaultVal, nil
+}

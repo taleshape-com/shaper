@@ -17,23 +17,118 @@ const (
 )
 
 var (
-	isTabRegex         = regexp.MustCompile(`(?i)(::\s*TAB\b|\bAS\s+TAB\s*\))`)
-	isTabEndRegex      = regexp.MustCompile(`(?i)(::\s*TAB_END\b|\bAS\s+TAB_END\s*\))`)
-	tabAliasInSQLRegex = regexp.MustCompile(`(?i)(?:::\s*TAB\b|\bAS\s+TAB\s*\))(?:\s+AS)?\s+(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))`)
+	isTabRegex         = regexp.MustCompile(`(?is)(::\s*TAB\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB\s*\))`)
+	isTabEndRegex      = regexp.MustCompile(`(?is)(::\s*TAB_END\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB_END\s*\))`)
+	tabAliasInSQLRegex = regexp.MustCompile(`(?is)(?:::\s*TAB\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB\s*\))(?:\s+AS)?\s+(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))`)
 	sqlClauseKeywords  = map[string]bool{
 		"from": true, "where": true, "group": true, "order": true, "having": true,
 		"limit": true, "offset": true, "union": true, "except": true, "intersect": true,
 		"qualify": true, "window": true, "fetch": true, "values": true, "select": true,
-		"into": true, "for": true,
+		"into": true, "for": true, "else": true, "end": true, "then": true, "when": true,
+		"case": true, "and": true, "or": true, "as": true, "using": true, "on": true,
+		"in": true, "is": true, "not": true, "between": true, "like": true, "ilike": true,
+		"null": true, "true": true, "false": true, "over": true, "filter": true,
+		"within": true, "collate": true, "distinct": true, "all": true, "by": true,
 	}
 )
 
+// stripSQLQuotes removes the interior of single-quoted string literals,
+// dollar-quoted string literals, and optionally double-quoted identifiers so
+// SQL keyword/cast regexes never false-positive on literal text.
+func stripSQLQuotes(s string, keepDoubleQuotes bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	n := len(s)
+	for i := 0; i < n; i++ {
+		c := s[i]
+		// Single-quoted string (including E'...' escape strings)
+		if c == '\'' {
+			isEscape := i > 0 && (s[i-1] == 'E' || s[i-1] == 'e') &&
+				(i == 1 || !(isIdentChar(s[i-2])))
+			b.WriteString("''")
+			i++
+			for i < n {
+				if isEscape && s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == '\'' {
+					if i+1 < n && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Double-quoted identifier
+		if c == '"' {
+			if keepDoubleQuotes {
+				b.WriteByte('"')
+				i++
+				for i < n {
+					b.WriteByte(s[i])
+					if s[i] == '"' {
+						if i+1 < n && s[i+1] == '"' {
+							i++
+							b.WriteByte(s[i])
+							i++
+							continue
+						}
+						break
+					}
+					i++
+				}
+			} else {
+				b.WriteString(`""`)
+				i++
+				for i < n {
+					if s[i] == '"' {
+						if i+1 < n && s[i+1] == '"' {
+							i += 2
+							continue
+						}
+						break
+					}
+					i++
+				}
+			}
+			continue
+		}
+		// Dollar-quoted string ($tag$...$tag$)
+		if c == '$' {
+			tagEnd := i + 1
+			for tagEnd < n && isIdentChar(s[tagEnd]) {
+				tagEnd++
+			}
+			if tagEnd < n && s[tagEnd] == '$' {
+				tag := s[i : tagEnd+1]
+				b.WriteString("''")
+				closeIdx := strings.Index(s[tagEnd+1:], tag)
+				if closeIdx == -1 {
+					break
+				}
+				i = tagEnd + 1 + closeIdx + len(tag) - 1
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
 func isTabQuery(sqlString string) bool {
-	return isTabRegex.MatchString(sqlString)
+	return isTabRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
 func isTabEndQuery(sqlString string) bool {
-	return isTabEndRegex.MatchString(sqlString)
+	return isTabEndRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
 // extractTabVarNameFromSQL inspects a ::TAB SQL statement before execution to
@@ -41,7 +136,8 @@ func isTabEndQuery(sqlString string) bool {
 // This is used while skipping an inactive outer tab so nested ::TAB queries
 // (which may reference skipped temp tables) are not executed.
 func extractTabVarNameFromSQL(sqlString string) string {
-	m := tabAliasInSQLRegex.FindStringSubmatch(sqlString)
+	stripped := stripSQLQuotes(sqlString, true)
+	m := tabAliasInSQLRegex.FindStringSubmatch(stripped)
 	if len(m) >= 3 {
 		if m[1] != "" {
 			return strings.ToLower(m[1])
@@ -159,33 +255,39 @@ func parseTabQuery(columns []*sql.ColumnType, rows Rows) (string, []TabOption, e
 	return varName, options, nil
 }
 
-func getProtectedSingleVar(variables map[string]any, varNameLower string) (string, bool) {
+// getProtectedSingleVar checks whether a JWT/protected variable with the given
+// lowercased name exists. Returns (stringValue, matchable, isProtected).
+// Non-string (e.g. array) protected variables return matchable=false so they
+// cannot match empty/NULL tab values.
+func getProtectedSingleVar(variables map[string]any, varNameLower string) (string, bool, bool) {
 	for k, v := range variables {
 		if strings.ToLower(k) == varNameLower {
 			if s, ok := v.(string); ok {
-				return s, true
+				return s, true, true
 			}
-			return "", true
+			return "", false, true
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 type tabGroupState struct {
-	varName            string
-	varNameLower       string
-	section            Section
-	isProtected        bool
-	requestedVal       string
-	hasRequestedVal    bool
-	matched            bool
-	active             bool
-	seenValues         map[string]bool
-	hasFirstTab        bool
-	firstTabValue      string
-	firstTabStartIdx   int
-	firstTabEndIdx     int
-	skippedNestedDepth int
+	varName               string
+	varNameLower          string
+	section               Section
+	isProtected           bool
+	unmatchable           bool
+	requestedVal          string
+	hasRequestedVal       bool
+	matched               bool
+	active                bool
+	seenValues            map[string]bool
+	hasFirstTab           bool
+	firstTabValue         string
+	firstTabStartIdx      int
+	firstTabEndIdx        int
+	skippedNestedDepth    int
+	skippedNestedVarLower string
 }
 
 func newTabGroupState(varName string, queryParams url.Values, protectedVariables map[string]any, sqlDefaultVars map[string]any) *tabGroupState {
@@ -203,10 +305,14 @@ func newTabGroupState(varName string, queryParams url.Values, protectedVariables
 		},
 	}
 
-	if jwtVal, isProtected := getProtectedSingleVar(protectedVariables, varNameLower); isProtected {
+	if jwtVal, matchable, isProtected := getProtectedSingleVar(protectedVariables, varNameLower); isProtected {
 		tg.isProtected = true
-		tg.requestedVal = jwtVal
 		tg.hasRequestedVal = true
+		if matchable {
+			tg.requestedVal = jwtVal
+		} else {
+			tg.unmatchable = true
+		}
 	} else if queryParams.Has(varName) {
 		tg.requestedVal = queryParams.Get(varName)
 		tg.hasRequestedVal = true
@@ -217,8 +323,8 @@ func newTabGroupState(varName string, queryParams url.Values, protectedVariables
 	return tg
 }
 
-// shouldSkipInTabStack decides whether sqlString at queryIndex should be skipped
-// without executing when inside an inactive tab. Returns (skip, err).
+// shouldSkipInTabStack decides whether sqlString should be skipped without
+// executing when inside an inactive tab. Returns (skip, err).
 func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, error) {
 	if len(tabStack) == 0 {
 		return false, nil
@@ -231,6 +337,9 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, er
 	if top.skippedNestedDepth > 0 {
 		if isTabEndQuery(sqlString) {
 			top.skippedNestedDepth--
+			if top.skippedNestedDepth == 0 {
+				top.skippedNestedVarLower = ""
+			}
 			return true, nil
 		}
 		if isTabQuery(sqlString) {
@@ -238,10 +347,14 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, er
 			if varLower == top.varNameLower {
 				// Outer sibling tab implicitly closes skipped nested tab group
 				top.skippedNestedDepth = 0
+				top.skippedNestedVarLower = ""
 				return false, nil
 			}
-			// Still inside or sibling of the skipped nested tab group
-			return true, nil
+			if varLower == top.skippedNestedVarLower {
+				// Sibling tab inside the skipped nested tab group
+				return true, nil
+			}
+			return false, fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
 		}
 		return true, nil
 	}
@@ -264,6 +377,7 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, er
 		}
 		// Entering a nested tab group inside an inactive outer tab: skip without executing
 		top.skippedNestedDepth = 1
+		top.skippedNestedVarLower = varLower
 		return true, nil
 	}
 	return true, nil
@@ -287,12 +401,7 @@ func (tg *tabGroupState) applyTabOptions(options []TabOption, queryIndex int) (s
 		}
 	}
 
-	if len(blockValues) == 0 {
-		tg.active = false
-		return "", false
-	}
-
-	if tg.matched {
+	if len(blockValues) == 0 || tg.matched || tg.unmatchable {
 		tg.active = false
 		return "", false
 	}

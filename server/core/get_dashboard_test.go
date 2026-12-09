@@ -4,6 +4,8 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/url"
@@ -1688,5 +1690,213 @@ SELECT 0.33::FLOAT AS plain_float, 'NaN'::FLOAT AS nan_float, 'Infinity'::FLOAT 
 		ok2Active, err := ValidateDashboardDownload(testApp, ctx, "src-tab-dash", "target-dash-2", url.Values{"current_tab": []string{"Tab 2"}}, nil)
 		assert.NoError(t, err)
 		assert.True(t, ok2Active)
+	})
+
+	t.Run("Tabs - string literals, subqueries, and CASE ELSE inside inactive tabs", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Docs'::TAB;
+				SELECT 'Use ::TAB_END to close a tab' AS help_text;
+				SELECT 'Literal ::TAB inside string' AS help_text2;
+				SELECT (SELECT 1 AS tab) AS subq;
+				SELECT CASE WHEN TRUE THEN 'a' ELSE 'b' END::TAB;
+				SELECT 'Other'::TAB;
+				SELECT 'from_other' AS other_val;
+			`,
+			ID: "test-tabs-literals",
+		}
+		res, err := QueryDashboard(app, ctx, dq, url.Values{"current_tab": []string{"Other"}}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		assert.Equal(t, "Other", res.Sections[0].ActiveTab)
+		assert.Equal(t, 1, len(res.Sections[0].Sections))
+		assert.Equal(t, 1, len(res.Sections[0].Sections[0].Queries))
+		assert.Equal(t, "from_other", res.Sections[0].Sections[0].Queries[0].Rows[0][0])
+	})
+
+	t.Run("Tabs - depth-3 nesting inside inactive tab returns error", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'First'::TAB AS t1;
+				SELECT 'first_val';
+				SELECT 'L1'::TAB AS t1;
+				SELECT 'L2'::TAB AS t2;
+				SELECT 'L3'::TAB AS t3;
+				SELECT 'deep';
+				SELECT ''::TAB_END;
+				SELECT ''::TAB_END;
+				SELECT 'LEAKED_FROM_INACTIVE_L1' AS leak;
+				SELECT 'Other'::TAB AS t1;
+				SELECT 'from_other' AS val;
+			`,
+			ID: "test-tabs-depth3-inactive",
+		}
+		_, err := QueryDashboard(app, ctx, dq, url.Values{"t1": []string{"First"}}, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "maximum tab nesting depth")
+	})
+
+	t.Run("Tabs - array JWT variable does not match NULL::TAB", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT NULL::VARCHAR::TAB AS region;
+				SELECT 'MATCHED_NULL_TAB' AS leaked;
+				SELECT 'us'::TAB AS region;
+				SELECT 'us_val' AS v;
+			`,
+			ID: "test-tabs-jwt-array",
+		}
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, map[string]any{"region": []any{"us", "eu"}})
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		assert.Empty(t, res.Sections[0].ActiveTab)
+		assert.Empty(t, res.Sections[0].Sections)
+	})
+
+	t.Run("Tabs - empty tab JSON serializes sections as empty array", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Alpha'::TAB AS my_tab;
+				SELECT 1;
+			`,
+			ID: "test-tabs-empty-json",
+		}
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, map[string]any{"my_tab": "Unauthorized"})
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		raw, err := json.Marshal(res.Sections[0])
+		assert.NoError(t, err)
+		assert.Contains(t, string(raw), `"sections":[]`)
+		assert.Contains(t, string(raw), `"tabs":[`)
+	})
+
+	t.Run("Tabs - hidden section followed by dropdown resets hideNextContentSection", func(t *testing.T) {
+		sdb, err := sqlx.Open("sqlite", ":memory:")
+		assert.NoError(t, err)
+		defer sdb.Close()
+		assert.NoError(t, InitSQLite(sdb))
+
+		testApp := &App{
+			Sqlite:    sdb,
+			DuckDBDSN: ":memory:",
+			Logger:    app.Logger,
+		}
+		content := `
+			SELECT 'Hidden'::SECTION WHERE FALSE;
+			SELECT 'opt1'::DROPDOWN AS filt;
+			CREATE TEMP TABLE after_hidden AS (SELECT 'ok' AS val);
+			SELECT val FROM after_hidden;
+			SELECT 'Report'::DOWNLOAD_PDF, 'target-after-hidden'::ID AS PDF;
+		`
+		_, err = sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
+			VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+			"hidden-reset-dash", "dashboard", "Hidden Reset", content, "public")
+		assert.NoError(t, err)
+
+		res, err := QueryDashboard(testApp, ctx, DashboardQuery{Content: content, ID: "hidden-reset-dash"}, url.Values{}, nil)
+		assert.NoError(t, err)
+		// Content section after dropdown should be present with 'ok'
+		foundContent := false
+		for _, sec := range res.Sections {
+			if sec.Type == "content" && len(sec.Queries) > 0 && len(sec.Queries[0].Rows) > 0 {
+				assert.Equal(t, "ok", sec.Queries[0].Rows[0][0])
+				foundContent = true
+			}
+		}
+		assert.True(t, foundContent, "content section after dropdown following hidden section must render")
+
+		valid, err := ValidateDashboardDownload(testApp, ctx, "hidden-reset-dash", "target-after-hidden", url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.True(t, valid)
+	})
+
+	t.Run("Tabs - ValidateDashboardDownload enforces JWT-locked tab without fallback", func(t *testing.T) {
+		sdb, err := sqlx.Open("sqlite", ":memory:")
+		assert.NoError(t, err)
+		defer sdb.Close()
+		assert.NoError(t, InitSQLite(sdb))
+
+		testApp := &App{
+			Sqlite:    sdb,
+			DuckDBDSN: ":memory:",
+			Logger:    app.Logger,
+		}
+		content := `
+			SELECT 'Admin'::TAB AS view;
+			SELECT 'Admin Report'::DOWNLOAD_PDF, 'secret-admin-pdf'::ID AS PDF;
+			SELECT 'Viewer'::TAB AS view;
+			SELECT 'Viewer Report'::DOWNLOAD_PDF, 'viewer-pdf'::ID AS PDF;
+		`
+		_, err = sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
+			VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+			"jwt-pdf-dash", "dashboard", "JWT PDF", content, "public")
+		assert.NoError(t, err)
+
+		// Unmatched JWT must NOT fall back to Admin tab
+		okMismatch, err := ValidateDashboardDownload(testApp, ctx, "jwt-pdf-dash", "secret-admin-pdf", url.Values{}, map[string]any{"view": "Other"})
+		assert.NoError(t, err)
+		assert.False(t, okMismatch)
+
+		// Matching JWT Viewer must NOT allow Admin PDF, must allow Viewer PDF
+		okViewerAdmin, err := ValidateDashboardDownload(testApp, ctx, "jwt-pdf-dash", "secret-admin-pdf", url.Values{"view": []string{"Admin"}}, map[string]any{"view": "Viewer"})
+		assert.NoError(t, err)
+		assert.False(t, okViewerAdmin)
+
+		okViewerSelf, err := ValidateDashboardDownload(testApp, ctx, "jwt-pdf-dash", "viewer-pdf", url.Values{}, map[string]any{"view": "Viewer"})
+		assert.NoError(t, err)
+		assert.True(t, okViewerSelf)
+	})
+
+	t.Run("Tabs - active JWT-locked tab does not copy protected variable into downloadLinkParams", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Admin'::TAB AS view;
+				SELECT 'export'::DOWNLOAD_CSV AS CSV;
+				SELECT 1 AS a;
+			`,
+			ID: "test-tabs-jwt-download-params",
+		}
+		res, err := QueryDashboard(app, ctx, dq, url.Values{}, map[string]any{"view": "Admin"})
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(res.Sections))
+		assert.Equal(t, 1, len(res.Sections[0].Sections))
+		link, ok := res.Sections[0].Sections[0].Queries[0].Rows[0][0].(string)
+		assert.True(t, ok)
+		parsed, err := url.Parse(link)
+		assert.NoError(t, err)
+		varsB64 := parsed.Query().Get("vars")
+		rawVars, err := base64.StdEncoding.DecodeString(varsB64)
+		assert.NoError(t, err)
+		var decoded url.Values
+		assert.NoError(t, json.Unmarshal(rawVars, &decoded))
+		assert.False(t, decoded.Has("view"), "JWT-protected tab variable must not be placed into downloadLinkParams")
+	})
+
+	t.Run("Tabs - disallowed SQL inside inactive tab is rejected", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Tab 1'::TAB;
+				SELECT 1 AS a;
+				SELECT 'Tab 2'::TAB;
+				DROP TABLE some_table;
+			`,
+			ID: "test-tabs-disallowed-inactive",
+		}
+		_, err := QueryDashboard(app, ctx, dq, url.Values{"current_tab": []string{"Tab 1"}}, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "Disallowed SQL statement")
+	})
+
+	t.Run("Tabs - invalid tab variable name is rejected", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT 'Tab 1'::TAB AS "bad-name";
+				SELECT 1 AS a;
+			`,
+			ID: "test-tabs-invalid-varname",
+		}
+		_, err := QueryDashboard(app, ctx, dq, url.Values{}, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid variable name")
 	})
 }

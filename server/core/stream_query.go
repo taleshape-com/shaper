@@ -65,6 +65,117 @@ func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, 
 	return -1, fmt.Errorf("found %d potential queries for %s download, please specify which one with query_id", count, strings.ToUpper(downloadType))
 }
 
+// prepareDownloadQuery resolves (when queryID == -1) and validates that the
+// target query is reachable in the active dashboard execution path (respecting
+// tabs, JWT variables, and hidden sections), preparing a DuckDB connection with
+// all preceding temp tables and variables up to the target query.
+func prepareDownloadQuery(
+	app *App,
+	ctx context.Context,
+	dashboardID string,
+	sqls []string,
+	queryID int,
+	downloadType string,
+	params url.Values,
+	variables map[string]any,
+) (*sqlx.Conn, func(), string, string, string, error) {
+	if queryID == -1 {
+		discConn, discCleanup, err := app.getDashboardConn(ctx)
+		if err != nil {
+			return nil, nil, "", "", "", err
+		}
+		var activeDownloadTargets []int
+		var activeContentQueries []int
+		pendingDownloadType := ""
+		var discExec *sqlExecRunner
+		discHooks := sqlExecHooks{
+			onDownloadDataQuery: func(queryIndex int, _ string) {
+				if pendingDownloadType == downloadType {
+					activeDownloadTargets = append(activeDownloadTargets, queryIndex)
+				}
+				pendingDownloadType = ""
+			},
+			onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+				if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
+					pendingDownloadType = rInfo.Download
+				} else if !isHeaderRenderType(rInfo.Type) {
+					activeContentQueries = append(activeContentQueries, queryIndex)
+				}
+				_, err := discExec.collectVarsForQuery(colTypes, queryRows, rInfo)
+				return false, err
+			},
+		}
+		discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks)
+		if err != nil {
+			discCleanup()
+			return nil, nil, "", "", "", err
+		}
+		if err := discExec.runRange(0, len(sqls), 0); err != nil {
+			discCleanup()
+			return nil, nil, "", "", "", err
+		}
+		discCleanup()
+
+		if len(activeDownloadTargets) == 1 {
+			queryID = activeDownloadTargets[0]
+		} else if len(activeDownloadTargets) > 1 {
+			return nil, nil, "", "", "", fmt.Errorf("found %d potential queries for %s download, please specify which one with query_id", len(activeDownloadTargets), strings.ToUpper(downloadType))
+		} else if len(activeContentQueries) == 1 {
+			queryID = activeContentQueries[0]
+		} else if len(activeContentQueries) == 0 {
+			return nil, nil, "", "", "", fmt.Errorf("could not find a matching query for %s download", strings.ToUpper(downloadType))
+		} else {
+			return nil, nil, "", "", "", fmt.Errorf("found %d potential queries for %s download, please specify which one with query_id", len(activeContentQueries), strings.ToUpper(downloadType))
+		}
+	}
+
+	if len(sqls) <= queryID || queryID < 0 {
+		return nil, nil, "", "", "", fmt.Errorf("dashboard '%s' has no query for query index: %d", dashboardID, queryID)
+	}
+	query := sqls[queryID]
+	if !IsAllowedStatement(app, query) {
+		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
+	}
+
+	conn, cleanup, err := app.getDashboardConn(ctx)
+	if err != nil {
+		return nil, nil, "", "", "", err
+	}
+
+	targetReached := false
+	var exec *sqlExecRunner
+	hooks := sqlExecHooks{
+		onBeforeQuery: func(queryIndex int, _ string) (bool, error) {
+			if queryIndex == queryID {
+				targetReached = true
+				return true, nil
+			}
+			return false, nil
+		},
+		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
+			return false, err
+		},
+	}
+
+	exec, err = newSQLExecRunner(app, ctx, conn, dashboardID, sqls, params, variables, hooks)
+	if err != nil {
+		cleanup()
+		return nil, nil, "", "", "", fmt.Errorf("failed to get variable prefix: %w", err)
+	}
+	if err := exec.runRange(0, len(sqls), 0); err != nil {
+		cleanup()
+		return nil, nil, "", "", "", fmt.Errorf("failed to get variable prefix: %w", err)
+	}
+	if !targetReached {
+		cleanup()
+		return nil, nil, "", "", "", fmt.Errorf("query %d is not active for the current dashboard parameters", queryID+1)
+	}
+
+	varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, exec.singleVars, exec.multiVars)
+	return conn, cleanup, varPrefix, varCleanup, query, nil
+}
+
 // Stream the result of a dashboard query as CSV file to client.
 // Same as dashboard, it handles variables from JWT and from URL params.
 func StreamQueryCSV(
@@ -87,37 +198,11 @@ func StreamQueryCSV(
 		return fmt.Errorf("failed to split SQL queries: %w", err)
 	}
 
-	if queryID == -1 {
-		queryID, err = resolveDownloadQueryID(app, sqls, "csv")
-		if err != nil {
-			return err
-		}
-	}
-
-	if len(sqls) <= queryID || queryID < 0 {
-		return fmt.Errorf("dashboard '%s' has no query for query index: %d", dashboardId, queryID)
-	}
-	query := sqls[queryID]
-	if !IsAllowedStatement(app, query) {
-		return fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
-	}
-
-	db, cleanup, err := app.GetDuckDB(ctx)
+	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, ctx, dashboardId, sqls, queryID, "csv", params, variables)
 	if err != nil {
-		return fmt.Errorf("Error getting DB: %v", err)
+		return err
 	}
 	defer cleanup()
-	conn, err := db.Connx(ctx)
-	if err != nil {
-		return fmt.Errorf("Error getting conn: %v", err)
-	}
-	defer conn.Close()
-
-	// Execute the query and get rows
-	varPrefix, varCleanup, err := getVarPrefix(app, conn, ctx, sqls[:queryID], params, variables)
-	if err != nil {
-		return fmt.Errorf("failed to get variable prefix: %w", err)
-	}
 	defer func() {
 		if varCleanup != "" {
 			if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
@@ -176,37 +261,11 @@ func StreamQueryJSON(
 		return fmt.Errorf("failed to split SQL queries: %w", err)
 	}
 
-	if queryID == -1 {
-		queryID, err = resolveDownloadQueryID(app, sqls, "json")
-		if err != nil {
-			return err
-		}
-	}
-
-	if len(sqls) <= queryID || queryID < 0 {
-		return fmt.Errorf("dashboard '%s' has no query for query index: %d", dashboardId, queryID)
-	}
-	query := sqls[queryID]
-	if !IsAllowedStatement(app, query) {
-		return fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
-	}
-
-	db, cleanup, err := app.GetDuckDB(ctx)
+	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, ctx, dashboardId, sqls, queryID, "json", params, variables)
 	if err != nil {
-		return fmt.Errorf("Error getting DB: %v", err)
+		return err
 	}
 	defer cleanup()
-	conn, err := db.Connx(ctx)
-	if err != nil {
-		return fmt.Errorf("Error getting conn: %v", err)
-	}
-	defer conn.Close()
-
-	// Execute the query and get rows
-	varPrefix, varCleanup, err := getVarPrefix(app, conn, ctx, sqls[:queryID], params, variables)
-	if err != nil {
-		return fmt.Errorf("failed to get variable prefix: %w", err)
-	}
 	defer func() {
 		if varCleanup != "" {
 			if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
@@ -425,20 +484,11 @@ func StreamQueryXLSX(
 		return fmt.Errorf("failed to split SQL queries: %w", err)
 	}
 
-	if queryID == -1 {
-		queryID, err = resolveDownloadQueryID(app, sqls, "xlsx")
-		if err != nil {
-			return err
-		}
+	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, ctx, dashboardId, sqls, queryID, "xlsx", params, variables)
+	if err != nil {
+		return err
 	}
-
-	if len(sqls) <= queryID || queryID < 0 {
-		return fmt.Errorf("dashboard '%s' has no query for query index: %d", dashboardId, queryID)
-	}
-	query := sqls[queryID]
-	if !IsAllowedStatement(app, query) {
-		return fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
-	}
+	defer cleanup()
 
 	// Create a new XLSX file
 	xlsx := excelize.NewFile()
@@ -485,24 +535,12 @@ func StreamQueryXLSX(
 		}),
 	}
 
-	db, cleanup, err := app.GetDuckDB(ctx)
-	if err != nil {
-		return fmt.Errorf("Error getting DB: %v", err)
-	}
-	defer cleanup()
-	conn, err := db.Connx(ctx)
-	if err != nil {
-		return fmt.Errorf("Error getting conn: %v", err)
-	}
-
-	// Execute the query and get rows
-	varPrefix, varCleanup, err := getVarPrefix(app, conn, ctx, sqls[:queryID], params, variables)
-	if err != nil {
-		return fmt.Errorf("failed to get variable prefix: %w", err)
-	}
 	rows, err := conn.QueryContext(ctx, varPrefix+query+";")
 	if varCleanup != "" {
 		if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
+			if rows != nil {
+				_ = rows.Close()
+			}
 			return fmt.Errorf("Error cleaning up vars in query %d: %v", queryID, cleanupErr)
 		}
 	}
@@ -567,10 +605,6 @@ func StreamQueryXLSX(
 		}
 
 		rowIdx++
-	}
-
-	if err := conn.Close(); err != nil {
-		return fmt.Errorf("Error closing conn: %v", err)
 	}
 
 	if err := rows.Err(); err != nil {
@@ -753,214 +787,7 @@ func createStyle(xlsx *excelize.File, style *excelize.Style) int {
 	return styleID
 }
 
-type varPrefixRunner struct {
-	app                    *App
-	conn                   *sqlx.Conn
-	ctx                    context.Context
-	sqlQueries             []string
-	queryParams            url.Values
-	variables              map[string]any
-	singleVars             map[string]string
-	multiVars              map[string][]string
-	sqlDefaultVars         map[string]any
-	tabStack               []*tabGroupState
-	nextIsDownload         bool
-	hideNextContentSection bool
-}
-
-func (r *varPrefixRunner) activateTab(tg *tabGroupState, val string) {
-	if !tg.isProtected {
-		r.singleVars[tg.varNameLower] = "'" + util.EscapeSQLString(val) + "'"
-	}
-}
-
-func (r *varPrefixRunner) closeTopTabGroup(endIdx int) error {
-	tg := r.tabStack[len(r.tabStack)-1]
-	if tg.hasFirstTab && tg.firstTabEndIdx == -1 {
-		tg.firstTabEndIdx = endIdx
-	}
-	if !tg.matched && tg.hasFirstTab && !tg.isProtected {
-		tg.active = true
-		tg.matched = true
-		tg.section.ActiveTab = tg.firstTabValue
-		r.activateTab(tg, tg.firstTabValue)
-		r.nextIsDownload = false
-		r.hideNextContentSection = false
-		if err := r.runRange(tg.firstTabStartIdx, tg.firstTabEndIdx, len(r.tabStack)); err != nil {
-			return err
-		}
-	}
-	r.tabStack = r.tabStack[:len(r.tabStack)-1]
-	r.nextIsDownload = false
-	r.hideNextContentSection = false
-	return nil
-}
-
-func (r *varPrefixRunner) handleTab(colTypes []*sql.ColumnType, data Rows, queryIndex int) error {
-	varName, options, err := parseTabQuery(colTypes, data)
-	if err != nil {
-		return err
-	}
-	varNameLower := strings.ToLower(varName)
-	r.nextIsDownload = false
-	r.hideNextContentSection = false
-
-	var tg *tabGroupState
-	if len(r.tabStack) > 0 && r.tabStack[len(r.tabStack)-1].varNameLower == varNameLower {
-		tg = r.tabStack[len(r.tabStack)-1]
-	} else if len(r.tabStack) >= 2 && r.tabStack[len(r.tabStack)-2].varNameLower == varNameLower {
-		if err := r.closeTopTabGroup(queryIndex); err != nil {
-			return err
-		}
-		tg = r.tabStack[len(r.tabStack)-1]
-	} else {
-		if len(r.tabStack) >= MaxTabNestingDepth {
-			return fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
-		}
-		tg = newTabGroupState(varName, r.queryParams, r.variables, r.sqlDefaultVars)
-		r.tabStack = append(r.tabStack, tg)
-	}
-
-	if val, activated := tg.applyTabOptions(options, queryIndex); activated {
-		r.activateTab(tg, val)
-	}
-	return nil
-}
-
-func (r *varPrefixRunner) runRange(startIdx int, endIdx int, baseDepth int) error {
-	for queryIndex := startIdx; queryIndex < endIdx; queryIndex++ {
-		sqlString := strings.TrimSpace(r.sqlQueries[queryIndex])
-		if sqlString == "" {
-			continue
-		}
-		if !IsAllowedStatement(r.app, sqlString) {
-			return fmt.Errorf("disallowed SQL statement in query %d", queryIndex+1)
-		}
-		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString)
-		if err != nil {
-			return err
-		}
-		if skipTab {
-			continue
-		}
-		if r.nextIsDownload {
-			r.nextIsDownload = false
-			continue
-		}
-		if r.hideNextContentSection && !canStartSection(sqlString) {
-			continue
-		}
-
-		setMatches := setVariableRegex.FindAllStringSubmatch(sqlString, -1)
-		resetMatches := resetVariableRegex.FindAllStringSubmatch(sqlString, -1)
-		for _, m := range resetMatches {
-			if len(m) > 1 {
-				delete(r.sqlDefaultVars, strings.ToLower(m[1]))
-			}
-		}
-
-		varPrefix, varCleanup := buildVarPrefixNoSearchPath(r.app, r.singleVars, r.multiVars)
-		// run query
-		data := Rows{}
-		rows, err := r.conn.QueryxContext(r.ctx, varPrefix+sqlString+";")
-		if varCleanup != "" {
-			if _, cleanupErr := r.conn.ExecContext(r.ctx, varCleanup); cleanupErr != nil {
-				return fmt.Errorf("Error cleaning up vars in query %d: %v", queryIndex, cleanupErr)
-			}
-		}
-		if err != nil {
-			return err
-		}
-		colTypes, err := rows.ColumnTypes()
-		if err != nil {
-			_ = rows.Close()
-			return err
-		}
-		for rows.Next() {
-			row, err := rows.SliceScan()
-			if err != nil {
-				if closeErr := rows.Close(); closeErr != nil {
-					return fmt.Errorf("Error closing rows after scan error. Scan Err: %v. Close Err: %v", err, closeErr)
-				}
-				return err
-			}
-			data = append(data, row)
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if len(setMatches) > 0 {
-			if err := readSQLVariables(r.ctx, r.conn, setMatches, r.sqlDefaultVars); err != nil {
-				return err
-			}
-		}
-		if isSideEffect(r.app, sqlString) {
-			continue
-		}
-
-		if isTabEnd(colTypes) {
-			r.nextIsDownload = false
-			r.hideNextContentSection = false
-			if len(r.tabStack) > 0 {
-				if err := r.closeTopTabGroup(queryIndex); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-
-		if isTab(colTypes) {
-			if err := r.handleTab(colTypes, data, queryIndex); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if isLabel(colTypes, data) {
-			continue
-		}
-
-		if isSectionTitle(colTypes, data) {
-			r.hideNextContentSection = len(data) == 0
-			continue
-		}
-
-		rInfo := getRenderInfo(colTypes, data, "", "", "", []MarkLine{})
-
-		if rInfo.Download != "" {
-			r.nextIsDownload = true
-		}
-
-		columns := []Column{}
-		for colIndex, c := range colTypes {
-			col := Column{
-				Name: c.Name(),
-				Tag:  mapTag(colIndex, rInfo),
-			}
-			columns = append(columns, col)
-		}
-		_, err = collectVars(r.singleVars, r.multiVars, r.variables, r.sqlDefaultVars, rInfo.Type, r.queryParams, columns, data)
-		if err != nil {
-			return err
-		}
-	}
-
-	for len(r.tabStack) > baseDepth {
-		if err := r.closeTopTabGroup(endIdx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []string, queryParams url.Values, variables map[string]any) (string, string, error) {
-	// TODO: currently variables have to be defined in the order they are used. create a dependency graph for queryies instead
-	variables = withDefaultRenderMode(variables)
-	singleVars, multiVars, err := getTokenVars(variables)
-	if err != nil {
-		return "", "", err
-	}
-
 	if app.InternalDBName != "" {
 		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
 		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
@@ -968,22 +795,24 @@ func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []s
 		}
 	}
 
-	runner := &varPrefixRunner{
-		app:            app,
-		conn:           conn,
-		ctx:            ctx,
-		sqlQueries:     sqlQueries,
-		queryParams:    queryParams,
-		variables:      variables,
-		singleVars:     singleVars,
-		multiVars:      multiVars,
-		sqlDefaultVars: make(map[string]any),
+	var exec *sqlExecRunner
+	hooks := sqlExecHooks{
+		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
+			return false, err
+		},
 	}
 
-	if err := runner.runRange(0, len(sqlQueries), 0); err != nil {
+	var err error
+	exec, err = newSQLExecRunner(app, ctx, conn, "", sqlQueries, queryParams, variables, hooks)
+	if err != nil {
 		return "", "", err
 	}
 
-	varPrefix, varCleanup := buildVarPrefix(app, runner.singleVars, runner.multiVars)
+	if err := exec.runRange(0, len(sqlQueries), 0); err != nil {
+		return "", "", err
+	}
+
+	varPrefix, varCleanup := buildVarPrefix(app, exec.singleVars, exec.multiVars)
 	return varPrefix, varCleanup, nil
 }

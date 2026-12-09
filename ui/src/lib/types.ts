@@ -207,7 +207,7 @@ export type TabsSection = {
   type: "tabs";
   class?: string;
   variable: string;
-  activeTab: string;
+  activeTab?: string;
   isTopLevel?: boolean;
   tabs: TabOption[];
   sections: DashboardSection[];

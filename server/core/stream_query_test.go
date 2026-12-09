@@ -359,3 +359,177 @@ SELECT src, getvariable('current_tab') AS tab FROM tab_tmp;`
 		t.Errorf("CSV output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestStreamQueryTabsSecurity(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	defer sdb.Close()
+	if err := InitSQLite(sdb); err != nil {
+		t.Fatalf("failed to init sqlite: %v", err)
+	}
+
+	db, err := sqlx.Open("duckdb", "")
+	if err != nil {
+		t.Fatalf("failed to open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := initDuckDB(db); err != nil {
+		t.Fatalf("failed to init duckdb: %v", err)
+	}
+
+	app := &App{
+		Sqlite: sdb,
+		DuckDB: db,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	ctx := context.Background()
+
+	insertDash := func(id, content string) {
+		t.Helper()
+		_, err := sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
+			VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+			id, "dashboard", id, content, "public")
+		if err != nil {
+			t.Fatalf("failed to insert dashboard %s: %v", id, err)
+		}
+	}
+
+	t.Run("SR-01: reject CSV/JSON/XLSX download of inactive conditional tab", func(t *testing.T) {
+		insertDash("sr01-cond", `
+			SELECT 'Admin'::TAB AS view WHERE getvariable('role') = 'admin';
+			SELECT 'SECRET_ALL_TENANTS_ROW' AS secret_data;
+			SELECT 'Customer'::TAB AS view;
+			SELECT 'PUBLIC_ROW' AS public_data;
+		`)
+
+		for _, tc := range []struct {
+			name string
+			fn   func(buf *bytes.Buffer) error
+		}{
+			{"CSV", func(buf *bytes.Buffer) error {
+				return StreamQueryCSV(app, ctx, "sr01-cond", url.Values{}, 1, map[string]any{"role": "customer"}, buf)
+			}},
+			{"JSON", func(buf *bytes.Buffer) error {
+				return StreamQueryJSON(app, ctx, "sr01-cond", url.Values{}, 1, map[string]any{"role": "customer"}, buf)
+			}},
+			{"XLSX", func(buf *bytes.Buffer) error {
+				return StreamQueryXLSX(app, ctx, "sr01-cond", url.Values{}, 1, map[string]any{"role": "customer"}, buf)
+			}},
+		} {
+			buf := &bytes.Buffer{}
+			err := tc.fn(buf)
+			if err == nil {
+				t.Errorf("%s: expected error downloading inactive conditional tab, got nil (output: %q)", tc.name, buf.String())
+			}
+			if strings.Contains(buf.String(), "SECRET_ALL_TENANTS_ROW") {
+				t.Errorf("%s: leaked secret data in output", tc.name)
+			}
+		}
+
+		// Authorized admin can download query 1
+		buf := &bytes.Buffer{}
+		if err := StreamQueryCSV(app, ctx, "sr01-cond", url.Values{"view": []string{"Admin"}}, 1, map[string]any{"role": "admin"}, buf); err != nil {
+			t.Fatalf("admin StreamQueryCSV failed: %v", err)
+		}
+		if !strings.Contains(buf.String(), "SECRET_ALL_TENANTS_ROW") {
+			t.Errorf("expected admin data, got %q", buf.String())
+		}
+	})
+
+	t.Run("SR-01: reject download of Tab 1 when Tab 2 is selected (no truncation fallback)", func(t *testing.T) {
+		insertDash("sr01-inactive-tab1", `
+			SELECT 'Tab 1'::TAB;
+			SELECT 'TAB1_DATA' AS d;
+			SELECT 'Tab 2'::TAB;
+			SELECT 'TAB2_DATA' AS d;
+		`)
+
+		buf := &bytes.Buffer{}
+		err := StreamQueryCSV(app, ctx, "sr01-inactive-tab1", url.Values{"current_tab": []string{"Tab 2"}}, 1, nil, buf)
+		if err == nil {
+			t.Fatalf("expected error downloading Tab 1 while Tab 2 is active, got output: %q", buf.String())
+		}
+	})
+
+	t.Run("SR-01: reject download of query inside hidden SECTION WHERE FALSE", func(t *testing.T) {
+		insertDash("sr01-hidden-sec", `
+			SELECT 'Hidden'::SECTION WHERE FALSE;
+			SELECT 'HIDDEN_SECRET' AS d;
+		`)
+
+		buf := &bytes.Buffer{}
+		err := StreamQueryCSV(app, ctx, "sr01-hidden-sec", url.Values{}, 1, nil, buf)
+		if err == nil {
+			t.Fatalf("expected error downloading hidden section query, got output: %q", buf.String())
+		}
+	})
+
+	t.Run("SR-01: query_id=-1 resolves only within active tab and rejects when no tab active", func(t *testing.T) {
+		insertDash("sr01-auto-id", `
+			SELECT 'Admin'::TAB AS view;
+			SELECT 'admin_export'::DOWNLOAD_CSV AS CSV;
+			SELECT 'ADMIN_SECRET' AS v;
+			SELECT 'Public'::TAB AS view;
+			SELECT 'public_export'::DOWNLOAD_CSV AS CSV;
+			SELECT 'PUBLIC_VAL' AS v;
+		`)
+
+		// Active tab = Public -> auto-resolves to Public's query
+		buf := &bytes.Buffer{}
+		if err := StreamQueryCSV(app, ctx, "sr01-auto-id", url.Values{"view": []string{"Public"}}, -1, nil, buf); err != nil {
+			t.Fatalf("expected Public auto-resolution to succeed, got: %v", err)
+		}
+		if !strings.Contains(buf.String(), "PUBLIC_VAL") || strings.Contains(buf.String(), "ADMIN_SECRET") {
+			t.Errorf("unexpected output: %q", buf.String())
+		}
+
+		// JWT mismatch -> no tab active -> query_id=-1 must reject
+		bufMismatch := &bytes.Buffer{}
+		err := StreamQueryCSV(app, ctx, "sr01-auto-id", url.Values{}, -1, map[string]any{"view": "None"}, bufMismatch)
+		if err == nil {
+			t.Fatalf("expected error when JWT matches no tab, got output: %q", bufMismatch.String())
+		}
+	})
+
+	t.Run("SR-04a: DOWNLOAD_PDF immediately before TAB does not skip TAB in StreamQueryCSV", func(t *testing.T) {
+		insertDash("sr04a-pdf-tab", `
+			SELECT 'Report'::DOWNLOAD_PDF AS PDF;
+			SELECT 'Tab 1'::TAB;
+			SELECT 't1' AS v;
+			SELECT 'Tab 2'::TAB;
+			SELECT 't2' AS v, getvariable('current_tab') AS tab;
+		`)
+
+		buf := &bytes.Buffer{}
+		if err := StreamQueryCSV(app, ctx, "sr04a-pdf-tab", url.Values{"current_tab": []string{"Tab 2"}}, 4, nil, buf); err != nil {
+			t.Fatalf("StreamQueryCSV after DOWNLOAD_PDF failed: %v", err)
+		}
+		got := strings.TrimSpace(buf.String())
+		want := "v,tab\nt2,Tab 2"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("Fallback replay works in StreamQueryCSV for invalid URL tab param", func(t *testing.T) {
+		insertDash("tab-fallback-csv", `
+			SELECT 'Tab 1'::TAB;
+			CREATE TEMP TABLE t1_data AS (SELECT 'from_fallback' AS src);
+			SELECT src, getvariable('current_tab') AS tab FROM t1_data;
+			SELECT 'Tab 2'::TAB;
+			SELECT 't2' AS src;
+		`)
+
+		buf := &bytes.Buffer{}
+		if err := StreamQueryCSV(app, ctx, "tab-fallback-csv", url.Values{"current_tab": []string{"Invalid"}}, 2, nil, buf); err != nil {
+			t.Fatalf("StreamQueryCSV fallback replay failed: %v", err)
+		}
+		got := strings.TrimSpace(buf.String())
+		want := "src,tab\nfrom_fallback,Tab 1"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+}

@@ -3,6 +3,7 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -61,6 +62,44 @@ type Section struct {
 	IsTopLevel bool        `json:"isTopLevel,omitempty"`
 	Tabs       []TabOption `json:"tabs,omitempty"`
 	Sections   []Section   `json:"sections,omitempty"`
+}
+
+func (s Section) MarshalJSON() ([]byte, error) {
+	if s.Type == "tabs" {
+		tabs := s.Tabs
+		if tabs == nil {
+			tabs = []TabOption{}
+		}
+		sections := s.Sections
+		if sections == nil {
+			sections = []Section{}
+		}
+		return json.Marshal(struct {
+			Title      *string     `json:"title,omitempty"`
+			Subtitle   *string     `json:"subtitle,omitempty"`
+			Tooltip    *string     `json:"tooltip,omitempty"`
+			Class      *string     `json:"class,omitempty"`
+			Type       string      `json:"type"`
+			Variable   string      `json:"variable"`
+			ActiveTab  string      `json:"activeTab,omitempty"`
+			IsTopLevel bool        `json:"isTopLevel,omitempty"`
+			Tabs       []TabOption `json:"tabs"`
+			Sections   []Section   `json:"sections"`
+		}{
+			Title:      s.Title,
+			Subtitle:   s.Subtitle,
+			Tooltip:    s.Tooltip,
+			Class:      s.Class,
+			Type:       s.Type,
+			Variable:   s.Variable,
+			ActiveTab:  s.ActiveTab,
+			IsTopLevel: s.IsTopLevel,
+			Tabs:       tabs,
+			Sections:   sections,
+		})
+	}
+	type sectionAlias Section
+	return json.Marshal(sectionAlias(s))
 }
 
 type Rows [][]any

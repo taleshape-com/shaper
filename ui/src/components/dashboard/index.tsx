@@ -361,7 +361,7 @@ const DataView = ({
   const countContentSections = (list: DashboardSection[]): number =>
     list.reduce((acc, s) => {
       if (s.type === "content") return acc + 1;
-      if (s.type === "tabs") return acc + countContentSections(s.sections);
+      if (s.type === "tabs") return acc + countContentSections(s.sections ?? []);
       return acc;
     }, 0);
 
@@ -370,7 +370,7 @@ const DataView = ({
       if (s.type === "content") {
         return acc + s.queries.filter(q => q.render.type !== "placeholder").length;
       }
-      if (s.type === "tabs") return acc + countContentQueries(s.sections);
+      if (s.type === "tabs") return acc + countContentQueries(s.sections ?? []);
       return acc;
     }, 0);
 
@@ -508,7 +508,7 @@ const DataView = ({
             vars={vars}
             onChange={onVarsChanged}
           >
-            {renderSections(tabSection.sections, tabKey, false)}
+            {renderSections(tabSection.sections ?? [], tabKey, false)}
           </DashboardTabs>
         );
       }

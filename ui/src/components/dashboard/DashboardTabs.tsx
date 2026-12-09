@@ -9,7 +9,7 @@ import DashboardTooltip from "./DashboardTooltip";
 type DashboardTabsProps = {
   idPrefix: string;
   variable: string;
-  activeTab: string;
+  activeTab?: string;
   isTopLevel?: boolean;
   tabs: TabOption[];
   vars?: VarsParamSchema;
@@ -34,10 +34,10 @@ function DashboardTabs ({
   }
 
   const isPdf = getRenderMode() === "pdf";
-  const resolvedActive = tabs.some((t) => t.value === activeTab)
-    ? activeTab
-    : tabs[0].value;
-  const activeOption = tabs.find((t) => t.value === resolvedActive) ?? tabs[0];
+  const activeOption = activeTab !== undefined
+    ? tabs.find((t) => t.value === activeTab)
+    : undefined;
+  const resolvedActive = activeOption?.value;
 
   const handleSelect = (nextValue: string) => {
     if (nextValue === resolvedActive) {
@@ -197,7 +197,7 @@ function DashboardTabs ({
 
       <div
         role="tabpanel"
-        aria-labelledby={toCssId(`${idPrefix}${variable}-${resolvedActive}`)}
+        aria-labelledby={resolvedActive !== undefined ? toCssId(`${idPrefix}${variable}-${resolvedActive}`) : undefined}
         className="shaper-tab-panel outline-none"
       >
         {children}

@@ -49,8 +49,8 @@ var (
 	singleQuoteEscapedRegex = regexp.MustCompile(`(?s)^'(?:[^']|'')*'$`)
 	boxplotRegex            = regexp.MustCompile(`(?is)^boxplot\(.+\)$`)
 	closeStyleTagRegex      = regexp.MustCompile(`(?i)<\s*/\s*style`)
-	isCSSRegex              = regexp.MustCompile(`(?i)(::\s*CSS\b|\bAS\s+CSS\b)`)
-	canStartSectionRegex    = regexp.MustCompile(`(?i)(::\s*(SECTION|DROPDOWN|DROPDOWN_MULTI|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|INPUT|TAB|TAB_END)\b|\bAS\s+(SECTION|DROPDOWN|DROPDOWN_MULTI|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|INPUT|TAB|TAB_END)\s*\))`)
+	isCSSRegex              = regexp.MustCompile(`(?is)(::\s*CSS\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+CSS\s*\))`)
+	canStartSectionRegex    = regexp.MustCompile(`(?is)(::\s*(SECTION|DROPDOWN|DROPDOWN_MULTI|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|INPUT|TAB|TAB_END)\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+(SECTION|DROPDOWN|DROPDOWN_MULTI|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|INPUT|TAB|TAB_END)\s*\))`)
 )
 
 func getNameIfSet(name string) string {
@@ -66,582 +66,6 @@ type DashboardQuery struct {
 	Visibility *string
 }
 
-type dashboardRunner struct {
-	app            *App
-	ctx            context.Context
-	conn           *sqlx.Conn
-	dashboardQuery DashboardQuery
-	queryParams    url.Values
-	variables      map[string]any
-	sqls           []string
-
-	result                 GetResult
-	singleVars             map[string]string
-	multiVars              map[string][]string
-	definedVars            map[string]bool
-	sqlDefaultVars         map[string]any
-	unsetVarsMap           map[string]bool
-	unsetVariables         []string
-	downloadLinkParams     url.Values
-	tabStack               []*tabGroupState
-	nextLabel              string
-	nextSubtitle           string
-	nextTooltip            string
-	nextClass              string
-	nextLink               string
-	nextLinkNewTab         bool
-	hideNextContentSection bool
-	nextIsDownload         bool
-	nextMarkLines          []MarkLine
-	minTimeValue           int64
-	maxTimeValue           int64
-	headerImage            string
-	footerLink             string
-	footerLinkText         string
-	customCSS              []string
-}
-
-func (r *dashboardRunner) currentSections() *[]Section {
-	if len(r.tabStack) > 0 {
-		return &r.tabStack[len(r.tabStack)-1].section.Sections
-	}
-	return &r.result.Sections
-}
-
-func (r *dashboardRunner) resetPendingModifiers() {
-	r.nextLabel = ""
-	r.nextSubtitle = ""
-	r.nextTooltip = ""
-	r.nextClass = ""
-	r.nextLink = ""
-	r.nextLinkNewTab = false
-	r.nextMarkLines = []MarkLine{}
-	r.nextIsDownload = false
-	r.hideNextContentSection = false
-}
-
-func (r *dashboardRunner) activateTab(tg *tabGroupState, val string) {
-	if !tg.isProtected {
-		r.singleVars[tg.varNameLower] = "'" + util.EscapeSQLString(val) + "'"
-		r.definedVars[tg.varNameLower] = true
-		r.downloadLinkParams.Set(tg.varName, val)
-	}
-}
-
-func (r *dashboardRunner) closeTopTabGroup(endIdx int) error {
-	tg := r.tabStack[len(r.tabStack)-1]
-	if tg.hasFirstTab && tg.firstTabEndIdx == -1 {
-		tg.firstTabEndIdx = endIdx
-	}
-	if !tg.matched && tg.hasFirstTab && !tg.isProtected {
-		tg.active = true
-		tg.matched = true
-		tg.section.ActiveTab = tg.firstTabValue
-		r.activateTab(tg, tg.firstTabValue)
-		r.resetPendingModifiers()
-		if err := r.runRange(tg.firstTabStartIdx, tg.firstTabEndIdx, len(r.tabStack)); err != nil {
-			return err
-		}
-	}
-	r.tabStack = r.tabStack[:len(r.tabStack)-1]
-	r.resetPendingModifiers()
-	if len(tg.section.Tabs) > 0 {
-		parentSections := r.currentSections()
-		*parentSections = append(*parentSections, tg.section)
-	}
-	return nil
-}
-
-func (r *dashboardRunner) handleTab(colTypes []*sql.ColumnType, queryRows Rows, queryIndex int) error {
-	varName, options, err := parseTabQuery(colTypes, queryRows)
-	if err != nil {
-		return err
-	}
-	varNameLower := strings.ToLower(varName)
-	r.resetPendingModifiers()
-
-	var tg *tabGroupState
-	if len(r.tabStack) > 0 && r.tabStack[len(r.tabStack)-1].varNameLower == varNameLower {
-		tg = r.tabStack[len(r.tabStack)-1]
-	} else if len(r.tabStack) >= 2 && r.tabStack[len(r.tabStack)-2].varNameLower == varNameLower {
-		// Sibling of outer tab group implicitly closes inner tab group
-		if err := r.closeTopTabGroup(queryIndex); err != nil {
-			return err
-		}
-		tg = r.tabStack[len(r.tabStack)-1]
-	} else {
-		if len(r.tabStack) >= MaxTabNestingDepth {
-			return fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
-		}
-		tg = newTabGroupState(varName, r.queryParams, r.variables, r.sqlDefaultVars)
-		r.tabStack = append(r.tabStack, tg)
-	}
-
-	if val, activated := tg.applyTabOptions(options, queryIndex); activated {
-		r.activateTab(tg, val)
-	}
-	return nil
-}
-
-func (r *dashboardRunner) handleTabEnd(queryIndex int) error {
-	r.resetPendingModifiers()
-	if len(r.tabStack) == 0 {
-		return nil
-	}
-	return r.closeTopTabGroup(queryIndex)
-}
-
-func (r *dashboardRunner) recordUnsetVars(sqlString string) {
-	matches := getVariableRegex.FindAllStringSubmatch(sqlString, -1)
-	for _, m := range matches {
-		if len(m) > 1 {
-			varName := strings.ToLower(m[1])
-			if !r.definedVars[varName] && !r.unsetVarsMap[varName] {
-				r.unsetVarsMap[varName] = true
-				r.unsetVariables = append(r.unsetVariables, varName)
-			}
-		}
-	}
-}
-
-func (r *dashboardRunner) runRange(startIdx int, endIdx int, baseDepth int) error {
-	for queryIndex := startIdx; queryIndex < endIdx; queryIndex++ {
-		sqlString := strings.TrimSpace(r.sqls[queryIndex])
-		if sqlString == "" {
-			continue
-		}
-
-		if !IsAllowedStatement(r.app, sqlString) {
-			return fmt.Errorf("Disallowed SQL statement in query %d", queryIndex+1)
-		}
-
-		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString)
-		if err != nil {
-			return err
-		}
-		if skipTab {
-			continue
-		}
-
-		if r.nextIsDownload {
-			r.recordUnsetVars(sqlString)
-			r.nextIsDownload = false
-			continue
-		}
-		if r.hideNextContentSection && !canStartSection(sqlString) && !isCSSQuery(sqlString) {
-			continue
-		}
-
-		// Check for getvariable('varname') references before running query
-		r.recordUnsetVars(sqlString)
-
-		// Check for SET VARIABLE statements in SQL
-		setMatches := setVariableRegex.FindAllStringSubmatch(sqlString, -1)
-		for _, m := range setMatches {
-			if len(m) > 1 {
-				varName := strings.ToLower(m[1])
-				r.definedVars[varName] = true
-			}
-		}
-		resetMatches := resetVariableRegex.FindAllStringSubmatch(sqlString, -1)
-		for _, m := range resetMatches {
-			if len(m) > 1 {
-				varName := strings.ToLower(m[1])
-				if varName != RenderModeVarName {
-					delete(r.definedVars, varName)
-				}
-				delete(r.sqlDefaultVars, varName)
-			}
-		}
-
-		queryRows, colTypes, err := r.app.runDashboardQuery(r.ctx, r.conn, sqlString, queryIndex, r.dashboardQuery.ID, r.singleVars, r.multiVars)
-		if err != nil {
-			return err
-		}
-		if len(setMatches) > 0 {
-			if err := readSQLVariables(r.ctx, r.conn, setMatches, r.sqlDefaultVars); err != nil {
-				return err
-			}
-		}
-
-		query := Query{Columns: []Column{}, Rows: queryRows}
-
-		if isSideEffect(r.app, sqlString) {
-			continue
-		}
-
-		if isTabEnd(colTypes) {
-			if err := r.handleTabEnd(queryIndex); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if isTab(colTypes) {
-			if err := r.handleTab(colTypes, query.Rows, queryIndex); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if isLabel(colTypes, query.Rows) {
-			_, labelIndex := findColumnByTag(colTypes, "LABEL")
-			if labelIndex >= 0 {
-				r.nextLabel = getUnionStringValue(query.Rows, labelIndex)
-			}
-			_, subtitleIndex := findColumnByTag(colTypes, "SUBTITLE")
-			if subtitleIndex >= 0 {
-				r.nextSubtitle = getUnionStringValue(query.Rows, subtitleIndex)
-			}
-			_, tooltipIndex := findColumnByTag(colTypes, "TOOLTIP")
-			if tooltipIndex >= 0 {
-				r.nextTooltip = getUnionStringValue(query.Rows, tooltipIndex)
-			}
-			_, classIndex := findColumnByTag(colTypes, "CLASS")
-			if classIndex >= 0 {
-				r.nextClass = formatClasses(getUnionStringValue(query.Rows, classIndex))
-			}
-			_, linkIndex := findColumnByTag(colTypes, "LINK")
-			if linkIndex >= 0 {
-				r.nextLink = getUnionStringValue(query.Rows, linkIndex)
-				r.nextLinkNewTab = false
-			}
-			_, linkNewTabIndex := findColumnByTag(colTypes, "LINK_NEWTAB")
-			if linkNewTabIndex >= 0 {
-				r.nextLink = getUnionStringValue(query.Rows, linkNewTabIndex)
-				r.nextLinkNewTab = true
-			}
-			continue
-		}
-
-		if isSectionTitle(colTypes, query.Rows) {
-			sections := r.currentSections()
-			if sLen := len(*sections); sLen == 0 || (*sections)[sLen-1].Type != "header" || (*sections)[sLen-1].Title != nil || (*sections)[sLen-1].Subtitle != nil || (*sections)[sLen-1].Tooltip != nil || (*sections)[sLen-1].Class != nil {
-				*sections = append(*sections, Section{
-					Type:    "header",
-					Queries: []Query{},
-				})
-			}
-			r.hideNextContentSection = false
-			lastSection := &(*sections)[len(*sections)-1]
-			if len(query.Rows) == 0 {
-				r.hideNextContentSection = true
-				continue
-			}
-			_, sectionIndex := findColumnByTag(colTypes, "SECTION")
-			sectionTitle := getUnionStringValue(query.Rows, sectionIndex)
-			if sectionTitle == "" {
-				lastSection.Title = nil
-			} else {
-				lastSection.Title = &sectionTitle
-			}
-			_, subtitleIndex := findColumnByTag(colTypes, "SUBTITLE")
-			sectionSubtitle := getUnionStringValue(query.Rows, subtitleIndex)
-			if sectionSubtitle == "" && r.nextSubtitle != "" {
-				sectionSubtitle = r.nextSubtitle
-				r.nextSubtitle = ""
-			}
-			if sectionSubtitle == "" {
-				lastSection.Subtitle = nil
-			} else {
-				lastSection.Subtitle = &sectionSubtitle
-			}
-			_, tooltipIndex := findColumnByTag(colTypes, "TOOLTIP")
-			sectionTooltip := getUnionStringValue(query.Rows, tooltipIndex)
-			if sectionTooltip == "" && r.nextTooltip != "" {
-				sectionTooltip = r.nextTooltip
-				r.nextTooltip = ""
-			}
-			if sectionTooltip == "" {
-				lastSection.Tooltip = nil
-			} else {
-				lastSection.Tooltip = &sectionTooltip
-			}
-			_, classIndex := findColumnByTag(colTypes, "CLASS")
-			sectionClass := formatClasses(getUnionStringValue(query.Rows, classIndex))
-			if sectionClass == "" && r.nextClass != "" {
-				sectionClass = r.nextClass
-				r.nextClass = ""
-			}
-			if sectionClass == "" {
-				lastSection.Class = nil
-			} else {
-				lastSection.Class = &sectionClass
-			}
-			continue
-		}
-
-		if isReload(colTypes, query.Rows) {
-			if r.result.ReloadAt != 0 {
-				return fmt.Errorf("Multiple RELOAD queries in dashboard %s", r.dashboardQuery.ID)
-			}
-			r.result.ReloadAt = getScheduleTime(query.Rows)
-			continue
-		}
-
-		if isHeaderImage(colTypes, query.Rows) {
-			r.headerImage = getSingleValue(query.Rows)
-			continue
-		}
-		if isFooterLink(colTypes, query.Rows) {
-			r.footerLink = getSingleValue(query.Rows)
-			if col, _ := findColumnByTag(colTypes, "FOOTER_LINK"); col != nil {
-				r.footerLinkText = getNameIfSet(col.Name())
-			}
-			continue
-		}
-
-		if isCSS(colTypes) {
-			cssIndices := findAllColumnsByTag(colTypes, "CSS")
-			for _, row := range query.Rows {
-				for _, colIdx := range cssIndices {
-					if colIdx < len(row) {
-						if str := getUnionOrString(row[colIdx]); str != "" {
-							r.customCSS = append(r.customCSS, sanitizeCSS(str))
-						}
-					}
-				}
-			}
-			continue
-		}
-
-		if lines, ok := getMarkLines(colTypes, query.Rows); ok {
-			r.nextMarkLines = append(r.nextMarkLines, lines...)
-			continue
-		}
-
-		rInfo := getRenderInfo(colTypes, query.Rows, r.nextLabel, r.nextSubtitle, r.nextTooltip, r.nextMarkLines)
-		var classValue *string
-		if r.nextClass != "" {
-			c := r.nextClass
-			classValue = &c
-		}
-		var linkValue *string
-		if r.nextLink != "" {
-			l := r.nextLink
-			linkValue = &l
-		}
-		query.Render = Render{
-			Type:            rInfo.Type,
-			Label:           rInfo.Label,
-			Subtitle:        rInfo.Subtitle,
-			Tooltip:         rInfo.Tooltip,
-			Class:           classValue,
-			Link:            linkValue,
-			LinkNewTab:      r.nextLinkNewTab,
-			GaugeCategories: rInfo.GaugeCategories,
-			MarkLines:       rInfo.MarkLines,
-		}
-
-		if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
-			r.nextIsDownload = true
-		}
-
-		timeColumnIndices := map[int]bool{}
-
-		for colIndex, c := range colTypes {
-			nullable, ok := c.Nullable()
-			tag := mapTag(colIndex, rInfo)
-			colType, err := mapDBType(c.DatabaseTypeName(), colIndex, query.Rows)
-			if err != nil {
-				return err
-			}
-			if isTimeType(colType) {
-				timeColumnIndices[colIndex] = true
-			}
-			col := Column{
-				Name:     c.Name(),
-				Type:     colType,
-				Nullable: ok && nullable,
-				Tag:      tag,
-			}
-			query.Columns = append(query.Columns, col)
-			if tag == "download" && len(query.Rows) > 0 {
-				v := query.Rows[0][colIndex]
-				filename := ""
-				if v != nil {
-					filename = v.(duckdb.Union).Value.(string)
-				}
-				queryString := ""
-				linkParams := url.Values{}
-				// Using query params directly for pdf, but using downloadLinkParams for other downloads since there we don't collect vars again.
-				// This matters especially for vars that are not explicitly set and need to be populated with their default value.
-				// Hope we can simplify this in the future.
-				if rInfo.Download == "pdf" {
-					if len(r.queryParams) > 0 {
-						vars, err := json.Marshal(r.queryParams)
-						if err != nil {
-							return fmt.Errorf("failed to json marshal params for download link: %w", err)
-						}
-						linkParams.Add("vars", base64.StdEncoding.EncodeToString(vars))
-					}
-				} else {
-					vars, err := json.Marshal(r.downloadLinkParams)
-					if err != nil {
-						return fmt.Errorf("failed to json marshal params for download link: %w", err)
-					}
-					linkParams.Add("vars", base64.StdEncoding.EncodeToString(vars))
-					linkParams.Add("query_id", strconv.Itoa(queryIndex+1))
-				}
-				if len(linkParams) > 0 {
-					queryString = "?" + linkParams.Encode()
-				}
-				if rInfo.Download == "pdf" {
-					id := r.dashboardQuery.ID
-					if rInfo.DownloadIdIndex != nil {
-						v := query.Rows[0][*rInfo.DownloadIdIndex]
-						if v == nil {
-							id = ""
-						} else {
-							id = v.(duckdb.Union).Value.(string)
-						}
-					}
-					query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", id, url.QueryEscape(filename), rInfo.Download, queryString)
-				} else {
-					query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", r.dashboardQuery.ID, url.QueryEscape(filename), rInfo.Download, queryString)
-				}
-			}
-		}
-
-		defaultVal, err := collectVars(r.singleVars, r.multiVars, r.variables, r.sqlDefaultVars, rInfo.Type, r.queryParams, query.Columns, query.Rows)
-		if err != nil {
-			return err
-		}
-		if defaultVal != nil {
-			query.Render.DefaultValue = defaultVal
-		}
-		for k := range r.singleVars {
-			r.definedVars[k] = true
-		}
-		for k := range r.multiVars {
-			r.definedVars[k] = true
-		}
-		err = collectDownloadLinkParams(r.downloadLinkParams, r.sqlDefaultVars, rInfo.Type, r.queryParams, query.Columns, query.Rows)
-		if err != nil {
-			return err
-		}
-
-		for _, row := range query.Rows {
-			for i, cell := range row {
-				colType := query.Columns[i].Type
-				if u, ok := cell.(duckdb.Union); ok {
-					if f, ok := u.Value.(float64); ok {
-						u.Value = normalizeUnionFloat64(f)
-					}
-					cell = u.Value
-					row[i] = u.Value
-				}
-				if t, ok := cell.(time.Time); ok {
-					if colType == "time" {
-						row[i] = formatTime(t)
-						continue
-					}
-					ms := t.UnixMilli()
-					// Find min/max time for index axis
-					if query.Columns[i].Tag == "index" {
-						if ms > r.maxTimeValue {
-							r.maxTimeValue = ms
-						} else if ms < r.minTimeValue {
-							r.minTimeValue = ms
-						}
-					}
-					if colType == "string" {
-						row[i] = strconv.FormatInt(ms, 10)
-					} else {
-						row[i] = ms
-					}
-					continue
-				}
-				if n, ok := cell.(float32); ok {
-					f := float64(n)
-					if math.IsNaN(f) || math.IsInf(f, 0) {
-						row[i] = nil
-					} else if colType == "string" {
-						row[i] = strconv.FormatFloat(f, 'f', -1, 32)
-					} else {
-						row[i] = normalizeUnionFloat64(f)
-					}
-					continue
-				}
-				if n, ok := cell.(float64); ok {
-					if math.IsNaN(n) || math.IsInf(n, 0) {
-						row[i] = nil
-					} else if colType == "string" {
-						row[i] = strconv.FormatFloat(n, 'f', -1, 64)
-					}
-					continue
-				}
-				if colTypes[i].DatabaseTypeName() == "UUID" {
-					if byteSlice, ok := cell.([]uint8); ok {
-						row[i] = formatUUID(byteSlice)
-					}
-					continue
-				}
-				if colType == "duration" {
-					v := row[i]
-					if v != nil {
-						row[i] = formatInterval(v)
-					}
-					continue
-				}
-				if colType == "stringArray" {
-					if arr, ok := cell.([]any); ok {
-						s := make([]string, len(arr))
-						for i, v := range arr {
-							s[i] = fmt.Sprintf("%v", v)
-						}
-						row[i] = strings.Join(s, ", ")
-						continue
-					}
-				}
-				if colType == "number" {
-					if d, ok := cell.(duckdb.Decimal); ok {
-						row[i] = d.Float64()
-					}
-				}
-				if colType == "object" || colType == "struct" || colType == "map" {
-					row[i] = duckMapToMap(cell)
-				}
-			}
-		}
-
-		wantedSectionType := "content"
-		if query.Render.Type == "dropdown" || query.Render.Type == "dropdownMulti" || query.Render.Type == "button" || query.Render.Type == "datepicker" || query.Render.Type == "daterangePicker" || query.Render.Type == "input" {
-			wantedSectionType = "header"
-		}
-		sections := r.currentSections()
-		if len(*sections) != 0 && (*sections)[len(*sections)-1].Type == wantedSectionType {
-			lastSection := &(*sections)[len(*sections)-1]
-			lastSection.Queries = append(lastSection.Queries, query)
-		} else {
-			if !r.hideNextContentSection || wantedSectionType != "content" {
-				*sections = append(*sections, Section{
-					Type:    wantedSectionType,
-					Queries: []Query{query},
-				})
-			}
-			if wantedSectionType == "header" {
-				r.hideNextContentSection = false
-			}
-		}
-
-		r.nextLabel = ""
-		r.nextSubtitle = ""
-		r.nextTooltip = ""
-		r.nextClass = ""
-		r.nextLink = ""
-		r.nextLinkNewTab = false
-		r.nextMarkLines = []MarkLine{}
-	}
-
-	for len(r.tabStack) > baseDepth {
-		if err := r.closeTopTabGroup(endIdx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // QueryDashboard is where most of the complexity of the dashboarding functionality lies.
 // It executes the SQL and generates a dashboard definition from the results that can be rendered in the frontend.
 func QueryDashboard(app *App, ctx context.Context, dashboardQuery DashboardQuery, queryParams url.Values, variables map[string]any) (GetResult, error) {
@@ -655,317 +79,387 @@ func QueryDashboard(app *App, ctx context.Context, dashboardQuery DashboardQuery
 		return result, err
 	}
 
-	variables = withDefaultRenderMode(variables)
-	singleVars, multiVars, err := getTokenVars(variables)
-	if err != nil {
-		return result, err
-	}
-
-	definedVars := make(map[string]bool)
-	for k := range singleVars {
-		definedVars[k] = true
-	}
-	for k := range multiVars {
-		definedVars[k] = true
-	}
-
 	conn, cleanup, err := app.getDashboardConn(ctx)
 	if err != nil {
 		return result, err
 	}
 	defer cleanup()
 
-	runner := &dashboardRunner{
-		app:                app,
-		ctx:                ctx,
-		conn:               conn,
-		dashboardQuery:     dashboardQuery,
-		queryParams:        queryParams,
-		variables:          variables,
-		sqls:               sqls,
-		result:             result,
-		singleVars:         singleVars,
-		multiVars:          multiVars,
-		definedVars:        definedVars,
-		sqlDefaultVars:     make(map[string]any),
-		unsetVarsMap:       make(map[string]bool),
-		unsetVariables:     []string{},
-		downloadLinkParams: url.Values{},
-		nextMarkLines:      []MarkLine{},
-		minTimeValue:       math.MaxInt64,
-	}
+	unsetVarsMap := make(map[string]bool)
+	unsetVariables := []string{}
+	downloadLinkParams := url.Values{}
+	minTimeValue := int64(math.MaxInt64)
+	maxTimeValue := int64(0)
+	headerImage := ""
+	footerLink := ""
+	footerLinkText := ""
+	customCSS := []string{}
 
-	if err := runner.runRange(0, len(sqls), 0); err != nil {
-		return runner.result, err
-	}
-	if err := conn.Close(); err != nil {
-		return runner.result, fmt.Errorf("Error closing conn: %v", err)
-	}
+	var exec *sqlExecRunner
 
-	markTopLevelTabs(runner.result.Sections)
-
-	if len(runner.result.Sections) > 0 {
-		firstSection := runner.result.Sections[0]
-		if firstSection.Title != nil {
-			runner.result.Name = *firstSection.Title
+	currentSections := func() *[]Section {
+		if len(exec.tabStack) > 0 {
+			return &exec.tabStack[len(exec.tabStack)-1].section.Sections
 		}
-	}
-	runner.result.MinTimeValue = runner.minTimeValue
-	runner.result.MaxTimeValue = runner.maxTimeValue
-	if runner.headerImage != "" {
-		runner.result.HeaderImage = &runner.headerImage
-	}
-	if runner.footerLink != "" {
-		runner.result.FooterLink = &runner.footerLink
-		if runner.footerLinkText != "" {
-			runner.result.FooterLinkText = &runner.footerLinkText
-		}
-	}
-	if len(runner.unsetVariables) > 0 {
-		runner.result.UnsetVariables = runner.unsetVariables
-	}
-	if len(runner.customCSS) > 0 {
-		joined := strings.Join(runner.customCSS, "\n")
-		runner.result.CSS = &joined
-	}
-	return runner.result, nil
-}
-
-type validateDownloadRunner struct {
-	app                    *App
-	ctx                    context.Context
-	conn                   *sqlx.Conn
-	sourceDashboardId      string
-	targetDashboardId      string
-	queryParams            url.Values
-	variables              map[string]any
-	sqls                   []string
-	singleVars             map[string]string
-	multiVars              map[string][]string
-	sqlDefaultVars         map[string]any
-	tabStack               []*tabGroupState
-	nextLabel              string
-	nextSubtitle           string
-	nextTooltip            string
-	nextMarkLines          []MarkLine
-	nextIsDownload         bool
-	hideNextContentSection bool
-}
-
-func (r *validateDownloadRunner) resetPendingModifiers() {
-	r.nextLabel = ""
-	r.nextSubtitle = ""
-	r.nextTooltip = ""
-	r.nextMarkLines = []MarkLine{}
-	r.nextIsDownload = false
-	r.hideNextContentSection = false
-}
-
-func (r *validateDownloadRunner) activateTab(tg *tabGroupState, val string) {
-	if !tg.isProtected {
-		r.singleVars[tg.varNameLower] = "'" + util.EscapeSQLString(val) + "'"
-	}
-}
-
-func (r *validateDownloadRunner) closeTopTabGroup(endIdx int) (bool, error) {
-	tg := r.tabStack[len(r.tabStack)-1]
-	if tg.hasFirstTab && tg.firstTabEndIdx == -1 {
-		tg.firstTabEndIdx = endIdx
-	}
-	if !tg.matched && tg.hasFirstTab && !tg.isProtected {
-		tg.active = true
-		tg.matched = true
-		tg.section.ActiveTab = tg.firstTabValue
-		r.activateTab(tg, tg.firstTabValue)
-		r.resetPendingModifiers()
-		found, err := r.runRange(tg.firstTabStartIdx, tg.firstTabEndIdx, len(r.tabStack))
-		if err != nil || found {
-			return found, err
-		}
-	}
-	r.tabStack = r.tabStack[:len(r.tabStack)-1]
-	r.resetPendingModifiers()
-	return false, nil
-}
-
-func (r *validateDownloadRunner) handleTab(colTypes []*sql.ColumnType, queryRows Rows, queryIndex int) (bool, error) {
-	varName, options, err := parseTabQuery(colTypes, queryRows)
-	if err != nil {
-		return false, err
-	}
-	varNameLower := strings.ToLower(varName)
-	r.resetPendingModifiers()
-
-	var tg *tabGroupState
-	if len(r.tabStack) > 0 && r.tabStack[len(r.tabStack)-1].varNameLower == varNameLower {
-		tg = r.tabStack[len(r.tabStack)-1]
-	} else if len(r.tabStack) >= 2 && r.tabStack[len(r.tabStack)-2].varNameLower == varNameLower {
-		found, err := r.closeTopTabGroup(queryIndex)
-		if err != nil || found {
-			return found, err
-		}
-		tg = r.tabStack[len(r.tabStack)-1]
-	} else {
-		if len(r.tabStack) >= MaxTabNestingDepth {
-			return false, fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
-		}
-		tg = newTabGroupState(varName, r.queryParams, r.variables, r.sqlDefaultVars)
-		r.tabStack = append(r.tabStack, tg)
+		return &result.Sections
 	}
 
-	if val, activated := tg.applyTabOptions(options, queryIndex); activated {
-		r.activateTab(tg, val)
-	}
-	return false, nil
-}
-
-func (r *validateDownloadRunner) runRange(startIdx int, endIdx int, baseDepth int) (bool, error) {
-	for queryIndex := startIdx; queryIndex < endIdx; queryIndex++ {
-		sqlString := strings.TrimSpace(r.sqls[queryIndex])
-		if sqlString == "" {
-			continue
-		}
-		if !IsAllowedStatement(r.app, sqlString) {
-			return false, fmt.Errorf("Disallowed SQL statement in query %d", queryIndex+1)
-		}
-		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString)
-		if err != nil {
-			return false, err
-		}
-		if skipTab {
-			continue
-		}
-		if r.nextIsDownload {
-			r.nextIsDownload = false
-			continue
-		}
-		if r.hideNextContentSection && !canStartSection(sqlString) && !isCSSQuery(sqlString) {
-			continue
-		}
-
-		setMatches := setVariableRegex.FindAllStringSubmatch(sqlString, -1)
-		resetMatches := resetVariableRegex.FindAllStringSubmatch(sqlString, -1)
-		for _, m := range resetMatches {
+	recordUnsetVars := func(sqlString string) {
+		matches := getVariableRegex.FindAllStringSubmatch(sqlString, -1)
+		for _, m := range matches {
 			if len(m) > 1 {
-				delete(r.sqlDefaultVars, strings.ToLower(m[1]))
-			}
-		}
-
-		queryRows, colTypes, err := r.app.runDashboardQuery(r.ctx, r.conn, sqlString, queryIndex, r.sourceDashboardId, r.singleVars, r.multiVars)
-		if err != nil {
-			return false, err
-		}
-		if len(setMatches) > 0 {
-			if err := readSQLVariables(r.ctx, r.conn, setMatches, r.sqlDefaultVars); err != nil {
-				return false, err
-			}
-		}
-
-		if isSideEffect(r.app, sqlString) {
-			continue
-		}
-
-		if isTabEnd(colTypes) {
-			r.resetPendingModifiers()
-			if len(r.tabStack) > 0 {
-				found, err := r.closeTopTabGroup(queryIndex)
-				if err != nil || found {
-					return found, err
+				varName := strings.ToLower(m[1])
+				if !exec.definedVars[varName] && !unsetVarsMap[varName] {
+					unsetVarsMap[varName] = true
+					unsetVariables = append(unsetVariables, varName)
 				}
 			}
-			continue
 		}
+	}
 
-		if isTab(colTypes) {
-			found, err := r.handleTab(colTypes, queryRows, queryIndex)
-			if err != nil || found {
-				return found, err
+	hooks := sqlExecHooks{
+		onDownloadDataQuery: func(_ int, sqlString string) {
+			recordUnsetVars(sqlString)
+		},
+		onActiveSQL: func(sqlString string) {
+			recordUnsetVars(sqlString)
+		},
+		onTabActivated: func(tg *tabGroupState, val string) {
+			if !tg.isProtected {
+				downloadLinkParams.Set(tg.varName, val)
 			}
-			continue
-		}
-
-		if isLabel(colTypes, queryRows) {
-			_, labelIndex := findColumnByTag(colTypes, "LABEL")
-			if labelIndex >= 0 {
-				r.nextLabel = getUnionStringValue(queryRows, labelIndex)
+		},
+		onTabGroupClosed: func(tg *tabGroupState) {
+			if len(tg.section.Tabs) > 0 {
+				parentSections := currentSections()
+				*parentSections = append(*parentSections, tg.section)
+			}
+		},
+		onSection: func(colTypes []*sql.ColumnType, queryRows Rows) {
+			sections := currentSections()
+			if sLen := len(*sections); sLen == 0 || (*sections)[sLen-1].Type != "header" || (*sections)[sLen-1].Title != nil || (*sections)[sLen-1].Subtitle != nil || (*sections)[sLen-1].Tooltip != nil || (*sections)[sLen-1].Class != nil {
+				*sections = append(*sections, Section{
+					Type:    "header",
+					Queries: []Query{},
+				})
+			}
+			if len(queryRows) == 0 {
+				return
+			}
+			lastSection := &(*sections)[len(*sections)-1]
+			_, sectionIndex := findColumnByTag(colTypes, "SECTION")
+			sectionTitle := getUnionStringValue(queryRows, sectionIndex)
+			if sectionTitle == "" {
+				lastSection.Title = nil
+			} else {
+				lastSection.Title = &sectionTitle
 			}
 			_, subtitleIndex := findColumnByTag(colTypes, "SUBTITLE")
-			if subtitleIndex >= 0 {
-				r.nextSubtitle = getUnionStringValue(queryRows, subtitleIndex)
+			sectionSubtitle := getUnionStringValue(queryRows, subtitleIndex)
+			if sectionSubtitle == "" && exec.nextSubtitle != "" {
+				sectionSubtitle = exec.nextSubtitle
+				exec.nextSubtitle = ""
+			}
+			if sectionSubtitle == "" {
+				lastSection.Subtitle = nil
+			} else {
+				lastSection.Subtitle = &sectionSubtitle
 			}
 			_, tooltipIndex := findColumnByTag(colTypes, "TOOLTIP")
-			if tooltipIndex >= 0 {
-				r.nextTooltip = getUnionStringValue(queryRows, tooltipIndex)
+			sectionTooltip := getUnionStringValue(queryRows, tooltipIndex)
+			if sectionTooltip == "" && exec.nextTooltip != "" {
+				sectionTooltip = exec.nextTooltip
+				exec.nextTooltip = ""
 			}
-			continue
-		}
-
-		if isSectionTitle(colTypes, queryRows) {
-			r.hideNextContentSection = false
-			if len(queryRows) == 0 {
-				r.hideNextContentSection = true
+			if sectionTooltip == "" {
+				lastSection.Tooltip = nil
+			} else {
+				lastSection.Tooltip = &sectionTooltip
 			}
-			continue
-		}
-
-		if isReload(colTypes, queryRows) || isHeaderImage(colTypes, queryRows) || isFooterLink(colTypes, queryRows) || isCSS(colTypes) {
-			continue
-		}
-
-		if lines, ok := getMarkLines(colTypes, queryRows); ok {
-			r.nextMarkLines = append(r.nextMarkLines, lines...)
-			continue
-		}
-
-		rInfo := getRenderInfo(colTypes, queryRows, r.nextLabel, r.nextSubtitle, r.nextTooltip, r.nextMarkLines)
-
-		if rInfo.Download == "pdf" {
-			id := r.sourceDashboardId
-			if rInfo.DownloadIdIndex != nil && len(queryRows) > 0 {
-				v := queryRows[0][*rInfo.DownloadIdIndex]
-				if v != nil {
-					id = v.(duckdb.Union).Value.(string)
-				} else {
-					id = ""
+			_, classIndex := findColumnByTag(colTypes, "CLASS")
+			sectionClass := formatClasses(getUnionStringValue(queryRows, classIndex))
+			if sectionClass == "" && exec.nextClass != "" {
+				sectionClass = exec.nextClass
+				exec.nextClass = ""
+			}
+			if sectionClass == "" {
+				lastSection.Class = nil
+			} else {
+				lastSection.Class = &sectionClass
+			}
+		},
+		onReload: func(queryRows Rows) error {
+			if result.ReloadAt != 0 {
+				return fmt.Errorf("Multiple RELOAD queries in dashboard %s", dashboardQuery.ID)
+			}
+			result.ReloadAt = getScheduleTime(queryRows)
+			return nil
+		},
+		onHeaderImage: func(queryRows Rows) {
+			headerImage = getSingleValue(queryRows)
+		},
+		onFooterLink: func(colTypes []*sql.ColumnType, queryRows Rows) {
+			footerLink = getSingleValue(queryRows)
+			if col, _ := findColumnByTag(colTypes, "FOOTER_LINK"); col != nil {
+				footerLinkText = getNameIfSet(col.Name())
+			}
+		},
+		onCSS: func(colTypes []*sql.ColumnType, queryRows Rows) {
+			cssIndices := findAllColumnsByTag(colTypes, "CSS")
+			for _, row := range queryRows {
+				for _, colIdx := range cssIndices {
+					if colIdx < len(row) {
+						if str := getUnionOrString(row[colIdx]); str != "" {
+							customCSS = append(customCSS, sanitizeCSS(str))
+						}
+					}
 				}
 			}
-			if id == r.targetDashboardId {
-				return true, nil
+		},
+		onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			query := Query{Columns: []Column{}, Rows: queryRows}
+			var classValue *string
+			if exec.nextClass != "" {
+				c := exec.nextClass
+				classValue = &c
 			}
-		}
+			var linkValue *string
+			if exec.nextLink != "" {
+				l := exec.nextLink
+				linkValue = &l
+			}
+			query.Render = Render{
+				Type:            rInfo.Type,
+				Label:           rInfo.Label,
+				Subtitle:        rInfo.Subtitle,
+				Tooltip:         rInfo.Tooltip,
+				Class:           classValue,
+				Link:            linkValue,
+				LinkNewTab:      exec.nextLinkNewTab,
+				GaugeCategories: rInfo.GaugeCategories,
+				MarkLines:       rInfo.MarkLines,
+			}
 
-		if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
-			r.nextIsDownload = true
-		}
+			for colIndex, c := range colTypes {
+				nullable, ok := c.Nullable()
+				tag := mapTag(colIndex, rInfo)
+				colType, err := mapDBType(c.DatabaseTypeName(), colIndex, query.Rows)
+				if err != nil {
+					return false, err
+				}
+				col := Column{
+					Name:     c.Name(),
+					Type:     colType,
+					Nullable: ok && nullable,
+					Tag:      tag,
+				}
+				query.Columns = append(query.Columns, col)
+				if tag == "download" && len(query.Rows) > 0 {
+					v := query.Rows[0][colIndex]
+					filename := ""
+					if v != nil {
+						filename = v.(duckdb.Union).Value.(string)
+					}
+					queryString := ""
+					linkParams := url.Values{}
+					// Using query params directly for pdf, but using downloadLinkParams for other downloads since there we don't collect vars again.
+					// This matters especially for vars that are not explicitly set and need to be populated with their default value.
+					// Hope we can simplify this in the future.
+					if rInfo.Download == "pdf" {
+						if len(queryParams) > 0 {
+							vars, err := json.Marshal(queryParams)
+							if err != nil {
+								return false, fmt.Errorf("failed to json marshal params for download link: %w", err)
+							}
+							linkParams.Add("vars", base64.StdEncoding.EncodeToString(vars))
+						}
+					} else {
+						vars, err := json.Marshal(downloadLinkParams)
+						if err != nil {
+							return false, fmt.Errorf("failed to json marshal params for download link: %w", err)
+						}
+						linkParams.Add("vars", base64.StdEncoding.EncodeToString(vars))
+						linkParams.Add("query_id", strconv.Itoa(queryIndex+1))
+					}
+					if len(linkParams) > 0 {
+						queryString = "?" + linkParams.Encode()
+					}
+					if rInfo.Download == "pdf" {
+						id := dashboardQuery.ID
+						if rInfo.DownloadIdIndex != nil {
+							v := query.Rows[0][*rInfo.DownloadIdIndex]
+							if v == nil {
+								id = ""
+							} else {
+								id = v.(duckdb.Union).Value.(string)
+							}
+						}
+						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", id, url.QueryEscape(filename), rInfo.Download, queryString)
+					} else {
+						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", dashboardQuery.ID, url.QueryEscape(filename), rInfo.Download, queryString)
+					}
+				}
+			}
 
-		// Map columns for collectVars
-		var columns []Column
-		for colIndex, c := range colTypes {
-			tag := mapTag(colIndex, rInfo)
-			columns = append(columns, Column{
-				Name: c.Name(),
-				Tag:  tag,
-			})
-		}
+			defaultVal, err := collectVars(exec.singleVars, exec.multiVars, exec.variables, exec.sqlDefaultVars, rInfo.Type, exec.queryParams, query.Columns, query.Rows)
+			if err != nil {
+				return false, err
+			}
+			if defaultVal != nil {
+				query.Render.DefaultValue = defaultVal
+			}
+			for k := range exec.singleVars {
+				exec.definedVars[k] = true
+			}
+			for k := range exec.multiVars {
+				exec.definedVars[k] = true
+			}
+			err = collectDownloadLinkParams(downloadLinkParams, exec.sqlDefaultVars, rInfo.Type, exec.queryParams, query.Columns, query.Rows)
+			if err != nil {
+				return false, err
+			}
 
-		_, err = collectVars(r.singleVars, r.multiVars, r.variables, r.sqlDefaultVars, rInfo.Type, r.queryParams, columns, queryRows)
-		if err != nil {
-			return false, err
-		}
+			for _, row := range query.Rows {
+				for i, cell := range row {
+					colType := query.Columns[i].Type
+					if u, ok := cell.(duckdb.Union); ok {
+						if f, ok := u.Value.(float64); ok {
+							u.Value = normalizeUnionFloat64(f)
+						}
+						cell = u.Value
+						row[i] = u.Value
+					}
+					if t, ok := cell.(time.Time); ok {
+						if colType == "time" {
+							row[i] = formatTime(t)
+							continue
+						}
+						ms := t.UnixMilli()
+						// Find min/max time for index axis
+						if query.Columns[i].Tag == "index" {
+							if ms > maxTimeValue {
+								maxTimeValue = ms
+							} else if ms < minTimeValue {
+								minTimeValue = ms
+							}
+						}
+						if colType == "string" {
+							row[i] = strconv.FormatInt(ms, 10)
+						} else {
+							row[i] = ms
+						}
+						continue
+					}
+					if n, ok := cell.(float32); ok {
+						f := float64(n)
+						if math.IsNaN(f) || math.IsInf(f, 0) {
+							row[i] = nil
+						} else if colType == "string" {
+							row[i] = strconv.FormatFloat(f, 'f', -1, 32)
+						} else {
+							row[i] = normalizeUnionFloat64(f)
+						}
+						continue
+					}
+					if n, ok := cell.(float64); ok {
+						if math.IsNaN(n) || math.IsInf(n, 0) {
+							row[i] = nil
+						} else if colType == "string" {
+							row[i] = strconv.FormatFloat(n, 'f', -1, 64)
+						}
+						continue
+					}
+					if colTypes[i].DatabaseTypeName() == "UUID" {
+						if byteSlice, ok := cell.([]uint8); ok {
+							row[i] = formatUUID(byteSlice)
+						}
+						continue
+					}
+					if colType == "duration" {
+						v := row[i]
+						if v != nil {
+							row[i] = formatInterval(v)
+						}
+						continue
+					}
+					if colType == "stringArray" {
+						if arr, ok := cell.([]any); ok {
+							s := make([]string, len(arr))
+							for i, v := range arr {
+								s[i] = fmt.Sprintf("%v", v)
+							}
+							row[i] = strings.Join(s, ", ")
+							continue
+						}
+					}
+					if colType == "number" {
+						if d, ok := cell.(duckdb.Decimal); ok {
+							row[i] = d.Float64()
+						}
+					}
+					if colType == "object" || colType == "struct" || colType == "map" {
+						row[i] = duckMapToMap(cell)
+					}
+				}
+			}
 
-		r.nextLabel = ""
-		r.nextSubtitle = ""
-		r.nextTooltip = ""
-		r.nextMarkLines = []MarkLine{}
+			wantedSectionType := "content"
+			if isHeaderRenderType(query.Render.Type) {
+				wantedSectionType = "header"
+			}
+			sections := currentSections()
+			if len(*sections) != 0 && (*sections)[len(*sections)-1].Type == wantedSectionType {
+				lastSection := &(*sections)[len(*sections)-1]
+				lastSection.Queries = append(lastSection.Queries, query)
+			} else if !exec.hideNextContentSection || wantedSectionType != "content" {
+				*sections = append(*sections, Section{
+					Type:    wantedSectionType,
+					Queries: []Query{query},
+				})
+			}
+			return false, nil
+		},
 	}
 
-	for len(r.tabStack) > baseDepth {
-		found, err := r.closeTopTabGroup(endIdx)
-		if err != nil || found {
-			return found, err
+	exec, err = newSQLExecRunner(app, ctx, conn, dashboardQuery.ID, sqls, queryParams, variables, hooks)
+	if err != nil {
+		return result, err
+	}
+
+	if err := exec.runRange(0, len(sqls), 0); err != nil {
+		return result, err
+	}
+	if err := conn.Close(); err != nil {
+		return result, fmt.Errorf("Error closing conn: %v", err)
+	}
+
+	markTopLevelTabs(result.Sections)
+
+	if len(result.Sections) > 0 {
+		firstSection := result.Sections[0]
+		if firstSection.Title != nil {
+			result.Name = *firstSection.Title
 		}
 	}
-	return false, nil
+	result.MinTimeValue = minTimeValue
+	result.MaxTimeValue = maxTimeValue
+	if headerImage != "" {
+		result.HeaderImage = &headerImage
+	}
+	if footerLink != "" {
+		result.FooterLink = &footerLink
+		if footerLinkText != "" {
+			result.FooterLinkText = &footerLinkText
+		}
+	}
+	if len(unsetVariables) > 0 {
+		result.UnsetVariables = unsetVariables
+	}
+	if len(customCSS) > 0 {
+		joined := strings.Join(customCSS, "\n")
+		result.CSS = &joined
+	}
+	return result, nil
 }
 
 func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId string, targetDashboardId string, queryParams url.Values, variables map[string]any) (bool, error) {
@@ -981,34 +475,45 @@ func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId 
 		return false, err
 	}
 
-	variables = withDefaultRenderMode(variables)
-	singleVars, multiVars, err := getTokenVars(variables)
-	if err != nil {
-		return false, err
-	}
-
 	conn, cleanup, err := app.getDashboardConn(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer cleanup()
 
-	runner := &validateDownloadRunner{
-		app:               app,
-		ctx:               ctx,
-		conn:              conn,
-		sourceDashboardId: sourceDashboardId,
-		targetDashboardId: targetDashboardId,
-		queryParams:       queryParams,
-		variables:         variables,
-		sqls:              sqls,
-		singleVars:        singleVars,
-		multiVars:         multiVars,
-		sqlDefaultVars:    make(map[string]any),
-		nextMarkLines:     []MarkLine{},
+	found := false
+	var exec *sqlExecRunner
+	hooks := sqlExecHooks{
+		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			if rInfo.Download == "pdf" {
+				id := sourceDashboardId
+				if rInfo.DownloadIdIndex != nil && len(queryRows) > 0 {
+					v := queryRows[0][*rInfo.DownloadIdIndex]
+					if v != nil {
+						id = v.(duckdb.Union).Value.(string)
+					} else {
+						id = ""
+					}
+				}
+				if id == targetDashboardId {
+					found = true
+					return true, nil
+				}
+			}
+			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
+			return false, err
+		},
 	}
 
-	return runner.runRange(0, len(sqls), 0)
+	exec, err = newSQLExecRunner(app, ctx, conn, sourceDashboardId, sqls, queryParams, variables, hooks)
+	if err != nil {
+		return false, err
+	}
+
+	if err := exec.runRange(0, len(sqls), 0); err != nil {
+		return false, err
+	}
+	return found, nil
 }
 
 func GetDashboard(app *App, ctx context.Context, dashboardId string, queryParams url.Values, variables map[string]any) (GetResult, error) {
@@ -1210,10 +715,6 @@ func getFirstNonEmptyCell(rows Rows, index int) any {
 	return nil
 }
 
-func isTimeType(columnType string) bool {
-	return columnType == "year" || columnType == "month" || columnType == "date" || columnType == "hour" || columnType == "timestamp"
-}
-
 func findColumnByTag(columns []*sql.ColumnType, tag string) (*sql.ColumnType, int) {
 	unionDefinition := ""
 	for _, dbType := range dbTypes {
@@ -1267,7 +768,7 @@ func findBoxplotColumnIndex(columns []*sql.ColumnType) int {
 // Also, if you construct the result by reading from a table/view/variable, this might lead to more queries being hidden than intended.
 // TODO: Currently header sections are not hidden. The first header section should be hidden though.
 func canStartSection(sqlString string) bool {
-	return canStartSectionRegex.MatchString(sqlString)
+	return canStartSectionRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
 func isTag(c *sql.ColumnType, tag string) bool {
@@ -2677,7 +2178,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 				}
 			}
 		}
-		downloadLinkParams.Add(columnName, param)
+		downloadLinkParams.Set(columnName, param)
 	}
 
 	// Fetch vars from dropdownMulti
@@ -2803,7 +2304,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 			}
 		}
 		if param != "" {
-			downloadLinkParams.Add(columnName, param)
+			downloadLinkParams.Set(columnName, param)
 		}
 	}
 
@@ -2855,7 +2356,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 			}
 		}
 		if fromParam != "" {
-			downloadLinkParams.Add(fromColumnName, fromParam)
+			downloadLinkParams.Set(fromColumnName, fromParam)
 		}
 		toParam := queryParams.Get(toColumnName)
 		if toParam == "" {
@@ -2874,7 +2375,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 			}
 		}
 		if toParam != "" {
-			downloadLinkParams.Add(toColumnName, toParam)
+			downloadLinkParams.Set(toColumnName, toParam)
 		}
 	}
 
@@ -2904,7 +2405,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 			return fmt.Errorf("input variable %q value exceeds maximum allowed length of %d characters", columnName, util.MaxInputVariableLength)
 		}
 		if param != "" || queryParams.Has(columnName) {
-			downloadLinkParams.Add(columnName, param)
+			downloadLinkParams.Set(columnName, param)
 		}
 	}
 	return nil
@@ -3037,7 +2538,7 @@ func isCSS(columns []*sql.ColumnType) bool {
 }
 
 func isCSSQuery(sqlString string) bool {
-	return isCSSRegex.MatchString(sqlString)
+	return isCSSRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
 // sanitizeCSS escapes closing style tags to prevent HTML parser breakout / XSS
@@ -3120,6 +2621,9 @@ func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlStrin
 	rows, err := conn.QueryxContext(ctx, varPrefix+sqlString+";")
 	if varCleanup != "" {
 		if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
+			if rows != nil {
+				_ = rows.Close()
+			}
 			return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %v", queryIndex, cleanupErr)
 		}
 	}
