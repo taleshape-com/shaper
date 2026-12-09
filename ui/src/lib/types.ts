@@ -101,6 +101,120 @@ export type MarkLine = {
   label?: string;
 };
 
+export type TabOption = {
+  value: string;
+  label: string;
+  hint?: string;
+  tooltip?: string;
+  class?: string;
+};
+
+export type HeaderSection = {
+  type: "header";
+  title?: string;
+  subtitle?: string;
+  tooltip?: string;
+  class?: string;
+  queries: {
+    render: {
+      type:
+      | "dropdown"
+      | "dropdownMulti"
+      | "button"
+      | "datepicker"
+      | "daterangePicker"
+      | "input";
+      label?: string;
+      class?: string;
+      defaultValue?: string | string[];
+    };
+    columns: Column[];
+    rows: (string | number | boolean)[][];
+  }[];
+};
+
+export type ContentSection =
+  | {
+    type: "content";
+    class?: string;
+    queries: {
+      render:
+      | {
+        type:
+        | "table"
+        | "value"
+        | "placeholder"
+        | "linechart"
+        | "scatterplot"
+        | "barchartHorizontal"
+        | "barchartHorizontalStacked"
+        | "barchartVertical"
+        | "barchartVerticalStacked"
+        | "piechart"
+        | "donutchart";
+        label?: string;
+        subtitle?: string;
+        tooltip?: string;
+        class?: string;
+        link?: string;
+        linkNewTab?: boolean;
+        markLines: MarkLine[];
+      }
+      | {
+        type: "gauge";
+        label?: string;
+        subtitle?: string;
+        tooltip?: string;
+        class?: string;
+        link?: string;
+        linkNewTab?: boolean;
+        gaugeCategories: GaugeCategory[];
+      };
+      columns: Column[];
+      rows: (string | number | boolean | Record<string, any>)[][];
+    }[];
+  }
+  | {
+    type: "content";
+    class?: string;
+    queries: {
+      render: {
+        type: "boxplot";
+        label?: string;
+        subtitle?: string;
+        tooltip?: string;
+        class?: string;
+        link?: string;
+        linkNewTab?: boolean;
+        markLines: MarkLine[];
+      };
+      columns: Column[];
+      rows: (string | number | boolean | {
+        min: number;
+        max: number;
+        q1: number;
+        q2: number;
+        q3: number;
+        outliers: {
+          value: number;
+          info?: Record<string, string> | null;
+        }[];
+      })[][];
+    }[];
+  };
+
+export type TabsSection = {
+  type: "tabs";
+  class?: string;
+  variable: string;
+  activeTab: string;
+  isTopLevel?: boolean;
+  tabs: TabOption[];
+  sections: DashboardSection[];
+};
+
+export type DashboardSection = HeaderSection | ContentSection | TabsSection;
+
 export type Result = {
   name: string;
   visibility?: "public" | "private" | "password-protected";
@@ -112,97 +226,5 @@ export type Result = {
   footerLinkText?: string;
   unsetVariables?: string[];
   css?: string;
-  sections: (
-    | {
-      type: "header";
-      title?: string;
-      subtitle?: string;
-      tooltip?: string;
-      class?: string;
-      queries: {
-        render: {
-          type:
-          | "dropdown"
-          | "dropdownMulti"
-          | "button"
-          | "datepicker"
-          | "daterangePicker"
-          | "input";
-          label?: string;
-          class?: string;
-          defaultValue?: string | string[];
-        };
-        columns: Column[];
-        rows: (string | number | boolean)[][];
-      }[];
-    }
-    | {
-      type: "content";
-      class?: string;
-      queries: {
-        render:
-        | {
-          type:
-          | "table"
-          | "value"
-          | "placeholder"
-          | "linechart"
-          | "scatterplot"
-          | "barchartHorizontal"
-          | "barchartHorizontalStacked"
-          | "barchartVertical"
-          | "barchartVerticalStacked"
-          | "piechart"
-          | "donutchart";
-          label?: string;
-          subtitle?: string;
-          tooltip?: string;
-          class?: string;
-          link?: string;
-          linkNewTab?: boolean;
-          markLines: MarkLine[];
-        }
-        | {
-          type: "gauge";
-          label?: string;
-          subtitle?: string;
-          tooltip?: string;
-          class?: string;
-          link?: string;
-          linkNewTab?: boolean;
-          gaugeCategories: GaugeCategory[];
-        };
-        columns: Column[];
-        rows: (string | number | boolean | Record<string, any>)[][];
-      }[];
-    }
-    | {
-      type: "content";
-      class?: string;
-      queries: {
-        render: {
-          type: "boxplot";
-          label?: string;
-          subtitle?: string;
-          tooltip?: string;
-          class?: string;
-          link?: string;
-          linkNewTab?: boolean;
-          markLines: MarkLine[];
-        };
-        columns: Column[];
-        rows: (string | number | boolean | {
-          min: number;
-          max: number;
-          q1: number;
-          q2: number;
-          q3: number;
-          outliers: {
-            value: number;
-            info?: Record<string, string> | null;
-          }[];
-        })[][];
-      }[];
-    }
-  )[];
+  sections: DashboardSection[];
 };

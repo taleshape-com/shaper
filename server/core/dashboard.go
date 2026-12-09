@@ -41,13 +41,26 @@ type GetResult struct {
 	CSS            *string   `json:"css,omitempty"`
 }
 
+type TabOption struct {
+	Value   string  `json:"value"`
+	Label   string  `json:"label"`
+	Hint    *string `json:"hint,omitempty"`
+	Tooltip *string `json:"tooltip,omitempty"`
+	Class   *string `json:"class,omitempty"`
+}
+
 type Section struct {
-	Title    *string `json:"title"`
-	Subtitle *string `json:"subtitle,omitempty"`
-	Tooltip  *string `json:"tooltip,omitempty"`
-	Class    *string `json:"class,omitempty"`
-	Type     string  `json:"type"`
-	Queries  []Query `json:"queries"`
+	Title      *string     `json:"title"`
+	Subtitle   *string     `json:"subtitle,omitempty"`
+	Tooltip    *string     `json:"tooltip,omitempty"`
+	Class      *string     `json:"class,omitempty"`
+	Type       string      `json:"type"`
+	Queries    []Query     `json:"queries"`
+	Variable   string      `json:"variable,omitempty"`
+	ActiveTab  string      `json:"activeTab,omitempty"`
+	IsTopLevel bool        `json:"isTopLevel,omitempty"`
+	Tabs       []TabOption `json:"tabs,omitempty"`
+	Sections   []Section   `json:"sections,omitempty"`
 }
 
 type Rows [][]any

@@ -338,7 +338,7 @@ function DashboardEditor () {
               : "Dashboard made private",
           description:
             selectedVisibility === "public"
-              ? "Try the link in the sidebar"
+              ? "Click the link in the sidebar"
               : "The dashboard is not publicly accessible anymore.",
         });
       }

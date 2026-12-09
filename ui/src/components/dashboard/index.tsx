@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { ErrorBoundary } from "react-error-boundary";
-import { Result } from "../../lib/types";
+import { ContentSection, DashboardSection, HeaderSection, Result } from "../../lib/types";
 import { queryTypeToCardCssClass, toCssId, scopeDashboardCSS, getComputedDateFormats, type DateFormatOptions } from "../../lib/render";
 import { ChartHoverProvider } from "../providers/ChartHoverProvider";
 import { DateFormatContext } from "../../contexts/DateFormatContext";
@@ -13,6 +13,7 @@ import DashboardButton from "./DashboardButton";
 import DashboardDatePicker from "./DashboardDatePicker";
 import DashboardDateRangePicker from "./DashboardDateRangePicker";
 import DashboardInput from "./DashboardInput";
+import DashboardTabs from "./DashboardTabs";
 import { Card } from "../tremor/Card";
 import { translate } from "../../lib/translate";
 import DashboardLineChart from "./DashboardLineChart";
@@ -347,7 +348,7 @@ const DataView = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [fullscreenId, handleToggleFullscreen]);
 
-  const sections: Result["sections"] = data.sections.length > 0 && data.sections[0].type === "header"
+  const sections: DashboardSection[] = data.sections.length > 0 && data.sections[0].type === "header"
     ? data.sections
     : [
       {
@@ -357,46 +358,62 @@ const DataView = ({
       ...data.sections,
     ];
 
-  const numContentSections = sections.filter(
-    (section) => section.type === "content",
-  ).length;
+  const countContentSections = (list: DashboardSection[]): number =>
+    list.reduce((acc, s) => {
+      if (s.type === "content") return acc + 1;
+      if (s.type === "tabs") return acc + countContentSections(s.sections);
+      return acc;
+    }, 0);
 
-  const totalContentQueries = sections.reduce(
-    (acc, section) => section.type === "content"
-      ? acc + section.queries.filter(q => q.render.type !== "placeholder").length
-      : acc,
-    0,
-  );
+  const countContentQueries = (list: DashboardSection[]): number =>
+    list.reduce((acc, s) => {
+      if (s.type === "content") {
+        return acc + s.queries.filter(q => q.render.type !== "placeholder").length;
+      }
+      if (s.type === "tabs") return acc + countContentQueries(s.sections);
+      return acc;
+    }, 0);
 
-  type HeaderSection = Extract<Result["sections"][number], { type: "header" }>;
-  const groupedSections: {
-    sections: { section: Result["sections"][number]; index: number }[];
-  }[] = [];
+  const numContentSections = countContentSections(sections);
+  const totalContentQueries = countContentQueries(sections);
 
-  sections.forEach((section, index) => {
-    const lastGroup = groupedSections[groupedSections.length - 1];
-    const lastGroupHasSubstantialContent = lastGroup?.sections.some(
-      (s) => s.section.type === "content" && s.section.queries.length > 0,
-    );
+  const groupSectionList = (list: DashboardSection[]) => {
+    const groups: {
+      sections: { section: DashboardSection; index: number }[];
+    }[] = [];
 
-    if (section.type === "header") {
-      if (!lastGroup || lastGroupHasSubstantialContent) {
-        groupedSections.push({
+    list.forEach((section, index) => {
+      if (section.type === "tabs") {
+        groups.push({
           sections: [{ section, index }],
         });
-      } else {
-        lastGroup.sections.push({ section, index });
+        return;
       }
-    } else {
-      if (lastGroup) {
-        lastGroup.sections.push({ section, index });
+      const lastGroup = groups[groups.length - 1];
+      const lastGroupHasSubstantialContent = lastGroup?.sections.some(
+        (s) => (s.section.type === "content" && s.section.queries.length > 0) || s.section.type === "tabs",
+      );
+
+      if (section.type === "header") {
+        if (!lastGroup || lastGroupHasSubstantialContent) {
+          groups.push({
+            sections: [{ section, index }],
+          });
+        } else {
+          lastGroup.sections.push({ section, index });
+        }
       } else {
-        groupedSections.push({
-          sections: [{ section, index }],
-        });
+        if (lastGroup && !lastGroup.sections.some((s) => s.section.type === "tabs")) {
+          lastGroup.sections.push({ section, index });
+        } else {
+          groups.push({
+            sections: [{ section, index }],
+          });
+        }
       }
-    }
-  });
+    });
+    return groups;
+  };
 
   const instanceId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const scopeClass = `shaper-instance-${instanceId}`;
@@ -474,6 +491,409 @@ const DataView = ({
     };
   }, [refreshDateFormats]);
 
+  const renderSections = (list: DashboardSection[], keyPrefix: string, isRoot: boolean): React.ReactNode => {
+    const groups = groupSectionList(list);
+    return groups.map((group, groupIndex) => {
+      if (group.sections.length === 1 && group.sections[0].section.type === "tabs") {
+        const { section: tabSection, index: sectionIndex } = group.sections[0];
+        const tabKey = `${keyPrefix}tab${sectionIndex}-`;
+        return (
+          <DashboardTabs
+            key={`${keyPrefix}g${groupIndex}`}
+            idPrefix={tabKey}
+            variable={tabSection.variable}
+            activeTab={tabSection.activeTab}
+            isTopLevel={tabSection.isTopLevel}
+            tabs={tabSection.tabs}
+            vars={vars}
+            onChange={onVarsChanged}
+          >
+            {renderSections(tabSection.sections, tabKey, false)}
+          </DashboardTabs>
+        );
+      }
+
+      const sectionClasses = group.sections
+        .map(({ section }) => section.class)
+        .filter(Boolean)
+        .join(" ");
+      return (
+        <section key={`${keyPrefix}g${groupIndex}`} className={cx("shaper-section break-inside-avoid", sectionClasses)}>
+          {group.sections.map(({ section, index: sectionIndex }) => {
+            const sectionKey = `${keyPrefix}${sectionIndex}`;
+            if (section.type === "tabs") {
+              return null;
+            }
+            if (section.type === "header") {
+              const header = section as HeaderSection;
+              const queries = header.queries.filter(
+                (query) => query.rows.length > 0,
+              );
+              const isRootFirst = isRoot && sectionIndex === 0;
+              return (
+                <div
+                  key={sectionIndex}
+                  id={toCssId(`${keyPrefix}header${sectionIndex}`)}
+                  className={cx("shaper-section-header flex flex-wrap items-center ml-2 mr-4", {
+                    "mt-3 mb-3": header.queries.length > 0 || header.title || header.subtitle || header.tooltip,
+                    "mt-8": (header.title || header.subtitle || header.tooltip) && sectionIndex !== 0,
+                    "my-2": header.queries.length === 0 && !header.title && !header.subtitle && !header.tooltip && isRootFirst,
+                    "pb-4": isRoot && sectionIndex === list.length - 1,
+                  })}
+                >
+                  <div
+                    className={cx("@sm:flex-grow flex items-center ml-1", {
+                      "w-full @sm:w-fit": header.title || header.subtitle || header.tooltip,
+                    })}
+                  >
+                    {isRootFirst ? (
+                      <>
+                        {menuButton}
+                        {header.title || header.subtitle || header.tooltip ? (
+                          <div className="flex flex-col ml-1">
+                            {header.title ? (
+                              <div className="flex items-center gap-2">
+                                <h1 className="shaper-section-title text-2xl text-left py-1 mt-0.5 font-semibold">
+                                  {header.title}
+                                </h1>
+                                {header.tooltip ? (
+                                  <DashboardTooltip content={header.tooltip} size="md" />
+                                ) : null}
+                              </div>
+                            ) : header.tooltip ? (
+                              <div className="py-1">
+                                <DashboardTooltip content={header.tooltip} size="md" />
+                              </div>
+                            ) : null}
+                            {header.subtitle ? (
+                              <p className="shaper-section-subtitle text-sm text-ctext2 dark:text-dtext2 text-left -mt-0.5 mb-1">
+                                <TextWithLinks text={header.subtitle} />
+                              </p>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </>
+                    ) : header.title || header.subtitle || header.tooltip ? (
+                      <div className="flex flex-col ml-1">
+                        {header.title ? (
+                          <div className="flex items-center gap-2">
+                            <h2 className="text-xl text-left mt-0.5 font-semibold">
+                              {header.title}
+                            </h2>
+                            {header.tooltip ? (
+                              <DashboardTooltip content={header.tooltip} size="md" />
+                            ) : null}
+                          </div>
+                        ) : header.tooltip ? (
+                          <div className="py-1">
+                            <DashboardTooltip content={header.tooltip} size="md" />
+                          </div>
+                        ) : null}
+                        {header.subtitle ? (
+                          <p className="text-sm text-ctext2 dark:text-dtext2 text-left mt-0.5 mb-1">
+                            <TextWithLinks text={header.subtitle} />
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                  {queries.map(({ render, columns, rows }, index) => {
+                    if (render.type === "dropdown") {
+                      return (
+                        <DashboardDropdown
+                          key={index}
+                          idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
+                          label={render.label}
+                          className={render.class}
+                          defaultValue={typeof render.defaultValue === "string" ? render.defaultValue : undefined}
+                          headers={columns}
+                          data={rows as (string | number | boolean)[][]}
+                          vars={vars}
+                          onChange={onVarsChanged}
+                        />
+                      );
+                    }
+                    if (render.type === "dropdownMulti") {
+                      return (
+                        <DashboardDropdownMulti
+                          key={index}
+                          idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
+                          label={render.label}
+                          className={render.class}
+                          defaultValue={Array.isArray(render.defaultValue) ? render.defaultValue : undefined}
+                          headers={columns}
+                          data={rows as (string | number | boolean)[][]}
+                          vars={vars}
+                          onChange={onVarsChanged}
+                        />
+                      );
+                    }
+                    if (render.type === "button") {
+                      return (
+                        <DashboardButton
+                          key={index}
+                          idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
+                          label={render.label}
+                          className={render.class}
+                          headers={columns}
+                          data={rows as (string | number | boolean)[][]}
+                          baseUrl={baseUrl}
+                          getJwt={getJwt}
+                          onError={onError}
+                        />
+                      );
+                    }
+                    if (render.type === "datepicker") {
+                      return (
+                        <DashboardDatePicker
+                          key={index}
+                          idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
+                          label={render.label}
+                          className={render.class}
+                          headers={columns}
+                          data={rows as (string | number | boolean)[][]}
+                          vars={vars}
+                          onChange={onVarsChanged}
+                        />
+                      );
+                    }
+                    if (render.type === "daterangePicker") {
+                      return (
+                        <DashboardDateRangePicker
+                          key={index}
+                          idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
+                          label={render.label}
+                          className={render.class}
+                          headers={columns}
+                          data={rows as (string | number | boolean)[][]}
+                          vars={vars}
+                          onChange={onVarsChanged}
+                        />
+                      );
+                    }
+                    if (render.type === "input") {
+                      return (
+                        <DashboardInput
+                          key={index}
+                          idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
+                          label={render.label}
+                          className={render.class}
+                          defaultValue={typeof render.defaultValue === "string" ? render.defaultValue : undefined}
+                          headers={columns}
+                          data={rows as (string | number | boolean)[][]}
+                          vars={vars}
+                          onChange={onVarsChanged}
+                        />
+                      );
+                    }
+                  })}
+                </div>
+              );
+            }
+
+            const numQueriesInSection = section.queries.length;
+
+            return (
+              <div
+                key={sectionIndex}
+                id={toCssId(`${keyPrefix}content${sectionIndex}`)}
+                className={cx("shaper-section-content grid grid-cols-1 ml-4", {
+                  "@sm:grid-cols-2 print:grid-cols-2": numQueriesInSection > 1,
+                  "@sm:grid-cols-3 print:grid-cols-3":
+                    numQueriesInSection === 3 && section.queries.every(q => q.render.type === "value"),
+                  "@lg:grid-cols-2 print:grid-cols-2":
+                    numQueriesInSection === 2 ||
+                    (numContentSections === 1 && numQueriesInSection === 4),
+                  "@lg:grid-cols-3":
+                    numQueriesInSection > 4 ||
+                    numQueriesInSection === 3 ||
+                    (numQueriesInSection === 4 && numContentSections > 1),
+                  "@xl:grid-cols-4":
+                    (numQueriesInSection === 4 && numContentSections > 1) ||
+                    numQueriesInSection === 7 ||
+                    numQueriesInSection === 8 ||
+                    numQueriesInSection > 9,
+                  "@4xl:grid-cols-5":
+                    (numQueriesInSection === 5 && numContentSections > 1) ||
+                    numQueriesInSection >= 9,
+                })}
+              >
+                {section.queries.map((query, queryIndex) => {
+                  if (query.render.type === "placeholder") {
+                    return <div key={queryIndex} className={cx("shaper-placeholder", query.render.class)}></div>;
+                  }
+                  const currentId = `${sectionKey}-${queryIndex}`;
+                  const isFullscreen = fullscreenId === currentId;
+                  const isBigChartQuery = query.render.type === "linechart" || query.render.type === "scatterplot" || query.render.type.startsWith("barchart") || query.render.type.startsWith("boxplot");
+                  const isChartQuery = isBigChartQuery || query.render.type === "gauge" || query.render.type === "piechart" || query.render.type === "donutchart";
+                  const singleTable = numQueriesInSection === 1 && query.render.type === "table";
+                  const sectionHasBigChart = section.queries.some(q => q.render.type !== "table" && q.render.type !== "value" && q.render.type !== "gauge" && q.render.type !== "piechart" && q.render.type !== "donutchart");
+                  const sectionHasChart = section.queries.some(q => q.render.type !== "table" && q.render.type !== "value");
+                  const cardCssId = query.render.label || `${query.render.type}${queryIndex}`;
+                  const isPdf = getRenderMode() === "pdf";
+                  const cardLink = !isFullscreen && query.render.link && isSafeUrl(query.render.link) && (!isPdf || !isRelativeOrQueryUrl(query.render.link)) ? query.render.link : undefined;
+                  return (
+                    <Card
+                      key={queryIndex}
+                      as={cardLink ? "a" : "div"}
+                      href={cardLink}
+                      target={cardLink && query.render.linkNewTab ? "_blank" : undefined}
+                      rel={cardLink && query.render.linkNewTab ? "noopener noreferrer" : undefined}
+                      id={toCssId(`${keyPrefix}content${sectionIndex}-${cardCssId}`)}
+                      className={cx(
+                        "shaper-card",
+                        cardLink && "cursor-pointer [&_*]:cursor-pointer no-underline text-inherit transition-all duration-150 hover:border-cprimary dark:hover:border-dprimary hover:shadow-sm",
+                        queryTypeToCardCssClass(query.render.type),
+                        query.render.class,
+                        "mr-4 mb-4 bg-cbg dark:bg-dbg border border-cbga rounded flex flex-col group",
+                        isFullscreen ? cx(
+                          "absolute inset-0 z-[100] m-0 h-full w-full overflow-auto p-8 border-none",
+                          query.render.type === "table" && !query.render.label && !query.render.subtitle && !query.render.tooltip && "pt-16",
+                        ) : {
+                          "break-inside-avoid": !singleTable,
+                          "min-h-[240px]": isChartQuery,
+                          "@sm:min-h-[240px]": numQueriesInSection > 1 && (sectionHasBigChart || section.queries.some(q => q.render.type === "table")),
+                          "h-[360px]": getRenderMode() !== "pdf" && isBigChartQuery || (numQueriesInSection > 1 && query.render.type === "table"),
+                          "h-[240px]": isChartQuery && !isBigChartQuery,
+                          "@sm:h-[360px]": getRenderMode() !== "pdf" && numQueriesInSection > 1 && sectionHasBigChart,
+                          // single table
+                          "max-h-[calc(100cqh-5.2rem)] print:max-h-none": getRenderMode() !== "pdf" && singleTable,
+                          // pdf
+                          "h-[340px]": getRenderMode() === "pdf" && sectionHasBigChart && (numContentSections > 1 || numQueriesInSection > 1),
+                          // single chart in pdf should should be higher. This is also what we use for PNG API downloads.
+                          "h-[400px]": getRenderMode() === "pdf" && isChartQuery && numContentSections === 1 && numQueriesInSection === 1,
+                          // fill screen height if only 2 sections
+                          "@sm:h-[calc(50cqh-3.1rem)]": getRenderMode() !== "pdf" && sectionHasBigChart && numContentSections === 2,
+                          // single chart and not table
+                          "@sm:h-[calc(70cqh-5.2rem)] @md:h-[calc(85cqh-5.2rem)] @lg:h-[calc(100cqh-5.2rem)]": getRenderMode() !== "pdf" && section.queries.some(q => q.render.type !== "table") && numContentSections === 1 && numQueriesInSection <= 2,
+                          // max heights:
+                          // 1 or 2 cols
+                          "max-h-[calc(82cqw)] @sm:max-h-[calc(37cqw)] @lg:max-h-[calc(33cqw)]": sectionHasChart && (numContentSections > 1 || numQueriesInSection > 1),
+                          // 3 cols
+                          "@lg:max-h-[calc(24cqw)]": sectionHasChart && (
+                            numQueriesInSection > 4 ||
+                            numQueriesInSection === 3 ||
+                            (numQueriesInSection === 4 && numContentSections > 1)),
+                          // 4 cols
+                          "@xl:max-h-[calc(16cqw)]": sectionHasChart && (
+                            (numQueriesInSection === 4 && numContentSections > 1) ||
+                            numQueriesInSection === 7 ||
+                            numQueriesInSection === 8 ||
+                            numQueriesInSection > 9),
+                          // 5 cols
+                          "@4xl:max-h-[calc(13cqw)]": sectionHasChart && (numQueriesInSection === 5 && numContentSections > 1) ||
+                            numQueriesInSection >= 9,
+                          // not height related:
+                          "break-before-avoid": singleTable,
+                          "p-4": !isChartQuery,
+                          "pt-10 print:pt-4": !isPdf && query.render.type === "table" && !query.render.label && !query.render.subtitle && !query.render.tooltip,
+                        },
+                      )}
+                    >
+                      {(isChartQuery || query.render.type === "table") && totalContentQueries > 1 && (
+                        <FullscreenButton
+                          isFullscreen={isFullscreen}
+                          onToggle={() => handleToggleFullscreen(isFullscreen ? null : currentId)}
+                          className={cx("right-2", isFullscreen && "top-8 right-8")}
+                        />
+                      )}
+                      {isChartQuery ? (
+                        <>
+                          {query.render.tooltip && (
+                            <div
+                              className="absolute z-40"
+                              style={
+                                query.render.label
+                                  ? {
+                                    top: isFullscreen ? "47px" : "15px",
+                                    left: `${(isFullscreen ? 48 : 16) + Math.round(measureTextWidth(query.render.label, "600 15px Geist, system-ui, -apple-system, sans-serif")) + 6}px`,
+                                  }
+                                  : {
+                                    top: isFullscreen ? "36px" : "13px",
+                                    right: isFullscreen
+                                      ? "104px"
+                                      : totalContentQueries > 1
+                                        ? "74px"
+                                        : "42px",
+                                  }
+                              }
+                            >
+                              <DashboardTooltip content={query.render.tooltip} size="sm" />
+                            </div>
+                          )}
+                          <ChartDownloadButton
+                            chartId={currentId}
+                            label={query.render.label}
+                            className={cx("absolute top-2 right-2 z-40", { "top-8 right-16": isFullscreen, "right-10": totalContentQueries > 1 && !isFullscreen })}
+                            id={toCssId(`${keyPrefix}content${sectionIndex}-${cardCssId}-download-button`)}
+                          />
+                        </>
+                      ) : (
+                        <>
+                          {query.render.label ? (
+                            <div className={cx("flex items-center gap-1.5", { "pb-2": !query.render.subtitle, "pb-0.5": !!query.render.subtitle })}>
+                              <h2 className={cx("text-[15px] font-semibold font-display", cardLink && "group-hover:text-cprimary dark:group-hover:text-dprimary transition-colors")}>
+                                {query.render.label}
+                              </h2>
+                              {query.render.tooltip ? (
+                                <DashboardTooltip
+                                  content={query.render.tooltip}
+                                  size="sm"
+                                />
+                              ) : null}
+                            </div>
+                          ) : query.render.tooltip ? (
+                            <div
+                              className={cx(
+                                "flex items-center pb-2",
+                                query.render.subtitle ? "justify-between gap-2" : "justify-end",
+                                query.render.type === "table" && (totalContentQueries > 1 ? "pr-16" : "pr-8"),
+                              )}
+                            >
+                              {query.render.subtitle ? (
+                                <p className="text-sm text-ctext2 dark:text-dtext2">
+                                  <TextWithLinks text={query.render.subtitle} />
+                                </p>
+                              ) : null}
+                              <DashboardTooltip content={query.render.tooltip} size="sm" />
+                            </div>
+                          ) : null}
+                          {query.render.subtitle && (query.render.label || !query.render.tooltip) && (
+                            <p className="text-sm text-ctext2 dark:text-dtext2 pb-2">
+                              <TextWithLinks text={query.render.subtitle} />
+                            </p>
+                          )}
+                          {query.render.type === "table" && (
+                            <TableDownloadButton
+                              headers={query.columns}
+                              data={query.rows as (string | number | boolean)[][]}
+                              label={query.render.label}
+                              className={cx({ "top-8 right-16": isFullscreen, "right-10": totalContentQueries > 1 && !isFullscreen })}
+                              id={toCssId(`${keyPrefix}content${sectionIndex}-${cardCssId}-download-button`)}
+                            />
+                          )}
+                        </>
+                      )}
+                      {
+                        renderContent(
+                          query,
+                          sectionKey,
+                          queryIndex,
+                          data.minTimeValue,
+                          data.maxTimeValue,
+                        )
+                      }
+                    </Card>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </section>
+      );
+    });
+  };
+
   return (<DateFormatContext.Provider value={dateFormats}><ChartHoverProvider>
     <div ref={containerRef} className={cx("relative w-full h-full shaper-scope min-h-0", scopeClass, { "overflow-hidden max-h-screen": !!fullscreenId })}>
       {safeCSS && (
@@ -488,380 +908,9 @@ const DataView = ({
           />
         )}
       </div>
-      {groupedSections.map((group, groupIndex) => {
-        const sectionClasses = group.sections
-          .map(({ section }) => section.class)
-          .filter(Boolean)
-          .join(" ");
-        return (
-          <section key={groupIndex} className={cx("shaper-section break-inside-avoid", sectionClasses)}>
-            {group.sections.map(({ section, index: sectionIndex }) => {
-              if (section.type === "header") {
-                const header = section as HeaderSection;
-                const queries = header.queries.filter(
-                  (query) => query.rows.length > 0,
-                );
-                return (
-                  <div
-                    key={sectionIndex}
-                    id={toCssId(`header${sectionIndex}`)}
-                    className={cx("shaper-section-header flex flex-wrap items-center ml-2 mr-4", {
-                      "mt-3 mb-3": header.queries.length > 0 || header.title || header.subtitle || header.tooltip,
-                      "mt-8": (header.title || header.subtitle || header.tooltip) && sectionIndex !== 0,
-                      "my-2": header.queries.length === 0 && !header.title && !header.subtitle && !header.tooltip && sectionIndex === 0,
-                      "pb-4": sectionIndex === sections.length - 1,
-                    })}
-                  >
-                    <div
-                      className={cx("@sm:flex-grow flex items-center ml-1", {
-                        "w-full @sm:w-fit": header.title || header.subtitle || header.tooltip,
-                      })}
-                    >
-                      {sectionIndex === 0 ? (
-                        <>
-                          {menuButton}
-                          {header.title || header.subtitle || header.tooltip ? (
-                            <div className="flex flex-col ml-1">
-                              {header.title ? (
-                                <div className="flex items-center gap-2">
-                                  <h1 className="shaper-section-title text-2xl text-left py-1 mt-0.5 font-semibold">
-                                    {header.title}
-                                  </h1>
-                                  {header.tooltip ? (
-                                    <DashboardTooltip content={header.tooltip} size="md" />
-                                  ) : null}
-                                </div>
-                              ) : header.tooltip ? (
-                                <div className="py-1">
-                                  <DashboardTooltip content={header.tooltip} size="md" />
-                                </div>
-                              ) : null}
-                              {header.subtitle ? (
-                                <p className="shaper-section-subtitle text-sm text-ctext2 dark:text-dtext2 text-left -mt-0.5 mb-1">
-                                  <TextWithLinks text={header.subtitle} />
-                                </p>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </>
-                      ) : header.title || header.subtitle || header.tooltip ? (
-                        <div className="flex flex-col ml-1">
-                          {header.title ? (
-                            <div className="flex items-center gap-2">
-                              <h2 className="text-xl text-left mt-0.5 font-semibold">
-                                {header.title}
-                              </h2>
-                              {header.tooltip ? (
-                                <DashboardTooltip content={header.tooltip} size="md" />
-                              ) : null}
-                            </div>
-                          ) : header.tooltip ? (
-                            <div className="py-1">
-                              <DashboardTooltip content={header.tooltip} size="md" />
-                            </div>
-                          ) : null}
-                          {header.subtitle ? (
-                            <p className="text-sm text-ctext2 dark:text-dtext2 text-left mt-0.5 mb-1">
-                              <TextWithLinks text={header.subtitle} />
-                            </p>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-                    {queries.map(({ render, columns, rows }, index) => {
-                      if (render.type === "dropdown") {
-                        return (
-                          <DashboardDropdown
-                            key={index}
-                            idPrefix={`header${sectionIndex}-${render.type}-`}
-                            label={render.label}
-                            className={render.class}
-                            defaultValue={typeof render.defaultValue === "string" ? render.defaultValue : undefined}
-                            headers={columns}
-                            data={rows as (string | number | boolean)[][]}
-                            vars={vars}
-                            onChange={onVarsChanged}
-                          />
-                        );
-                      }
-                      if (render.type === "dropdownMulti") {
-                        return (
-                          <DashboardDropdownMulti
-                            key={index}
-                            idPrefix={`header${sectionIndex}-${render.type}-`}
-                            label={render.label}
-                            className={render.class}
-                            defaultValue={Array.isArray(render.defaultValue) ? render.defaultValue : undefined}
-                            headers={columns}
-                            data={rows as (string | number | boolean)[][]}
-                            vars={vars}
-                            onChange={onVarsChanged}
-                          />
-                        );
-                      }
-                      if (render.type === "button") {
-                        return (
-                          <DashboardButton
-                            key={index}
-                            idPrefix={`header${sectionIndex}-${render.type}-`}
-                            label={render.label}
-                            className={render.class}
-                            headers={columns}
-                            data={rows as (string | number | boolean)[][]}
-                            baseUrl={baseUrl}
-                            getJwt={getJwt}
-                            onError={onError}
-                          />
-                        );
-                      }
-                      if (render.type === "datepicker") {
-                        return (
-                          <DashboardDatePicker
-                            key={index}
-                            idPrefix={`header${sectionIndex}-${render.type}-`}
-                            label={render.label}
-                            className={render.class}
-                            headers={columns}
-                            data={rows as (string | number | boolean)[][]}
-                            vars={vars}
-                            onChange={onVarsChanged}
-                          />
-                        );
-                      }
-                      if (render.type === "daterangePicker") {
-                        return (
-                          <DashboardDateRangePicker
-                            key={index}
-                            idPrefix={`header${sectionIndex}-${render.type}-`}
-                            label={render.label}
-                            className={render.class}
-                            headers={columns}
-                            data={rows as (string | number | boolean)[][]}
-                            vars={vars}
-                            onChange={onVarsChanged}
-                          />
-                        );
-                      }
-                      if (render.type === "input") {
-                        return (
-                          <DashboardInput
-                            key={index}
-                            idPrefix={`header${sectionIndex}-${render.type}-`}
-                            label={render.label}
-                            className={render.class}
-                            defaultValue={typeof render.defaultValue === "string" ? render.defaultValue : undefined}
-                            headers={columns}
-                            data={rows as (string | number | boolean)[][]}
-                            vars={vars}
-                            onChange={onVarsChanged}
-                          />
-                        );
-                      }
-                    })}
-                  </div>
-                );
-              }
-
-              const numQueriesInSection = section.queries.length;
-
-              return (
-                <div
-                  key={sectionIndex}
-                  id={toCssId(`content${sectionIndex}`)}
-                  className={cx("shaper-section-content grid grid-cols-1 ml-4", {
-                    "@sm:grid-cols-2 print:grid-cols-2": numQueriesInSection > 1,
-                    "@sm:grid-cols-3 print:grid-cols-3":
-                      numQueriesInSection === 3 && section.queries.every(q => q.render.type === "value"),
-                    "@lg:grid-cols-2 print:grid-cols-2":
-                      numQueriesInSection === 2 ||
-                      (numContentSections === 1 && numQueriesInSection === 4),
-                    "@lg:grid-cols-3":
-                      numQueriesInSection > 4 ||
-                      numQueriesInSection === 3 ||
-                      (numQueriesInSection === 4 && numContentSections > 1),
-                    "@xl:grid-cols-4":
-                      (numQueriesInSection === 4 && numContentSections > 1) ||
-                      numQueriesInSection === 7 ||
-                      numQueriesInSection === 8 ||
-                      numQueriesInSection > 9,
-                    "@4xl:grid-cols-5":
-                      (numQueriesInSection === 5 && numContentSections > 1) ||
-                      numQueriesInSection >= 9,
-                  })}
-                >
-                  {section.queries.map((query, queryIndex) => {
-                    if (query.render.type === "placeholder") {
-                      return <div key={queryIndex} className={cx("shaper-placeholder", query.render.class)}></div>;
-                    }
-                    const currentId = `${sectionIndex}-${queryIndex}`;
-                    const isFullscreen = fullscreenId === currentId;
-                    const isBigChartQuery = query.render.type === "linechart" || query.render.type === "scatterplot" || query.render.type.startsWith("barchart") || query.render.type.startsWith("boxplot");
-                    const isChartQuery = isBigChartQuery || query.render.type === "gauge" || query.render.type === "piechart" || query.render.type === "donutchart";
-                    const singleTable = numQueriesInSection === 1 && query.render.type === "table";
-                    const sectionHasBigChart = section.queries.some(q => q.render.type !== "table" && q.render.type !== "value" && q.render.type !== "gauge" && q.render.type !== "piechart" && q.render.type !== "donutchart");
-                    const sectionHasChart = section.queries.some(q => q.render.type !== "table" && q.render.type !== "value");
-                    const cardCssId = query.render.label || `${query.render.type}${queryIndex}`;
-                    const isPdf = getRenderMode() === "pdf";
-                    const cardLink = !isFullscreen && query.render.link && isSafeUrl(query.render.link) && (!isPdf || !isRelativeOrQueryUrl(query.render.link)) ? query.render.link : undefined;
-                    return (
-                      <Card
-                        key={queryIndex}
-                        as={cardLink ? "a" : "div"}
-                        href={cardLink}
-                        target={cardLink && query.render.linkNewTab ? "_blank" : undefined}
-                        rel={cardLink && query.render.linkNewTab ? "noopener noreferrer" : undefined}
-                        id={toCssId(`content${sectionIndex}-${cardCssId}`)}
-                        className={cx(
-                          "shaper-card",
-                          cardLink && "cursor-pointer [&_*]:cursor-pointer no-underline text-inherit transition-all duration-150 hover:border-cprimary dark:hover:border-dprimary hover:shadow-sm",
-                          queryTypeToCardCssClass(query.render.type),
-                          query.render.class,
-                          "mr-4 mb-4 bg-cbg dark:bg-dbg border border-cbga rounded flex flex-col group",
-                          isFullscreen ? "absolute inset-0 z-[100] m-0 h-full w-full overflow-auto p-8 border-none" : {
-                            "border-none": numQueriesInSection === 1 && !query.render.label && !query.render.subtitle && !query.render.tooltip,
-                            "break-inside-avoid": !singleTable,
-                            "min-h-[240px]": isChartQuery,
-                            "@sm:min-h-[240px]": numQueriesInSection > 1 && (sectionHasBigChart || section.queries.some(q => q.render.type === "table")),
-                            "h-[360px]": getRenderMode() !== "pdf" && isBigChartQuery || (numQueriesInSection > 1 && query.render.type === "table"),
-                            "h-[240px]": isChartQuery && !isBigChartQuery,
-                            "@sm:h-[360px]": getRenderMode() !== "pdf" && numQueriesInSection > 1 && sectionHasBigChart,
-                            // single table
-                            "max-h-[calc(100cqh-5.2rem)] print:max-h-none": getRenderMode() !== "pdf" && singleTable,
-                            // pdf
-                            "h-[340px]": getRenderMode() === "pdf" && sectionHasBigChart && (numContentSections > 1 || numQueriesInSection > 1),
-                            // single chart in pdf should should be higher. This is also what we use for PNG API downloads.
-                            "h-[400px]": getRenderMode() === "pdf" && isChartQuery && numContentSections === 1 && numQueriesInSection === 1,
-                            // fill screen height if only 2 sections
-                            "@sm:h-[calc(50cqh-3.1rem)]": getRenderMode() !== "pdf" && sectionHasBigChart && numContentSections === 2,
-                            // single chart and not table
-                            "@sm:h-[calc(70cqh-5.2rem)] @md:h-[calc(85cqh-5.2rem)] @lg:h-[calc(100cqh-5.2rem)]": getRenderMode() !== "pdf" && section.queries.some(q => q.render.type !== "table") && numContentSections === 1 && numQueriesInSection <= 2,
-                            // max heights:
-                            // 1 or 2 cols
-                            "max-h-[calc(82cqw)] @sm:max-h-[calc(37cqw)] @lg:max-h-[calc(33cqw)]": sectionHasChart && (numContentSections > 1 || numQueriesInSection > 1),
-                            // 3 cols
-                            "@lg:max-h-[calc(24cqw)]": sectionHasChart && (
-                              numQueriesInSection > 4 ||
-                              numQueriesInSection === 3 ||
-                              (numQueriesInSection === 4 && numContentSections > 1)),
-                            // 4 cols
-                            "@xl:max-h-[calc(16cqw)]": sectionHasChart && (
-                              (numQueriesInSection === 4 && numContentSections > 1) ||
-                              numQueriesInSection === 7 ||
-                              numQueriesInSection === 8 ||
-                              numQueriesInSection > 9),
-                            // 5 cols
-                            "@4xl:max-h-[calc(13cqw)]": sectionHasChart && (numQueriesInSection === 5 && numContentSections > 1) ||
-                              numQueriesInSection >= 9,
-                            // not height related:
-                            "break-before-avoid": singleTable,
-                            "p-4": !isChartQuery,
-                          },
-                        )}
-                      >
-                        {(isChartQuery || query.render.type === "table") && totalContentQueries > 1 && (
-                          <FullscreenButton
-                            isFullscreen={isFullscreen}
-                            onToggle={() => handleToggleFullscreen(isFullscreen ? null : currentId)}
-                            className={cx("right-2", isFullscreen && "top-8 right-8")}
-                          />
-                        )}
-                        {isChartQuery ? (
-                          <>
-                            {query.render.tooltip && (
-                              <div
-                                className="absolute z-40"
-                                style={
-                                  query.render.label
-                                    ? {
-                                      top: isFullscreen ? "47px" : "15px",
-                                      left: `${(isFullscreen ? 48 : 16) + Math.round(measureTextWidth(query.render.label, "600 15px Geist, system-ui, -apple-system, sans-serif")) + 6}px`,
-                                    }
-                                    : {
-                                      top: isFullscreen ? "36px" : "13px",
-                                      right: isFullscreen
-                                        ? "104px"
-                                        : totalContentQueries > 1
-                                          ? "74px"
-                                          : "42px",
-                                    }
-                                }
-                              >
-                                <DashboardTooltip content={query.render.tooltip} size="sm" />
-                              </div>
-                            )}
-                            <ChartDownloadButton
-                              chartId={`${sectionIndex}-${queryIndex}`}
-                              label={query.render.label}
-                              className={cx("absolute top-2 right-2 z-40", { "top-8 right-16": isFullscreen, "right-10": totalContentQueries > 1 && !isFullscreen })}
-                              id={toCssId(`content${sectionIndex}-${cardCssId}-download-button`)}
-                            />
-                          </>
-                        ) : (
-                          <>
-                            {query.render.label ? (
-                              <div className={cx("flex items-center gap-1.5", { "pb-2": !query.render.subtitle, "pb-0.5": !!query.render.subtitle })}>
-                                <h2 className={cx("text-[15px] font-semibold font-display", cardLink && "group-hover:text-cprimary dark:group-hover:text-dprimary transition-colors")}>
-                                  {query.render.label}
-                                </h2>
-                                {query.render.tooltip ? (
-                                  <DashboardTooltip
-                                    content={query.render.tooltip}
-                                    size="sm"
-                                  />
-                                ) : null}
-                              </div>
-                            ) : query.render.tooltip ? (
-                              <div
-                                className={cx(
-                                  "flex items-center pb-2",
-                                  query.render.subtitle ? "justify-between gap-2" : "justify-end",
-                                  query.render.type === "table" && "pr-16",
-                                )}
-                              >
-                                {query.render.subtitle ? (
-                                  <p className="text-sm text-ctext2 dark:text-dtext2">
-                                    <TextWithLinks text={query.render.subtitle} />
-                                  </p>
-                                ) : null}
-                                <DashboardTooltip content={query.render.tooltip} size="sm" />
-                              </div>
-                            ) : null}
-                            {query.render.subtitle && (query.render.label || !query.render.tooltip) && (
-                              <p className="text-sm text-ctext2 dark:text-dtext2 pb-2">
-                                <TextWithLinks text={query.render.subtitle} />
-                              </p>
-                            )}
-                            {query.render.type === "table" && (
-                              <TableDownloadButton
-                                headers={query.columns}
-                                data={query.rows as (string | number | boolean)[][]}
-                                label={query.render.label}
-                                className={cx("right-10", isFullscreen && "top-8 right-16")}
-                                id={toCssId(`content${sectionIndex}-${cardCssId}-download-button`)}
-                              />
-                            )}
-                          </>
-                        )}
-                        {
-                          renderContent(
-                            query,
-                            sectionIndex,
-                            queryIndex,
-                            data.minTimeValue,
-                            data.maxTimeValue,
-                          )
-                        }
-                      </Card>
-                    );
-                  })}
-                </div>
-              );
-            })}
-          </section>
-        );
-      })}
+      {renderSections(sections, "", true)}
       {
-        numContentSections === 0 ? (
+        numContentSections === 0 && !sections.some((s) => s.type === "tabs") ? (
           <div className="mt-32 flex flex-col items-center justify-center text-ctext2 dark:text-dtext2">
             <RiLayoutFill
               className="mx-auto size-9"
@@ -900,8 +949,8 @@ const DataView = ({
 };
 
 const renderContent = (
-  query: Result["sections"][0]["queries"][0],
-  sectionIndex: number,
+  query: ContentSection["queries"][number],
+  sectionIndex: string | number,
   queryIndex: number,
   minTimeValue: number,
   maxTimeValue: number,

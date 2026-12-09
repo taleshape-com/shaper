@@ -42,6 +42,8 @@ var dbTypes = []struct {
 	{"DROPDOWN_MULTI", "UNION(\"dropdown_multi_varchar\" VARCHAR)", "string"},
 	{"HINT", "UNION(\"hint_varchar\" VARCHAR)", "string"},
 	{"SECTION", "UNION(\"section_varchar\" VARCHAR)", "string"},
+	{"TAB", "UNION(\"tab_varchar\" VARCHAR)", "string"},
+	{"TAB_END", "UNION(\"tab_end_varchar\" VARCHAR)", "string"},
 	{"SUBTITLE", "UNION(\"subtitle_varchar\" VARCHAR)", "string"},
 	{"TOOLTIP", "UNION(\"tooltip_varchar\" VARCHAR)", "string"},
 	{"CLASS", "UNION(\"class_varchar\" VARCHAR)", "string"},

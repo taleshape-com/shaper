@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -26,7 +27,7 @@ const MICROSECONDS_PER_DAY = 24.0 * 60.0 * 60.0 * 1_000_000.0
 
 const EXCEL_INTERVAL_FORMAT = "[h]:mm:ss"
 
-var excludedTypesRegex = regexp.MustCompile(`\b(LABEL|SUBTITLE|TOOLTIP|CLASS|LINK|LINK_NEWTAB|SECTION|XLINE|YLINE|DROPDOWN|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|PLACEHOLDER|INPUT|RELOAD|HEADER_IMAGE|FOOTER_LINK|CSS)\b`)
+var excludedTypesRegex = regexp.MustCompile(`\b(LABEL|SUBTITLE|TOOLTIP|CLASS|LINK|LINK_NEWTAB|SECTION|TAB|TAB_END|XLINE|YLINE|DROPDOWN|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|PLACEHOLDER|INPUT|RELOAD|HEADER_IMAGE|FOOTER_LINK|CSS)\b`)
 
 func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, error) {
 	upperType := "DOWNLOAD_" + strings.ToUpper(downloadType)
@@ -752,89 +753,182 @@ func createStyle(xlsx *excelize.File, style *excelize.Style) int {
 	return styleID
 }
 
-func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []string, queryParams url.Values, variables map[string]any) (string, string, error) {
-	nextIsDownload := false
-	// TODO: currently variables have to be defined in the order they are used. create a dependency graph for queryies instead
-	variables = withDefaultRenderMode(variables)
-	singleVars, multiVars, err := getTokenVars(variables)
-	if err != nil {
-		return "", "", err
-	}
-	sqlDefaultVars := make(map[string]any)
+type varPrefixRunner struct {
+	app                    *App
+	conn                   *sqlx.Conn
+	ctx                    context.Context
+	sqlQueries             []string
+	queryParams            url.Values
+	variables              map[string]any
+	singleVars             map[string]string
+	multiVars              map[string][]string
+	sqlDefaultVars         map[string]any
+	tabStack               []*tabGroupState
+	nextIsDownload         bool
+	hideNextContentSection bool
+}
 
-	if app.InternalDBName != "" {
-		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
-		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
-			return "", "", fmt.Errorf("Error setting search path: %v", err)
+func (r *varPrefixRunner) activateTab(tg *tabGroupState, val string) {
+	if !tg.isProtected {
+		r.singleVars[tg.varNameLower] = "'" + util.EscapeSQLString(val) + "'"
+	}
+}
+
+func (r *varPrefixRunner) closeTopTabGroup(endIdx int) error {
+	tg := r.tabStack[len(r.tabStack)-1]
+	if tg.hasFirstTab && tg.firstTabEndIdx == -1 {
+		tg.firstTabEndIdx = endIdx
+	}
+	if !tg.matched && tg.hasFirstTab && !tg.isProtected {
+		tg.active = true
+		tg.matched = true
+		tg.section.ActiveTab = tg.firstTabValue
+		r.activateTab(tg, tg.firstTabValue)
+		r.nextIsDownload = false
+		r.hideNextContentSection = false
+		if err := r.runRange(tg.firstTabStartIdx, tg.firstTabEndIdx, len(r.tabStack)); err != nil {
+			return err
 		}
 	}
+	r.tabStack = r.tabStack[:len(r.tabStack)-1]
+	r.nextIsDownload = false
+	r.hideNextContentSection = false
+	return nil
+}
 
-	for queryIndex, sqlString := range sqlQueries {
-		sqlString = strings.TrimSpace(sqlString)
+func (r *varPrefixRunner) handleTab(colTypes []*sql.ColumnType, data Rows, queryIndex int) error {
+	varName, options, err := parseTabQuery(colTypes, data)
+	if err != nil {
+		return err
+	}
+	varNameLower := strings.ToLower(varName)
+	r.nextIsDownload = false
+	r.hideNextContentSection = false
+
+	var tg *tabGroupState
+	if len(r.tabStack) > 0 && r.tabStack[len(r.tabStack)-1].varNameLower == varNameLower {
+		tg = r.tabStack[len(r.tabStack)-1]
+	} else if len(r.tabStack) >= 2 && r.tabStack[len(r.tabStack)-2].varNameLower == varNameLower {
+		if err := r.closeTopTabGroup(queryIndex); err != nil {
+			return err
+		}
+		tg = r.tabStack[len(r.tabStack)-1]
+	} else {
+		if len(r.tabStack) >= MaxTabNestingDepth {
+			return fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
+		}
+		tg = newTabGroupState(varName, r.queryParams, r.variables, r.sqlDefaultVars)
+		r.tabStack = append(r.tabStack, tg)
+	}
+
+	if val, activated := tg.applyTabOptions(options, queryIndex); activated {
+		r.activateTab(tg, val)
+	}
+	return nil
+}
+
+func (r *varPrefixRunner) runRange(startIdx int, endIdx int, baseDepth int) error {
+	for queryIndex := startIdx; queryIndex < endIdx; queryIndex++ {
+		sqlString := strings.TrimSpace(r.sqlQueries[queryIndex])
 		if sqlString == "" {
 			continue
 		}
+		if !IsAllowedStatement(r.app, sqlString) {
+			return fmt.Errorf("disallowed SQL statement in query %d", queryIndex+1)
+		}
+		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString)
+		if err != nil {
+			return err
+		}
+		if skipTab {
+			continue
+		}
+		if r.nextIsDownload {
+			r.nextIsDownload = false
+			continue
+		}
+		if r.hideNextContentSection && !canStartSection(sqlString) {
+			continue
+		}
+
 		setMatches := setVariableRegex.FindAllStringSubmatch(sqlString, -1)
 		resetMatches := resetVariableRegex.FindAllStringSubmatch(sqlString, -1)
 		for _, m := range resetMatches {
 			if len(m) > 1 {
-				delete(sqlDefaultVars, strings.ToLower(m[1]))
+				delete(r.sqlDefaultVars, strings.ToLower(m[1]))
 			}
 		}
-		if !IsAllowedStatement(app, sqlString) {
-			return "", "", fmt.Errorf("disallowed SQL statement in query %d", queryIndex+1)
-		}
-		if nextIsDownload {
-			nextIsDownload = false
-			continue
-		}
-		varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
+
+		varPrefix, varCleanup := buildVarPrefixNoSearchPath(r.app, r.singleVars, r.multiVars)
 		// run query
 		data := Rows{}
-		rows, err := conn.QueryxContext(ctx, varPrefix+string(sqlString)+";")
+		rows, err := r.conn.QueryxContext(r.ctx, varPrefix+sqlString+";")
 		if varCleanup != "" {
-			if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
-				return "", "", fmt.Errorf("Error cleaning up vars in query %d: %v", queryIndex, cleanupErr)
+			if _, cleanupErr := r.conn.ExecContext(r.ctx, varCleanup); cleanupErr != nil {
+				return fmt.Errorf("Error cleaning up vars in query %d: %v", queryIndex, cleanupErr)
 			}
 		}
 		if err != nil {
-			return "", "", err
+			return err
 		}
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
 			_ = rows.Close()
-			return "", "", err
+			return err
 		}
 		for rows.Next() {
 			row, err := rows.SliceScan()
 			if err != nil {
 				if closeErr := rows.Close(); closeErr != nil {
-					return "", "", fmt.Errorf("Error closing rows after scan error. Scan Err: %v. Close Err: %v", err, closeErr)
+					return fmt.Errorf("Error closing rows after scan error. Scan Err: %v. Close Err: %v", err, closeErr)
 				}
-				return "", "", err
+				return err
 			}
 			data = append(data, row)
 		}
 		if err := rows.Close(); err != nil {
-			return "", "", err
+			return err
 		}
 		if len(setMatches) > 0 {
-			if err := readSQLVariables(ctx, conn, setMatches, sqlDefaultVars); err != nil {
-				return "", "", err
+			if err := readSQLVariables(r.ctx, r.conn, setMatches, r.sqlDefaultVars); err != nil {
+				return err
 			}
 		}
-		if isSideEffect(app, sqlString) {
+		if isSideEffect(r.app, sqlString) {
 			continue
 		}
 
-		if isLabel(colTypes, data) || isSectionTitle(colTypes, data) {
+		if isTabEnd(colTypes) {
+			r.nextIsDownload = false
+			r.hideNextContentSection = false
+			if len(r.tabStack) > 0 {
+				if err := r.closeTopTabGroup(queryIndex); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		if isTab(colTypes) {
+			if err := r.handleTab(colTypes, data, queryIndex); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if isLabel(colTypes, data) {
+			continue
+		}
+
+		if isSectionTitle(colTypes, data) {
+			r.hideNextContentSection = len(data) == 0
 			continue
 		}
 
 		rInfo := getRenderInfo(colTypes, data, "", "", "", []MarkLine{})
 
 		if rInfo.Download != "" {
-			nextIsDownload = true
+			r.nextIsDownload = true
 		}
 
 		columns := []Column{}
@@ -845,11 +939,51 @@ func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []s
 			}
 			columns = append(columns, col)
 		}
-		_, err = collectVars(singleVars, multiVars, variables, sqlDefaultVars, rInfo.Type, queryParams, columns, data)
+		_, err = collectVars(r.singleVars, r.multiVars, r.variables, r.sqlDefaultVars, rInfo.Type, r.queryParams, columns, data)
 		if err != nil {
-			return "", "", err
+			return err
 		}
 	}
-	varPrefix, varCleanup := buildVarPrefix(app, singleVars, multiVars)
+
+	for len(r.tabStack) > baseDepth {
+		if err := r.closeTopTabGroup(endIdx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []string, queryParams url.Values, variables map[string]any) (string, string, error) {
+	// TODO: currently variables have to be defined in the order they are used. create a dependency graph for queryies instead
+	variables = withDefaultRenderMode(variables)
+	singleVars, multiVars, err := getTokenVars(variables)
+	if err != nil {
+		return "", "", err
+	}
+
+	if app.InternalDBName != "" {
+		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
+		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
+			return "", "", fmt.Errorf("Error setting search path: %v", err)
+		}
+	}
+
+	runner := &varPrefixRunner{
+		app:            app,
+		conn:           conn,
+		ctx:            ctx,
+		sqlQueries:     sqlQueries,
+		queryParams:    queryParams,
+		variables:      variables,
+		singleVars:     singleVars,
+		multiVars:      multiVars,
+		sqlDefaultVars: make(map[string]any),
+	}
+
+	if err := runner.runRange(0, len(sqlQueries), 0); err != nil {
+		return "", "", err
+	}
+
+	varPrefix, varCleanup := buildVarPrefix(app, runner.singleVars, runner.multiVars)
 	return varPrefix, varCleanup, nil
 }

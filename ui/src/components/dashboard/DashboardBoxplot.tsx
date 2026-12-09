@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { Column, isDatableType, MarkLine, Result } from "../../lib/types";
+import { Column, ContentSection, isDatableType, MarkLine } from "../../lib/types";
 import { Boxplot } from "../charts/Boxplot";
 import { formatValue, formatCellValue } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
@@ -12,7 +12,7 @@ type BoxplotProps = {
   label?: string;
   subtitle?: string;
   headers: Column[];
-  data: Result["sections"][0]["queries"][0]["rows"]
+  data: ContentSection["queries"][number]["rows"]
   markLines?: MarkLine[];
 };
 

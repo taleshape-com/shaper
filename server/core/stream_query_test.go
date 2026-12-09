@@ -301,3 +301,61 @@ GROUP BY ALL ORDER BY ALL;`
 		}
 	}
 }
+
+func TestStreamQueryCSVInTab(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	defer sdb.Close()
+
+	if err := InitSQLite(sdb); err != nil {
+		t.Fatalf("failed to init sqlite: %v", err)
+	}
+
+	db, err := sqlx.Open("duckdb", "")
+	if err != nil {
+		t.Fatalf("failed to open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := initDuckDB(db); err != nil {
+		t.Fatalf("failed to init duckdb: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := &App{
+		Sqlite: sdb,
+		DuckDB: db,
+		Logger: logger,
+	}
+
+	content := `SELECT 'Tab 1'::TAB;
+CREATE TEMP TABLE tab_tmp AS (SELECT 'from_tab_1' AS src);
+SELECT 'tab1'::DOWNLOAD_CSV AS "CSV";
+SELECT src, getvariable('current_tab') AS tab FROM tab_tmp;
+
+SELECT 'Tab 2'::TAB;
+CREATE TEMP TABLE tab_tmp AS (SELECT 'from_tab_2' AS src);
+SELECT 'tab2'::DOWNLOAD_CSV AS "CSV";
+SELECT src, getvariable('current_tab') AS tab FROM tab_tmp;`
+
+	_, err = sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
+		VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+		"tab-csv-dash", "dashboard", "Tab CSV Test", content, "public")
+	if err != nil {
+		t.Fatalf("failed to insert dashboard: %v", err)
+	}
+
+	// Stream Tab 2 CSV (query index 7): skips Tab 1's tab_tmp, sets current_tab='Tab 2'
+	buf := &bytes.Buffer{}
+	err = StreamQueryCSV(app, context.Background(), "tab-csv-dash", url.Values{"current_tab": []string{"Tab 2"}}, 7, nil, buf)
+	if err != nil {
+		t.Fatalf("StreamQueryCSV failed: %v", err)
+	}
+	got := strings.TrimSpace(buf.String())
+	want := "src,tab\nfrom_tab_2,Tab 2"
+	if got != want {
+		t.Errorf("CSV output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
