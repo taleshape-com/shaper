@@ -256,7 +256,7 @@ func (d *Dev) handleAppFile(absWatchDir, p string) {
 				d.dashboardFiles[dashboardID] = p
 				d.filesMutex.Unlock()
 
-				fmt.Printf("Recreated expired dashboard for '%s%s'\n", fPath, name)
+				fmt.Printf("Recreated expired dashboard for '%s/%s'\n", fPath, name)
 
 				url := fmt.Sprintf("%s/dashboards/%s?dev=ws://localhost:%d/ws", d.baseURL, dashboardID, d.port)
 				if !d.noOpen {
@@ -305,7 +305,7 @@ func (d *Dev) handleAppFile(absWatchDir, p string) {
 	d.dashboardFiles[dashboardID] = p
 	d.filesMutex.Unlock()
 
-	fmt.Printf("Created new dashboard for '%s%s'\n", fPath, name)
+	fmt.Printf("Created new dashboard for '%s/%s'\n", fPath, name)
 
 	url := fmt.Sprintf("%s/dashboards/%s?dev=ws://localhost:%d/ws", d.baseURL, dashboardID, d.port)
 	if !d.noOpen {
