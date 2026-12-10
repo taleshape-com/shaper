@@ -70,7 +70,7 @@ const PasswordDialog = ({
   };
 
   return (
-    <Dialog open={open}>
+    <Dialog open={open} modal={false}>
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>{translate("Password Required")}</DialogTitle>
