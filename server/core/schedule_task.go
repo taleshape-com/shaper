@@ -189,6 +189,14 @@ func scheduleAndTrackNextTaskRun(app *App, ctx context.Context, taskID string, c
 	}
 
 	if nextRunAt == nil {
+		_, err = app.Sqlite.ExecContext(
+			ctx,
+			`UPDATE task_runs SET next_run_at = NULL, next_run_type = NULL WHERE task_id = $1`,
+			taskID,
+		)
+		if err != nil {
+			app.Logger.WithGroup("tasks").Error("Error clearing task schedule in DB", slog.Any("error", err), slog.String("task", taskID))
+		}
 		return
 	}
 	// schedule task
