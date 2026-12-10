@@ -1888,3 +1888,139 @@ func TestRoutes_SSOModeStatelessJWTAndSessionRejection(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, recHS384.Code)
 }
 
+func TestRoutes_ScopedCLITokenAndPreviewAPIKey(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	ddb, err := sqlx.Open("duckdb", "")
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	pwHashBytes, err := bcrypt.GenerateFromPassword([]byte("Pass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	_, err = sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('cli-u1', 'cli@example.com', 'CLI User', ?, ?, ?)`, string(pwHashBytes), now, now)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES ('cli-sess-1', 'cli-u1', 'h', 's', ?)`, now)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO apps (id, name, content, created_at, updated_at, type) VALUES ('perm-dash', 'Perm', 'SELECT 1;', ?, ?, 'dashboard')`, now, now)
+	require.NoError(t, err)
+
+	previewKeyID := "previewkey1"
+	previewKeyToken := core.API_KEY_PREFIX + previewKeyID + ".0123456789abcdef0123456789abcdef"
+	salt := "saltsaltsaltsaltsaltsaltsaltsalt"
+	mac := hmac.New(sha256.New, []byte(salt))
+	mac.Write([]byte(previewKeyToken))
+	keyHash := hex.EncodeToString(mac.Sum(nil))
+	_, err = sdb.Exec(
+		`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at) VALUES (?, ?, ?, 'Preview Only', '["schema:read","deploy:dry-run","dashboard:preview"]', ?, ?)`,
+		previewKeyID, keyHash, salt, now, now,
+	)
+	require.NoError(t, err)
+
+	secret := []byte("scoped-cli-test-secret-32-bytes!")
+	app := &core.App{
+		LoginRequired: true,
+		JWTSecret:     secret,
+		JWTExp:        15 * time.Minute,
+		SessionExp:    30 * 24 * time.Hour,
+		Sqlite:        sdb,
+		DuckDB:        ddb,
+	}
+	e := echo.New()
+	mockFS := fstest.MapFS{"dist/index.html": &fstest.MapFile{Data: []byte("<html></html>")}}
+	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+	// Mint a CLI dev token (no deploy, no data reading) via /api/auth/token
+	userTok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"userId":    "cli-u1",
+		"sessionId": "cli-sess-1",
+		"pwdRev":    core.ComputePasswordRevision(string(pwHashBytes)),
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	userJWT, err := userTok.SignedString(secret)
+	require.NoError(t, err)
+
+	mintBody, _ := json.Marshal(map[string]any{
+		"longLived":   true,
+		"permissions": core.CLIDevPermissions,
+	})
+	mintReq := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(string(mintBody)))
+	mintReq.Header.Set("Authorization", "Bearer "+userJWT)
+	mintReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	mintRec := httptest.NewRecorder()
+	e.ServeHTTP(mintRec, mintReq)
+	require.Equal(t, http.StatusOK, mintRec.Code, mintRec.Body.String())
+	var mintResp struct {
+		JWT string `json:"jwt"`
+	}
+	require.NoError(t, json.Unmarshal(mintRec.Body.Bytes(), &mintResp))
+	cliJWT := mintResp.JWT
+
+	// Both the scoped CLI JWT and the preview-only API key have the exact same allowed/blocked matrix
+	for _, cred := range []struct {
+		name  string
+		token string
+	}{
+		{"scoped CLI JWT", cliJWT},
+		{"preview-only API key", previewKeyToken},
+	} {
+		t.Run(cred.name, func(t *testing.T) {
+			// Allowed endpoints: schema, validate, apps
+			for _, tc := range []struct {
+				method string
+				path   string
+				body   string
+			}{
+				{http.MethodGet, "/api/schema", ""},
+				{http.MethodPost, "/api/validate", `{"type":"dashboard","sql":"SELECT 1"}`},
+				{http.MethodGet, "/api/apps", ""},
+			} {
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				req.Header.Set("Authorization", "Bearer "+cred.token)
+				if tc.body != "" {
+					req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				}
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				assert.Equal(t, http.StatusOK, rec.Code, "%s %s: %s", tc.method, tc.path, rec.Body.String())
+			}
+
+			// Forbidden endpoints (403 or 401): data reading, non-temp dashboard writes, deploy, admin, sql
+			forbidden := []struct {
+				method string
+				path   string
+				body   string
+			}{
+				{http.MethodPost, "/api/deploy", `{"apps":[]}`},
+				{http.MethodPost, "/api/dashboards", `{"name":"Permanent","content":"SELECT 1","temporary":false}`},
+				{http.MethodPost, "/api/dashboards/perm-dash/query", `{"content":"SELECT 2"}`},
+				{http.MethodGet, "/api/dashboards/perm-dash", ""},
+				{http.MethodGet, "/api/dashboards/" + core.TMP_DASHBOARD_PREFIX + "abc", ""},
+				{http.MethodGet, "/api/dashboards/perm-dash/download/out.csv", ""},
+				{http.MethodPost, "/api/sql", `{"sql":"SELECT 1"}`},
+				{http.MethodGet, "/api/users", ""},
+				{http.MethodGet, "/api/keys", ""},
+				{http.MethodGet, "/api/version", ""},
+				{http.MethodPost, "/api/folders", `{"name":"F"}`},
+				{http.MethodPost, "/api/tasks", `{"name":"T","content":"SELECT 1"}`},
+				{http.MethodPost, "/api/run/task", `{"content":"SELECT 1"}`},
+				{http.MethodPost, "/api/auth/token", `{"dashboardId":"perm-dash"}`},
+			}
+			for _, tc := range forbidden {
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				req.Header.Set("Authorization", "Bearer "+cred.token)
+				if tc.body != "" {
+					req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				}
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				assert.True(t, rec.Code == http.StatusForbidden || rec.Code == http.StatusUnauthorized,
+					"expected 401/403 for %s %s, got %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+

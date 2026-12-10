@@ -436,4 +436,67 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		// Repeating delete on already-deleted folder remains idempotent
 		require.True(t, HandleDeleteFolder(folderApp, delBytes))
 	})
+
+	t.Run("Scoped Actor permissions attenuate user and API key permissions and reject malformed claims", func(t *testing.T) {
+		_, err := sdb.Exec(
+			`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at) VALUES ('key-preview-only', 'h', 's', 'Preview Key', '["dashboard:preview","schema:read"]', ?, ?)`,
+			now, now,
+		)
+		require.NoError(t, err)
+
+		app := &App{
+			LoginRequired: true,
+			Sqlite:        sdb,
+		}
+
+		// dashboard:preview key must NOT be able to read even temporary dashboards
+		assert.False(t, ValidateAPIKeyActor(app, t.Context(), "key-preview-only", TMP_DASHBOARD_PREFIX+"abc"))
+		assert.False(t, ValidateAPIKeyActor(app, t.Context(), "key-preview-only", "regular-dash"))
+
+		// Scoped user actor is restricted to its token permissions
+		scopedUser := Actor{
+			Type:        ActorUser,
+			ID:          "u1",
+			Permissions: []string{PermissionReadSchema, PermissionDeploy},
+		}
+		assert.True(t, scopedUser.IsScoped())
+		assert.True(t, scopedUser.HasPermission(t.Context(), sdb, PermissionReadSchema))
+		assert.True(t, scopedUser.HasPermission(t.Context(), sdb, PermissionDeploy))
+		assert.True(t, scopedUser.HasPermission(t.Context(), sdb, PermissionDeployDryRun), "deploy implies deploy:dry-run")
+		assert.False(t, scopedUser.HasPermission(t.Context(), sdb, PermissionReadDashboard))
+		assert.False(t, scopedUser.HasPermission(t.Context(), sdb, PermissionQueryData))
+
+		// Empty non-nil permission slice denies everything
+		emptyScoped := Actor{Type: ActorUser, ID: "u1", Permissions: []string{}}
+		assert.True(t, emptyScoped.IsScoped())
+		assert.False(t, emptyScoped.HasPermission(t.Context(), sdb, PermissionReadSchema))
+
+		// Unscoped user actor retains full access
+		unscopedUser := Actor{Type: ActorUser, ID: "u1"}
+		assert.False(t, unscopedUser.IsScoped())
+		assert.True(t, unscopedUser.HasPermission(t.Context(), sdb, PermissionReadDashboard))
+
+		// Scoped API key intersects token scope with DB permissions
+		scopedKey := Actor{
+			Type:        ActorAPIKey,
+			ID:          "key-preview-only",
+			Permissions: []string{PermissionReadSchema, PermissionQueryData},
+		}
+		assert.True(t, scopedKey.HasPermission(t.Context(), sdb, PermissionReadSchema))
+		assert.False(t, scopedKey.HasPermission(t.Context(), sdb, PermissionDashboardPreview), "not in token scope")
+		assert.False(t, scopedKey.HasPermission(t.Context(), sdb, PermissionQueryData), "not in DB permissions")
+
+		// ValidateJWTClaims parses valid permissions claim and rejects malformed ones
+		noLoginApp := &App{LoginRequired: false, Sqlite: sdb}
+		validActor := ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{
+			"permissions": []any{PermissionReadSchema, PermissionDashboardPreview},
+		})
+		require.NotNil(t, validActor)
+		assert.True(t, validActor.IsScoped())
+		assert.Equal(t, []string{PermissionReadSchema, PermissionDashboardPreview}, validActor.Permissions)
+
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": "schema:read"}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{123}}))
+		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{""}}))
+	})
 }

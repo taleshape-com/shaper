@@ -63,6 +63,7 @@ const PERMISSIONS = [
   { label: "Ingest Data", value: "data:ingest" },
   { label: "Read Metrics", value: "metrics" },
   { label: "Read Dashboard", value: "dashboard:read" },
+  { label: "Create Dashboard Preview", value: "dashboard:preview" },
   { label: "Read Database Schema", value: "schema:read" },
 ];
 

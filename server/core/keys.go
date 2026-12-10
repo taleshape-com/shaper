@@ -20,14 +20,15 @@ import (
 const API_KEY_PREFIX = "shaperkey."
 
 const (
-	PermissionGenerateJWT  = "jwt"
-	PermissionDeploy       = "deploy"
-	PermissionDeployDryRun = "deploy:dry-run"
-	PermissionQueryData    = "data:query"
-	PermissionIngestData   = "data:ingest"
-	PermissionReadMetrics  = "metrics"
-	PermissionReadDashboard = "dashboard:read"
-	PermissionReadSchema   = "schema:read"
+	PermissionGenerateJWT      = "jwt"
+	PermissionDeploy           = "deploy"
+	PermissionDeployDryRun     = "deploy:dry-run"
+	PermissionQueryData        = "data:query"
+	PermissionIngestData       = "data:ingest"
+	PermissionReadMetrics      = "metrics"
+	PermissionReadDashboard    = "dashboard:read"
+	PermissionDashboardPreview = "dashboard:preview"
+	PermissionReadSchema       = "schema:read"
 )
 
 var AllPermissions = []string{
@@ -38,7 +39,35 @@ var AllPermissions = []string{
 	PermissionIngestData,
 	PermissionReadMetrics,
 	PermissionReadDashboard,
+	PermissionDashboardPreview,
 	PermissionReadSchema,
+}
+
+// CLIDevPermissions are the safe non-deploy permissions granted to CLI tokens
+// (schema inspection, validation, and temporary previews — never data reads).
+var CLIDevPermissions = []string{
+	PermissionReadSchema,
+	PermissionDeployDryRun,
+	PermissionDashboardPreview,
+}
+
+// CLIFullPermissions adds deploy access to CLIDevPermissions for interactive
+// CLI sessions when editing is enabled on the server.
+var CLIFullPermissions = []string{
+	PermissionReadSchema,
+	PermissionDeployDryRun,
+	PermissionDashboardPreview,
+	PermissionDeploy,
+}
+
+// IsAllowedCLIPermission reports whether p is permitted on a long-lived CLI token.
+func IsAllowedCLIPermission(p string) bool {
+	switch p {
+	case PermissionReadSchema, PermissionDeployDryRun, PermissionDashboardPreview, PermissionDeploy:
+		return true
+	default:
+		return false
+	}
 }
 
 type APIKey struct {

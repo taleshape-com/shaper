@@ -549,6 +549,143 @@ func TestTokenAuth_DashboardIDRestriction(t *testing.T) {
 			t.Errorf("expected status 401 for HS512 JWT, got %d: %s", rec2.Code, rec2.Body.String())
 		}
 	})
+
+	t.Run("long-lived CLI token scoping, NO_EDIT enforcement, and exchange rejection", func(t *testing.T) {
+		userJWT := createJWT(jwt.MapClaims{
+			"userId": "user-123",
+			"exp":    time.Now().Add(time.Hour).Unix(),
+		})
+
+		// 1. Default permissions when omitted (NoEdit=false) -> CLIFullPermissions
+		body, _ := json.Marshal(map[string]any{"longLived": true})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+userJWT)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		if err := TokenAuth(app)(e.NewContext(req, rec)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var res struct {
+			JWT string `json:"jwt"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		claims := parseJWT(res.JWT)
+		permsRaw, ok := claims["permissions"].([]any)
+		if !ok || len(permsRaw) != len(core.CLIFullPermissions) {
+			t.Fatalf("expected %d default CLI permissions, got %v", len(core.CLIFullPermissions), claims["permissions"])
+		}
+
+		// 2. Scoped CLI token cannot exchange for ANY new token (not even short-lived or dashboardId)
+		for _, exchangeBody := range []string{`{}`, `{"dashboardId":"dash-1"}`, `{"longLived":true}`} {
+			reqEx := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader([]byte(exchangeBody)))
+			reqEx.Header.Set("Authorization", "Bearer "+res.JWT)
+			reqEx.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			recEx := httptest.NewRecorder()
+			if err := TokenAuth(app)(e.NewContext(reqEx, recEx)); err != nil {
+				t.Fatalf("handler failed: %v", err)
+			}
+			if recEx.Code != http.StatusUnauthorized {
+				t.Errorf("expected 401 exchanging CLI token with body %s, got %d: %s", exchangeBody, recEx.Code, recEx.Body.String())
+			}
+		}
+
+		// 3. Explicit subset without deploy succeeds
+		subsetBody, _ := json.Marshal(map[string]any{
+			"longLived":   true,
+			"permissions": []string{core.PermissionReadSchema, core.PermissionDeployDryRun, core.PermissionDashboardPreview},
+		})
+		reqSub := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(subsetBody))
+		reqSub.Header.Set("Authorization", "Bearer "+userJWT)
+		reqSub.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recSub := httptest.NewRecorder()
+		if err := TokenAuth(app)(e.NewContext(reqSub, recSub)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recSub.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", recSub.Code, recSub.Body.String())
+		}
+		var subRes struct {
+			JWT string `json:"jwt"`
+		}
+		_ = json.Unmarshal(recSub.Body.Bytes(), &subRes)
+		subClaims := parseJWT(subRes.JWT)
+		subPerms, _ := subClaims["permissions"].([]any)
+		if len(subPerms) != 3 {
+			t.Fatalf("expected 3 permissions, got %v", subClaims["permissions"])
+		}
+
+		// 4. Disallowed permissions (data:query, dashboard:read, jwt) and empty list are rejected with 400
+		for _, badPerms := range [][]string{
+			{},
+			{core.PermissionQueryData},
+			{core.PermissionReadDashboard},
+			{core.PermissionGenerateJWT},
+		} {
+			badBody, _ := json.Marshal(map[string]any{"longLived": true, "permissions": badPerms})
+			reqBad := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(badBody))
+			reqBad.Header.Set("Authorization", "Bearer "+userJWT)
+			reqBad.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			recBad := httptest.NewRecorder()
+			if err := TokenAuth(app)(e.NewContext(reqBad, recBad)); err != nil {
+				t.Fatalf("handler failed: %v", err)
+			}
+			if recBad.Code != http.StatusBadRequest {
+				t.Errorf("expected 400 for permissions %v, got %d: %s", badPerms, recBad.Code, recBad.Body.String())
+			}
+		}
+
+		// 5. Permissions without longLived=true rejected with 400
+		noLLBody, _ := json.Marshal(map[string]any{"permissions": []string{core.PermissionReadSchema}})
+		reqNoLL := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(noLLBody))
+		reqNoLL.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoLL.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoLL := httptest.NewRecorder()
+		if err := TokenAuth(app)(e.NewContext(reqNoLL, recNoLL)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoLL.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for permissions without longLived, got %d: %s", recNoLL.Code, recNoLL.Body.String())
+		}
+
+		// 6. When NoEdit=true, default omits deploy and explicit deploy is rejected with 400
+		noEditApp := *app
+		noEditApp.NoEdit = true
+
+		reqNoEditDef := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		reqNoEditDef.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoEditDef.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoEditDef := httptest.NewRecorder()
+		if err := TokenAuth(&noEditApp)(e.NewContext(reqNoEditDef, recNoEditDef)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoEditDef.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", recNoEditDef.Code, recNoEditDef.Body.String())
+		}
+		var noEditRes struct {
+			JWT string `json:"jwt"`
+		}
+		_ = json.Unmarshal(recNoEditDef.Body.Bytes(), &noEditRes)
+		for _, p := range parseJWT(noEditRes.JWT)["permissions"].([]any) {
+			if p == core.PermissionDeploy {
+				t.Errorf("expected deploy to be omitted when NoEdit=true, got %v", parseJWT(noEditRes.JWT)["permissions"])
+			}
+		}
+
+		deployBody, _ := json.Marshal(map[string]any{"longLived": true, "permissions": []string{core.PermissionDeploy}})
+		reqNoEditDep := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(deployBody))
+		reqNoEditDep.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoEditDep.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoEditDep := httptest.NewRecorder()
+		if err := TokenAuth(&noEditApp)(e.NewContext(reqNoEditDep, recNoEditDep)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoEditDep.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 requesting deploy when NoEdit=true, got %d: %s", recNoEditDep.Code, recNoEditDep.Body.String())
+		}
+	})
 }
 
 func TestResetJWTSecret_DashboardIDRestriction(t *testing.T) {

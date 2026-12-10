@@ -31,11 +31,7 @@ func RunSchemaCommand(ctx context.Context, configPath, urlOverride, authFile str
 		return err
 	}
 
-	auth := NewAuthManager(ctx, cfg.URL, authFilePath, sysCfg.LoginRequired)
-	if err := auth.EnsureSession(); err != nil {
-		return err
-	}
-	client, err := NewAPIClient(ctx, cfg.URL, auth)
+	client, err := newCLIClient(ctx, cfg.URL, authFilePath, sysCfg.LoginRequired)
 	if err != nil {
 		return err
 	}

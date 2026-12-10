@@ -18,7 +18,21 @@ import (
 	"time"
 )
 
-const headersEnv = "SHAPER_HEADERS"
+const (
+	headersEnv      = "SHAPER_HEADERS"
+	apiKeyEnv       = "SHAPER_API_KEY"
+	deployAPIKeyEnv = "SHAPER_DEPLOY_API_KEY"
+)
+
+func resolveAPIKeyFromEnv() string {
+	if apiKey := strings.TrimSpace(os.Getenv(apiKeyEnv)); apiKey != "" {
+		return apiKey
+	}
+	if apiKey := strings.TrimSpace(os.Getenv(deployAPIKeyEnv)); apiKey != "" {
+		return apiKey
+	}
+	return ""
+}
 
 type SystemConfig struct {
 	LoginRequired bool `json:"loginRequired"`
@@ -94,15 +108,15 @@ func applyCustomHeaders(req *http.Request) error {
 }
 
 func resolveAuthToken(authFile string) string {
+	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
+		return apiKey
+	}
 	if authFile != "" {
 		if tokenBytes, err := os.ReadFile(authFile); err == nil {
 			if trimmed := strings.TrimSpace(string(tokenBytes)); trimmed != "" {
 				return trimmed
 			}
 		}
-	}
-	if apiKey := strings.TrimSpace(os.Getenv(deployAPIKeyEnv)); apiKey != "" {
-		return apiKey
 	}
 	return ""
 }

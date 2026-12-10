@@ -35,25 +35,9 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride string, arg
 		return err
 	}
 
-	apiKey := strings.TrimSpace(os.Getenv(deployAPIKeyEnv))
-
-	var client appsRequester
-	if apiKey != "" {
-		client, err = newAPIKeyClient(cfg.URL, apiKey)
-		if err != nil {
-			return err
-		}
-	} else if systemCfg.LoginRequired {
-		authManager := NewAuthManager(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
-		if err := authManager.EnsureSession(); err != nil {
-			return err
-		}
-		client, err = NewAPIClient(ctx, cfg.URL, authManager)
-		if err != nil {
-			return err
-		}
-	} else {
-		client = newOpenDeployClient(cfg.URL)
+	client, err := newCLIClient(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
+	if err != nil {
+		return err
 	}
 
 	// Figure out files to validate

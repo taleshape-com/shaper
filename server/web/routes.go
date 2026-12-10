@@ -140,6 +140,20 @@ func SetAPIKeyActor(app *core.App, contextKey string) func(next echo.HandlerFunc
 
 const keyAuthContextKey = "api_key_token"
 
+func RejectScopedTokens() echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			actor := core.ActorFromContext(c.Request().Context())
+			if actor != nil && actor.IsScoped() {
+				return c.JSONPretty(http.StatusForbidden, struct {
+					Error string `json:"error"`
+				}{Error: "Missing required permission"}, "  ")
+			}
+			return next(c)
+		}
+	}
+}
+
 func RequirePermission(app *core.App, permissions ...string) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
@@ -306,6 +320,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	apiWithAuth := e.Group("/api",
 		jwtMiddleware,
 		SetActor(app),
+		RejectScopedTokens(),
 	)
 
 	keyAuthConfig := middleware.KeyAuthConfig{
@@ -383,12 +398,12 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	apiWithAuth.DELETE("/folders/:id", handler.DeleteFolder(app))
 	apiWithAuth.POST("/folders/:id/name", handler.RenameFolder(app))
 	apiWithAuth.POST("/move", handler.MoveItems(app))
-	e.POST("/api/dashboards", handler.CreateDashboard(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionQueryData))
+	e.POST("/api/dashboards", handler.CreateDashboard(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview, core.PermissionQueryData))
 
 	apiWithAuth.GET("/dashboards/:id", handler.GetDashboard(app))
 	apiWithAuth.DELETE("/dashboards/:id", handler.DeleteDashboard(app))
 	apiWithAuth.GET("/dashboards/:id/info", handler.GetDashboardInfo(app))
-	apiWithAuth.POST("/dashboards/:id/query", handler.SaveDashboardQuery(app))
+	e.POST("/api/dashboards/:id/query", handler.SaveDashboardQuery(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview))
 	apiWithAuth.POST("/dashboards/:id/name", handler.SaveDashboardName(app))
 	apiWithAuth.POST("/dashboards/:id/visibility", handler.SaveDashboardVisibility(app))
 	apiWithAuth.POST("/dashboards/:id/password", handler.SaveDashboardPassword(app))
