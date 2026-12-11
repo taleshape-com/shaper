@@ -210,48 +210,6 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 	}
 
 	fmt.Printf("\nDeploy completed.\n")
-
-	// Fetch remote apps again to update local shapersync timestamps and avoid forcing users to pull after every deploy.
-	fmt.Println("Updating local shapersync timestamps...")
-	newRemoteApps, err := fetchAllApps(ctx, client)
-	if err != nil {
-		fmt.Printf("WARNING: Failed to fetch remote apps to update local shapersync timestamps: %s\n", err)
-	} else {
-		newRemoteByID := make(map[string]api.App, len(newRemoteApps))
-		for _, app := range newRemoteApps {
-			if app.Type == "dashboard" || app.Type == "task" {
-				newRemoteByID[app.ID] = app
-			}
-		}
-
-		updatedCount := 0
-		for _, op := range ops {
-			if op.Operation == "create" || op.Operation == "update" {
-				if op.Data.ID == nil {
-					continue
-				}
-				id := *op.Data.ID
-				if remoteApp, exists := newRemoteByID[id]; exists {
-					if localApp, localExists := localApps[id]; localExists {
-						contentBytes, err := os.ReadFile(localApp.FilePath)
-						if err == nil {
-							truncatedTime := remoteApp.UpdatedAt.Truncate(time.Second)
-							newContent := prependAppMetadata(localApp.ID, &truncatedTime, stripAppMetadata(string(contentBytes)))
-							if err := os.WriteFile(localApp.FilePath, []byte(newContent), 0o644); err == nil {
-								updatedCount++
-							} else {
-								fmt.Printf("WARNING: Failed to write updated shapersync timestamp to %s: %s\n", localApp.FilePath, err)
-							}
-						}
-					}
-				}
-			}
-		}
-		if updatedCount > 0 {
-			fmt.Printf("Successfully updated shapersync timestamps for %d local files.\n", updatedCount)
-		}
-	}
-
 	return nil
 }
 
@@ -446,6 +404,18 @@ func parseConflictNameNum(name, baseName string) (int, bool) {
 	return n, true
 }
 
+// isConflictName reports whether name ends with " (conflict <n>)" where n >= 1.
+func isConflictName(name string) bool {
+	const marker = " (conflict "
+	idx := strings.LastIndex(name, marker)
+	if idx <= 0 || !strings.HasSuffix(name, ")") {
+		return false
+	}
+	numStr := name[idx+len(marker) : len(name)-1]
+	n, err := strconv.Atoi(numStr)
+	return err == nil && n >= 1 && strconv.Itoa(n) == numStr
+}
+
 func nextConflictNum(baseID, baseName, path, appType string, usedIDs map[string]struct{}, usedNames map[appNameKey]struct{}) int {
 	maxNum := 0
 	if baseID != "" {
@@ -541,18 +511,14 @@ func buildStartupDeployOperations(local map[string]LocalApp, remote []api.App, a
 		}
 		shouldDelete := noEdit
 		if !shouldDelete {
-			createdBy := ""
-			if remoteApp.CreatedBy != nil {
-				createdBy = *remoteApp.CreatedBy
-			}
 			updatedBy := ""
 			if remoteApp.UpdatedBy != nil {
 				updatedBy = *remoteApp.UpdatedBy
 			}
-			// Without --no-edit, only auto-delete apps that were created and last updated by
-			// startup deploy itself and are not conflict backups. Apps created or edited in the
-			// UI (and conflict backups) are preserved so startup never loses user changes.
-			shouldDelete = createdBy == actor && updatedBy == actor && !isConflictID(remoteApp.ID)
+			// Without --no-edit, only auto-delete apps that were last updated by startup deploy
+			// itself and are not conflict copies/renamed conflict apps. Apps created or edited in
+			// the UI (and conflict apps) are preserved so startup never loses user changes.
+			shouldDelete = updatedBy == actor && !isConflictID(remoteApp.ID) && !isConflictName(remoteApp.Name)
 		}
 		if shouldDelete {
 			id := remoteApp.ID

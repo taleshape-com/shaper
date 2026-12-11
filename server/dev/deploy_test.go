@@ -684,11 +684,20 @@ func TestDeployOnStartup_PreservesUIAppsAndDeletesUneditedRemovedApps(t *testing
 	ctx := context.Background()
 	userCtx := core.ContextWithActor(ctx, &core.Actor{Type: core.ActorUser, ID: "alice"})
 
+	// Pre-create a dashboard originally created by a user, then updated via startup deploy
+	if _, err := core.CreateDashboard(app, userCtx, "user-origin-then-deployed", "SELECT 'initial-ui';", "/", false, "dash_user_origin"); err != nil {
+		t.Fatalf("failed creating dash_user_origin: %v", err)
+	}
+
 	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tmpDir, "keep-clean.dashboard.sql"), []byte("-- shaperid:dash_clean\n\nSELECT 'clean';"), 0o644); err != nil {
 		t.Fatalf("failed writing file: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(tmpDir, "edited-then-removed.dashboard.sql"), []byte("-- shaperid:dash_edited\n\nSELECT 'orig';"), 0o644); err != nil {
+		t.Fatalf("failed writing file: %v", err)
+	}
+	freshSync := time.Now().Add(2 * time.Second).UTC().Format(time.RFC3339)
+	if err := os.WriteFile(filepath.Join(tmpDir, "user-origin-then-deployed.dashboard.sql"), []byte("-- shaperid:dash_user_origin\n-- shapersync:"+freshSync+"\n\nSELECT 'deployed-v2';"), 0o644); err != nil {
 		t.Fatalf("failed writing file: %v", err)
 	}
 	if err := DeployOnStartup(ctx, app, tmpDir); err != nil {
@@ -703,11 +712,14 @@ func TestDeployOnStartup_PreservesUIAppsAndDeletesUneditedRemovedApps(t *testing
 		t.Fatalf("failed editing dash_edited: %v", err)
 	}
 
-	// Remove both local files
+	// Remove all three local files
 	if err := os.Remove(filepath.Join(tmpDir, "keep-clean.dashboard.sql")); err != nil {
 		t.Fatalf("failed removing file: %v", err)
 	}
 	if err := os.Remove(filepath.Join(tmpDir, "edited-then-removed.dashboard.sql")); err != nil {
+		t.Fatalf("failed removing file: %v", err)
+	}
+	if err := os.Remove(filepath.Join(tmpDir, "user-origin-then-deployed.dashboard.sql")); err != nil {
 		t.Fatalf("failed removing file: %v", err)
 	}
 
@@ -718,6 +730,9 @@ func TestDeployOnStartup_PreservesUIAppsAndDeletesUneditedRemovedApps(t *testing
 	got := appsByID(t, app, ctx)
 	if _, exists := got["dash_clean"]; exists {
 		t.Errorf("expected unedited removed dashboard dash_clean to be deleted")
+	}
+	if _, exists := got["dash_user_origin"]; exists {
+		t.Errorf("expected dash_user_origin (last updated by startup deploy) to be deleted")
 	}
 	if got["dash_edited"].Content != "SELECT 'ui-modified';" {
 		t.Errorf("expected UI-edited dashboard dash_edited to be preserved, got %+v", got["dash_edited"])
@@ -898,6 +913,23 @@ func TestRunDeployCommand_NoEditFlagOnServer(t *testing.T) {
 		}
 		if opsByID["dash2"].Operation != "create" {
 			t.Errorf("expected create for dash2, got %+v", opsByID["dash2"])
+		}
+
+		// Verify deploy did not modify local files (e.g. did not add shapersync timestamps)
+		dir := filepath.Dir(cfgPath)
+		salesBytes, err := os.ReadFile(filepath.Join(dir, "sales.dashboard.sql"))
+		if err != nil {
+			t.Fatalf("failed reading sales.dashboard.sql: %v", err)
+		}
+		if string(salesBytes) != "-- shaperid:dash1\n\nSELECT 'file-v2';" {
+			t.Errorf("expected sales.dashboard.sql to remain unmodified after deploy, got %q", string(salesBytes))
+		}
+		newBytes, err := os.ReadFile(filepath.Join(dir, "new.dashboard.sql"))
+		if err != nil {
+			t.Fatalf("failed reading new.dashboard.sql: %v", err)
+		}
+		if string(newBytes) != "-- shaperid:dash2\n\nSELECT 'new';" {
+			t.Errorf("expected new.dashboard.sql to remain unmodified after deploy, got %q", string(newBytes))
 		}
 	})
 
