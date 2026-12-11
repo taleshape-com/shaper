@@ -796,7 +796,7 @@ func TestDeployOnStartup_NameCollisionAndSwap(t *testing.T) {
 }
 
 func TestRunDeployCommand_NoEditFlagOnServer(t *testing.T) {
-	t.Setenv(deployAPIKeyEnv, "shaper.key123.secret")
+	t.Setenv(deployAPIKeyEnv, "shaper.test.test") //gitleaks:allow
 
 	makeMockServer := func(t *testing.T, editEnabled bool) (*httptest.Server, *[]api.AppRequest) {
 		t.Helper()
