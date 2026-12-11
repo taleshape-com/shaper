@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package core
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	_ "github.com/duckdb/duckdb-go/v2"
+	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func setupValidateTestApp(t *testing.T) (*App, string) {
+	t.Helper()
+	db, err := sqlx.Open("duckdb", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	for _, ct := range dbTypes {
+		require.NoError(t, createType(db, ct.Name, ct.Definition))
+	}
+
+	secretVal := "TOP_SECRET_ALICE_SSN_999887777"
+	_, err = db.Exec(`
+		CREATE TABLE secrets (
+			id INT,
+			secret VARCHAR,
+			bad_json VARCHAR,
+			big_num BIGINT
+		);
+		INSERT INTO secrets VALUES (1, ?, '{not valid json secret: ' || ?, 987654321098);
+	`, secretVal, secretVal)
+	require.NoError(t, err)
+
+	return &App{DuckDB: db}, secretVal
+}
+
+func TestValidateDashboard_LeakPrevention(t *testing.T) {
+	app, secretVal := setupValidateTestApp(t)
+	ctx := context.Background()
+	redactedOpts := ValidateOptions{RedactDataErrors: true}
+
+	t.Run("error() function is blocked while string literal containing error( is allowed", func(t *testing.T) {
+		err := ValidateDashboard(app, ctx, "SELECT error(secret) FROM secrets;", redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Disallowed SQL statement")
+		assert.NotContains(t, err.Error(), secretVal)
+
+		// String literal mentioning "error(" must not false-positive
+		err = ValidateDashboard(app, ctx, "SELECT 'some error(1)' AS msg;", redactedOpts)
+		assert.NoError(t, err)
+	})
+
+	t.Run("runtime CAST conversion error preserves target type and never leaks cell value", func(t *testing.T) {
+		err := ValidateDashboard(app, ctx, "SELECT CAST(secret AS INT) FROM secrets;", redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretVal)
+		assert.Contains(t, err.Error(), "Conversion Error")
+		assert.Contains(t, err.Error(), "<redacted>")
+		assert.Contains(t, err.Error(), "INT")
+	})
+
+	t.Run("runtime JSON and date parse errors never leak cell values", func(t *testing.T) {
+		for _, sqlStr := range []string{
+			"SELECT json(bad_json) FROM secrets;",
+			"SELECT strptime(secret, '%Y-%m-%d') FROM secrets;",
+		} {
+			err := ValidateDashboard(app, ctx, sqlStr, redactedOpts)
+			require.Error(t, err, "sql=%s", sqlStr)
+			assert.NotContains(t, err.Error(), secretVal, "leaked secret in %q", err.Error())
+			assert.Contains(t, err.Error(), "Invalid Input Error")
+		}
+	})
+
+	t.Run("runtime numeric out-of-range error never leaks value", func(t *testing.T) {
+		err := ValidateDashboard(app, ctx, "SELECT CAST(big_num AS TINYINT) FROM secrets;", redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "987654321098")
+		assert.Contains(t, err.Error(), "Conversion Error")
+	})
+
+	t.Run("dropdown variable from query 1 does not leak into syntax or binder errors in query 2", func(t *testing.T) {
+		dashboardSQL := `
+			SELECT secret::DROPDOWN AS my_filter FROM secrets;
+			SELECT nonexistent_col FROM secrets WHERE secret = getvariable('my_filter');
+		`
+		err := ValidateDashboard(app, ctx, dashboardSQL, redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretVal)
+		assert.Contains(t, err.Error(), "nonexistent_col")
+	})
+
+	t.Run("CREATE TEMP TABLE and SET VARIABLE work and redact runtime errors", func(t *testing.T) {
+		validSQL := `
+			CREATE TEMP TABLE tmp_ids AS SELECT id FROM secrets;
+			SET VARIABLE top_id = (SELECT max(id) FROM tmp_ids);
+			SELECT getvariable('top_id') AS top_id;
+		`
+		assert.NoError(t, ValidateDashboard(app, ctx, validSQL, redactedOpts))
+
+		// Compile-time error inside CREATE TEMP TABLE still gives helpful Catalog Error
+		badCatalogSQL := `CREATE TEMP TABLE tmp_bad AS SELECT * FROM missing_table_xyz;`
+		err := ValidateDashboard(app, ctx, badCatalogSQL, redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing_table_xyz")
+
+		// Runtime error inside CREATE TEMP TABLE redacts secret
+		badRuntimeSQL := `CREATE TEMP TABLE tmp_cast AS SELECT CAST(secret AS INT) AS x FROM secrets;`
+		err = ValidateDashboard(app, ctx, badRuntimeSQL, redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretVal)
+		assert.Contains(t, err.Error(), "Conversion Error")
+
+		// Runtime error inside SET VARIABLE redacts secret
+		badVarSQL := `SET VARIABLE v = (SELECT CAST(secret AS INT) FROM secrets LIMIT 1);`
+		err = ValidateDashboard(app, ctx, badVarSQL, redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretVal)
+	})
+
+	t.Run("dynamic PIVOT works when valid and never leaks pivoted values in binder errors", func(t *testing.T) {
+		// Valid dynamic PIVOT succeeds
+		assert.NoError(t, ValidateDashboard(app, ctx, "PIVOT secrets ON secret USING count(*);", redactedOpts))
+
+		// Outer query referencing a missing column must NOT leak Candidate bindings
+		err := ValidateDashboard(app, ctx, "SELECT typo_col FROM (PIVOT secrets ON secret USING count(*));", redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretVal)
+		assert.NotContains(t, strings.ToLower(err.Error()), "candidate bindings:")
+		assert.Contains(t, err.Error(), "typo_col")
+
+		// Syntax error in PIVOT still returns full Parser Error
+		err = ValidateDashboard(app, ctx, "PIVOT secrets ONN secret USING count(*);", redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Parser Error")
+		assert.NotContains(t, err.Error(), secretVal)
+
+		// Temp table created from dynamic PIVOT taints downstream queries in the same dashboard
+		tempPivotSQL := `
+			CREATE OR REPLACE TEMP TABLE pivoted AS (PIVOT secrets ON secret USING count(*));
+			SELECT wrong_col_name FROM pivoted;
+		`
+		err = ValidateDashboard(app, ctx, tempPivotSQL, redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretVal)
+		assert.NotContains(t, strings.ToLower(err.Error()), "candidate bindings:")
+		assert.Contains(t, err.Error(), "wrong_col_name")
+	})
+
+	t.Run("normal pre-execution Parser, Catalog, and Binder errors remain fully helpful", func(t *testing.T) {
+		err := ValidateDashboard(app, ctx, "SELECT FROM WHERE;", redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Parser Error")
+
+		err = ValidateDashboard(app, ctx, "SELECT * FROM no_such_table;", redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Catalog Error")
+		assert.Contains(t, err.Error(), "no_such_table")
+
+		err = ValidateDashboard(app, ctx, "SELECT no_such_col FROM secrets;", redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Binder Error")
+		assert.Contains(t, err.Error(), "no_such_col")
+	})
+
+	t.Run("StaticOnly mode catches bind errors without executing runtime row casts", func(t *testing.T) {
+		staticOpts := ValidateOptions{RedactDataErrors: true, StaticOnly: true}
+
+		// Bad cast on real row does NOT fail in StaticOnly mode (rows never scanned)
+		assert.NoError(t, ValidateDashboard(app, ctx, "SELECT CAST(secret AS INT) FROM secrets;", staticOpts))
+
+		// Missing column is still caught in StaticOnly mode
+		err := ValidateDashboard(app, ctx, "SELECT missing_col FROM secrets;", staticOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing_col")
+	})
+
+	t.Run("Shaper post-query value-bearing errors are sanitized fail-closed", func(t *testing.T) {
+		sanitized := sanitizePostQueryError(assert.AnError)
+		assert.Contains(t, sanitized.Error(), "details redacted")
+
+		leakingErr := sanitizePostQueryError(
+			&testSimpleErr{"invalid union value for dropdown value, got: " + secretVal + " (type string, row, 0, column 0)"},
+		)
+		assert.NotContains(t, leakingErr.Error(), secretVal)
+		assert.Contains(t, leakingErr.Error(), "invalid union value for dropdown value (value redacted)")
+	})
+}
+
+type testSimpleErr struct{ s string }
+
+func (e *testSimpleErr) Error() string { return e.s }

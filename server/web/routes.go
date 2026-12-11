@@ -296,6 +296,24 @@ func DownloadRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Durat
 	})
 }
 
+// ValidateRateLimiter returns an Echo middleware that rate limits /api/validate requests
+// per authenticated actor (or client IP) to mitigate side-channel probing.
+// By default, it allows 30 requests per minute with a burst of 60 requests.
+func ValidateRateLimiter() echo.MiddlewareFunc {
+	return ValidateRateLimiterWithConfig(30.0/60.0, 60, 3*time.Minute)
+}
+
+// ValidateRateLimiterWithConfig returns a validate rate limiting middleware with custom settings.
+func ValidateRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
+	return createRateLimiterWithIdentifier(r, burst, expiresIn, "Too many validation requests, please try again later", func(ctx echo.Context) (string, error) {
+		actor := core.ActorFromContext(ctx.Request().Context())
+		if actor != nil && actor.ID != "" {
+			return "actor:" + actor.ID, nil
+		}
+		return "ip:" + webutil.ExtractClientIP(ctx), nil
+	})
+}
+
 func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, customCSS any, favicon string, internalUrl string, pdfDateFormat string) {
 	jwtMiddleware := echojwt.WithConfig(echojwt.Config{
 		TokenLookup: "header:Authorization",
@@ -360,6 +378,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	inviteLimiter := InviteRateLimiter()
 	downloadLimiter := DownloadRateLimiter()
+	validateLimiter := ValidateRateLimiter()
 	publicAuthLimiter := PublicAuthRateLimiterStore()
 	loginLimiter := LoginRateLimiter()
 	loginAccountLimiter := LoginAccountRateLimiterStore()
@@ -380,7 +399,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		e.POST("/api/data/:table_name", handler.PostEvent(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionIngestData))
 	}
 	e.POST("/api/deploy", handler.Deploy(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy))
-	e.POST("/api/validate", handler.Validate(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployDryRun))
+	e.POST("/api/validate", handler.Validate(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployDryRun), validateLimiter)
 	if !app.NoAPIKeys {
 		e.POST("/api/sql", handler.ExecuteSQL(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionQueryData))
 	}

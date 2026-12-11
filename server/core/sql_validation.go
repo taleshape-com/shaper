@@ -91,11 +91,12 @@ func matchesPrefix(upperSql string, prefix []string) bool {
 	return true
 }
 
-// disallowedDashboardFunctions lists DuckDB table functions that execute DML
-// on an attached remote database or open new remote connections. Read-oriented
-// functions (postgres_query, *_scan) are intentionally allowed because they
-// serve legitimate pushdown use cases and are safe when the remote role is
-// restricted to SELECT.
+// disallowedDashboardFunctions lists DuckDB functions that execute DML on an
+// attached remote database, open new remote connections, or intentionally raise
+// arbitrary error messages (which could exfiltrate data through error output).
+// Read-oriented functions (postgres_query, *_scan) are intentionally allowed
+// because they serve legitimate pushdown use cases and are safe when the remote
+// role is restricted to SELECT.
 var disallowedDashboardFunctions = []string{
 	"postgres_execute",
 	"postgres_attach",
@@ -103,10 +104,39 @@ var disallowedDashboardFunctions = []string{
 	"mysql_execute",
 	"mysql_attach",
 	"sqlite_attach",
+	"error",
+}
+
+// stripSingleQuotedStrings replaces the contents of single-quoted SQL string
+// literals with spaces so function-name checks do not false-positive on text
+// inside string literals (e.g. WHERE msg LIKE '%error(%').
+func stripSingleQuotedStrings(sql string) string {
+	var sb strings.Builder
+	sb.Grow(len(sql))
+	inSingleQuote := false
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		if c == '\'' {
+			if inSingleQuote && i+1 < len(sql) && sql[i+1] == '\'' {
+				sb.WriteString("  ")
+				i++
+				continue
+			}
+			inSingleQuote = !inSingleQuote
+			sb.WriteByte('\'')
+			continue
+		}
+		if inSingleQuote {
+			sb.WriteByte(' ')
+		} else {
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
 }
 
 func containsDisallowedFunction(sql string) bool {
-	lower := strings.ToLower(sql)
+	lower := strings.ToLower(stripSingleQuotedStrings(sql))
 	for _, fn := range disallowedDashboardFunctions {
 		for idx := 0; idx < len(lower); {
 			pos := strings.Index(lower[idx:], fn)
