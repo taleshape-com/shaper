@@ -171,29 +171,35 @@ function LoginComponent () {
           autoComplete="on"
         >
           <h1 className="text-2xl font-bold font-display text-center text-ctext dark:text-dtext">Welcome</h1>
-          <Input
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="Email"
-            type="email"
-            autoFocus
-            name="email"
-            id="email"
-            autoComplete="username email"
-            required
-            disabled={isLoggingIn}
-          />
-          <Input
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Password"
-            type="password"
-            name="current-password"
-            id="current-password"
-            autoComplete="current-password"
-            required
-            disabled={isLoggingIn}
-          />
+          <div>
+            <label htmlFor="email" className="sr-only">Email</label>
+            <Input
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="Email"
+              type="email"
+              autoFocus
+              name="email"
+              id="email"
+              autoComplete="username"
+              required
+              disabled={isLoggingIn}
+            />
+          </div>
+          <div>
+            <label htmlFor="password" className="sr-only">Password</label>
+            <Input
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Password"
+              type="password"
+              name="password"
+              id="password"
+              autoComplete="current-password"
+              required
+              disabled={isLoggingIn}
+            />
+          </div>
           <Button
             type="submit"
             variant="primary"
