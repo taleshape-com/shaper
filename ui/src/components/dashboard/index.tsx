@@ -927,15 +927,18 @@ const DataView = ({
           "grow mx-4 mt-14 pb-4 flex items-end": !!data.footerLink,
         })}
         data-footer-link={data.footerLink}
+        data-footer-link-text={data.footerLinkText}
       >
-        {data.footerLink && /^(https?:|mailto:)/i.test(data.footerLink) && (
+        {data.footerLink && (/^(https?:|mailto:)/i.test(data.footerLink) ? (
           <a
             href={data.footerLink}
             target="_blank"
             rel="noopener noreferrer"
             className="no-underline text-ctext2 dark:text-dtext2 text-xs"
           >{data.footerLinkText || data.footerLink.replace(/^(https?:\/\/)|(mailto:)/, "")}</a>
-        )}
+        ) : (
+          <span className="text-ctext2 dark:text-dtext2 text-xs">{data.footerLinkText || data.footerLink}</span>
+        ))}
       </div>
       {loading && (
         <div className="sticky bottom-0 h-0 z-50 pointer-events-none w-full relative">

@@ -13,26 +13,26 @@ export default defineConfig({
   base: "./",
   build: {
     modulePreload: false,
-    outDir: path.join(__dirname, "../dist"),
+    outDir: path.join(import.meta.dirname, "../dist"),
     emptyOutDir: true,
   },
   plugins: [
     tanstackRouter({
       target: "react",
       autoCodeSplitting: true,
-      routesDirectory: path.join(__dirname, "src/routes"),
-      generatedRouteTree: path.join(__dirname, "src/routeTree.gen.ts"),
+      routesDirectory: path.join(import.meta.dirname, "src/routes"),
+      generatedRouteTree: path.join(import.meta.dirname, "src/routeTree.gen.ts"),
     }),
     react(),
     visualizer({
-      filename: path.join(__dirname, "../.vite-stats/stats.html"),
+      filename: path.join(import.meta.dirname, "../.vite-stats/stats.html"),
       gzipSize: true,
     }) as PluginOption,
   ],
   css: {
     postcss: {
       plugins: [
-        tailwindcss({ config: path.join(__dirname, "tailwind.config.js") }),
+        tailwindcss({ config: path.join(import.meta.dirname, "tailwind.config.js") }),
         autoprefixer,
       ],
     },

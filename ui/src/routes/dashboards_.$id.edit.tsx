@@ -741,7 +741,7 @@ function DashboardEditor () {
                 <div>
                   <div className="font-medium">Private</div>
                   <div className="text-sm text-ctext2 dark:text-dtext2">
-                    Only you can access this dashboard
+                    Must be logged-in to access this dashboard
                   </div>
                 </div>
               </label>

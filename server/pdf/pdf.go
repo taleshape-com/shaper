@@ -64,6 +64,7 @@ func StreamDashboardPdf(
 	urlstr := baseUrl + "/_internal/pdfview/" + url.PathEscape(dashboardId) + "?vars=" + base64.StdEncoding.EncodeToString(vars) + "#jwt=" + jwtToken.Raw
 	headerImage := ""
 	footerLink := ""
+	footerLinkText := ""
 	err = chromedp.Do(ctx,
 		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
 			_, err := cdp.Call(ctx, t, emulation.SetEmulatedMedia, emulation.SetEmulatedMediaParams{
@@ -102,6 +103,12 @@ func StreamDashboardPdf(
 				return err
 			}
 			footerLink = footerRes.Value
+
+			footerLinkTextRes, err := chromedp.AttributeValue(`.shaper-scope .shaper-custom-dashboard-footer`, "data-footer-link-text")(ctx, t)
+			if err != nil {
+				return err
+			}
+			footerLinkText = footerLinkTextRes.Value
 			return nil
 		}),
 		// Set margin-top if header image is set to avoid overlap
@@ -137,7 +144,7 @@ func StreamDashboardPdf(
 				Scale:               PDF_SCALE,
 				DisplayHeaderFooter: ptr(true),
 				HeaderTemplate:      h,
-				FooterTemplate:      footer(time.Now().Format(pdfDateFormat), footerLink),
+				FooterTemplate:      footer(time.Now().Format(pdfDateFormat), footerLink, footerLinkText),
 				TransferMode:        page.PrintToPDFTransferModeReturnAsStream,
 			})
 			if err != nil {
@@ -431,13 +438,23 @@ func downloadImageAsBase64(imageURL string) (string, error) {
 	return fmt.Sprintf("data:%s;base64,%s", contentType, base64String), nil
 }
 
-func footer(formattedDate string, footerLink string) string {
+func footer(formattedDate string, footerLink string, footerLinkText string) string {
 	content := ""
-	if footerLink != "" && (strings.HasPrefix(footerLink, "https://") || strings.HasPrefix(footerLink, "http://") || strings.HasPrefix(footerLink, "mailto:")) {
-		formattedLink := strings.TrimPrefix(footerLink, "http://")
-		formattedLink = strings.TrimPrefix(formattedLink, "https://")
-		formattedLink = strings.TrimPrefix(formattedLink, "mailto:")
-		content = `<a href="` + html.EscapeString(footerLink) + `" style="color: var(--shaper-text-color-secondary); text-decoration: none;">` + html.EscapeString(formattedLink) + `</a>`
+	if footerLink != "" {
+		displayText := footerLinkText
+		if strings.HasPrefix(footerLink, "https://") || strings.HasPrefix(footerLink, "http://") || strings.HasPrefix(footerLink, "mailto:") {
+			if displayText == "" {
+				displayText = strings.TrimPrefix(footerLink, "http://")
+				displayText = strings.TrimPrefix(displayText, "https://")
+				displayText = strings.TrimPrefix(displayText, "mailto:")
+			}
+			content = `<a href="` + html.EscapeString(footerLink) + `" style="color: var(--shaper-text-color-secondary); text-decoration: none;">` + html.EscapeString(displayText) + `</a>`
+		} else {
+			if displayText == "" {
+				displayText = footerLink
+			}
+			content = `<span style="color: var(--shaper-text-color-secondary);">` + html.EscapeString(displayText) + `</span>`
+		}
 	}
 	return `
 <div style="font-family: var(--shaper-font), ui-sans-serif, system-ui, sans-serif; font-size:7px; width: 100%; margin: 0 35px; display: flex; justify-content: space-between;">
