@@ -20,20 +20,17 @@ func RunPreviewCommand(ctx context.Context, configPath, urlOverride, authFile st
 		return err
 	}
 
-	if authFile == "" {
-		authFile = defaultAuthFile
-	}
-	authFilePath, err := resolvePathRelativeToConfig(authFile, configPath)
-	if err != nil {
-		return fmt.Errorf("failed to resolve auth file path: %w", err)
-	}
-
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, authFilePath)
+	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
+	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	if err != nil {
+		return err
+	}
+
+	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, systemCfg.LoginRequired, legacyAuthFile)
 	if err != nil {
 		return fmt.Errorf("failed to initialize API client: %w", err)
 	}

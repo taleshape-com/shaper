@@ -120,20 +120,17 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 	fmt.Println("Current time: ", time.Now().Format(time.RFC3339))
 	fmt.Println()
 
-	if authFile == "" {
-		authFile = defaultAuthFile
-	}
-	authFilePath, err := resolvePathRelativeToConfig(authFile, configPath)
-	if err != nil {
-		return fmt.Errorf("failed to resolve auth file path: %w", err)
-	}
-
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, authFilePath)
+	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
+	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	if err != nil {
+		return err
+	}
+
+	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, systemCfg.LoginRequired, legacyAuthFile)
 	if err != nil {
 		return fmt.Errorf("deploy failed: no API key found in %s/%s and user authentication failed: %w", apiKeyEnv, deployAPIKeyEnv, err)
 	}

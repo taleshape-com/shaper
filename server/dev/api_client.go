@@ -145,7 +145,7 @@ type cliClient interface {
 	Actor() string
 }
 
-func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequired bool) (cliClient, error) {
+func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequired bool, legacyAuthFile ...string) (cliClient, error) {
 	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
 		return newAPIKeyClient(baseURL, apiKey)
 	}
@@ -153,6 +153,9 @@ func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequir
 		return newOpenClient(baseURL), nil
 	}
 	authManager := NewAuthManager(ctx, baseURL, authFilePath, true)
+	if len(legacyAuthFile) > 0 && legacyAuthFile[0] != "" {
+		authManager.SetLegacyAuthFile(legacyAuthFile[0])
+	}
 	if err := authManager.EnsureSession(); err != nil {
 		return nil, err
 	}
