@@ -15,13 +15,17 @@ import { getSystemConfig } from "../lib/system";
 export const Route = createFileRoute("/dev-login")({
   validateSearch: z.object({
     port: z.coerce.number().int().positive().optional(),
+    state: z.string().min(1).optional(),
     status: z.enum(["success"]).optional(),
   }),
-  loaderDeps: ({ search: { port } }) => ({ port }),
-  loader: async ({ deps: { port } }) => {
+  loaderDeps: ({ search: { port, state } }) => ({ port, state }),
+  loader: async ({ deps: { port, state } }) => {
     if (!(await testLogin())) {
-      const redirectTarget =
-        port != null ? `/dev-login?port=${port}` : "/dev-login";
+      const params = new URLSearchParams();
+      if (port != null) params.set("port", String(port));
+      if (state) params.set("state", state);
+      const qs = params.toString();
+      const redirectTarget = qs ? `/dev-login?${qs}` : "/dev-login";
       throw redirect({
         to: "/login",
         search: {
@@ -36,7 +40,7 @@ export const Route = createFileRoute("/dev-login")({
 type Status = "idle" | "sending" | "success" | "error";
 
 function DevLoginPage () {
-  const { port, status: initialStatus } = Route.useSearch();
+  const { port, state, status: initialStatus } = Route.useSearch();
   const editEnabled = getSystemConfig().editEnabled;
   const [allowDeploy, setAllowDeploy] = useState<boolean>(editEnabled);
   const [status, setStatus] = useState<Status>(
@@ -49,9 +53,9 @@ function DevLoginPage () {
   );
 
   const sendToken = async () => {
-    if (!port) {
+    if (!port || !state) {
       setStatus("error");
-      setMessage("Missing port information. Restart the CLI to try again.");
+      setMessage("Missing CLI login parameters. Restart the CLI to try again.");
       return;
     }
 
@@ -95,25 +99,28 @@ function DevLoginPage () {
         throw new Error("Failed to generate CLI token: response was missing the jwt field.");
       }
 
+      let response: Response | null = null;
       try {
-        const response = await fetch(`http://localhost:${port}/token`, {
+        response = await fetch(`http://localhost:${port}/token`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ token: cliJwt }),
+          body: JSON.stringify({ token: cliJwt, state }),
         });
-        if (!response.ok) {
-          const text = await response.text();
-          throw new Error(text || response.statusText);
-        }
-
-        setStatus("success");
-        setMessage("Authentication confirmed. You can close this window.");
       } catch {
         // Fall back to top-level redirect when strict CSP connect-src policies block fetch() to localhost
-        window.location.href = `http://localhost:${port}/token?token=${encodeURIComponent(cliJwt)}`;
+        window.location.href = `http://localhost:${port}/token?token=${encodeURIComponent(cliJwt)}&state=${encodeURIComponent(state)}`;
+        return;
       }
+
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(text || response.statusText);
+      }
+
+      setStatus("success");
+      setMessage("Authentication confirmed. You can close this window.");
     } catch (err) {
       setStatus("error");
       setMessage(
@@ -178,7 +185,7 @@ function DevLoginPage () {
               }
               {
                 status !== "success" && (
-                  port ? (
+                  port && state ? (
                     <div className="rounded-md border border-cborder dark:border-dborder bg-cbg-secondary dark:bg-dbg-secondary p-4 text-sm">
                       <p className="font-semibold">
                         CLI port: <span className="font-mono text-base">{port}</span>
@@ -189,7 +196,7 @@ function DevLoginPage () {
                     </div>
                   ) : (
                     <div className="rounded-md border border-cborder dark:border-dborder bg-cbg-secondary dark:bg-dbg-secondary p-4 text-sm text-cerr dark:text-derr">
-                      Unable to detect the CLI port. Restart the CLI to try again.
+                      Unable to detect CLI login parameters. Restart the CLI to try again.
                     </div>
                   )
                 )
@@ -198,7 +205,7 @@ function DevLoginPage () {
                 status !== "success" && (
                   <Button
                     onClick={sendToken}
-                    disabled={status === "sending" || !port}
+                    disabled={status === "sending" || !port || !state}
                     className="w-full font-semibold p-2"
                   >
                     {status === "sending" ? "Confirming..." : "Confirm"}

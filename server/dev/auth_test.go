@@ -99,7 +99,7 @@ func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 		},
 	}
 
-	portRe := regexp.MustCompile(`Dev auth callback listening on port (\d+)`)
+	loginURLRe := regexp.MustCompile(`/dev-login\?port=(\d+)&state=([0-9a-f]{64})`)
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,16 +129,17 @@ func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 				errCh <- RunLoginCommand(ctx, cfgPath, "", authFile, true)
 			}()
 
-			// Read stdout until the callback port is printed, then send a token to it
+			// Read stdout until the login URL (with port and 32-byte hex state) is printed
 			buf := make([]byte, 4096)
 			var out strings.Builder
-			var callbackPort string
+			var callbackPort, callbackState string
 			for callbackPort == "" {
 				n, readErr := rOut.Read(buf)
 				if n > 0 {
 					out.Write(buf[:n])
-					if m := portRe.FindStringSubmatch(out.String()); len(m) == 2 {
+					if m := loginURLRe.FindStringSubmatch(out.String()); len(m) == 3 {
 						callbackPort = m[1]
+						callbackState = m[2]
 						break
 					}
 				}
@@ -147,16 +148,58 @@ func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 				}
 			}
 
-			if callbackPort == "" {
+			if callbackPort == "" || callbackState == "" {
 				cancel()
 				_ = wOut.Close()
 				loginErr := <-errCh
-				t.Fatalf("expected login callback server to start despite blocked system config, got err=%v, output=%q", loginErr, out.String())
+				t.Fatalf("expected login callback server with port and state, got err=%v, output=%q", loginErr, out.String())
+			}
+
+			noRedirectClient := &http.Client{
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+
+			// Verify missing/wrong state is rejected on both GET and POST (CSRF protection)
+			attackerToken := makeTestJWT(t, time.Now().Add(time.Hour))
+			for _, badURL := range []string{
+				"http://127.0.0.1:" + callbackPort + "/token?token=" + attackerToken,
+				"http://127.0.0.1:" + callbackPort + "/token?token=" + attackerToken + "&state=wrongstate",
+			} {
+				badResp, err := noRedirectClient.Get(badURL)
+				if err != nil {
+					t.Fatalf("GET invalid state request failed: %v", err)
+				}
+				badResp.Body.Close()
+				if badResp.StatusCode != http.StatusForbidden {
+					t.Fatalf("expected 403 Forbidden for GET %s, got %d", badURL, badResp.StatusCode)
+				}
+			}
+			for _, badPayload := range []map[string]string{
+				{"token": attackerToken},
+				{"token": attackerToken, "state": "wrongstate"},
+			} {
+				badBody, _ := json.Marshal(badPayload)
+				badReq, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+callbackPort+"/token", bytes.NewReader(badBody))
+				if err != nil {
+					t.Fatalf("failed to build bad POST request: %v", err)
+				}
+				badReq.Header.Set("Content-Type", "application/json")
+				badReq.Header.Set("Origin", srv.URL)
+				badResp, err := http.DefaultClient.Do(badReq)
+				if err != nil {
+					t.Fatalf("POST invalid state request failed: %v", err)
+				}
+				badResp.Body.Close()
+				if badResp.StatusCode != http.StatusForbidden {
+					t.Fatalf("expected 403 Forbidden for POST %v, got %d", badPayload, badResp.StatusCode)
+				}
 			}
 
 			expectedToken := makeTestJWT(t, time.Now().Add(24*time.Hour))
 			if tc.usePost {
-				body, _ := json.Marshal(map[string]string{"token": expectedToken})
+				body, _ := json.Marshal(map[string]string{"token": expectedToken, "state": callbackState})
 				req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+callbackPort+"/token", bytes.NewReader(body))
 				if err != nil {
 					t.Fatalf("failed to build callback request: %v", err)
@@ -173,12 +216,7 @@ func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 					t.Fatalf("expected 200 OK from callback server, got %d", resp.StatusCode)
 				}
 			} else {
-				noRedirectClient := &http.Client{
-					CheckRedirect: func(req *http.Request, via []*http.Request) error {
-						return http.ErrUseLastResponse
-					},
-				}
-				resp, err := noRedirectClient.Get("http://127.0.0.1:" + callbackPort + "/token?token=" + expectedToken)
+				resp, err := noRedirectClient.Get("http://127.0.0.1:" + callbackPort + "/token?token=" + expectedToken + "&state=" + callbackState)
 				if err != nil {
 					t.Fatalf("callback request failed: %v", err)
 				}

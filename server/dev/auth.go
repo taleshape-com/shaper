@@ -4,6 +4,9 @@ package dev
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -346,8 +349,21 @@ func (a *AuthManager) Login() error {
 	return nil
 }
 
+func generateLoginState() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate login state: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
 func (a *AuthManager) promptForLoginLocked() (string, error) {
 	fmt.Fprintln(os.Stdout, "Logging in to Shaper...")
+
+	expectedState, err := generateLoginState()
+	if err != nil {
+		return "", err
+	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -363,8 +379,13 @@ func (a *AuthManager) promptForLoginLocked() (string, error) {
 				return
 			}
 
-			// Support top-level GET redirect (/token?token=...) to avoid CSP connect-src restrictions
+			// Support top-level GET redirect (/token?token=...&state=...) to avoid CSP connect-src restrictions
 			if r.Method == http.MethodGet {
+				gotState := strings.TrimSpace(r.URL.Query().Get("state"))
+				if subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+					http.Error(w, "invalid state", http.StatusForbidden)
+					return
+				}
 				token := strings.TrimSpace(r.URL.Query().Get("token"))
 				if token == "" {
 					http.Error(w, "token required", http.StatusBadRequest)
@@ -400,9 +421,15 @@ func (a *AuthManager) promptForLoginLocked() (string, error) {
 			}
 			var payload struct {
 				Token string `json:"token"`
+				State string `json:"state"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				http.Error(w, "invalid payload", http.StatusBadRequest)
+				return
+			}
+			gotState := strings.TrimSpace(payload.State)
+			if subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+				http.Error(w, "invalid state", http.StatusForbidden)
 				return
 			}
 			token := strings.TrimSpace(payload.Token)
@@ -426,7 +453,7 @@ func (a *AuthManager) promptForLoginLocked() (string, error) {
 		}
 	}()
 
-	loginURL := fmt.Sprintf("%s/dev-login?port=%d", a.baseURL, port)
+	loginURL := fmt.Sprintf("%s/dev-login?port=%d&state=%s", a.baseURL, port, expectedState)
 	fmt.Fprintf(os.Stdout, "\nDev auth callback listening on port %d\n\n", port)
 	if !a.noOpen {
 		fmt.Fprintf(os.Stdout, "Opening %s ...\n", loginURL)
