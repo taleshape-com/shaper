@@ -18,20 +18,17 @@ func RunSchemaCommand(ctx context.Context, configPath, urlOverride, authFile str
 		return err
 	}
 
-	if authFile == "" {
-		authFile = defaultAuthFile
-	}
-	authFilePath, err := resolvePathRelativeToConfig(authFile, configPath)
+	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
 	if err != nil {
 		return err
 	}
 
-	sysCfg, err := fetchSystemConfig(ctx, cfg.URL, authFilePath)
+	sysCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, authFilePath, sysCfg.LoginRequired)
+	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, sysCfg.LoginRequired, legacyAuthFile)
 	if err != nil {
 		return err
 	}

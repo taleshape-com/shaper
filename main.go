@@ -489,6 +489,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 		addValidateSubcommand(rootCmd),
 		addSchemaSubcommand(rootCmd),
 		addLoginSubcommand(rootCmd),
+		addLogoutSubcommand(rootCmd),
 		addHealthcheckSubcommand(rootCmd),
 	)
 
@@ -683,7 +684,7 @@ func addDevSubcommand(rootCmd *ff.Command) *ff.Command {
 	help := devFlags.Bool('h', "help", "show help")
 	devConfigPath := devFlags.StringLong("config", "./shaper.json", "Path to config file")
 	devURL := devFlags.StringLong("url", "", "Server URL (overrides url in config file)")
-	devAuthFile := devFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
+	devAuthFile := devFlags.StringLong("auth-file", "", "Path to auth token file (overrides user credential store)")
 	noOpen := devFlags.BoolLong("no-open", "Disable auto-opening the dashboard in the browser")
 
 	shortHelp := "watch local dashboard files and show preview"
@@ -710,7 +711,7 @@ func addPreviewSubcommand(rootCmd *ff.Command) *ff.Command {
 	help := previewFlags.Bool('h', "help", "show help")
 	previewConfigPath := previewFlags.StringLong("config", "./shaper.json", "Path to config file")
 	previewURL := previewFlags.StringLong("url", "", "Server URL (overrides url in config file)")
-	previewAuthFile := previewFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
+	previewAuthFile := previewFlags.StringLong("auth-file", "", "Path to auth token file (overrides user credential store)")
 	noOpen := previewFlags.BoolLong("no-open", "Disable auto-opening the dashboard in the browser")
 
 	shortHelp := "create a temporary dashboard preview"
@@ -740,7 +741,7 @@ func addPullSubcommand(rootCmd *ff.Command) *ff.Command {
 	help := pullFlags.Bool('h', "help", "show help")
 	pullConfigPath := pullFlags.StringLong("config", "./shaper.json", "Path to config file")
 	pullURL := pullFlags.StringLong("url", "", "Server URL (overrides url in config file)")
-	pullAuthFile := pullFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
+	pullAuthFile := pullFlags.StringLong("auth-file", "", "Path to auth token file (overrides user credential store)")
 	pullYes := pullFlags.Bool('y', "yes", "Skip confirmation prompt")
 
 	shortHelp := "pull dashboards from server to local files"
@@ -791,7 +792,7 @@ func addDeploySubcommand(rootCmd *ff.Command) *ff.Command {
 	help := deployFlags.Bool('h', "help", "show help")
 	deployConfigPath := deployFlags.StringLong("config", "./shaper.json", "Path to config file")
 	deployURL := deployFlags.StringLong("url", "", "Server URL (overrides url in config file)")
-	deployAuthFile := deployFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
+	deployAuthFile := deployFlags.StringLong("auth-file", "", "Path to auth token file (overrides user credential store)")
 	deployValidateOnly := deployFlags.BoolLong("validate-only", "Run validation checks without applying any changes")
 
 	shortHelp := `Deploy dashboards from files using API key or user auth. Set SHAPER_API_KEY (or SHAPER_DEPLOY_API_KEY) to authenticate or log in.`
@@ -818,6 +819,7 @@ func addValidateSubcommand(rootCmd *ff.Command) *ff.Command {
 	help := validateFlags.Bool('h', "help", "show help")
 	validateConfigPath := validateFlags.StringLong("config", "./shaper.json", "Path to config file")
 	validateURL := validateFlags.StringLong("url", "", "Server URL (overrides url in config file)")
+	validateAuthFile := validateFlags.StringLong("auth-file", "", "Path to auth token file (overrides user credential store)")
 
 	usage := `Validate dashboards and tasks.
 
@@ -829,7 +831,7 @@ func addValidateSubcommand(rootCmd *ff.Command) *ff.Command {
 
 	validateCmd := &ff.Command{
 		Name:      "validate",
-		Usage:     "shaper validate [files...] [--config path] [--url url]",
+		Usage:     "shaper validate [files...] [--config path] [--url url] [--auth-file path]",
 		ShortHelp: "Validate dashboards",
 		Flags:     validateFlags,
 		Exec: func(ctx context.Context, args []string) error {
@@ -837,7 +839,7 @@ func addValidateSubcommand(rootCmd *ff.Command) *ff.Command {
 				fmt.Printf("%s\n", ffhelp.Flags(validateFlags, usage))
 				return nil
 			}
-			return dev.RunValidateCommand(ctx, *validateConfigPath, *validateURL, args)
+			return dev.RunValidateCommand(ctx, *validateConfigPath, *validateURL, *validateAuthFile, args)
 		},
 	}
 	rootCmd.Subcommands = append(rootCmd.Subcommands, validateCmd)
@@ -849,7 +851,7 @@ func addSchemaSubcommand(rootCmd *ff.Command) *ff.Command {
 	help := schemaFlags.Bool('h', "help", "show help")
 	schemaConfigPath := schemaFlags.StringLong("config", "./shaper.json", "Path to config file")
 	schemaURL := schemaFlags.StringLong("url", "", "Server URL (overrides url in config file)")
-	schemaAuthFile := schemaFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
+	schemaAuthFile := schemaFlags.StringLong("auth-file", "", "Path to auth token file (overrides user credential store)")
 
 	shortHelp := "Show database schema as Markdown"
 	usage := "Show database schema as Markdown.\n\n  Set SHAPER_API_KEY to authenticate with an API key.\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
@@ -875,7 +877,7 @@ func addLoginSubcommand(rootCmd *ff.Command) *ff.Command {
 	help := loginFlags.Bool('h', "help", "show help")
 	loginConfigPath := loginFlags.StringLong("config", "./shaper.json", "Path to config file")
 	loginURL := loginFlags.StringLong("url", "", "Server URL (overrides url in config file)")
-	loginAuthFile := loginFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
+	loginAuthFile := loginFlags.StringLong("auth-file", "", "Path to auth token file (overrides user credential store)")
 	noOpen := loginFlags.BoolLong("no-open", "Disable auto-opening the browser")
 
 	shortHelp := "log in to shaper server"
@@ -895,6 +897,32 @@ func addLoginSubcommand(rootCmd *ff.Command) *ff.Command {
 	}
 	rootCmd.Subcommands = append(rootCmd.Subcommands, loginCmd)
 	return loginCmd
+}
+
+func addLogoutSubcommand(rootCmd *ff.Command) *ff.Command {
+	logoutFlags := ff.NewFlagSet("logout")
+	help := logoutFlags.Bool('h', "help", "show help")
+	logoutConfigPath := logoutFlags.StringLong("config", "./shaper.json", "Path to config file")
+	logoutURL := logoutFlags.StringLong("url", "", "Server URL (overrides url in config file)")
+	logoutAuthFile := logoutFlags.StringLong("auth-file", "", "Path to auth token file to remove")
+
+	shortHelp := "remove stored credentials for a shaper server"
+	usage := "remove stored credentials for a shaper server."
+	logoutCmd := &ff.Command{
+		Name:      "logout",
+		Usage:     "shaper logout [--config path] [--url url] [--auth-file path]",
+		ShortHelp: shortHelp,
+		Flags:     logoutFlags,
+		Exec: func(ctx context.Context, args []string) error {
+			if *help {
+				fmt.Printf("%s\n", ffhelp.Flags(logoutFlags, usage))
+				return nil
+			}
+			return dev.RunLogoutCommand(*logoutConfigPath, *logoutURL, *logoutAuthFile)
+		},
+	}
+	rootCmd.Subcommands = append(rootCmd.Subcommands, logoutCmd)
+	return logoutCmd
 }
 
 func addHealthcheckSubcommand(rootCmd *ff.Command) *ff.Command {
