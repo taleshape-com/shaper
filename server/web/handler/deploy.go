@@ -155,34 +155,12 @@ func handleDeployUpdate(ctx context.Context, app *core.App, idx int, data api.Da
 	id := strings.TrimSpace(*data.ID)
 	changed := false
 
+	var trimmedName string
 	if data.Name != nil {
-		name := strings.TrimSpace(*data.Name)
-		if name == "" {
+		trimmedName = strings.TrimSpace(*data.Name)
+		if trimmedName == "" {
 			return DeployResult{}, fmt.Errorf("apps[%d]: name cannot be empty when provided", idx)
 		}
-		var err error
-		if appType == "task" {
-			err = core.SaveTaskName(app, ctx, id, name)
-		} else {
-			err = core.SaveDashboardName(app, ctx, id, name)
-		}
-		if err != nil {
-			return DeployResult{}, fmt.Errorf("apps[%d]: %w", idx, err)
-		}
-		changed = true
-	}
-
-	if data.Content != nil {
-		var err error
-		if appType == "task" {
-			err = core.SaveTaskContent(app, ctx, id, *data.Content)
-		} else {
-			err = core.SaveDashboardQuery(app, ctx, id, *data.Content)
-		}
-		if err != nil {
-			return DeployResult{}, fmt.Errorf("apps[%d]: %w", idx, err)
-		}
-		changed = true
 	}
 
 	var appInfo core.Dashboard // using Dashboard struct to reuse existing path handling logic
@@ -206,6 +184,8 @@ func handleDeployUpdate(ctx context.Context, app *core.App, idx int, data api.Da
 		return appInfo, nil
 	}
 
+	// Move before renaming so a simultaneous move+rename does not collide with
+	// another app that happens to share the target name in the old folder.
 	if data.Path != nil {
 		desiredPath, err := ensureFolderPathExists(ctx, app, *data.Path)
 		if err != nil {
@@ -217,17 +197,41 @@ func handleDeployUpdate(ctx context.Context, app *core.App, idx int, data api.Da
 		}
 		currentPath := normalizeFolderPath(info.Path)
 		if desiredPath != currentPath {
-			var err error
 			moveReq := core.MoveItemsRequest{
 				Apps: []string{id},
 				Path: desiredPath,
 			}
-			err = core.MoveItems(app, ctx, moveReq)
-			if err != nil {
+			if err := core.MoveItems(app, ctx, moveReq); err != nil {
 				return DeployResult{}, fmt.Errorf("apps[%d]: %w", idx, err)
 			}
 			changed = true
 		}
+	}
+
+	if data.Name != nil {
+		var err error
+		if appType == "task" {
+			err = core.SaveTaskName(app, ctx, id, trimmedName)
+		} else {
+			err = core.SaveDashboardName(app, ctx, id, trimmedName)
+		}
+		if err != nil {
+			return DeployResult{}, fmt.Errorf("apps[%d]: %w", idx, err)
+		}
+		changed = true
+	}
+
+	if data.Content != nil {
+		var err error
+		if appType == "task" {
+			err = core.SaveTaskContent(app, ctx, id, *data.Content)
+		} else {
+			err = core.SaveDashboardQuery(app, ctx, id, *data.Content)
+		}
+		if err != nil {
+			return DeployResult{}, fmt.Errorf("apps[%d]: %w", idx, err)
+		}
+		changed = true
 	}
 
 	if !changed {

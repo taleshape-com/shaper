@@ -16,6 +16,7 @@ import (
 	"shaper/server/core"
 	"shaper/server/web/handler"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -59,11 +60,7 @@ func DeployOnStartup(ctx context.Context, app *core.App, deployDir string) error
 	}
 
 	actorStr := actor.String()
-	if err := ensureRemoteFreshness(remoteApps, localApps, actorStr); err != nil {
-		return fmt.Errorf("freshness check failed: %w", err)
-	}
-
-	ops := buildDeployOperations(localApps, remoteApps)
+	ops := buildStartupDeployOperations(localApps, remoteApps, actorStr, app.NoEdit, logger)
 	if len(ops) == 0 {
 		logger.Info("Startup deploy: no changes detected; apps up to date", slog.String("dir", deployDir))
 		return nil
@@ -158,8 +155,10 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 		}
 	}
 
-	if err := ensureRemoteFreshness(remoteApps, localApps, client.Actor()); err != nil {
-		return err
+	if !systemCfg.NoEdit() {
+		if err := ensureRemoteFreshness(remoteApps, localApps, client.Actor()); err != nil {
+			return err
+		}
 	}
 
 	ops := buildDeployOperations(localApps, remoteApps)
@@ -193,48 +192,6 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 	}
 
 	fmt.Printf("\nDeploy completed.\n")
-
-	// Fetch remote apps again to update local shapersync timestamps and avoid forcing users to pull after every deploy.
-	fmt.Println("Updating local shapersync timestamps...")
-	newRemoteApps, err := fetchAllApps(ctx, client)
-	if err != nil {
-		fmt.Printf("WARNING: Failed to fetch remote apps to update local shapersync timestamps: %s\n", err)
-	} else {
-		newRemoteByID := make(map[string]api.App, len(newRemoteApps))
-		for _, app := range newRemoteApps {
-			if app.Type == "dashboard" || app.Type == "task" {
-				newRemoteByID[app.ID] = app
-			}
-		}
-
-		updatedCount := 0
-		for _, op := range ops {
-			if op.Operation == "create" || op.Operation == "update" {
-				if op.Data.ID == nil {
-					continue
-				}
-				id := *op.Data.ID
-				if remoteApp, exists := newRemoteByID[id]; exists {
-					if localApp, localExists := localApps[id]; localExists {
-						contentBytes, err := os.ReadFile(localApp.FilePath)
-						if err == nil {
-							truncatedTime := remoteApp.UpdatedAt.Truncate(time.Second)
-							newContent := prependAppMetadata(localApp.ID, &truncatedTime, stripAppMetadata(string(contentBytes)))
-							if err := os.WriteFile(localApp.FilePath, []byte(newContent), 0o644); err == nil {
-								updatedCount++
-							} else {
-								fmt.Printf("WARNING: Failed to write updated shapersync timestamp to %s: %s\n", localApp.FilePath, err)
-							}
-						}
-					}
-				}
-			}
-		}
-		if updatedCount > 0 {
-			fmt.Printf("Successfully updated shapersync timestamps for %d local files.\n", updatedCount)
-		}
-	}
-
 	return nil
 }
 
@@ -341,6 +298,30 @@ func stripAppMetadata(content string) string {
 	return strings.Join(newLines, "\n")
 }
 
+func isRemoteAppStale(app api.App, localApp LocalApp, existsLocally bool, actor string) bool {
+	updatedBy := ""
+	if app.UpdatedBy != nil {
+		updatedBy = *app.UpdatedBy
+	}
+
+	// If the app was updated after our local sync timestamp, we normally want to force a pull first.
+	// If no sync timestamp exists locally, we MUST assume it's stale if we want to protect against overwriting Prod.
+	isStale := false
+	if existsLocally && localApp.SyncTimestamp != nil {
+		isStale = app.UpdatedAt.Truncate(time.Second).After(*localApp.SyncTimestamp)
+	} else {
+		isStale = true
+	}
+
+	// If the remote app was last updated by the exact same actor (e.g. CI deployment key or same user),
+	// we know the changes are coming from ourselves and it is not an out-of-band manual edit in the UI.
+	if isStale && updatedBy == actor {
+		isStale = false
+	}
+
+	return isStale
+}
+
 func ensureRemoteFreshness(remote []api.App, local map[string]LocalApp, actor string) error {
 	for _, app := range remote {
 		if app.Type != "dashboard" && app.Type != "task" {
@@ -353,31 +334,366 @@ func ensureRemoteFreshness(remote []api.App, local map[string]LocalApp, actor st
 			continue
 		}
 
-		updatedBy := ""
-		if app.UpdatedBy != nil {
-			updatedBy = *app.UpdatedBy
-		}
-
-		// If the app was updated after our local sync timestamp, we normally want to force a pull first.
-		// If no sync timestamp exists locally, we MUST assume it's stale if we want to protect against overwriting Prod.
-		isStale := false
-		if localApp.SyncTimestamp != nil {
-			isStale = app.UpdatedAt.Truncate(time.Second).After(*localApp.SyncTimestamp)
-		} else {
-			isStale = true
-		}
-
-		// If the remote app was last updated by the exact same actor (e.g. CI deployment key or same user),
-		// we know the changes are coming from ourselves and it is not an out-of-band manual edit in the UI.
-		if isStale && updatedBy == actor {
-			isStale = false
-		}
-
-		if isStale {
+		if isRemoteAppStale(app, localApp, exists, actor) {
+			updatedBy := ""
+			if app.UpdatedBy != nil {
+				updatedBy = *app.UpdatedBy
+			}
 			return fmt.Errorf("remote app %s (%s) was updated in prod by %s; run `shaper pull` first", app.Name, app.ID, updatedBy)
 		}
 	}
 	return nil
+}
+
+type appNameKey struct {
+	path    string
+	appType string
+	name    string
+}
+
+const conflictIDMarker = "-conflict-"
+
+// parseConflictID parses IDs of the form "<baseID>-conflict-<n>" where n >= 1.
+func parseConflictID(id string) (baseID string, num int, ok bool) {
+	idx := strings.LastIndex(id, conflictIDMarker)
+	if idx <= 0 {
+		return "", 0, false
+	}
+	suffix := id[idx+len(conflictIDMarker):]
+	n, err := strconv.Atoi(suffix)
+	if err != nil || n < 1 || strconv.Itoa(n) != suffix {
+		return "", 0, false
+	}
+	return id[:idx], n, true
+}
+
+func isConflictID(id string) bool {
+	_, _, ok := parseConflictID(id)
+	return ok
+}
+
+// parseConflictNameNum checks if name is of the form "<baseName> (conflict <n>)" where n >= 1.
+func parseConflictNameNum(name, baseName string) (int, bool) {
+	prefix := baseName + " (conflict "
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ")") {
+		return 0, false
+	}
+	numStr := name[len(prefix) : len(name)-1]
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n < 1 || strconv.Itoa(n) != numStr {
+		return 0, false
+	}
+	return n, true
+}
+
+// isConflictName reports whether name ends with " (conflict <n>)" where n >= 1.
+func isConflictName(name string) bool {
+	const marker = " (conflict "
+	idx := strings.LastIndex(name, marker)
+	if idx <= 0 || !strings.HasSuffix(name, ")") {
+		return false
+	}
+	numStr := name[idx+len(marker) : len(name)-1]
+	n, err := strconv.Atoi(numStr)
+	return err == nil && n >= 1 && strconv.Itoa(n) == numStr
+}
+
+func nextConflictNum(baseID, baseName, path, appType string, usedIDs map[string]struct{}, usedNames map[appNameKey]struct{}) int {
+	maxNum := 0
+	if baseID != "" {
+		for id := range usedIDs {
+			if b, n, ok := parseConflictID(id); ok && b == baseID && n > maxNum {
+				maxNum = n
+			}
+		}
+	}
+	for k := range usedNames {
+		if k.path == path && k.appType == appType {
+			if n, ok := parseConflictNameNum(k.name, baseName); ok && n > maxNum {
+				maxNum = n
+			}
+		}
+	}
+	return maxNum + 1
+}
+
+func allocateConflictIDAndName(baseID, baseName, path, appType string, usedIDs map[string]struct{}, usedNames map[appNameKey]struct{}) (string, string) {
+	n := nextConflictNum(baseID, baseName, path, appType, usedIDs, usedNames)
+	for {
+		candID := fmt.Sprintf("%s%s%d", baseID, conflictIDMarker, n)
+		candName := fmt.Sprintf("%s (conflict %d)", baseName, n)
+		_, idUsed := usedIDs[candID]
+		_, nameUsed := usedNames[appNameKey{path: path, appType: appType, name: candName}]
+		if !idUsed && !nameUsed {
+			usedIDs[candID] = struct{}{}
+			usedNames[appNameKey{path: path, appType: appType, name: candName}] = struct{}{}
+			return candID, candName
+		}
+		n++
+	}
+}
+
+func allocateConflictName(baseName, path, appType string, usedNames map[appNameKey]struct{}, currentOwners map[appNameKey]string) string {
+	n := nextConflictNum("", baseName, path, appType, nil, usedNames)
+	for {
+		candName := fmt.Sprintf("%s (conflict %d)", baseName, n)
+		key := appNameKey{path: path, appType: appType, name: candName}
+		_, nameUsed := usedNames[key]
+		_, currentlyOwned := currentOwners[key]
+		if !nameUsed && !currentlyOwned {
+			usedNames[key] = struct{}{}
+			return candName
+		}
+		n++
+	}
+}
+
+func allocateTempName(id, path, appType string, usedNames map[appNameKey]struct{}, currentOwners map[appNameKey]string) string {
+	for n := 1; ; n++ {
+		candName := fmt.Sprintf("__shaper_deploy_tmp_%s_%d", id, n)
+		key := appNameKey{path: path, appType: appType, name: candName}
+		_, nameUsed := usedNames[key]
+		_, currentlyOwned := currentOwners[key]
+		if !nameUsed && !currentlyOwned {
+			return candName
+		}
+	}
+}
+
+func normalizeRemotePath(path string) string {
+	return normalizeDashboardPath(strings.TrimPrefix(path, "/"))
+}
+
+func buildStartupDeployOperations(local map[string]LocalApp, remote []api.App, actor string, noEdit bool, logger *slog.Logger) []api.AppRequest {
+	remoteByID := make(map[string]api.App, len(remote))
+	for _, r := range remote {
+		if r.Type == "dashboard" || r.Type == "task" {
+			remoteByID[r.ID] = r
+		}
+	}
+
+	remoteList := make([]api.App, 0, len(remoteByID))
+	for _, r := range remoteByID {
+		remoteList = append(remoteList, r)
+	}
+	sort.Slice(remoteList, func(i, j int) bool {
+		if remoteList[i].Path == remoteList[j].Path {
+			return remoteList[i].Name < remoteList[j].Name
+		}
+		return remoteList[i].Path < remoteList[j].Path
+	})
+
+	var deleteOps []api.AppRequest
+	deletedIDs := make(map[string]struct{})
+	keptRemoteIDs := make(map[string]struct{})
+
+	for _, remoteApp := range remoteList {
+		if _, ok := local[remoteApp.ID]; ok {
+			continue
+		}
+		shouldDelete := noEdit
+		if !shouldDelete {
+			updatedBy := ""
+			if remoteApp.UpdatedBy != nil {
+				updatedBy = *remoteApp.UpdatedBy
+			}
+			// Without --no-edit, only auto-delete apps that were last updated by startup deploy
+			// itself and are not conflict copies/renamed conflict apps. Apps created or edited in
+			// the UI (and conflict apps) are preserved so startup never loses user changes.
+			shouldDelete = updatedBy == actor && !isConflictID(remoteApp.ID) && !isConflictName(remoteApp.Name)
+		}
+		if shouldDelete {
+			id := remoteApp.ID
+			deleteOps = append(deleteOps, api.AppRequest{
+				Operation: "delete",
+				Type:      remoteApp.Type,
+				Data: api.DashboardData{
+					ID: &id,
+				},
+			})
+			deletedIDs[remoteApp.ID] = struct{}{}
+		} else {
+			keptRemoteIDs[remoteApp.ID] = struct{}{}
+		}
+	}
+
+	// Track all IDs and names that will exist so conflict IDs/names never collide.
+	usedIDs := make(map[string]struct{}, len(remoteByID)+len(local))
+	usedNames := make(map[appNameKey]struct{}, len(remoteByID)+len(local))
+	// Track live (path, type, name) ownership as operations execute so we avoid
+	// duplicate-name errors on rename swaps or collisions with kept UI dashboards.
+	currentOwners := make(map[appNameKey]string, len(remoteByID))
+	currentKeyByID := make(map[string]appNameKey, len(remoteByID))
+
+	for _, r := range remoteByID {
+		if _, deleted := deletedIDs[r.ID]; deleted {
+			continue
+		}
+		usedIDs[r.ID] = struct{}{}
+		key := appNameKey{path: normalizeRemotePath(r.Path), appType: r.Type, name: r.Name}
+		currentOwners[key] = r.ID
+		currentKeyByID[r.ID] = key
+		if _, kept := keptRemoteIDs[r.ID]; kept {
+			usedNames[key] = struct{}{}
+		}
+	}
+	for _, l := range local {
+		usedIDs[l.ID] = struct{}{}
+		usedNames[appNameKey{path: l.Path, appType: l.Type, name: l.Name}] = struct{}{}
+	}
+
+	localList := make([]LocalApp, 0, len(local))
+	for _, l := range local {
+		localList = append(localList, l)
+	}
+	sort.Slice(localList, func(i, j int) bool {
+		if localList[i].Path == localList[j].Path {
+			return localList[i].Name < localList[j].Name
+		}
+		return localList[i].Path < localList[j].Path
+	})
+
+	var updateOps []api.AppRequest
+	var createOps []api.AppRequest
+	var conflictCreateOps []api.AppRequest
+
+	freeNameSlot := func(targetKey appNameKey, selfID string, dest *[]api.AppRequest) {
+		if targetKey.appType != "dashboard" {
+			return
+		}
+		ownerID, occupied := currentOwners[targetKey]
+		if !occupied || ownerID == selfID {
+			return
+		}
+		ownerKey := currentKeyByID[ownerID]
+		var newName string
+		if _, isKept := keptRemoteIDs[ownerID]; isKept {
+			newName = allocateConflictName(ownerKey.name, ownerKey.path, ownerKey.appType, usedNames, currentOwners)
+			if logger != nil {
+				logger.Warn("Startup deploy: name conflict detected, renaming existing dashboard",
+					slog.String("id", ownerID),
+					slog.String("path", ownerKey.path),
+					slog.String("previous_name", ownerKey.name),
+					slog.String("new_name", newName),
+				)
+			}
+		} else {
+			newName = allocateTempName(ownerID, ownerKey.path, ownerKey.appType, usedNames, currentOwners)
+		}
+		idCopy := ownerID
+		nameCopy := newName
+		*dest = append(*dest, api.AppRequest{
+			Operation: "update",
+			Type:      ownerKey.appType,
+			Data: api.DashboardData{
+				ID:   &idCopy,
+				Name: &nameCopy,
+			},
+		})
+		delete(currentOwners, ownerKey)
+		newKey := appNameKey{path: ownerKey.path, appType: ownerKey.appType, name: newName}
+		currentOwners[newKey] = ownerID
+		currentKeyByID[ownerID] = newKey
+	}
+
+	// Process updates first so apps moving/renaming out of a slot free it before creates.
+	for _, localApp := range localList {
+		remoteApp, exists := remoteByID[localApp.ID]
+		if !exists {
+			continue
+		}
+		if !appsDiffer(localApp, remoteApp) {
+			continue
+		}
+
+		if !noEdit && isRemoteAppStale(remoteApp, localApp, true, actor) {
+			conflictID, conflictName := allocateConflictIDAndName(
+				localApp.ID,
+				localApp.Name,
+				localApp.Path,
+				remoteApp.Type,
+				usedIDs,
+				usedNames,
+			)
+			conflictPath := localApp.Path
+			conflictContent := remoteApp.Content
+			conflictCreateOps = append(conflictCreateOps, api.AppRequest{
+				Operation: "create",
+				Type:      remoteApp.Type,
+				Data: api.DashboardData{
+					ID:      &conflictID,
+					Name:    &conflictName,
+					Path:    &conflictPath,
+					Content: &conflictContent,
+				},
+			})
+			if logger != nil {
+				logger.Warn("Startup deploy: conflict detected, preserving previously deployed version",
+					slog.String("id", localApp.ID),
+					slog.String("conflict_id", conflictID),
+					slog.String("conflict_name", conflictName),
+					slog.String("path", conflictPath),
+				)
+			}
+		}
+
+		targetKey := appNameKey{path: localApp.Path, appType: localApp.Type, name: localApp.Name}
+		freeNameSlot(targetKey, localApp.ID, &updateOps)
+
+		name := localApp.Name
+		path := localApp.Path
+		content := stripAppMetadata(localApp.Content)
+		id := localApp.ID
+		updateOps = append(updateOps, api.AppRequest{
+			Operation: "update",
+			Type:      localApp.Type,
+			Data: api.DashboardData{
+				ID:      &id,
+				Name:    &name,
+				Path:    &path,
+				Content: &content,
+			},
+		})
+		if oldKey, ok := currentKeyByID[localApp.ID]; ok {
+			delete(currentOwners, oldKey)
+		}
+		currentOwners[targetKey] = localApp.ID
+		currentKeyByID[localApp.ID] = targetKey
+	}
+
+	for _, localApp := range localList {
+		if _, exists := remoteByID[localApp.ID]; exists {
+			continue
+		}
+
+		targetKey := appNameKey{path: localApp.Path, appType: localApp.Type, name: localApp.Name}
+		freeNameSlot(targetKey, localApp.ID, &createOps)
+
+		name := localApp.Name
+		path := localApp.Path
+		content := stripAppMetadata(localApp.Content)
+		id := localApp.ID
+		createOps = append(createOps, api.AppRequest{
+			Operation: "create",
+			Type:      localApp.Type,
+			Data: api.DashboardData{
+				ID:      &id,
+				Name:    &name,
+				Path:    &path,
+				Content: &content,
+			},
+		})
+		currentOwners[targetKey] = localApp.ID
+		currentKeyByID[localApp.ID] = targetKey
+	}
+
+	var ops []api.AppRequest
+	ops = append(ops, deleteOps...)
+	ops = append(ops, updateOps...)
+	ops = append(ops, createOps...)
+	ops = append(ops, conflictCreateOps...)
+
+	return ops
 }
 
 func buildDeployOperations(local map[string]LocalApp, remote []api.App) []api.AppRequest {

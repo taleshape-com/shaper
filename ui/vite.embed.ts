@@ -27,11 +27,11 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: path.resolve(__dirname, "../dist/embed"),
+    outDir: path.resolve(import.meta.dirname, "../dist/embed"),
     copyPublicDir: false,
     lib: {
       name: "shaper",
-      entry: path.resolve(__dirname, "src/embed.tsx"),
+      entry: path.resolve(import.meta.dirname, "src/embed.tsx"),
       formats: ["umd"],
       fileName: () => "shaper.js",
     },
