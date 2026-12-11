@@ -75,8 +75,9 @@ export const goToLoginPage = (isLogout?: boolean) => {
 const castRegex = /^CAST\(.+ AS .+\)$/s;
 const boxplotRegex = /^boxplot\(.+\)$/s;
 const singleQuoteEscapedRegex = /^'(?:[^']|'')*'$/s;
+const sqlFunctionRegex = /^(cast|count|count_star|round|sum|avg|min|max|coalesce|ifnull|nullif|abs|ceil|ceiling|floor|length|lower|upper|trim|replace|substr|substring|strftime|date_trunc|date_part|date_diff|epoch_ms|unnest|list_aggr|string_agg|group_concat|median|stddev|variance|quantile|approx_count_distinct|any_value|first|last|arbitrary|arg_min|arg_max|bit_count|pow|power|sqrt|log|ln|exp|sign|pi|greatest|least)\(/i;
 export const getNameIfSet = (name: string) => {
-  if (castRegex.test(name) || singleQuoteEscapedRegex.test(name) || boxplotRegex.test(name)) {
+  if (castRegex.test(name) || singleQuoteEscapedRegex.test(name) || boxplotRegex.test(name) || sqlFunctionRegex.test(name)) {
     return undefined;
   }
   return name;
