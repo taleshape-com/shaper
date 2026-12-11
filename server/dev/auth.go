@@ -38,7 +38,12 @@ func resolveAPIKeyFromEnv() string {
 }
 
 type SystemConfig struct {
-	LoginRequired bool `json:"loginRequired"`
+	LoginRequired bool  `json:"loginRequired"`
+	EditEnabled   *bool `json:"editEnabled"`
+}
+
+func (c SystemConfig) NoEdit() bool {
+	return c.EditEnabled != nil && !*c.EditEnabled
 }
 
 var errSystemConfigBlocked = errors.New("system config blocked by auth or proxy")
