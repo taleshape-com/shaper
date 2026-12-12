@@ -19,13 +19,16 @@ type ValidateResponse struct {
 	Error    string `json:"error,omitempty"`
 }
 
-func RunValidateCommand(ctx context.Context, configPath, urlOverride string, args []string) error {
+func RunValidateCommand(ctx context.Context, configPath, urlOverride, authFile string, args []string) error {
 	cfg, err := loadOrPromptConfig(configPath, urlOverride)
 	if err != nil {
 		return err
 	}
 
-	authFilePath, err := resolvePathRelativeToConfig(defaultAuthFile, configPath)
+	if authFile == "" {
+		authFile = defaultAuthFile
+	}
+	authFilePath, err := resolvePathRelativeToConfig(authFile, configPath)
 	if err != nil {
 		return err
 	}

@@ -818,6 +818,7 @@ func addValidateSubcommand(rootCmd *ff.Command) *ff.Command {
 	help := validateFlags.Bool('h', "help", "show help")
 	validateConfigPath := validateFlags.StringLong("config", "./shaper.json", "Path to config file")
 	validateURL := validateFlags.StringLong("url", "", "Server URL (overrides url in config file)")
+	validateAuthFile := validateFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
 
 	usage := `Validate dashboards and tasks.
 
@@ -829,7 +830,7 @@ func addValidateSubcommand(rootCmd *ff.Command) *ff.Command {
 
 	validateCmd := &ff.Command{
 		Name:      "validate",
-		Usage:     "shaper validate [files...] [--config path] [--url url]",
+		Usage:     "shaper validate [files...] [--config path] [--url url] [--auth-file path]",
 		ShortHelp: "Validate dashboards",
 		Flags:     validateFlags,
 		Exec: func(ctx context.Context, args []string) error {
@@ -837,7 +838,7 @@ func addValidateSubcommand(rootCmd *ff.Command) *ff.Command {
 				fmt.Printf("%s\n", ffhelp.Flags(validateFlags, usage))
 				return nil
 			}
-			return dev.RunValidateCommand(ctx, *validateConfigPath, *validateURL, args)
+			return dev.RunValidateCommand(ctx, *validateConfigPath, *validateURL, *validateAuthFile, args)
 		},
 	}
 	rootCmd.Subcommands = append(rootCmd.Subcommands, validateCmd)
