@@ -5,10 +5,17 @@ import * as DialogPrimitives from "@radix-ui/react-dialog";
 
 import { cx, focusRing } from "../../lib/utils";
 
-const Dialog = (
-  props: React.ComponentPropsWithoutRef<typeof DialogPrimitives.Root>,
-) => {
-  return <DialogPrimitives.Root {...props} />;
+const DialogModalContext = React.createContext<boolean>(true);
+
+const Dialog = ({
+  modal = true,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DialogPrimitives.Root>) => {
+  return (
+    <DialogModalContext.Provider value={modal}>
+      <DialogPrimitives.Root modal={modal} {...props} />
+    </DialogModalContext.Provider>
+  );
 };
 Dialog.displayName = "Dialog";
 
@@ -24,6 +31,15 @@ const DialogPortal = DialogPrimitives.Portal;
 
 DialogPortal.displayName = "DialogPortal";
 
+const dialogOverlayClassName = cx(
+  // base
+  "fixed inset-0 z-50 overflow-y-auto",
+  // background color
+  "bg-black/55",
+  // transition
+  "data-[state=open]:animate-dialogOverlayShow",
+);
+
 const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitives.Overlay>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitives.Overlay>
@@ -31,15 +47,7 @@ const DialogOverlay = React.forwardRef<
   return (
     <DialogPrimitives.Overlay
       ref={forwardedRef}
-      className={cx(
-        // base
-        "fixed inset-0 z-50 overflow-y-auto",
-        // background color
-        "bg-black/55",
-        // transition
-        "data-[state=open]:animate-dialogOverlayShow",
-        className,
-      )}
+      className={cx(dialogOverlayClassName, className)}
       {...props}
     />
   );
@@ -56,6 +64,7 @@ const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitives.Content>,
   DialogContentProps
 >(({ className, container: customContainer, ...props }, forwardedRef) => {
+  const modal = React.useContext(DialogModalContext);
   const isEmbedded =
     typeof document !== "undefined" &&
     Boolean(
@@ -73,26 +82,42 @@ const DialogContent = React.forwardRef<
     (container != null &&
       container !== (typeof document !== "undefined" ? document.body : null));
 
+  const content = (
+    <DialogPrimitives.Content
+      ref={forwardedRef}
+      className={cx(
+        // base
+        isScoped ? "absolute" : "fixed",
+        "left-1/2 top-1/2 z-50 w-[95vw] max-w-lg max-h-[90vh] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-md p-6 space-y-4",
+        // background color
+        "bg-cbg dark:bg-dbg",
+        // transition
+        "data-[state=open]:animate-dialogContentShow",
+        focusRing,
+        className,
+      )}
+      tremor-id="tremor-raw"
+      {...props}
+    />
+  );
+
   return (
     <DialogPortal container={container}>
-      <DialogOverlay className={isScoped ? "absolute" : undefined}>
-        <DialogPrimitives.Content
-          ref={forwardedRef}
+      {modal ? (
+        <DialogOverlay className={isScoped ? "absolute" : undefined}>
+          {content}
+        </DialogOverlay>
+      ) : (
+        <div
+          data-state="open"
           className={cx(
-            // base
-            isScoped ? "absolute" : "fixed",
-            "left-1/2 top-1/2 z-50 w-[95vw] max-w-lg max-h-[90vh] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-md p-6 space-y-4",
-            // background color
-            "bg-cbg dark:bg-dbg",
-            // transition
-            "data-[state=open]:animate-dialogContentShow",
-            focusRing,
-            className,
+            dialogOverlayClassName,
+            isScoped ? "absolute" : undefined,
           )}
-          tremor-id="tremor-raw"
-          {...props}
-        />
-      </DialogOverlay>
+        >
+          {content}
+        </div>
+      )}
     </DialogPortal>
   );
 });
