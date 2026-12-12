@@ -254,7 +254,7 @@ func ValidatePublicShareToken(app *App, ctx context.Context, dashboardID string,
 
 func parsePermissionsClaim(claims map[string]any) ([]string, bool) {
 	raw, exists := claims["permissions"]
-	if !exists {
+	if !exists || raw == nil {
 		return nil, true
 	}
 	switch v := raw.(type) {
