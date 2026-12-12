@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package core
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/jmoiron/sqlx"
+)
+
+// ValidateOptions controls how ValidateDashboard executes and reports errors.
+type ValidateOptions struct {
+	// RedactDataErrors enforces two-phase validation with fail-closed redaction
+	// of any runtime or data-dependent error messages (preventing cell values
+	// from leaking to callers without data:query / dashboard:read permissions).
+	RedactDataErrors bool
+	// StaticOnly runs only Phase 1 (bind/plan) without executing data-reading queries.
+	StaticOnly bool
+}
+
+// safeValidationError marks an error whose message has already been verified or
+// sanitized for non-data-access callers.
+type safeValidationError struct {
+	msg string
+}
+
+func (e *safeValidationError) Error() string {
+	return e.msg
+}
+
+var (
+	pivotKeywordRegex       = regexp.MustCompile(`(?i)\bPIVOT\b`)
+	conversionStringRegex   = regexp.MustCompile(`(?i)Could not convert string\s+'(?:[^']|'')*'\s+to\s+([A-Za-z0-9_()\[\], ]+)`)
+	conversionTypeRegex     = regexp.MustCompile(`(?i)Unimplemented type for cast\s*\(([^)]+)\)`)
+	conversionTypeCastRegex = regexp.MustCompile(`(?i)Conversion Error:\s*Type\s+\S.*?\s+can't be cast (?:as|to)\s+`)
+	conversionGeneralRegex  = regexp.MustCompile(`(?i)Conversion Error:\s*Failed to cast value(?:[^:]*?)\s+to\s+type\s+([A-Za-z0-9_()\[\], ]+)`)
+	doubleQuotedIdentRegex  = regexp.MustCompile(`"([^"]+)"`)
+	sqlWordTokenRegex       = regexp.MustCompile(`[A-Za-z0-9_]+`)
+	candidateBindingsRegex  = regexp.MustCompile(`(?is)\n?\s*Candidate bindings:.*$`)
+	didYouMeanRegex         = regexp.MustCompile(`(?is)\n?\s*Did you mean:.*$`)
+)
+
+// ValidateDashboard validates a Shaper dashboard SQL document. When
+// opts.RedactDataErrors is true, each query is validated in two phases:
+//   - Phase 1 (PREPARE): catches pre-execution syntax, catalog, and binder errors
+//     before reading row data, with dynamic PIVOT safeguards.
+//   - Phase 2 (Execute): runs against live DuckDB/extensions/files to catch
+//     data-dependent errors, passing any failure through a fail-closed sanitizer
+//     so actual cell values can never appear in the returned error message.
+func ValidateDashboard(app *App, ctx context.Context, content string, opts ValidateOptions) error {
+	if !opts.RedactDataErrors && !opts.StaticOnly {
+		_, err := QueryDashboard(app, ctx, DashboardQuery{
+			Content: content,
+			ID:      "validate",
+		}, nil, nil)
+		return err
+	}
+
+	taintedByPivot := false
+
+	makeRunner := func(conn *sqlx.Conn) func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
+		return func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
+			queryNum := queryIndex + 1
+			usesPivot := containsPivotKeyword(sqlString)
+			if usesPivot && isCreateTempRelation(sqlString) {
+				taintedByPivot = true
+			}
+			pivotSensitive := usesPivot || taintedByPivot
+
+			varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
+			if varPrefix != "" {
+				if _, err := conn.ExecContext(ctx, varPrefix); err != nil {
+					if !opts.RedactDataErrors {
+						return nil, nil, fmt.Errorf("Error setting vars in query %d: %v", queryIndex, err)
+					}
+					return nil, nil, &safeValidationError{
+						msg: fmt.Sprintf("Error in query %d: failed to initialize query variables (details redacted)", queryNum),
+					}
+				}
+			}
+
+			cleanupVars := func() error {
+				if varCleanup == "" {
+					return nil
+				}
+				_, err := conn.ExecContext(ctx, varCleanup)
+				return err
+			}
+
+			// Phase 1: Bind/plan via PrepareContext before scanning rows.
+			// Note: DuckDB cannot duckdb_prepare certain DDL/session statements
+			// (e.g. USE, CREATE TEMP MACRO) or CTAS containing dynamic PIVOT.
+			ranPhase1 := false
+			if !isNonPreparableSideEffect(sqlString) && !(isCreateTempRelation(sqlString) && usesPivot) {
+				ranPhase1 = true
+				stmt, prepErr := conn.PrepareContext(ctx, sqlString+";")
+				if prepErr != nil {
+					_ = cleanupVars()
+					if !opts.RedactDataErrors {
+						return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, prepErr)
+					}
+					return nil, nil, &safeValidationError{
+						msg: formatPhase1Error(queryNum, prepErr, sqlString, pivotSensitive),
+					}
+				}
+				_ = stmt.Close()
+			}
+
+			if opts.StaticOnly && !isSideEffect(app, sqlString) {
+				if cleanupErr := cleanupVars(); cleanupErr != nil {
+					if !opts.RedactDataErrors {
+						return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %v", queryIndex, cleanupErr)
+					}
+					return nil, nil, &safeValidationError{
+						msg: fmt.Sprintf("Error in query %d: failed cleaning up query variables", queryNum),
+					}
+				}
+				return Rows{}, nil, nil
+			}
+
+			// Phase 2: Execute against live DuckDB/extensions/files to catch runtime errors.
+			rows, execErr := conn.QueryxContext(ctx, sqlString+";")
+			if cleanupErr := cleanupVars(); cleanupErr != nil {
+				if rows != nil {
+					_ = rows.Close()
+				}
+				if !opts.RedactDataErrors {
+					return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %v", queryIndex, cleanupErr)
+				}
+				return nil, nil, &safeValidationError{
+					msg: fmt.Sprintf("Error in query %d: failed cleaning up query variables", queryNum),
+				}
+			}
+			if execErr != nil {
+				if !opts.RedactDataErrors {
+					return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, execErr)
+				}
+				// If Phase 1 was skipped (non-preparable DDL/side-effect), still
+				// allow safe compile-time errors (with PIVOT sanitization) while
+				// routing all runtime errors through the fail-closed sanitizer.
+				msg := sanitizeRuntimeError(queryNum, execErr)
+				if !ranPhase1 {
+					msg = formatPhase1Error(queryNum, execErr, sqlString, pivotSensitive)
+				}
+				return nil, nil, &safeValidationError{msg: msg}
+			}
+			defer rows.Close()
+
+			queryRows, colTypes, scanErr := app.scanDashboardRows(ctx, rows, queryIndex, "validate")
+			if scanErr != nil {
+				if !opts.RedactDataErrors {
+					return nil, nil, scanErr
+				}
+				return nil, nil, &safeValidationError{
+					msg: sanitizeRuntimeError(queryNum, scanErr),
+				}
+			}
+			return queryRows, colTypes, nil
+		}
+	}
+
+	_, err := queryDashboardWithOptions(app, ctx, DashboardQuery{
+		Content: content,
+		ID:      "validate",
+	}, nil, nil, makeRunner)
+	if err == nil {
+		return nil
+	}
+
+	var safeErr *safeValidationError
+	if errors.As(err, &safeErr) {
+		return errors.New(safeErr.msg)
+	}
+	if !opts.RedactDataErrors {
+		return err
+	}
+	return sanitizePostQueryError(err)
+}
+
+func containsPivotKeyword(sqlString string) bool {
+	stripped := stripStringsAndComments(sqlString)
+	stripped = stripDoubleQuotedIdentifiers(stripped)
+	return pivotKeywordRegex.MatchString(stripped)
+}
+
+func stripDoubleQuotedIdentifiers(sql string) string {
+	var sb strings.Builder
+	sb.Grow(len(sql))
+	inDoubleQuote := false
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		if c == '"' {
+			if inDoubleQuote && i+1 < len(sql) && sql[i+1] == '"' {
+				sb.WriteString("  ")
+				i++
+				continue
+			}
+			inDoubleQuote = !inDoubleQuote
+			sb.WriteByte('"')
+			continue
+		}
+		if inDoubleQuote {
+			sb.WriteByte(' ')
+		} else {
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
+}
+
+func isCreateTempRelation(sqlString string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	prefixes := [][]string{
+		{"CREATE", "TEMPORARY", "TABLE"},
+		{"CREATE", "TEMPORARY", "VIEW"},
+		{"CREATE", "TEMP", "TABLE"},
+		{"CREATE", "TEMP", "VIEW"},
+		{"CREATE", "OR", "REPLACE", "TEMPORARY", "TABLE"},
+		{"CREATE", "OR", "REPLACE", "TEMPORARY", "VIEW"},
+		{"CREATE", "OR", "REPLACE", "TEMP", "TABLE"},
+		{"CREATE", "OR", "REPLACE", "TEMP", "VIEW"},
+	}
+	for _, p := range prefixes {
+		if matchesPrefix(upper, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNonPreparableSideEffect returns true for session/DDL side-effect statements
+// that DuckDB does not support via duckdb_prepare or that cannot read rows.
+func isNonPreparableSideEffect(sqlString string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	prefixes := [][]string{
+		{"USE"},
+		{"BEGIN"},
+		{"COMMIT"},
+		{"ROLLBACK"},
+		{"ABORT"},
+		{"CALL"},
+		{"RESET", "VARIABLE"},
+		{"ATTACH"},
+		{"CREATE", "TEMP", "MACRO"},
+		{"CREATE", "TEMP", "FUNCTION"},
+		{"CREATE", "TEMPORARY", "MACRO"},
+		{"CREATE", "TEMPORARY", "FUNCTION"},
+		{"CREATE", "OR", "REPLACE", "TEMP", "MACRO"},
+		{"CREATE", "OR", "REPLACE", "TEMP", "FUNCTION"},
+		{"CREATE", "OR", "REPLACE", "TEMPORARY", "MACRO"},
+		{"CREATE", "OR", "REPLACE", "TEMPORARY", "FUNCTION"},
+	}
+	for _, p := range prefixes {
+		if matchesPrefix(upper, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive bool) string {
+	msg := strings.TrimSpace(err.Error())
+
+	// Parser / syntax errors occur strictly before any table or data access,
+	// even on PIVOT statements.
+	if hasDuckDBErrorPrefix(msg, "Parser Error:", "Syntax Error:") {
+		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
+	}
+
+	// Safe compile-time catalog/binder/unsupported-feature errors.
+	if hasDuckDBErrorPrefix(msg, "Catalog Error:", "Binder Error:", "Not implemented Error:") {
+		if pivotSensitive {
+			return sanitizePivotBindError(queryNum, msg, sqlString)
+		}
+		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
+	}
+
+	// Safe compile-time type-level conversion errors (e.g. casting an incompatible
+	// type to a Shaper UNION type like RELOAD, DATEPICKER, or LINECHART). These
+	// contain only SQL type names and no row values, except on PIVOT-tainted
+	// queries where a STRUCT type could embed data-derived column names.
+	if hasDuckDBErrorPrefix(msg, "Conversion Error:") && conversionTypeCastRegex.MatchString(msg) {
+		if pivotSensitive {
+			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (details redacted for PIVOT query)", queryNum)
+		}
+		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
+	}
+
+	// Any other error during Phase 1 (e.g. CSV sniffing Invalid Input Error or
+	// IO Error reading external files) goes through the fail-closed sanitizer.
+	return sanitizeRuntimeError(queryNum, err)
+}
+
+func hasDuckDBErrorPrefix(msg string, prefixes ...string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(msg, p) {
+			return true
+		}
+		// duckdb-go sometimes wraps errors like "duckdb: Binder Error: ..."
+		if idx := strings.Index(msg, p); idx >= 0 && idx < 40 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractSQLTokens(sqlString string) map[string]bool {
+	tokens := make(map[string]bool)
+	for _, m := range doubleQuotedIdentRegex.FindAllStringSubmatch(sqlString, -1) {
+		if len(m) > 1 && m[1] != "" {
+			tokens[strings.ToLower(m[1])] = true
+		}
+	}
+	stripped := stripStringsAndComments(sqlString)
+	for _, tok := range sqlWordTokenRegex.FindAllString(stripped, -1) {
+		tokens[strings.ToLower(tok)] = true
+	}
+	return tokens
+}
+
+func sanitizePivotBindError(queryNum int, msg string, sqlString string) string {
+	// Strip candidate column lists and suggestions, which can enumerate
+	// data-derived column names generated by dynamic PIVOT.
+	cleaned := candidateBindingsRegex.ReplaceAllString(msg, "")
+	cleaned = didYouMeanRegex.ReplaceAllString(cleaned, "")
+	cleaned = strings.TrimSpace(cleaned)
+
+	// Redact any double-quoted identifier that does not appear as a token in the
+	// user's SQL (e.g. "Duplicate column name \"<secret>\"").
+	sqlTokens := extractSQLTokens(sqlString)
+	cleaned = doubleQuotedIdentRegex.ReplaceAllStringFunc(cleaned, func(match string) string {
+		inner := match[1 : len(match)-1]
+		if inner != "" && sqlTokens[strings.ToLower(inner)] {
+			return match
+		}
+		return `"<redacted>"`
+	})
+
+	return fmt.Sprintf("Error in query %d: %s (candidate bindings redacted for PIVOT query)", queryNum, cleaned)
+}
+
+// sanitizeRuntimeError is strictly allowlist-based and fail-closed: it preserves
+// the DuckDB error category and safe structural details (like target cast type)
+// while never echoing cell values or raw runtime payloads.
+func sanitizeRuntimeError(queryNum int, err error) string {
+	msg := strings.TrimSpace(err.Error())
+
+	switch {
+	case hasDuckDBErrorPrefix(msg, "Conversion Error:"):
+		if m := conversionStringRegex.FindStringSubmatch(msg); len(m) > 1 {
+			return fmt.Sprintf("Error in query %d: Conversion Error: could not convert string <redacted> to %s (consider using TRY_CAST)", queryNum, strings.TrimSpace(m[1]))
+		}
+		if m := conversionGeneralRegex.FindStringSubmatch(msg); len(m) > 1 {
+			return fmt.Sprintf("Error in query %d: Conversion Error: failed to cast value <redacted> to %s (consider using TRY_CAST)", queryNum, strings.TrimSpace(m[1]))
+		}
+		if m := conversionTypeRegex.FindStringSubmatch(msg); len(m) > 1 {
+			return fmt.Sprintf("Error in query %d: Conversion Error: unimplemented type for cast (%s)", queryNum, strings.TrimSpace(m[1]))
+		}
+		return fmt.Sprintf("Error in query %d: Conversion Error: runtime type conversion failed (value redacted; consider using TRY_CAST)", queryNum)
+
+	case hasDuckDBErrorPrefix(msg, "Invalid Input Error:"):
+		return fmt.Sprintf("Error in query %d: Invalid Input Error: runtime value parsing failed (value redacted; consider TRY_CAST, TRY_STRPTIME, or json_valid)", queryNum)
+
+	case hasDuckDBErrorPrefix(msg, "Out of Range Error:"):
+		return fmt.Sprintf("Error in query %d: Out of Range Error: value out of range for target type (value redacted)", queryNum)
+
+	case hasDuckDBErrorPrefix(msg, "Constraint Error:"):
+		return fmt.Sprintf("Error in query %d: Constraint Error: data violated a constraint (value redacted)", queryNum)
+
+	case hasDuckDBErrorPrefix(msg, "IO Error:", "HTTP Error:"):
+		return fmt.Sprintf("Error in query %d: IO Error: failed accessing external data source (details redacted)", queryNum)
+
+	case hasDuckDBErrorPrefix(msg, "Out of Memory Error:"):
+		return fmt.Sprintf("Error in query %d: Out of Memory Error: query exceeded memory limit", queryNum)
+
+	case hasDuckDBErrorPrefix(msg, "Interrupt Error:", "TransactionContext Error:"):
+		return fmt.Sprintf("Error in query %d: Runtime Error: query execution was interrupted", queryNum)
+
+	default:
+		return fmt.Sprintf("Error in query %d: Runtime error during query execution (details redacted)", queryNum)
+	}
+}
+
+// sanitizePostQueryError handles errors raised by Shaper itself outside DuckDB
+// query execution (e.g. SQL splitting, allow-list checks, tab/dropdown/axis
+// processing), ensuring cell values embedded in Shaper's Go error messages are
+// never returned verbatim.
+func sanitizePostQueryError(err error) error {
+	msg := strings.TrimSpace(err.Error())
+
+	// Pre-execution / purely structural Shaper errors (never contain row values).
+	safePrefixes := []string{
+		"Disallowed SQL statement in query ",
+		"Multiple RELOAD queries",
+		"maximum tab nesting depth",
+		"missing TAB column",
+		"missing value column",
+		"missing datepicker column",
+		"missing DATEPICKER_FROM column",
+		"missing DATEPICKER_TO column",
+		"missing hint column",
+		"invalid variable name ",
+		"unsupported type: ",
+		"unclosed ",
+		"unterminated ",
+	}
+	for _, p := range safePrefixes {
+		if strings.HasPrefix(msg, p) {
+			return err
+		}
+	}
+
+	// Shaper result-processing errors that include row values via "got: %v" or ": %v".
+	valueBearingPrefixes := []string{
+		"invalid timestamp union value",
+		"invalid timestamp value",
+		"invalid union value for axis value",
+		"invalid union value for dropdown value",
+		"invalid string value for dropdown value",
+		"invalid union value for dropdown-multi value",
+		"invalid string value for dropdown-multi value",
+		"invalid union value as first value for default dropdown value",
+		"invalid string value as first value for default dropdown value",
+		"invalid union value for default dropdown-multi value",
+		"invalid string value for default dropdown-multi value",
+	}
+	for _, p := range valueBearingPrefixes {
+		if strings.HasPrefix(msg, p) {
+			return fmt.Errorf("%s (value redacted)", p)
+		}
+	}
+
+	// Fail closed for any unrecognized error.
+	return errors.New("Dashboard validation failed while processing query results (details redacted)")
+}

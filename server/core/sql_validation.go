@@ -91,11 +91,12 @@ func matchesPrefix(upperSql string, prefix []string) bool {
 	return true
 }
 
-// disallowedDashboardFunctions lists DuckDB table functions that execute DML
-// on an attached remote database or open new remote connections. Read-oriented
-// functions (postgres_query, *_scan) are intentionally allowed because they
-// serve legitimate pushdown use cases and are safe when the remote role is
-// restricted to SELECT.
+// disallowedDashboardFunctions lists DuckDB functions that execute DML on an
+// attached remote database, open new remote connections, or intentionally raise
+// arbitrary error messages (which could exfiltrate data through error output).
+// Read-oriented functions (postgres_query, *_scan) are intentionally allowed
+// because they serve legitimate pushdown use cases and are safe when the remote
+// role is restricted to SELECT.
 var disallowedDashboardFunctions = []string{
 	"postgres_execute",
 	"postgres_attach",
@@ -103,10 +104,108 @@ var disallowedDashboardFunctions = []string{
 	"mysql_execute",
 	"mysql_attach",
 	"sqlite_attach",
+	"error",
+}
+
+// stripStringsAndComments replaces the contents of single-quoted SQL string
+// literals and SQL comments (-- line comments and /* */ block comments) with
+// spaces so function-name checks do not false-positive on text inside strings
+// or comments (e.g. WHERE msg LIKE '%error(%' or -- handle error(s)).
+func stripStringsAndComments(sql string) string {
+	var sb strings.Builder
+	sb.Grow(len(sql))
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+
+		// Line comment: replace through end of line
+		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			sb.WriteString("  ")
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				sb.WriteByte(' ')
+				i++
+			}
+			if i < len(sql) {
+				sb.WriteByte('\n')
+			}
+			continue
+		}
+
+		// Block comment: replace through closing */
+		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			sb.WriteString("  ")
+			i += 2
+			depth := 1
+			for i < len(sql) && depth > 0 {
+				if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+					depth++
+					sb.WriteString("  ")
+					i += 2
+				} else if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+					depth--
+					sb.WriteString("  ")
+					i += 2
+				} else {
+					sb.WriteByte(' ')
+					i++
+				}
+			}
+			continue
+		}
+
+		// E-string with backslash escapes: E'...'
+		if (c == 'E' || c == 'e') && i+1 < len(sql) && sql[i+1] == '\'' {
+			sb.WriteByte(c)
+			sb.WriteByte('\'')
+			i += 2
+			for i < len(sql) {
+				if sql[i] == '\\' && i+1 < len(sql) {
+					sb.WriteString("  ")
+					i += 2
+					continue
+				}
+				if sql[i] == '\'' {
+					if i+1 < len(sql) && sql[i+1] == '\'' {
+						sb.WriteString("  ")
+						i += 2
+						continue
+					}
+					sb.WriteByte('\'')
+					break
+				}
+				sb.WriteByte(' ')
+				i++
+			}
+			continue
+		}
+
+		// Regular single-quoted string
+		if c == '\'' {
+			sb.WriteByte('\'')
+			i++
+			for i < len(sql) {
+				if sql[i] == '\'' {
+					if i+1 < len(sql) && sql[i+1] == '\'' {
+						sb.WriteString("  ")
+						i += 2
+						continue
+					}
+					sb.WriteByte('\'')
+					break
+				}
+				sb.WriteByte(' ')
+				i++
+			}
+			continue
+		}
+
+		sb.WriteByte(c)
+	}
+	return sb.String()
 }
 
 func containsDisallowedFunction(sql string) bool {
-	lower := strings.ToLower(sql)
+	lower := strings.ToLower(stripStringsAndComments(sql))
 	for _, fn := range disallowedDashboardFunctions {
 		for idx := 0; idx < len(lower); {
 			pos := strings.Index(lower[idx:], fn)

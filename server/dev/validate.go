@@ -186,9 +186,17 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, authFile s
 		resp.Body.Close()
 
 		if valResp.Valid {
-			fmt.Printf("✅ %s (%dms)\n", displayPath, valResp.Duration)
+			if valResp.Duration > 0 {
+				fmt.Printf("✅ %s (%dms)\n", displayPath, valResp.Duration)
+			} else {
+				fmt.Printf("✅ %s\n", displayPath)
+			}
 		} else {
-			fmt.Printf("❌ %s (%dms)\n   Error: %s\n", displayPath, valResp.Duration, valResp.Error)
+			if valResp.Duration > 0 {
+				fmt.Printf("❌ %s (%dms)\n   Error: %s\n", displayPath, valResp.Duration, valResp.Error)
+			} else {
+				fmt.Printf("❌ %s\n   Error: %s\n", displayPath, valResp.Error)
+			}
 			errorsCount++
 			hasErrors = true
 		}

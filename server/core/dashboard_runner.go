@@ -43,6 +43,8 @@ type sqlExecHooks struct {
 	onCSS         func(colTypes []*sql.ColumnType, queryRows Rows)
 	// onRenderQuery handles non-metadata queries. Returning stop=true halts execution.
 	onRenderQuery func(queryIndex int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (stop bool, err error)
+	// runQuery optionally overrides query execution (used by two-phase validation).
+	runQuery func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error)
 }
 
 // sqlExecRunner is the single canonical execution engine for Shaper dashboard SQL,
@@ -271,7 +273,15 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			}
 		}
 
-		queryRows, colTypes, err := r.app.runDashboardQuery(r.ctx, r.conn, sqlString, queryIndex, r.dashboardID, r.singleVars, r.multiVars)
+		var (
+			queryRows Rows
+			colTypes  []*sql.ColumnType
+		)
+		if r.hooks.runQuery != nil {
+			queryRows, colTypes, err = r.hooks.runQuery(queryIndex, sqlString, r.singleVars, r.multiVars)
+		} else {
+			queryRows, colTypes, err = r.app.runDashboardQuery(r.ctx, r.conn, sqlString, queryIndex, r.dashboardID, r.singleVars, r.multiVars)
+		}
 		if err != nil {
 			return err
 		}

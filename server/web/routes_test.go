@@ -2024,3 +2024,27 @@ func TestRoutes_ScopedCLITokenAndPreviewAPIKey(t *testing.T) {
 	}
 }
 
+func TestValidateRateLimiter(t *testing.T) {
+	e := echo.New()
+	limiter := ValidateRateLimiterWithConfig(1.0/60.0, 2, time.Minute)
+	e.POST("/api/validate", func(c echo.Context) error {
+		return c.NoContent(http.StatusOK)
+	}, func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			ctx := core.ContextWithActor(c.Request().Context(), &core.Actor{Type: core.ActorAPIKey, ID: "agent-key"})
+			c.SetRequest(c.Request().WithContext(ctx))
+			return next(c)
+		}
+	}, limiter)
+
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/validate", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/validate", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+}

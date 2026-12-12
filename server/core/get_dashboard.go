@@ -69,6 +69,12 @@ type DashboardQuery struct {
 // QueryDashboard is where most of the complexity of the dashboarding functionality lies.
 // It executes the SQL and generates a dashboard definition from the results that can be rendered in the frontend.
 func QueryDashboard(app *App, ctx context.Context, dashboardQuery DashboardQuery, queryParams url.Values, variables map[string]any) (GetResult, error) {
+	return queryDashboardWithOptions(app, ctx, dashboardQuery, queryParams, variables, nil)
+}
+
+type queryRunnerFactory func(conn *sqlx.Conn) func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error)
+
+func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery DashboardQuery, queryParams url.Values, variables map[string]any, makeRunner queryRunnerFactory) (GetResult, error) {
 	result := GetResult{
 		Visibility: dashboardQuery.Visibility,
 		Sections:   []Section{},
@@ -419,6 +425,10 @@ func QueryDashboard(app *App, ctx context.Context, dashboardQuery DashboardQuery
 			}
 			return false, nil
 		},
+	}
+
+	if makeRunner != nil {
+		hooks.runQuery = makeRunner(conn)
 	}
 
 	exec, err = newSQLExecRunner(app, ctx, conn, dashboardQuery.ID, sqls, queryParams, variables, hooks)
@@ -2618,7 +2628,15 @@ func (app *App) getDashboardConn(ctx context.Context) (*sqlx.Conn, func(), error
 
 func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlString string, queryIndex int, dashboardID string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
 	varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
-	rows, err := conn.QueryxContext(ctx, varPrefix+sqlString+";")
+	if varPrefix != "" {
+		if _, err := conn.ExecContext(ctx, varPrefix); err != nil {
+			if varCleanup != "" {
+				_, _ = conn.ExecContext(ctx, varCleanup)
+			}
+			return nil, nil, fmt.Errorf("Error setting vars in query %d: %v", queryIndex, err)
+		}
+	}
+	rows, err := conn.QueryxContext(ctx, sqlString+";")
 	if varCleanup != "" {
 		if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
 			if rows != nil {
@@ -2632,6 +2650,10 @@ func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlStrin
 	}
 	defer rows.Close()
 
+	return app.scanDashboardRows(ctx, rows, queryIndex, dashboardID)
+}
+
+func (app *App) scanDashboardRows(ctx context.Context, rows *sqlx.Rows, queryIndex int, dashboardID string) (Rows, []*sql.ColumnType, error) {
 	colTypes, err := rows.ColumnTypes()
 	if err != nil {
 		return nil, nil, err
@@ -2645,7 +2667,9 @@ func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlStrin
 		}
 		queryRows = append(queryRows, row)
 		if len(queryRows) > QUERY_MAX_ROWS {
-			app.Logger.InfoContext(ctx, "Query result too large, truncating", "dashboard", dashboardID, "queryIndex", queryIndex, "maxRows", QUERY_MAX_ROWS)
+			if app.Logger != nil {
+				app.Logger.InfoContext(ctx, "Query result too large, truncating", "dashboard", dashboardID, "queryIndex", queryIndex, "maxRows", QUERY_MAX_ROWS)
+			}
 			break
 		}
 	}

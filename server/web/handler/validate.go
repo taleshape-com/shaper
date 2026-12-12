@@ -12,13 +12,14 @@ import (
 )
 
 type ValidateRequest struct {
-	Type string `json:"type"`
-	SQL  string `json:"sql"`
+	Type   string `json:"type"`
+	SQL    string `json:"sql"`
+	DryRun bool   `json:"dryRun,omitempty"`
 }
 
 type ValidateResponse struct {
 	Valid    bool   `json:"valid"`
-	Duration int64  `json:"duration"`
+	Duration int64  `json:"duration,omitempty"`
 	Error    string `json:"error,omitempty"`
 }
 
@@ -48,12 +49,25 @@ func Validate(app *core.App) echo.HandlerFunc {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid type. Must be 'dashboard' or 'task'"})
 		}
 
+		ctx := c.Request().Context()
+		actor := core.ActorFromContext(ctx)
+		// Fail closed: redact runtime errors and omit exact timing unless the
+		// caller has data-reading permission (unscoped user session, no-auth, or
+		// an API key granted data:query / dashboard:read).
+		canReadData := actor != nil &&
+			(actor.HasPermission(ctx, app.Sqlite, core.PermissionQueryData) ||
+				actor.HasPermission(ctx, app.Sqlite, core.PermissionReadDashboard))
+		redact := !canReadData
+
 		start := time.Now()
-		_, err := core.QueryDashboard(app, c.Request().Context(), core.DashboardQuery{
-			Content: req.SQL,
-			ID:      "validate",
-		}, nil, nil)
-		duration := time.Since(start).Milliseconds()
+		err := core.ValidateDashboard(app, ctx, req.SQL, core.ValidateOptions{
+			RedactDataErrors: redact,
+			StaticOnly:       req.DryRun,
+		})
+		var duration int64
+		if !redact {
+			duration = time.Since(start).Milliseconds()
+		}
 
 		if err != nil {
 			return c.JSON(http.StatusOK, ValidateResponse{

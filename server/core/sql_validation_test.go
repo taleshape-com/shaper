@@ -82,6 +82,17 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Not A Function Name", "SELECT my_postgres_execute FROM t", true},
 		{"Function Name In String", "SELECT 'postgres_execute' AS label", true},
 
+		// Disallowed functions in comments (should be allowed - comments are not code)
+		{"Error In Line Comment", "SELECT * FROM logs -- handle error(s)", true},
+		{"Error In Block Comment", "SELECT /* error() handling */ 1", true},
+		{"Postgres Execute In Comment", "SELECT 1 -- postgres_execute('c', 'x')", true},
+		{"Error In Nested Block Comment", "SELECT /* outer /* error() */ */ 1", true},
+		{"Actual Error Not In Comment", "SELECT error('fail')", false},
+
+		// E-string backslash escapes (should not false-positive)
+		{"Error In E-string", `SELECT E'can\'t call error(handler)' AS msg`, true},
+		{"Error After E-string", `SELECT E'safe\'' || error('x')`, false},
+
 		// Remote database functions: read/pushdown (allowed for legitimate use)
 		{"Postgres Query", "SELECT * FROM postgres_query('catalog', 'SELECT 1')", true},
 		{"Postgres Scan", "SELECT * FROM postgres_scan('catalog', 'schema', 'table')", true},

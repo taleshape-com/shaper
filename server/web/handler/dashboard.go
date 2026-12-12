@@ -32,12 +32,29 @@ type DownloadIntent struct {
 	JWTToken    string     `json:"jwtToken"`
 }
 
-var downloadFileTypes = map[string]bool{
-	"pdf":  true,
-	"csv":  true,
-	"xlsx": true,
-	"json": true,
-	"png":  true,
+func parseDownloadFileType(filename string) (string, bool) {
+	parts := strings.Split(filename, ".")
+	if len(parts) <= 1 {
+		return "", false
+	}
+	return normalizeDownloadFileType(parts[len(parts)-1])
+}
+
+func normalizeDownloadFileType(fileType string) (string, bool) {
+	switch strings.ToLower(fileType) {
+	case "pdf":
+		return "pdf", true
+	case "csv":
+		return "csv", true
+	case "xlsx":
+		return "xlsx", true
+	case "json":
+		return "json", true
+	case "png":
+		return "png", true
+	default:
+		return "", false
+	}
 }
 
 func CreateDashboard(app *core.App) echo.HandlerFunc {
@@ -464,12 +481,8 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		}
 
 		// type is extension of filename
-		fileType := ""
-		if parts := strings.Split(filename, "."); len(parts) > 1 {
-			fileType = parts[len(parts)-1]
-		}
-		// assert allowed file types
-		if !downloadFileTypes[strings.ToLower(fileType)] {
+		fileType, ok := parseDownloadFileType(filename)
+		if !ok {
 			return c.JSONPretty(http.StatusBadRequest, struct {
 				Error string `json:"error"`
 			}{Error: "Invalid file type"}, "  ")
@@ -482,7 +495,7 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
 			}
-			if strings.ToLower(fileType) == "pdf" && !strings.HasPrefix(sourceDashboardId, core.TMP_DASHBOARD_PREFIX) {
+			if fileType == "pdf" && !strings.HasPrefix(sourceDashboardId, core.TMP_DASHBOARD_PREFIX) {
 				variables := extractDashboardVariables(claims, core.RenderModeInteractive)
 				allowed, err := core.ValidateDashboardDownload(app, c.Request().Context(), sourceDashboardId, idParam, varsAsQueryParams, variables)
 				if err != nil {
@@ -528,7 +541,7 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		}
 		newClaims["exp"] = time.Now().Add(app.JWTExp).Unix()
 		newClaims["dashboardId"] = idParam
-		newClaims["renderMode"] = strings.ToLower(fileType)
+		newClaims["renderMode"] = fileType
 		downloadJWT := jwt.NewWithClaims(jwt.SigningMethodHS256, newClaims)
 		downloadJWTStr, err := downloadJWT.SignedString(app.JWTSecret)
 		if err != nil {
@@ -666,11 +679,8 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 		}
 
 		filename := c.Param("filename")
-		fileType := ""
-		if parts := strings.Split(filename, "."); len(parts) > 1 {
-			fileType = parts[len(parts)-1]
-		}
-		if !downloadFileTypes[strings.ToLower(fileType)] {
+		fileType, ok := parseDownloadFileType(filename)
+		if !ok {
 			return c.JSONPretty(http.StatusBadRequest, struct {
 				Error string `json:"error"`
 			}{Error: "Invalid file type"}, "  ")
@@ -692,7 +702,7 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 
 		claims["exp"] = time.Now().Add(app.JWTExp).Unix()
 		claims["dashboardId"] = id
-		claims["renderMode"] = strings.ToLower(fileType)
+		claims["renderMode"] = fileType
 		downloadJWT := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 		downloadJWTStr, err := downloadJWT.SignedString(app.JWTSecret)
 		if err != nil {
@@ -790,11 +800,17 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 			Error string `json:"error"`
 		}{Error: "Unauthorized"}, "  ")
 	}
-	variables := extractDashboardVariables(claims, strings.ToLower(intent.Type))
+	fileType, ok := normalizeDownloadFileType(intent.Type)
+	if !ok {
+		return c.JSONPretty(http.StatusBadRequest, struct {
+			Error string `json:"error"`
+		}{Error: "Invalid download type"}, "  ")
+	}
+	variables := extractDashboardVariables(claims, fileType)
 
 	// Set headers based on type
 	contentType := "application/octet-stream"
-	switch strings.ToLower(intent.Type) {
+	switch fileType {
 	case "pdf":
 		contentType = "application/pdf"
 	case "png":
@@ -819,7 +835,7 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 	writer := c.Response().Writer
 
 	var streamErr error
-	switch strings.ToLower(intent.Type) {
+	switch fileType {
 	case "pdf":
 		streamErr = pdf.StreamDashboardPdf(
 			c.Request().Context(),
