@@ -166,6 +166,51 @@ func TestValidateDashboard_LeakPrevention(t *testing.T) {
 		assert.Contains(t, err.Error(), "no_such_col")
 	})
 
+	t.Run("compile-time type-level casts to Shaper UNION types remain helpful without leaking values", func(t *testing.T) {
+		err := ValidateDashboard(app, ctx, "SELECT '10s'::RELOAD;", redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Type VARCHAR can't be cast as UNION")
+		assert.Contains(t, err.Error(), "INTERVAL")
+		assert.NotContains(t, err.Error(), "TRY_CAST")
+
+		err = ValidateDashboard(app, ctx, "SELECT secret::RELOAD FROM secrets;", redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Type VARCHAR can't be cast as UNION")
+		assert.NotContains(t, err.Error(), secretVal)
+
+		err = ValidateDashboard(app, ctx, "SELECT 123::DATEPICKER;", redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Type INTEGER can't be cast as UNION")
+		assert.Contains(t, err.Error(), "DATE")
+
+		// Dropdown variable cast to incompatible UNION type stays helpful without leaking value
+		dropdownUnionSQL := `
+			SELECT secret::DROPDOWN AS my_filter FROM secrets;
+			SELECT getvariable('my_filter')::RELOAD;
+		`
+		err = ValidateDashboard(app, ctx, dropdownUnionSQL, redactedOpts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Type VARCHAR can't be cast as UNION")
+		assert.NotContains(t, err.Error(), secretVal)
+
+		// Constant-folded variable conversion error in Phase 1 must still be redacted
+		dropdownCastSQL := `
+			SELECT secret::DROPDOWN AS my_filter FROM secrets;
+			SELECT CAST(getvariable('my_filter') AS INT);
+		`
+		err = ValidateDashboard(app, ctx, dropdownCastSQL, redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretVal)
+		assert.Contains(t, err.Error(), "Conversion Error")
+
+		// PIVOT-derived struct cast must not leak pivoted column names in STRUCT type
+		pivotCastSQL := `SELECT p::RELOAD FROM (PIVOT secrets ON secret USING count(*)) AS p;`
+		err = ValidateDashboard(app, ctx, pivotCastSQL, redactedOpts)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secretVal)
+		assert.Contains(t, err.Error(), "PIVOT")
+	})
+
 	t.Run("StaticOnly mode catches bind errors without executing runtime row casts", func(t *testing.T) {
 		staticOpts := ValidateOptions{RedactDataErrors: true, StaticOnly: true}
 
