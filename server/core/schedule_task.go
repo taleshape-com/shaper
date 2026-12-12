@@ -191,7 +191,7 @@ func scheduleAndTrackNextTaskRun(app *App, ctx context.Context, taskID string, c
 	if nextRunAt == nil {
 		_, err = app.Sqlite.ExecContext(
 			ctx,
-			`UPDATE task_runs SET next_run_at = NULL, next_run_type = NULL WHERE task_id = $1`,
+			`UPDATE task_runs SET next_run_at = NULL, next_run_type = 'single' WHERE task_id = $1`,
 			taskID,
 		)
 		if err != nil {
