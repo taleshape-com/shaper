@@ -37,8 +37,8 @@ type Status = "idle" | "sending" | "success" | "error";
 
 function DevLoginPage () {
   const { port, status: initialStatus } = Route.useSearch();
-  const editEnabled = getSystemConfig().editEnabled;
-  const [allowDeploy, setAllowDeploy] = useState<boolean>(editEnabled);
+  const { editEnabled, tasksEnabled } = getSystemConfig();
+  const [allowDeploy, setAllowDeploy] = useState<boolean>(false);
   const [status, setStatus] = useState<Status>(
     initialStatus === "success" ? "success" : "idle",
   );
@@ -171,7 +171,11 @@ function DevLoginPage () {
                       </label>
                     )}
                     <p className="text-xs text-ctext2 dark:text-dtext2">
-                      This token cannot read dashboard data, run SQL queries, or manage users and API keys.
+                      {editEnabled && allowDeploy
+                        ? tasksEnabled
+                          ? "With deploy enabled, this token can create, update, and delete dashboards and scheduled tasks (which can execute SQL queries). It cannot directly read data or manage users and API keys."
+                          : "With deploy enabled, this token can create, update, and delete dashboards. It cannot run SQL queries, directly read dashboard data, or manage users and API keys."
+                        : "This token cannot read dashboard data, run SQL queries, or manage users and API keys."}
                     </p>
                   </div>
                 )
