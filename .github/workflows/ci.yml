@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   frontend-build:
-    name: Frontend Lint, Typecheck, Build
+    name: Frontend Lint, Typecheck, Test, Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
