@@ -33,12 +33,7 @@ func RunPreviewCommand(ctx context.Context, configPath, urlOverride, authFile st
 		return err
 	}
 
-	authManager := NewAuthManager(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
-	if err := authManager.EnsureSession(); err != nil {
-		return err
-	}
-
-	client, err := NewAPIClient(ctx, cfg.URL, authManager)
+	client, err := newCLIClient(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
 	if err != nil {
 		return fmt.Errorf("failed to initialize API client: %w", err)
 	}

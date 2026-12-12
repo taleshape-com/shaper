@@ -139,7 +139,35 @@ func extractJWTExpiry(token string) (time.Time, error) {
 	return time.Unix(claims.Exp, 0), nil
 }
 
-func (c *APIClient) CreateDashboard(ctx context.Context, name, content, folderPath string) (string, error) {
+type cliClient interface {
+	appsRequester
+	DashboardClient
+	Actor() string
+}
+
+func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequired bool) (cliClient, error) {
+	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
+		return newAPIKeyClient(baseURL, apiKey)
+	}
+	if !loginRequired {
+		if token := resolveAuthToken(authFilePath); token != "" {
+			authManager := NewAuthManager(ctx, baseURL, authFilePath, false)
+			if err := authManager.EnsureSession(); err == nil {
+				if client, err := NewAPIClient(ctx, baseURL, authManager); err == nil {
+					return client, nil
+				}
+			}
+		}
+		return newOpenClient(baseURL), nil
+	}
+	authManager := NewAuthManager(ctx, baseURL, authFilePath, true)
+	if err := authManager.EnsureSession(); err != nil {
+		return nil, err
+	}
+	return NewAPIClient(ctx, baseURL, authManager)
+}
+
+func createDashboardWithRequester(ctx context.Context, requester appsRequester, name, content, folderPath string) (string, error) {
 	body, err := json.Marshal(map[string]any{
 		"name":      name,
 		"content":   content,
@@ -149,7 +177,7 @@ func (c *APIClient) CreateDashboard(ctx context.Context, name, content, folderPa
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal create dashboard request: %w", err)
 	}
-	resp, err := c.authedRequest(ctx, http.MethodPost, "/api/dashboards", body)
+	resp, err := requester.DoRequest(ctx, http.MethodPost, "/api/dashboards", body)
 	if err != nil {
 		return "", err
 	}
@@ -171,7 +199,7 @@ func (c *APIClient) CreateDashboard(ctx context.Context, name, content, folderPa
 	return result.ID, nil
 }
 
-func (c *APIClient) SaveDashboardQuery(ctx context.Context, dashboardID, content string) error {
+func saveDashboardQueryWithRequester(ctx context.Context, requester appsRequester, dashboardID, content string) error {
 	body, err := json.Marshal(map[string]string{
 		"content": content,
 	})
@@ -179,7 +207,7 @@ func (c *APIClient) SaveDashboardQuery(ctx context.Context, dashboardID, content
 		return fmt.Errorf("failed to marshal update request: %w", err)
 	}
 	path := fmt.Sprintf("/api/dashboards/%s/query", dashboardID)
-	resp, err := c.authedRequest(ctx, http.MethodPost, path, body)
+	resp, err := requester.DoRequest(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return err
 	}
@@ -189,6 +217,14 @@ func (c *APIClient) SaveDashboardQuery(ctx context.Context, dashboardID, content
 		return decodeAPIError(resp)
 	}
 	return nil
+}
+
+func (c *APIClient) CreateDashboard(ctx context.Context, name, content, folderPath string) (string, error) {
+	return createDashboardWithRequester(ctx, c, name, content, folderPath)
+}
+
+func (c *APIClient) SaveDashboardQuery(ctx context.Context, dashboardID, content string) error {
+	return saveDashboardQueryWithRequester(ctx, c, dashboardID, content)
 }
 
 func (c *APIClient) authedRequest(ctx context.Context, method, path string, body []byte) (*http.Response, error) {

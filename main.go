@@ -687,7 +687,7 @@ func addDevSubcommand(rootCmd *ff.Command) *ff.Command {
 	noOpen := devFlags.BoolLong("no-open", "Disable auto-opening the dashboard in the browser")
 
 	shortHelp := "watch local dashboard files and show preview"
-	usage := "watch local dashboard files and show preview.\n\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
+	usage := "watch local dashboard files and show preview.\n\n  Set SHAPER_API_KEY to authenticate with an API key.\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
 	devCmd := &ff.Command{
 		Name:      "dev",
 		Usage:     "shaper dev [--config path] [--url url] [--auth-file path] [--no-open]",
@@ -714,7 +714,7 @@ func addPreviewSubcommand(rootCmd *ff.Command) *ff.Command {
 	noOpen := previewFlags.BoolLong("no-open", "Disable auto-opening the dashboard in the browser")
 
 	shortHelp := "create a temporary dashboard preview"
-	usage := "create a temporary dashboard preview.\n\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
+	usage := "create a temporary dashboard preview.\n\n  Set SHAPER_API_KEY to authenticate with an API key.\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
 	previewCmd := &ff.Command{
 		Name:      "preview",
 		Usage:     "shaper preview <path/to/dashboard.dashboard.sql> [--config path] [--url url] [--auth-file path] [--no-open]",
@@ -744,7 +744,7 @@ func addPullSubcommand(rootCmd *ff.Command) *ff.Command {
 	pullYes := pullFlags.Bool('y', "yes", "Skip confirmation prompt")
 
 	shortHelp := "pull dashboards from server to local files"
-	usage := "pull dashboards from server to local files.\n\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
+	usage := "pull dashboards from server to local files.\n\n  Set SHAPER_API_KEY to authenticate with an API key.\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
 	pullCmd := &ff.Command{
 		Name:      "pull",
 		Usage:     "shaper pull [--config path] [--url url] [--auth-file path] [--yes]",
@@ -794,7 +794,7 @@ func addDeploySubcommand(rootCmd *ff.Command) *ff.Command {
 	deployAuthFile := deployFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
 	deployValidateOnly := deployFlags.BoolLong("validate-only", "Run validation checks without applying any changes")
 
-	shortHelp := `Deploy dashboards from files using API key or user auth. Set SHAPER_DEPLOY_API_KEY to authenticate or log in.`
+	shortHelp := `Deploy dashboards from files using API key or user auth. Set SHAPER_API_KEY (or SHAPER_DEPLOY_API_KEY) to authenticate or log in.`
 	usage := shortHelp + "\n\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
 	deployCmd := &ff.Command{
 		Name:      "deploy",
@@ -818,18 +818,19 @@ func addValidateSubcommand(rootCmd *ff.Command) *ff.Command {
 	help := validateFlags.Bool('h', "help", "show help")
 	validateConfigPath := validateFlags.StringLong("config", "./shaper.json", "Path to config file")
 	validateURL := validateFlags.StringLong("url", "", "Server URL (overrides url in config file)")
+	validateAuthFile := validateFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
 
 	usage := `Validate dashboards and tasks.
 
   If no files are passed, all dashboards in the configured directory are validated.
   Otherwise, pass file paths to .dashboard.sql files or folders.
 
-  Set SHAPER_DEPLOY_API_KEY to authenticate.
+  Set SHAPER_API_KEY (or SHAPER_DEPLOY_API_KEY) to authenticate.
   Set SHAPER_HEADERS to send custom HTTP headers with CLI requests.`
 
 	validateCmd := &ff.Command{
 		Name:      "validate",
-		Usage:     "shaper validate [files...] [--config path] [--url url]",
+		Usage:     "shaper validate [files...] [--config path] [--url url] [--auth-file path]",
 		ShortHelp: "Validate dashboards",
 		Flags:     validateFlags,
 		Exec: func(ctx context.Context, args []string) error {
@@ -837,7 +838,7 @@ func addValidateSubcommand(rootCmd *ff.Command) *ff.Command {
 				fmt.Printf("%s\n", ffhelp.Flags(validateFlags, usage))
 				return nil
 			}
-			return dev.RunValidateCommand(ctx, *validateConfigPath, *validateURL, args)
+			return dev.RunValidateCommand(ctx, *validateConfigPath, *validateURL, *validateAuthFile, args)
 		},
 	}
 	rootCmd.Subcommands = append(rootCmd.Subcommands, validateCmd)
@@ -852,7 +853,7 @@ func addSchemaSubcommand(rootCmd *ff.Command) *ff.Command {
 	schemaAuthFile := schemaFlags.StringLong("auth-file", ".shaper-auth", "Path to auth token file")
 
 	shortHelp := "Show database schema as Markdown"
-	usage := "Show database schema as Markdown.\n\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
+	usage := "Show database schema as Markdown.\n\n  Set SHAPER_API_KEY to authenticate with an API key.\n  Set SHAPER_HEADERS to send custom HTTP headers with CLI requests."
 	schemaCmd := &ff.Command{
 		Name:      "schema",
 		Usage:     "shaper schema [--config path] [--url url] [--auth-file path]",

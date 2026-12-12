@@ -10,6 +10,7 @@ import { MenuTrigger } from "../components/MenuTrigger";
 import { Button } from "../components/tremor/Button";
 import { Card } from "../components/tremor/Card";
 import { localStorageTokenKey, localStorageJwtKey, testLogin } from "../lib/auth";
+import { getSystemConfig } from "../lib/system";
 
 export const Route = createFileRoute("/dev-login")({
   validateSearch: z.object({
@@ -36,6 +37,8 @@ type Status = "idle" | "sending" | "success" | "error";
 
 function DevLoginPage () {
   const { port, status: initialStatus } = Route.useSearch();
+  const { editEnabled, tasksEnabled } = getSystemConfig();
+  const [allowDeploy, setAllowDeploy] = useState<boolean>(false);
   const [status, setStatus] = useState<Status>(
     initialStatus === "success" ? "success" : "idle",
   );
@@ -65,12 +68,20 @@ function DevLoginPage () {
         headers["Authorization"] = currentJwt.startsWith("Bearer ") ? currentJwt : `Bearer ${currentJwt}`;
       }
 
+      const permissions = [
+        "schema:read",
+        "deploy:dry-run",
+        "dashboard:preview",
+        ...(editEnabled && allowDeploy ? ["deploy"] : []),
+      ];
+
       const tokenResp = await fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
         method: "POST",
         headers,
         body: JSON.stringify({
           token: sessionToken || undefined,
           longLived: true,
+          permissions,
         }),
       });
 
@@ -134,9 +145,41 @@ function DevLoginPage () {
           <Card className="max-w-lg w-full m-6 p-6 space-y-4">
             <div className="space-y-6">
               <p className="text-xl font-semibold">Authorize Shaper Dev Mode</p>
-              <p className="text-ctext2 dark:text-dtext2 pb-4">
-                Confirm to give the Shaper Dev CLI access to your user account.
+              <p className="text-ctext2 dark:text-dtext2">
+                Confirm to grant the Shaper CLI a scoped token for your account.
               </p>
+              {
+                status !== "success" && (
+                  <div className="rounded-md border border-cb dark:border-db p-4 text-sm space-y-3">
+                    <p className="font-semibold">Token permissions</p>
+                    <ul className="list-disc list-inside text-ctext2 dark:text-dtext2 space-y-1">
+                      <li>Read database schema (<span className="font-mono text-xs">schema:read</span>)</li>
+                      <li>Validate &amp; pull dashboards (<span className="font-mono text-xs">deploy:dry-run</span>)</li>
+                      <li>Create temporary previews (<span className="font-mono text-xs">dashboard:preview</span>)</li>
+                    </ul>
+                    {editEnabled && (
+                      <label className="flex items-center gap-2 pt-2 border-t border-cb dark:border-db cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={allowDeploy}
+                          onChange={(e) => setAllowDeploy(e.target.checked)}
+                          disabled={status === "sending"}
+                          className="rounded border-cb dark:border-db text-blue-600 focus:ring-blue-500"
+                        />
+                        <span className="flex-grow">Allow deploying changes</span>
+                        <span className="font-mono text-xs text-ctext2 dark:text-dtext2">deploy</span>
+                      </label>
+                    )}
+                    <p className="text-xs text-ctext2 dark:text-dtext2">
+                      {editEnabled && allowDeploy
+                        ? tasksEnabled
+                          ? "With deploy enabled, this token can create, update, and delete dashboards and scheduled tasks (which can execute SQL queries). It cannot directly read data or manage users and API keys."
+                          : "With deploy enabled, this token can create, update, and delete dashboards. It cannot run SQL queries, directly read dashboard data, or manage users and API keys."
+                        : "This token cannot read dashboard data, run SQL queries, or manage users and API keys."}
+                    </p>
+                  </div>
+                )
+              }
               {
                 status !== "success" && (
                   port ? (

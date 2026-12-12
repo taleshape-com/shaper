@@ -110,6 +110,37 @@ func validateVariables(mixedMap map[string]any) error {
 	return nil
 }
 
+func resolveCLILongLivedPermissions(app *core.App, requested *[]string) ([]string, error) {
+	if requested == nil {
+		if app.NoEdit {
+			perms := make([]string, len(core.CLIDevPermissions))
+			copy(perms, core.CLIDevPermissions)
+			return perms, nil
+		}
+		perms := make([]string, len(core.CLIFullPermissions))
+		copy(perms, core.CLIFullPermissions)
+		return perms, nil
+	}
+	if len(*requested) == 0 {
+		return nil, fmt.Errorf("At least one permission is required")
+	}
+	seen := make(map[string]bool, len(*requested))
+	perms := make([]string, 0, len(*requested))
+	for _, p := range *requested {
+		if !core.IsAllowedCLIPermission(p) {
+			return nil, fmt.Errorf("Permission %q is not allowed on long-lived CLI tokens", p)
+		}
+		if p == core.PermissionDeploy && app.NoEdit {
+			return nil, fmt.Errorf("Deploy permission is not allowed when editing is disabled")
+		}
+		if !seen[p] {
+			seen[p] = true
+			perms = append(perms, p)
+		}
+	}
+	return perms, nil
+}
+
 func TokenAuth(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		// Parse the request body
@@ -118,9 +149,14 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 			DashboardID string          `json:"dashboardId"`
 			Variables   json.RawMessage `json:"variables"`
 			LongLived   bool            `json:"longLived"`
+			Permissions *[]string       `json:"permissions"`
 		}
 		if err := c.Bind(&loginRequest); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request body"})
+		}
+
+		if loginRequest.Permissions != nil && !loginRequest.LongLived {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Permissions can only be specified when requesting a long-lived token"})
 		}
 
 		var varsMap map[string]any
@@ -184,19 +220,25 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 							Error string `json:"error"`
 						}{Error: "Unauthorized"}, "  ")
 					}
+					isLongLived, _ := claims["longLived"].(bool)
+					if isLongLived || actor.IsScoped() {
+						return c.JSONPretty(http.StatusUnauthorized, struct {
+							Error string `json:"error"`
+						}{Error: "Scoped or long-lived tokens cannot be used to generate new tokens"}, "  ")
+					}
 					if !actor.HasPermission(c.Request().Context(), app.Sqlite, core.PermissionGenerateJWT) {
 						return c.JSON(http.StatusForbidden, map[string]string{"error": "Missing required permission: " + core.PermissionGenerateJWT})
 					}
 
-					isLongLived, _ := claims["longLived"].(bool)
+					var cliPermissions []string
 					if loginRequest.LongLived {
-						if isLongLived {
-							return c.JSONPretty(http.StatusUnauthorized, struct {
-								Error string `json:"error"`
-							}{Error: "Cannot generate a long-lived token from a long-lived token"}, "  ")
-						}
 						if (actor.Type != core.ActorUser && (app.LoginRequired || actor.Type != core.ActorNoAuth)) || loginRequest.DashboardID != "" {
 							return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are only supported for user tokens without dashboardId"})
+						}
+						var permErr error
+						cliPermissions, permErr = resolveCLILongLivedPermissions(app, loginRequest.Permissions)
+						if permErr != nil {
+							return c.JSON(http.StatusBadRequest, map[string]string{"error": permErr.Error()})
 						}
 					}
 
@@ -210,6 +252,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 					if loginRequest.LongLived {
 						newClaims["exp"] = time.Now().Add(LONG_LIVED_TOKEN_DURATION).Unix()
 						newClaims["longLived"] = true
+						newClaims["permissions"] = cliPermissions
 					} else {
 						if origExp, ok := claims["exp"]; ok {
 							newClaims["exp"] = origExp
@@ -258,8 +301,16 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "Missing required permission: " + core.PermissionGenerateJWT})
 		}
 
-		if loginRequest.LongLived && ((!authInfo.IsUser && (app.LoginRequired || authInfo.APIKeyID != "")) || loginRequest.DashboardID != "") {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are only supported for user tokens without dashboardId"})
+		var cliPermissions []string
+		if loginRequest.LongLived {
+			if (!authInfo.IsUser && (app.LoginRequired || authInfo.APIKeyID != "")) || loginRequest.DashboardID != "" {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are only supported for user tokens without dashboardId"})
+			}
+			var permErr error
+			cliPermissions, permErr = resolveCLILongLivedPermissions(app, loginRequest.Permissions)
+			if permErr != nil {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": permErr.Error()})
+			}
 		}
 
 		expDuration := app.JWTExp
@@ -273,6 +324,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 		}
 		if loginRequest.LongLived {
 			claims["longLived"] = true
+			claims["permissions"] = cliPermissions
 		}
 		if authInfo.IsUser {
 			claims["userId"] = authInfo.UserID

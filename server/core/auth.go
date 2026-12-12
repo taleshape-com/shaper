@@ -37,13 +37,34 @@ const (
 )
 
 type Actor struct {
-	Type ActorType
-	ID   string
+	Type        ActorType
+	ID          string
+	Permissions []string // nil = unrestricted; non-nil = token-scoped upper bound
+}
+
+// IsScoped reports whether this actor's token carries an explicit permission scope.
+func (a Actor) IsScoped() bool {
+	return a.Permissions != nil
+}
+
+func permissionsContain(perms []string, permission string) bool {
+	for _, p := range perms {
+		if p == permission {
+			return true
+		}
+		if permission == PermissionDeployDryRun && p == PermissionDeploy {
+			return true
+		}
+	}
+	return false
 }
 
 func (a Actor) HasPermission(ctx context.Context, db *sqlx.DB, permission string) bool {
+	if a.Permissions != nil && !permissionsContain(a.Permissions, permission) {
+		return false
+	}
 	if a.Type != ActorAPIKey {
-		return true // Users and others have all permissions
+		return true // Users and others have all permissions (within any token scope)
 	}
 
 	var permissions *string
@@ -60,15 +81,7 @@ func (a Actor) HasPermission(ctx context.Context, db *sqlx.DB, permission string
 	if err != nil {
 		return false
 	}
-	for _, p := range perms {
-		if p == permission {
-			return true
-		}
-		if permission == PermissionDeployDryRun && p == PermissionDeploy {
-			return true
-		}
-	}
-	return false
+	return permissionsContain(perms, permission)
 }
 
 func (a Actor) String() string {
@@ -239,12 +252,47 @@ func ValidatePublicShareToken(app *App, ctx context.Context, dashboardID string,
 	return subtle.ConstantTimeCompare([]byte(expectedRev), []byte(shareRev)) == 1
 }
 
+func parsePermissionsClaim(claims map[string]any) ([]string, bool) {
+	raw, exists := claims["permissions"]
+	if !exists || raw == nil {
+		return nil, true
+	}
+	switch v := raw.(type) {
+	case []string:
+		perms := make([]string, 0, len(v))
+		for _, s := range v {
+			if s == "" {
+				return nil, false
+			}
+			perms = append(perms, s)
+		}
+		return perms, true
+	case []any:
+		perms := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok || s == "" {
+				return nil, false
+			}
+			perms = append(perms, s)
+		}
+		return perms, true
+	default:
+		return nil, false
+	}
+}
+
 // ValidateJWTClaims validates the claims of a parsed JWT against current server state
 // (user existence and password revision, session existence and expiry, API key existence
 // and permissions, or public dashboard share visibility and share revision) and returns
 // the resolved Actor if valid.
 func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Actor {
 	if app == nil {
+		return nil
+	}
+
+	tokenPermissions, validPerms := parsePermissionsClaim(claims)
+	if !validPerms {
 		return nil
 	}
 
@@ -293,8 +341,9 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 			}
 		}
 		return &Actor{
-			Type: ActorUser,
-			ID:   userID,
+			Type:        ActorUser,
+			ID:          userID,
+			Permissions: tokenPermissions,
 		}
 	}
 
@@ -308,8 +357,9 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 			return nil
 		}
 		return &Actor{
-			Type: ActorAPIKey,
-			ID:   apiKeyID,
+			Type:        ActorAPIKey,
+			ID:          apiKeyID,
+			Permissions: tokenPermissions,
 		}
 	}
 
@@ -336,7 +386,8 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 
 	if !app.LoginRequired {
 		return &Actor{
-			Type: ActorNoAuth,
+			Type:        ActorNoAuth,
+			Permissions: tokenPermissions,
 		}
 	}
 

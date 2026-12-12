@@ -22,8 +22,7 @@ import (
 )
 
 const (
-	deployAPIKeyEnv = "SHAPER_DEPLOY_API_KEY"
-	noAuthActor     = "no_auth"
+	noAuthActor = "no_auth"
 )
 
 func DeployOnStartup(ctx context.Context, app *core.App, deployDir string) error {
@@ -131,26 +130,9 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 		return err
 	}
 
-	apiKey := strings.TrimSpace(os.Getenv(deployAPIKeyEnv))
-
-	var client deployHTTPClient
-	switch {
-	case apiKey != "":
-		client, err = newAPIKeyClient(cfg.URL, apiKey)
-		if err != nil {
-			return err
-		}
-	default:
-		authManager := NewAuthManager(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
-		if systemCfg.LoginRequired {
-			if err := authManager.EnsureSession(); err != nil {
-				return fmt.Errorf("deploy failed: no API key found in %s and user authentication failed: %w", deployAPIKeyEnv, err)
-			}
-		}
-		client, err = NewAPIClient(ctx, cfg.URL, authManager)
-		if err != nil {
-			return fmt.Errorf("failed to initialize API client for deploy: %w", err)
-		}
+	client, err := newCLIClient(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
+	if err != nil {
+		return fmt.Errorf("deploy failed: %w", err)
 	}
 	fmt.Println("Fetching remote apps from", cfg.URL)
 	remoteApps, err := fetchAllApps(ctx, client)
@@ -1017,13 +999,20 @@ func (c *apiKeyClient) Actor() string {
 	return c.actor
 }
 
+func (c *apiKeyClient) CreateDashboard(ctx context.Context, name, content, folderPath string) (string, error) {
+	return createDashboardWithRequester(ctx, c, name, content, folderPath)
+}
+
+func (c *apiKeyClient) SaveDashboardQuery(ctx context.Context, dashboardID, content string) error {
+	return saveDashboardQueryWithRequester(ctx, c, dashboardID, content)
+}
+
 type openDeployClient struct {
 	baseURL    string
 	httpClient *http.Client
 }
 
-func newOpenDeployClient(baseURL string) *openDeployClient {
-	fmt.Printf("Using unauthenticated deploy client.\n\n")
+func newOpenClient(baseURL string) *openDeployClient {
 	return &openDeployClient{
 		baseURL:    strings.TrimSuffix(baseURL, "/"),
 		httpClient: newCLIHTTPClient(300 * time.Second),
@@ -1032,6 +1021,14 @@ func newOpenDeployClient(baseURL string) *openDeployClient {
 
 func (c *openDeployClient) Actor() string {
 	return noAuthActor
+}
+
+func (c *openDeployClient) CreateDashboard(ctx context.Context, name, content, folderPath string) (string, error) {
+	return createDashboardWithRequester(ctx, c, name, content, folderPath)
+}
+
+func (c *openDeployClient) SaveDashboardQuery(ctx context.Context, dashboardID, content string) error {
+	return saveDashboardQueryWithRequester(ctx, c, dashboardID, content)
 }
 
 func (c *openDeployClient) DoRequest(ctx context.Context, method, path string, body []byte) (*http.Response, error) {

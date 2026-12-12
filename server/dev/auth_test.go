@@ -335,3 +335,65 @@ func TestCLIHTTPClient_DoesNotLeakHeadersOnCrossOriginRedirect(t *testing.T) {
 	}
 }
 
+func TestResolveAPIKeyAndCLIClient(t *testing.T) {
+	tmpDir := t.TempDir()
+	authFile := filepath.Join(tmpDir, ".shaper-auth")
+	fileToken := makeTestJWT(t, time.Now().Add(time.Hour))
+	if err := os.WriteFile(authFile, []byte(fileToken+"\n"), 0o600); err != nil {
+		t.Fatalf("failed to write auth file: %v", err)
+	}
+
+	// SHAPER_API_KEY takes precedence over SHAPER_DEPLOY_API_KEY and .shaper-auth
+	t.Setenv(deployAPIKeyEnv, "shaperkey.deployid.0123456789abcdef")
+	if got := resolveAuthToken(authFile); got != "shaperkey.deployid.0123456789abcdef" {
+		t.Fatalf("expected SHAPER_DEPLOY_API_KEY, got %q", got)
+	}
+	t.Setenv(apiKeyEnv, "shaperkey.agentid.0123456789abcdef")
+	if got := resolveAuthToken(authFile); got != "shaperkey.agentid.0123456789abcdef" {
+		t.Fatalf("expected SHAPER_API_KEY, got %q", got)
+	}
+
+	var gotCreateAuth, gotSaveAuth string
+	var gotTemporary bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/dashboards":
+			gotCreateAuth = r.Header.Get("Authorization")
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotTemporary, _ = req["temporary"].(bool)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"shaper-tmp.xyz"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/dashboards/shaper-tmp.xyz/query":
+			gotSaveAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := newCLIClient(context.Background(), srv.URL, authFile, true)
+	if err != nil {
+		t.Fatalf("newCLIClient failed: %v", err)
+	}
+	if client.Actor() != "api_key:agentid" {
+		t.Fatalf("expected actor api_key:agentid, got %q", client.Actor())
+	}
+	id, err := client.CreateDashboard(context.Background(), "MyDash", "SELECT 1", "/")
+	if err != nil {
+		t.Fatalf("CreateDashboard failed: %v", err)
+	}
+	if id != "shaper-tmp.xyz" || !gotTemporary {
+		t.Fatalf("unexpected create result id=%q temporary=%v", id, gotTemporary)
+	}
+	if err := client.SaveDashboardQuery(context.Background(), id, "SELECT 2"); err != nil {
+		t.Fatalf("SaveDashboardQuery failed: %v", err)
+	}
+	wantAuth := "Bearer shaperkey.agentid.0123456789abcdef"
+	if gotCreateAuth != wantAuth || gotSaveAuth != wantAuth {
+		t.Fatalf("expected Authorization %q, got create=%q save=%q", wantAuth, gotCreateAuth, gotSaveAuth)
+	}
+}
+

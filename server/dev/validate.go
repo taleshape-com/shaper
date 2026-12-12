@@ -19,13 +19,16 @@ type ValidateResponse struct {
 	Error    string `json:"error,omitempty"`
 }
 
-func RunValidateCommand(ctx context.Context, configPath, urlOverride string, args []string) error {
+func RunValidateCommand(ctx context.Context, configPath, urlOverride, authFile string, args []string) error {
 	cfg, err := loadOrPromptConfig(configPath, urlOverride)
 	if err != nil {
 		return err
 	}
 
-	authFilePath, err := resolvePathRelativeToConfig(defaultAuthFile, configPath)
+	if authFile == "" {
+		authFile = defaultAuthFile
+	}
+	authFilePath, err := resolvePathRelativeToConfig(authFile, configPath)
 	if err != nil {
 		return err
 	}
@@ -35,25 +38,9 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride string, arg
 		return err
 	}
 
-	apiKey := strings.TrimSpace(os.Getenv(deployAPIKeyEnv))
-
-	var client appsRequester
-	if apiKey != "" {
-		client, err = newAPIKeyClient(cfg.URL, apiKey)
-		if err != nil {
-			return err
-		}
-	} else if systemCfg.LoginRequired {
-		authManager := NewAuthManager(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
-		if err := authManager.EnsureSession(); err != nil {
-			return err
-		}
-		client, err = NewAPIClient(ctx, cfg.URL, authManager)
-		if err != nil {
-			return err
-		}
-	} else {
-		client = newOpenDeployClient(cfg.URL)
+	client, err := newCLIClient(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
+	if err != nil {
+		return err
 	}
 
 	// Figure out files to validate

@@ -68,12 +68,12 @@ func CreateDashboard(app *core.App) echo.HandlerFunc {
 				}{Error: "Invalid request"}, "  ")
 		}
 
-		// API keys can only create temporary dashboards
-		if actor != nil && actor.Type == core.ActorAPIKey && !request.Temporary {
-			return c.JSONPretty(http.StatusUnauthorized,
+		// API keys and scoped tokens can only create temporary dashboards
+		if actor != nil && (actor.Type == core.ActorAPIKey || actor.IsScoped()) && !request.Temporary {
+			return c.JSONPretty(http.StatusForbidden,
 				struct {
 					Error string `json:"error"`
-				}{Error: "API keys are only allowed to create temporary dashboards"}, "  ")
+				}{Error: "API keys and scoped tokens are only allowed to create temporary dashboards"}, "  ")
 		}
 
 		// Allow creating temporary dashboards even if editing is disabled. They are needed during development
@@ -284,13 +284,24 @@ func SaveDashboardPassword(app *core.App) echo.HandlerFunc {
 
 func SaveDashboardQuery(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
-		// Embedding JWTs that are fixed to a dashboardId are not allowed to edit the board
-		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
-		if _, hasId := claims["dashboardId"]; hasId {
-			return c.JSONPretty(http.StatusUnauthorized, struct {
+		actor := core.ActorFromContext(c.Request().Context())
+
+		if userToken, ok := c.Get("user").(*jwt.Token); ok {
+			claims := userToken.Claims.(jwt.MapClaims)
+			// Embedding JWTs that are fixed to a dashboardId are not allowed to edit the board
+			// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
+			if _, hasId := claims["dashboardId"]; hasId {
+				return c.JSONPretty(http.StatusUnauthorized, struct {
+					Error string `json:"error"`
+				}{Error: "Unauthorized"}, "  ")
+			}
+		}
+
+		// API keys and scoped tokens can only update temporary dashboards
+		if actor != nil && (actor.Type == core.ActorAPIKey || actor.IsScoped()) && !strings.HasPrefix(c.Param("id"), core.TMP_DASHBOARD_PREFIX) {
+			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
-			}{Error: "Unauthorized"}, "  ")
+			}{Error: "API keys and scoped tokens are only allowed to update temporary dashboards"}, "  ")
 		}
 
 		var request struct {
