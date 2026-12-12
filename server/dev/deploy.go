@@ -132,7 +132,7 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 
 	client, err := newCLIClient(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
 	if err != nil {
-		return fmt.Errorf("deploy failed: no API key found in %s/%s and user authentication failed: %w", apiKeyEnv, deployAPIKeyEnv, err)
+		return fmt.Errorf("deploy failed: %w", err)
 	}
 	fmt.Println("Fetching remote apps from", cfg.URL)
 	remoteApps, err := fetchAllApps(ctx, client)

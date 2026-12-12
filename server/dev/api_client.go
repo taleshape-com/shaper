@@ -150,6 +150,14 @@ func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequir
 		return newAPIKeyClient(baseURL, apiKey)
 	}
 	if !loginRequired {
+		if token := resolveAuthToken(authFilePath); token != "" {
+			authManager := NewAuthManager(ctx, baseURL, authFilePath, false)
+			if err := authManager.EnsureSession(); err == nil {
+				if client, err := NewAPIClient(ctx, baseURL, authManager); err == nil {
+					return client, nil
+				}
+			}
+		}
 		return newOpenClient(baseURL), nil
 	}
 	authManager := NewAuthManager(ctx, baseURL, authFilePath, true)
