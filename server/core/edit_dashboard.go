@@ -123,6 +123,31 @@ func GetDashboardInfo(app *App, ctx context.Context, id string) (Dashboard, erro
 	return dashboard, nil
 }
 
+func GetPublicDashboardName(app *App, ctx context.Context, id string) string {
+	if app.Sqlite == nil {
+		return ""
+	}
+	var row struct {
+		Name       string  `db:"name"`
+		Visibility *string `db:"visibility"`
+	}
+	err := app.Sqlite.GetContext(ctx, &row,
+		`SELECT name, visibility FROM apps WHERE id = $1 AND type = 'dashboard'`, id)
+	if err != nil {
+		return ""
+	}
+	if row.Visibility == nil || *row.Visibility == "private" {
+		return ""
+	}
+	if app.NoPublicSharing && *row.Visibility == "public" {
+		return ""
+	}
+	if app.NoPasswordProtectedSharing && *row.Visibility == "password-protected" {
+		return ""
+	}
+	return row.Name
+}
+
 func SaveDashboardName(app *App, ctx context.Context, id string, name string) error {
 	actor := ActorFromContext(ctx)
 	if actor == nil {

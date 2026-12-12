@@ -157,6 +157,7 @@ func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequir
 					return client, nil
 				}
 			}
+			fmt.Println("Warning: auth file found but session could not be established. Using unauthenticated client.")
 		}
 		return newOpenClient(baseURL), nil
 	}

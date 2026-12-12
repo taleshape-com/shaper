@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -26,9 +27,13 @@ import (
 
 func setupTestApp(t *testing.T) (*core.App, func()) {
 	t.Helper()
-
 	dataDir := t.TempDir()
-	sqliteDBFile := filepath.Join(dataDir, "test.sqlite")
+	return setupTestAppWithPaths(t, filepath.Join(dataDir, "test.sqlite"), filepath.Join(dataDir, "nats"), filepath.Base(dataDir))
+}
+
+func setupTestAppWithPaths(t *testing.T, sqliteDBFile, natsDir, streamSuffix string) (*core.App, func()) {
+	t.Helper()
+
 	sqliteDbx, err := sqlx.Connect("sqlite", sqliteDBFile)
 	if err != nil {
 		t.Fatalf("failed to connect sqlite: %v", err)
@@ -70,17 +75,17 @@ func setupTestApp(t *testing.T) (*core.App, func()) {
 		true,  // noChromeSandbox
 		"shaper.ingest.",
 		"shaper.state.",
-		"shaper-state-test-"+filepath.Base(dataDir),
+		"shaper-state-test-"+streamSuffix,
 		0,
-		"shaper-config-test-"+filepath.Base(dataDir),
-		"shaper-tmp-dashboards-test-"+filepath.Base(dataDir),
+		"shaper-config-test-"+streamSuffix,
+		"shaper-tmp-dashboards-test-"+streamSuffix,
 		24*time.Hour,
-		"shaper-downloads-test-"+filepath.Base(dataDir),
+		"shaper-downloads-test-"+streamSuffix,
 		10*time.Minute,
-		"shaper-tasks-test-"+filepath.Base(dataDir),
+		"shaper-tasks-test-"+streamSuffix,
 		"shaper.tasks.",
-		"shaper-task-queue-consumer-test-"+filepath.Base(dataDir),
-		"shaper-task-results-test-"+filepath.Base(dataDir),
+		"shaper-task-queue-consumer-test-"+streamSuffix,
+		"shaper-task-results-test-"+streamSuffix,
 		"shaper.task-results.",
 		0,
 		"shaper.task-broadcast",
@@ -93,7 +98,6 @@ func setupTestApp(t *testing.T) (*core.App, func()) {
 		t.Fatalf("failed to create app: %v", err)
 	}
 
-	natsDir := filepath.Join(dataDir, "nats")
 	c, err := comms.New(comms.Config{
 		Logger:              logger.WithGroup("nats"),
 		Host:                "127.0.0.1",
@@ -949,5 +953,107 @@ func TestRunDeployCommand_NoEditFlagOnServer(t *testing.T) {
 			t.Errorf("expected no deploy ops sent on freshness failure, got %d", len(*deployedOps))
 		}
 	})
+}
+
+func TestDeployOnStartup_WaitsForNATSStateReplayIntoFreshSQLite(t *testing.T) {
+	baseDir := t.TempDir()
+	natsDir := filepath.Join(baseDir, "nats")
+	streamSuffix := filepath.Base(baseDir)
+
+	ctx := context.Background()
+	userCtx := core.ContextWithActor(ctx, &core.Actor{Type: core.ActorUser, ID: "alice"})
+
+	// Phase 1: populate NATS state with many events, an admin user, a startup-deployed
+	// dashboard that will be removed, and a dashboard edited in the UI.
+	app1, cleanup1 := setupTestAppWithPaths(t, filepath.Join(baseDir, "sqlite1.db"), natsDir, streamSuffix)
+
+	if _, err := core.CreateAdminUser(app1, ctx, "admin@example.com", "super-secret-pass", "Admin"); err != nil {
+		cleanup1()
+		t.Fatalf("failed creating admin user: %v", err)
+	}
+
+	deployDir := t.TempDir()
+	salesFile := filepath.Join(deployDir, "sales.dashboard.sql")
+	removedFile := filepath.Join(deployDir, "removed.dashboard.sql")
+	if err := os.WriteFile(salesFile, []byte("-- shaperid:dash_sales\n\nSELECT 'file-v1';"), 0o644); err != nil {
+		cleanup1()
+		t.Fatalf("failed writing sales file: %v", err)
+	}
+	if err := os.WriteFile(removedFile, []byte("-- shaperid:dash_removed\n\nSELECT 'to-be-removed';"), 0o644); err != nil {
+		cleanup1()
+		t.Fatalf("failed writing removed file: %v", err)
+	}
+	if err := DeployOnStartup(ctx, app1, deployDir); err != nil {
+		cleanup1()
+		t.Fatalf("initial DeployOnStartup failed: %v", err)
+	}
+
+	// Create many extra UI dashboards in NATS so replay is non-trivial
+	const extraDashboards = 50
+	for i := 0; i < extraDashboards; i++ {
+		id := fmt.Sprintf("ui_extra_%02d", i)
+		name := fmt.Sprintf("extra-%02d", i)
+		if _, err := core.CreateDashboard(app1, userCtx, name, fmt.Sprintf("SELECT %d;", i), "/", false, id); err != nil {
+			cleanup1()
+			t.Fatalf("failed creating extra dashboard %d: %v", i, err)
+		}
+	}
+	// Edit dash_sales in UI so the next startup deploy must detect a conflict
+	if err := core.SaveDashboardQuery(app1, userCtx, "dash_sales", "SELECT 'nats-ui-edit';"); err != nil {
+		cleanup1()
+		t.Fatalf("failed editing dash_sales in UI: %v", err)
+	}
+
+	// Shut down first instance; SQLite #1 will not be reused.
+	cleanup1()
+
+	// Update local files before starting with a fresh SQLite DB
+	if err := os.WriteFile(salesFile, []byte("-- shaperid:dash_sales\n\nSELECT 'file-v2';"), 0o644); err != nil {
+		t.Fatalf("failed updating sales file: %v", err)
+	}
+	if err := os.Remove(removedFile); err != nil {
+		t.Fatalf("failed removing removedFile: %v", err)
+	}
+
+	// Phase 2: start a second instance with a brand-new SQLite DB and the existing NATS state.
+	app2, cleanup2 := setupTestAppWithPaths(t, filepath.Join(baseDir, "sqlite2.db"), natsDir, streamSuffix)
+	defer cleanup2()
+
+	// Immediately after app2.Init returns, SQLite must already contain all replayed NATS state.
+	if !app2.LoginRequired {
+		t.Errorf("expected LoginRequired=true immediately after replaying user from NATS")
+	}
+	replayed := appsByID(t, app2, ctx)
+	expectedPreDeploy := extraDashboards + 2 // dash_sales + dash_removed + extras
+	if len(replayed) != expectedPreDeploy {
+		t.Fatalf("expected %d replayed apps in fresh SQLite immediately after Init, got %d", expectedPreDeploy, len(replayed))
+	}
+	if replayed["dash_sales"].Content != "SELECT 'nats-ui-edit';" {
+		t.Fatalf("expected replayed dash_sales to have UI edit, got %q", replayed["dash_sales"].Content)
+	}
+
+	// Immediately run DeployOnStartup: must detect conflict on dash_sales, delete dash_removed,
+	// and preserve all UI-created dashboards without failing on duplicate IDs/names.
+	if err := DeployOnStartup(ctx, app2, deployDir); err != nil {
+		t.Fatalf("DeployOnStartup after NATS replay failed: %v", err)
+	}
+
+	after := appsByID(t, app2, ctx)
+	if after["dash_sales"].Content != "SELECT 'file-v2';" {
+		t.Errorf("expected dash_sales overwritten with file-v2, got %q", after["dash_sales"].Content)
+	}
+	conflict, ok := after["dash_sales-conflict-1"]
+	if !ok {
+		t.Fatalf("expected conflict backup dash_sales-conflict-1 from replayed UI edit")
+	}
+	if conflict.Content != "SELECT 'nats-ui-edit';" || conflict.Name != "sales (conflict 1)" {
+		t.Errorf("unexpected conflict backup: %+v", conflict)
+	}
+	if _, exists := after["dash_removed"]; exists {
+		t.Errorf("expected replayed dash_removed to be deleted after local removal")
+	}
+	if len(after) != extraDashboards+2 { // dash_sales + dash_sales-conflict-1 + extras
+		t.Errorf("expected %d apps after deploy, got %d", extraDashboards+2, len(after))
+	}
 }
 

@@ -2630,6 +2630,9 @@ func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlStrin
 	varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
 	if varPrefix != "" {
 		if _, err := conn.ExecContext(ctx, varPrefix); err != nil {
+			if varCleanup != "" {
+				_, _ = conn.ExecContext(ctx, varCleanup)
+			}
 			return nil, nil, fmt.Errorf("Error setting vars in query %d: %v", queryIndex, err)
 		}
 	}

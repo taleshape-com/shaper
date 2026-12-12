@@ -182,7 +182,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 }
 
 func containsPivotKeyword(sqlString string) bool {
-	stripped := stripSingleQuotedStrings(sqlString)
+	stripped := stripStringsAndComments(sqlString)
 	stripped = stripDoubleQuotedIdentifiers(stripped)
 	return pivotKeywordRegex.MatchString(stripped)
 }
@@ -304,7 +304,7 @@ func extractSQLTokens(sqlString string) map[string]bool {
 			tokens[strings.ToLower(m[1])] = true
 		}
 	}
-	stripped := stripSingleQuotedStrings(sqlString)
+	stripped := stripStringsAndComments(sqlString)
 	for _, tok := range sqlWordTokenRegex.FindAllString(stripped, -1) {
 		tokens[strings.ToLower(tok)] = true
 	}

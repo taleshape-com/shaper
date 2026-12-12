@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   frontend-build:
-    name: Frontend Lint, Typecheck, Build
+    name: Frontend Lint, Typecheck, Test, Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -35,7 +35,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "lts/*"
           registry-url: "https://registry.npmjs.org"
@@ -471,7 +471,7 @@ jobs:
           sha256sum -c checksums-darwin.txt
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "lts/*"
           package-manager-cache: false

@@ -2048,4 +2048,3 @@ func TestValidateRateLimiter(t *testing.T) {
 	e.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
 }
-

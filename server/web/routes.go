@@ -472,7 +472,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	e.GET("/embed/custom.css", serveCustomCSS(customCSS, modTime), revalidateCache)
 	e.GET("/embed/*", serveEmbedJS(frontendFS, modTime), revalidateCache)
-	e.GET("/view/:id", serveViewHTML(frontendFS, modTime), revalidateCache)
+	e.GET("/view/:id", serveViewHTML(app, frontendFS, modTime), revalidateCache)
 	e.GET("/_internal/pdfview/:id", servePdfViewHTML(frontendFS, modTime), revalidateCache)
 
 	// Icon - moderate caching
