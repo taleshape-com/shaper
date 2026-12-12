@@ -148,7 +148,11 @@ export function dashboard ({ container, ...initialProps }: EmbedArgs) {
 
   const root = ReactDOM.createRoot(container);
   root.render(
-    <EmbedComponent initialProps={initialProps} updateSubscriber={updateSubscriber} />,
+    <EmbedComponent
+      initialProps={initialProps}
+      updateSubscriber={updateSubscriber}
+      container={container}
+    />,
   );
 
   return {
