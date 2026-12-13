@@ -146,18 +146,25 @@ type cliClient interface {
 }
 
 func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequired bool, legacyAuthFile ...string) (cliClient, error) {
+	authCfg := cliAuthConfig{explicitAuthFile: authFilePath}
+	if len(legacyAuthFile) > 0 {
+		authCfg.legacyAuthFile = legacyAuthFile[0]
+	}
+	return newCLIClientWithAuth(ctx, baseURL, loginRequired, authCfg)
+}
+
+func newCLIClientWithAuth(ctx context.Context, baseURL string, loginRequired bool, authCfg cliAuthConfig) (cliClient, error) {
 	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
 		return newAPIKeyClient(baseURL, apiKey)
 	}
-	var legacy string
-	if len(legacyAuthFile) > 0 {
-		legacy = legacyAuthFile[0]
-	}
 	if !loginRequired {
-		if token := resolveAuthTokenForURL(baseURL, authFilePath, legacy); token != "" {
-			authManager := NewAuthManager(ctx, baseURL, authFilePath, false)
-			if legacy != "" {
-				authManager.SetLegacyAuthFile(legacy)
+		if token := resolveAuthTokenWithConfig(baseURL, authCfg); token != "" {
+			authManager := NewAuthManager(ctx, baseURL, authCfg.explicitAuthFile, false)
+			if authCfg.credStore != nil {
+				authManager.SetCredentialStore(authCfg.credStore)
+			}
+			if authCfg.legacyAuthFile != "" {
+				authManager.SetLegacyAuthFile(authCfg.legacyAuthFile)
 			}
 			if err := authManager.EnsureSession(); err == nil {
 				if client, err := NewAPIClient(ctx, baseURL, authManager); err == nil {
@@ -168,9 +175,12 @@ func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequir
 		}
 		return newOpenClient(baseURL), nil
 	}
-	authManager := NewAuthManager(ctx, baseURL, authFilePath, true)
-	if legacy != "" {
-		authManager.SetLegacyAuthFile(legacy)
+	authManager := NewAuthManager(ctx, baseURL, authCfg.explicitAuthFile, true)
+	if authCfg.credStore != nil {
+		authManager.SetCredentialStore(authCfg.credStore)
+	}
+	if authCfg.legacyAuthFile != "" {
+		authManager.SetLegacyAuthFile(authCfg.legacyAuthFile)
 	}
 	if err := authManager.EnsureSession(); err != nil {
 		return nil, err

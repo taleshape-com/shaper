@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-func RunDevCommand(ctx context.Context, configPath, urlOverride, authFile string, noOpen bool) error {
+func RunDevCommand(ctx context.Context, configPath, urlOverride, authFile, credentialsFile string, noOpen bool) error {
 	fmt.Printf("Starting Shaper Dev File Watcher...\n\n")
 
 	cfg, err := loadOrPromptConfig(configPath, urlOverride)
@@ -23,19 +23,19 @@ func RunDevCommand(ctx context.Context, configPath, urlOverride, authFile string
 		return err
 	}
 
-	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
+	authCfg, err := resolveCLIAuthConfig(authFile, credentialsFile, configPath)
 	if err != nil {
 		return err
 	}
 
 	fmt.Println("Connecting to Shaper at: " + cfg.URL)
 
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	systemCfg, err := fetchSystemConfigWithAuth(ctx, cfg.URL, authCfg)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, systemCfg.LoginRequired, legacyAuthFile)
+	client, err := newCLIClientWithAuth(ctx, cfg.URL, systemCfg.LoginRequired, authCfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize API client: %w", err)
 	}

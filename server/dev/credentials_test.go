@@ -189,7 +189,7 @@ func TestCredentialResolutionPrecedenceAndLogout(t *testing.T) {
 	}
 
 	// 5. RunLogoutCommand removes only the target URL entry without requiring shaper.json
-	if err := RunLogoutCommand(filepath.Join(projectDir, "nonexistent-shaper.json"), serverURL, ""); err != nil {
+	if err := RunLogoutCommand(filepath.Join(projectDir, "nonexistent-shaper.json"), serverURL, "", ""); err != nil {
 		t.Fatalf("RunLogoutCommand failed: %v", err)
 	}
 	if got, _ := store.GetToken(serverURL); got != "" {
@@ -197,5 +197,67 @@ func TestCredentialResolutionPrecedenceAndLogout(t *testing.T) {
 	}
 	if got, _ := store.GetToken("https://prod.example.com"); got != "prod-token" {
 		t.Errorf("expected prod token untouched after staging logout, got %q", got)
+	}
+}
+
+func TestCredentialsFileOverride(t *testing.T) {
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	t.Setenv(apiKeyEnv, "")
+	t.Setenv(deployAPIKeyEnv, "")
+
+	projectDir := t.TempDir()
+	configPath := filepath.Join(projectDir, "shaper.json")
+	legacyFile := filepath.Join(projectDir, ".shaper-auth")
+	customCredsFile := filepath.Join(t.TempDir(), "custom-creds.json")
+
+	serverURL := "https://staging.example.com"
+	otherURL := "https://prod.example.com"
+
+	// Populate default XDG store and legacy .shaper-auth
+	defaultStore, err := DefaultCredentialStore()
+	if err != nil {
+		t.Fatalf("DefaultCredentialStore failed: %v", err)
+	}
+	if err := defaultStore.SetToken(serverURL, "default-store-token"); err != nil {
+		t.Fatalf("SetToken default failed: %v", err)
+	}
+	if err := os.WriteFile(legacyFile, []byte("legacy-token\n"), 0o600); err != nil {
+		t.Fatalf("write legacy file failed: %v", err)
+	}
+
+	// 1. Empty --credentials-file store does NOT fall back to default store or legacy .shaper-auth
+	authCfg, err := resolveCLIAuthConfig("", customCredsFile, configPath)
+	if err != nil {
+		t.Fatalf("resolveCLIAuthConfig failed: %v", err)
+	}
+	if got := resolveAuthTokenWithConfig(serverURL, authCfg); got != "" {
+		t.Fatalf("expected empty token for fresh custom credentials file, got %q", got)
+	}
+
+	// 2. Populating custom credentials file resolves tokens independently of default store
+	customStore := NewCredentialStore(customCredsFile)
+	if err := customStore.SetToken(serverURL, "custom-store-token"); err != nil {
+		t.Fatalf("SetToken custom failed: %v", err)
+	}
+	if err := customStore.SetToken(otherURL, "custom-prod-token"); err != nil {
+		t.Fatalf("SetToken custom prod failed: %v", err)
+	}
+	if got := resolveAuthTokenWithConfig(serverURL, authCfg); got != "custom-store-token" {
+		t.Fatalf("expected custom store token, got %q", got)
+	}
+
+	// 3. RunLogoutCommand with --credentials-file only modifies the custom store, leaving default store untouched
+	if err := RunLogoutCommand(configPath, serverURL, "", customCredsFile); err != nil {
+		t.Fatalf("RunLogoutCommand with custom credentials file failed: %v", err)
+	}
+	if got, _ := customStore.GetToken(serverURL); got != "" {
+		t.Errorf("expected staging token removed from custom store, got %q", got)
+	}
+	if got, _ := customStore.GetToken(otherURL); got != "custom-prod-token" {
+		t.Errorf("expected prod token preserved in custom store, got %q", got)
+	}
+	if got, _ := defaultStore.GetToken(serverURL); got != "default-store-token" {
+		t.Errorf("expected default store untouched, got %q", got)
 	}
 }

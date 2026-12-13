@@ -19,23 +19,23 @@ type ValidateResponse struct {
 	Error    string `json:"error,omitempty"`
 }
 
-func RunValidateCommand(ctx context.Context, configPath, urlOverride, authFile string, args []string) error {
+func RunValidateCommand(ctx context.Context, configPath, urlOverride, authFile, credentialsFile string, args []string) error {
 	cfg, err := loadOrPromptConfig(configPath, urlOverride)
 	if err != nil {
 		return err
 	}
 
-	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
+	authCfg, err := resolveCLIAuthConfig(authFile, credentialsFile, configPath)
 	if err != nil {
 		return err
 	}
 
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	systemCfg, err := fetchSystemConfigWithAuth(ctx, cfg.URL, authCfg)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, systemCfg.LoginRequired, legacyAuthFile)
+	client, err := newCLIClientWithAuth(ctx, cfg.URL, systemCfg.LoginRequired, authCfg)
 	if err != nil {
 		return err
 	}

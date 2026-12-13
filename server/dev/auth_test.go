@@ -126,7 +126,7 @@ func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- RunLoginCommand(ctx, cfgPath, "", authFile, true)
+				errCh <- RunLoginCommand(ctx, cfgPath, "", authFile, "", true)
 			}()
 
 			// Read stdout until the callback port is printed, then send a token to it

@@ -51,6 +51,19 @@ func DefaultCredentialStore() (*CredentialStore, error) {
 	return NewCredentialStore(p), nil
 }
 
+// CredentialStoreForPath returns a CredentialStore backed by credentialsFile when
+// non-empty (expanding ~ and resolving relative paths), or the default per-user store.
+func CredentialStoreForPath(credentialsFile string) (*CredentialStore, error) {
+	if strings.TrimSpace(credentialsFile) != "" {
+		resolved, err := resolveAbsolutePath(credentialsFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve credentials file path: %w", err)
+		}
+		return NewCredentialStore(resolved), nil
+	}
+	return DefaultCredentialStore()
+}
+
 // NewCredentialStore returns a CredentialStore backed by the given file path.
 func NewCredentialStore(path string) *CredentialStore {
 	return &CredentialStore{path: path}

@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-func RunPullCommand(ctx context.Context, configPath, urlOverride, authFile string, skipConfirm bool) error {
+func RunPullCommand(ctx context.Context, configPath, urlOverride, authFile, credentialsFile string, skipConfirm bool) error {
 	cfg, err := loadOrPromptConfig(configPath, urlOverride)
 	if err != nil {
 		return err
@@ -32,19 +32,19 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, authFile strin
 		return err
 	}
 
-	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
+	authCfg, err := resolveCLIAuthConfig(authFile, credentialsFile, configPath)
 	if err != nil {
 		return err
 	}
 
 	fmt.Printf("Pulling app changes...\n\n")
 
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	systemCfg, err := fetchSystemConfigWithAuth(ctx, cfg.URL, authCfg)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, systemCfg.LoginRequired, legacyAuthFile)
+	client, err := newCLIClientWithAuth(ctx, cfg.URL, systemCfg.LoginRequired, authCfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize API client: %w", err)
 	}

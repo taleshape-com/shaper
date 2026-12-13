@@ -10,20 +10,20 @@ import (
 	"strings"
 )
 
-func RunLoginCommand(ctx context.Context, configPath, urlOverride, authFile string, noOpen bool) error {
+func RunLoginCommand(ctx context.Context, configPath, urlOverride, authFile, credentialsFile string, noOpen bool) error {
 	cfg, err := loadOrPromptConfig(configPath, urlOverride)
 	if err != nil {
 		return err
 	}
 
-	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
+	authCfg, err := resolveCLIAuthConfig(authFile, credentialsFile, configPath)
 	if err != nil {
 		return err
 	}
 
 	fmt.Println("Connecting to Shaper at: " + cfg.URL)
 
-	systemCfg, sysErr := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	systemCfg, sysErr := fetchSystemConfigWithAuth(ctx, cfg.URL, authCfg)
 	if sysErr != nil && !isAuthOrProxyBlockError(sysErr) {
 		return sysErr
 	}
@@ -33,9 +33,12 @@ func RunLoginCommand(ctx context.Context, configPath, urlOverride, authFile stri
 		loginRequired = systemCfg.LoginRequired
 	}
 
-	authManager := NewAuthManager(ctx, cfg.URL, explicitAuthFile, loginRequired)
-	if legacyAuthFile != "" {
-		authManager.SetLegacyAuthFile(legacyAuthFile)
+	authManager := NewAuthManager(ctx, cfg.URL, authCfg.explicitAuthFile, loginRequired)
+	if authCfg.credStore != nil {
+		authManager.SetCredentialStore(authCfg.credStore)
+	}
+	if authCfg.legacyAuthFile != "" {
+		authManager.SetLegacyAuthFile(authCfg.legacyAuthFile)
 	}
 	authManager.SetNoOpen(noOpen)
 
@@ -47,8 +50,9 @@ func RunLoginCommand(ctx context.Context, configPath, urlOverride, authFile stri
 	return authManager.Login()
 }
 
-func RunLogoutCommand(configPath, urlOverride, authFile string) error {
+func RunLogoutCommand(configPath, urlOverride, authFile, credentialsFile string) error {
 	if strings.TrimSpace(authFile) != "" {
+		warnDeprecatedAuthFile()
 		explicitAuthFile, err := resolvePathRelativeToConfig(authFile, configPath)
 		if err != nil {
 			return fmt.Errorf("failed to resolve auth file path: %w", err)
@@ -82,7 +86,7 @@ func RunLogoutCommand(configPath, urlOverride, authFile string) error {
 		serverURL = cfg.URL
 	}
 
-	store, err := DefaultCredentialStore()
+	store, err := CredentialStoreForPath(credentialsFile)
 	if err != nil {
 		return err
 	}
@@ -100,9 +104,11 @@ func RunLogoutCommand(configPath, urlOverride, authFile string) error {
 	}
 	fmt.Printf("Logged out of %s (removed from %s)\n", normalized, store.Path())
 
-	if legacyPath, err := resolvePathRelativeToConfig(defaultAuthFile, configPath); err == nil {
-		if _, err := os.Stat(legacyPath); err == nil {
-			fmt.Fprintf(os.Stderr, "Note: legacy auth file %s still exists; remove it to fully log out\n", legacyPath)
+	if strings.TrimSpace(credentialsFile) == "" {
+		if legacyPath, err := resolvePathRelativeToConfig(defaultAuthFile, configPath); err == nil {
+			if _, err := os.Stat(legacyPath); err == nil {
+				fmt.Fprintf(os.Stderr, "Note: legacy auth file %s still exists; remove it to fully log out\n", legacyPath)
+			}
 		}
 	}
 	return nil

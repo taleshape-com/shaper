@@ -898,7 +898,7 @@ func TestRunDeployCommand_NoEditFlagOnServer(t *testing.T) {
 		defer srv.Close()
 
 		cfgPath := writeTestDir(t, srv.URL)
-		if err := RunDeployCommand(context.Background(), cfgPath, "", "", false); err != nil {
+		if err := RunDeployCommand(context.Background(), cfgPath, "", "", "", false); err != nil {
 			t.Fatalf("RunDeployCommand failed against --no-edit server: %v", err)
 		}
 
@@ -942,7 +942,7 @@ func TestRunDeployCommand_NoEditFlagOnServer(t *testing.T) {
 		defer srv.Close()
 
 		cfgPath := writeTestDir(t, srv.URL)
-		err := RunDeployCommand(context.Background(), cfgPath, "", "", false)
+		err := RunDeployCommand(context.Background(), cfgPath, "", "", "", false)
 		if err == nil {
 			t.Fatalf("expected freshness error when editing is enabled")
 		}

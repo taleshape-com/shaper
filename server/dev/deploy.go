@@ -99,7 +99,7 @@ type deployHTTPClient interface {
 	Actor() string
 }
 
-func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile string, validateOnly bool) error {
+func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile, credentialsFile string, validateOnly bool) error {
 	cfg, err := LoadConfig(configPath, urlOverride)
 	if err != nil {
 		return err
@@ -117,17 +117,17 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 	fmt.Println("Current time: ", time.Now().Format(time.RFC3339))
 	fmt.Println()
 
-	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
+	authCfg, err := resolveCLIAuthConfig(authFile, credentialsFile, configPath)
 	if err != nil {
 		return err
 	}
 
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	systemCfg, err := fetchSystemConfigWithAuth(ctx, cfg.URL, authCfg)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, systemCfg.LoginRequired, legacyAuthFile)
+	client, err := newCLIClientWithAuth(ctx, cfg.URL, systemCfg.LoginRequired, authCfg)
 	if err != nil {
 		return fmt.Errorf("deploy failed (set %s or %s, or log in): %w", apiKeyEnv, deployAPIKeyEnv, err)
 	}
