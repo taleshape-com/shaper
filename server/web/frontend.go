@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"shaper/server/core"
 	"shaper/server/web/webutil"
 	"strings"
 	"time"
@@ -145,10 +147,45 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 	}
 }
 
-func serveViewHTML(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
-	etag := generateETag(modTime, int64(len(viewHTML)))
+func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
+	staticEtag := generateETag(modTime, int64(len(viewHTML)))
 	lastModified := modTime.UTC().Format(http.TimeFormat)
 	return func(c echo.Context) error {
+		dashboardID := c.Param("id")
+		title := ""
+		if dashboardID != "" {
+			title = core.GetPublicDashboardName(app, c.Request().Context(), dashboardID)
+		}
+
+		if title == "" {
+			c.Response().Header().Set("ETag", `"`+staticEtag+`"`)
+			c.Response().Header().Set("Last-Modified", lastModified)
+
+			if match := c.Request().Header.Get("If-None-Match"); match != "" {
+				if strings.Contains(match, staticEtag) {
+					return c.NoContent(http.StatusNotModified)
+				}
+			}
+
+			if ifModifiedSince := c.Request().Header.Get("If-Modified-Since"); ifModifiedSince != "" {
+				if m, err := time.Parse(http.TimeFormat, ifModifiedSince); err == nil {
+					if modTime.Unix() <= m.Unix() {
+						return c.NoContent(http.StatusNotModified)
+					}
+				}
+			}
+
+			http.ServeContent(c.Response(), c.Request(), "view.html", modTime, bytes.NewReader(viewHTML))
+			return nil
+		}
+
+		escaped := html.EscapeString(title)
+		content := bytes.Replace(viewHTML,
+			[]byte("<title>loading...</title>"),
+			[]byte("<title>"+escaped+"</title>\n    <meta property=\"og:title\" content=\""+escaped+"\" />"),
+			1)
+
+		etag := generateContentETag(content)
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
 		c.Response().Header().Set("Last-Modified", lastModified)
 
@@ -158,15 +195,7 @@ func serveViewHTML(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 			}
 		}
 
-		if ifModifiedSince := c.Request().Header.Get("If-Modified-Since"); ifModifiedSince != "" {
-			if m, err := time.Parse(http.TimeFormat, ifModifiedSince); err == nil {
-				if modTime.Unix() <= m.Unix() {
-					return c.NoContent(http.StatusNotModified)
-				}
-			}
-		}
-
-		http.ServeContent(c.Response(), c.Request(), "view.html", modTime, bytes.NewReader(viewHTML))
+		http.ServeContent(c.Response(), c.Request(), "view.html", modTime, bytes.NewReader(content))
 		return nil
 	}
 }

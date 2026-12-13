@@ -99,7 +99,7 @@ type deployHTTPClient interface {
 	Actor() string
 }
 
-func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile string, validateOnly bool) error {
+func RunDeployCommand(ctx context.Context, configPath, urlOverride, credentialsFile string, validateOnly bool) error {
 	cfg, err := LoadConfig(configPath, urlOverride)
 	if err != nil {
 		return err
@@ -117,19 +117,19 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 	fmt.Println("Current time: ", time.Now().Format(time.RFC3339))
 	fmt.Println()
 
-	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
+	store, err := CredentialStoreForPath(credentialsFile)
 	if err != nil {
 		return err
 	}
 
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, store)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, systemCfg.LoginRequired, legacyAuthFile)
+	client, err := newCLIClient(ctx, cfg.URL, store, systemCfg.LoginRequired)
 	if err != nil {
-		return fmt.Errorf("deploy failed: no API key found in %s/%s and user authentication failed: %w", apiKeyEnv, deployAPIKeyEnv, err)
+		return fmt.Errorf("deploy failed (set %s or %s, or log in): %w", apiKeyEnv, deployAPIKeyEnv, err)
 	}
 	fmt.Println("Fetching remote apps from", cfg.URL)
 	remoteApps, err := fetchAllApps(ctx, client)

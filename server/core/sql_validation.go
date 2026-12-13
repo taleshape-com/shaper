@@ -107,36 +107,105 @@ var disallowedDashboardFunctions = []string{
 	"error",
 }
 
-// stripSingleQuotedStrings replaces the contents of single-quoted SQL string
-// literals with spaces so function-name checks do not false-positive on text
-// inside string literals (e.g. WHERE msg LIKE '%error(%').
-func stripSingleQuotedStrings(sql string) string {
+// stripStringsAndComments replaces the contents of single-quoted SQL string
+// literals and SQL comments (-- line comments and /* */ block comments) with
+// spaces so function-name checks do not false-positive on text inside strings
+// or comments (e.g. WHERE msg LIKE '%error(%' or -- handle error(s)).
+func stripStringsAndComments(sql string) string {
 	var sb strings.Builder
 	sb.Grow(len(sql))
-	inSingleQuote := false
 	for i := 0; i < len(sql); i++ {
 		c := sql[i]
-		if c == '\'' {
-			if inSingleQuote && i+1 < len(sql) && sql[i+1] == '\'' {
-				sb.WriteString("  ")
+
+		// Line comment: replace through end of line
+		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			sb.WriteString("  ")
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				sb.WriteByte(' ')
 				i++
-				continue
 			}
-			inSingleQuote = !inSingleQuote
-			sb.WriteByte('\'')
+			if i < len(sql) {
+				sb.WriteByte('\n')
+			}
 			continue
 		}
-		if inSingleQuote {
-			sb.WriteByte(' ')
-		} else {
-			sb.WriteByte(c)
+
+		// Block comment: replace through closing */
+		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			sb.WriteString("  ")
+			i += 2
+			depth := 1
+			for i < len(sql) && depth > 0 {
+				if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+					depth++
+					sb.WriteString("  ")
+					i += 2
+				} else if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+					depth--
+					sb.WriteString("  ")
+					i += 2
+				} else {
+					sb.WriteByte(' ')
+					i++
+				}
+			}
+			continue
 		}
+
+		// E-string with backslash escapes: E'...'
+		if (c == 'E' || c == 'e') && i+1 < len(sql) && sql[i+1] == '\'' {
+			sb.WriteByte(c)
+			sb.WriteByte('\'')
+			i += 2
+			for i < len(sql) {
+				if sql[i] == '\\' && i+1 < len(sql) {
+					sb.WriteString("  ")
+					i += 2
+					continue
+				}
+				if sql[i] == '\'' {
+					if i+1 < len(sql) && sql[i+1] == '\'' {
+						sb.WriteString("  ")
+						i += 2
+						continue
+					}
+					sb.WriteByte('\'')
+					break
+				}
+				sb.WriteByte(' ')
+				i++
+			}
+			continue
+		}
+
+		// Regular single-quoted string
+		if c == '\'' {
+			sb.WriteByte('\'')
+			i++
+			for i < len(sql) {
+				if sql[i] == '\'' {
+					if i+1 < len(sql) && sql[i+1] == '\'' {
+						sb.WriteString("  ")
+						i += 2
+						continue
+					}
+					sb.WriteByte('\'')
+					break
+				}
+				sb.WriteByte(' ')
+				i++
+			}
+			continue
+		}
+
+		sb.WriteByte(c)
 	}
 	return sb.String()
 }
 
 func containsDisallowedFunction(sql string) bool {
-	lower := strings.ToLower(stripSingleQuotedStrings(sql))
+	lower := strings.ToLower(stripStringsAndComments(sql))
 	for _, fn := range disallowedDashboardFunctions {
 		for idx := 0; idx < len(lower); {
 			pos := strings.Index(lower[idx:], fn)

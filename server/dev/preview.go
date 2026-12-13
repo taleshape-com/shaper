@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-func RunPreviewCommand(ctx context.Context, configPath, urlOverride, authFile string, noOpen bool, dashboardPath string) error {
+func RunPreviewCommand(ctx context.Context, configPath, urlOverride, credentialsFile string, noOpen bool, dashboardPath string) error {
 	if !strings.HasSuffix(dashboardPath, DASHBOARD_SUFFIX) {
 		return fmt.Errorf("file %s is not a dashboard (must end with %s)", dashboardPath, DASHBOARD_SUFFIX)
 	}
@@ -20,17 +20,17 @@ func RunPreviewCommand(ctx context.Context, configPath, urlOverride, authFile st
 		return err
 	}
 
-	explicitAuthFile, legacyAuthFile, err := resolveCLIAuthPaths(authFile, configPath)
+	store, err := CredentialStoreForPath(credentialsFile)
 	if err != nil {
 		return err
 	}
 
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, explicitAuthFile, legacyAuthFile)
+	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, store)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, explicitAuthFile, systemCfg.LoginRequired, legacyAuthFile)
+	client, err := newCLIClient(ctx, cfg.URL, store, systemCfg.LoginRequired)
 	if err != nil {
 		return fmt.Errorf("failed to initialize API client: %w", err)
 	}

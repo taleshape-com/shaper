@@ -130,72 +130,141 @@ func TestCredentialResolutionPrecedenceAndLogout(t *testing.T) {
 
 	projectDir := t.TempDir()
 	legacyFile := filepath.Join(projectDir, ".shaper-auth")
-	explicitFile := filepath.Join(projectDir, "custom.auth")
 
 	legacyTok := makeTestJWT(t, time.Now().Add(time.Hour))
-	explicitTok := "explicit-token"
 	xdgTok := "xdg-stored-token"
 
 	if err := os.WriteFile(legacyFile, []byte(legacyTok+"\n"), 0o600); err != nil {
 		t.Fatalf("write legacy file failed: %v", err)
 	}
-	if err := os.WriteFile(explicitFile, []byte(explicitTok+"\n"), 0o600); err != nil {
-		t.Fatalf("write explicit file failed: %v", err)
-	}
 
 	serverURL := "https://staging.example.com"
 
-	// 1. Legacy fallback when XDG store has no entry
-	if got := resolveAuthTokenForURL(serverURL, "", legacyFile); got != legacyTok {
-		t.Fatalf("expected legacy token fallback, got %q", got)
+	// 1. Legacy .shaper-auth is NOT read and NOT deleted by normal store resolution
+	store, err := CredentialStoreForPath("")
+	if err != nil {
+		t.Fatalf("CredentialStoreForPath failed: %v", err)
+	}
+	if _, err := os.Stat(legacyFile); err != nil {
+		t.Fatalf("expected legacy .shaper-auth to remain untouched by store lookup, stat err=%v", err)
+	}
+	if got := resolveAuthTokenForURL(serverURL, store); got != "" {
+		t.Fatalf("expected empty token when store has no entry, got %q", got)
 	}
 
-	// 2. XDG store takes precedence over legacy .shaper-auth
-	store, err := DefaultCredentialStore()
-	if err != nil {
-		t.Fatalf("DefaultCredentialStore failed: %v", err)
-	}
+	// 2. XDG store resolves tokens by URL
 	if err := store.SetToken(serverURL, xdgTok); err != nil {
 		t.Fatalf("SetToken failed: %v", err)
 	}
 	if err := store.SetToken("https://prod.example.com", "prod-token"); err != nil {
 		t.Fatalf("SetToken prod failed: %v", err)
 	}
-	if got := resolveAuthTokenForURL(serverURL, "", legacyFile); got != xdgTok {
-		t.Fatalf("expected XDG store token over legacy, got %q", got)
+	if got := resolveAuthTokenForURL(serverURL, store); got != xdgTok {
+		t.Fatalf("expected XDG store token, got %q", got)
 	}
 
-	// AuthManager also prefers XDG store and falls back to legacy when missing
-	am := NewAuthManager(context.Background(), serverURL, "", true)
-	am.SetLegacyAuthFile(legacyFile)
+	am := NewAuthManager(context.Background(), serverURL, store, true)
 	gotAM, err := am.SessionToken()
 	if err != nil || gotAM != xdgTok {
 		t.Fatalf("expected AuthManager to return XDG token, got %q err=%v", gotAM, err)
 	}
 
-	// 3. Explicit --auth-file overrides XDG store
-	if got := resolveAuthTokenForURL(serverURL, explicitFile, legacyFile); got != explicitTok {
-		t.Fatalf("expected explicit --auth-file over XDG store, got %q", got)
-	}
-
-	// 4. Env vars override everything (SHAPER_API_KEY > SHAPER_DEPLOY_API_KEY)
+	// 3. Env vars override credential store (SHAPER_API_KEY > SHAPER_DEPLOY_API_KEY)
 	t.Setenv(deployAPIKeyEnv, "shaperkey.dep.secret123")
-	if got := resolveAuthTokenForURL(serverURL, explicitFile, legacyFile); got != "shaperkey.dep.secret123" {
+	if got := resolveAuthTokenForURL(serverURL, store); got != "shaperkey.dep.secret123" {
 		t.Fatalf("expected SHAPER_DEPLOY_API_KEY override, got %q", got)
 	}
 	t.Setenv(apiKeyEnv, "shaperkey.api.secret123")
-	if got := resolveAuthTokenForURL(serverURL, explicitFile, legacyFile); got != "shaperkey.api.secret123" {
+	if got := resolveAuthTokenForURL(serverURL, store); got != "shaperkey.api.secret123" {
 		t.Fatalf("expected SHAPER_API_KEY override, got %q", got)
 	}
 
-	// 5. RunLogoutCommand removes only the target URL entry without requiring shaper.json
+	// 4. RunLogoutCommand removes only the target URL entry without requiring shaper.json and cleans up legacy .shaper-auth
 	if err := RunLogoutCommand(filepath.Join(projectDir, "nonexistent-shaper.json"), serverURL, ""); err != nil {
 		t.Fatalf("RunLogoutCommand failed: %v", err)
+	}
+	if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
+		t.Errorf("expected RunLogoutCommand to delete legacy .shaper-auth, stat err=%v", err)
 	}
 	if got, _ := store.GetToken(serverURL); got != "" {
 		t.Errorf("expected staging token removed after logout, got %q", got)
 	}
 	if got, _ := store.GetToken("https://prod.example.com"); got != "prod-token" {
 		t.Errorf("expected prod token untouched after staging logout, got %q", got)
+	}
+}
+
+func TestCredentialsFileOverrideAndLegacyCleanup(t *testing.T) {
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	t.Setenv(apiKeyEnv, "")
+	t.Setenv(deployAPIKeyEnv, "")
+
+	projectDir := t.TempDir()
+	configPath := filepath.Join(projectDir, "shaper.json")
+	legacyFile := filepath.Join(projectDir, ".shaper-auth")
+	customCredsFile := filepath.Join(t.TempDir(), "custom-creds.json")
+
+	serverURL := "https://staging.example.com"
+	otherURL := "https://prod.example.com"
+
+	// Populate default XDG store and legacy .shaper-auth
+	defaultStore, err := DefaultCredentialStore()
+	if err != nil {
+		t.Fatalf("DefaultCredentialStore failed: %v", err)
+	}
+	if err := defaultStore.SetToken(serverURL, "default-store-token"); err != nil {
+		t.Fatalf("SetToken default failed: %v", err)
+	}
+	if err := os.WriteFile(legacyFile, []byte("legacy-token\n"), 0o600); err != nil {
+		t.Fatalf("write legacy file failed: %v", err)
+	}
+
+	// 1. Custom --credentials-file does NOT read default store or delete legacy .shaper-auth during lookup
+	customStore, err := CredentialStoreForPath(customCredsFile)
+	if err != nil {
+		t.Fatalf("CredentialStoreForPath failed: %v", err)
+	}
+	if got := resolveAuthTokenForURL(serverURL, customStore); got != "" {
+		t.Fatalf("expected empty token for fresh custom credentials file, got %q", got)
+	}
+
+	// 2. Populating custom credentials file resolves tokens independently of default store
+	if err := customStore.SetToken(serverURL, "custom-store-token"); err != nil {
+		t.Fatalf("SetToken custom failed: %v", err)
+	}
+	if err := customStore.SetToken(otherURL, "custom-prod-token"); err != nil {
+		t.Fatalf("SetToken custom prod failed: %v", err)
+	}
+	if got := resolveAuthTokenForURL(serverURL, customStore); got != "custom-store-token" {
+		t.Fatalf("expected custom store token, got %q", got)
+	}
+
+	// 3. RunLogoutCommand with --credentials-file modifies only the custom store and cleans up legacy .shaper-auth
+	if err := RunLogoutCommand(configPath, serverURL, customCredsFile); err != nil {
+		t.Fatalf("RunLogoutCommand with custom credentials file failed: %v", err)
+	}
+	if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
+		t.Errorf("expected legacy .shaper-auth to be deleted by RunLogoutCommand, stat err=%v", err)
+	}
+	if got, _ := customStore.GetToken(serverURL); got != "" {
+		t.Errorf("expected staging token removed from custom store, got %q", got)
+	}
+	if got, _ := customStore.GetToken(otherURL); got != "custom-prod-token" {
+		t.Errorf("expected prod token preserved in custom store, got %q", got)
+	}
+	if got, _ := defaultStore.GetToken(serverURL); got != "default-store-token" {
+		t.Errorf("expected default store untouched, got %q", got)
+	}
+
+	// 4. Safety: a directory named .shaper-auth is never deleted
+	dirProject := t.TempDir()
+	fakeLegacyDir := filepath.Join(dirProject, ".shaper-auth")
+	if err := os.Mkdir(fakeLegacyDir, 0o700); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+	cleanupLegacyAuthFile(filepath.Join(dirProject, "shaper.json"))
+	if info, err := os.Stat(fakeLegacyDir); err != nil || !info.IsDir() {
+		t.Errorf("expected directory .shaper-auth to be preserved, err=%v", err)
 	}
 }

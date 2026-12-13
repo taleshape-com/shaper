@@ -145,17 +145,23 @@ type cliClient interface {
 	Actor() string
 }
 
-func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequired bool, legacyAuthFile ...string) (cliClient, error) {
+func newCLIClient(ctx context.Context, baseURL string, store *CredentialStore, loginRequired bool) (cliClient, error) {
 	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
 		return newAPIKeyClient(baseURL, apiKey)
 	}
 	if !loginRequired {
+		if token := resolveAuthTokenForURL(baseURL, store); token != "" {
+			authManager := NewAuthManager(ctx, baseURL, store, false)
+			if err := authManager.EnsureSession(); err == nil {
+				if client, err := NewAPIClient(ctx, baseURL, authManager); err == nil {
+					return client, nil
+				}
+			}
+			fmt.Println("Warning: stored credentials found but session could not be established. Using unauthenticated client.")
+		}
 		return newOpenClient(baseURL), nil
 	}
-	authManager := NewAuthManager(ctx, baseURL, authFilePath, true)
-	if len(legacyAuthFile) > 0 && legacyAuthFile[0] != "" {
-		authManager.SetLegacyAuthFile(legacyAuthFile[0])
-	}
+	authManager := NewAuthManager(ctx, baseURL, store, true)
 	if err := authManager.EnsureSession(); err != nil {
 		return nil, err
 	}

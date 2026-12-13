@@ -388,3 +388,114 @@ func TestNoTasksServiceGuards(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 0, tableCount)
 }
+
+func TestRemoveTaskSchedule(t *testing.T) {
+	t.Run("Removing timed schedule clears DB and prevents rescheduling on restart", func(t *testing.T) {
+		app, cleanup := setupTestApp(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		taskID := "t_timed"
+		scheduledContent := "SELECT (now() + interval '1 hour')::SCHEDULE; SELECT 1;"
+
+		_, err := app.Sqlite.Exec(
+			`INSERT INTO apps (id, type, name, content, created_at, updated_at) VALUES (?, 'task', 'timed_task', ?, datetime('now'), datetime('now'))`,
+			taskID, scheduledContent,
+		)
+		assert.NoError(t, err)
+
+		// Schedule the task and record a previous run
+		scheduleAndTrackNextTaskRun(app, ctx, taskID, scheduledContent)
+		_, hasTimer := app.TaskTimers[taskID]
+		assert.True(t, hasTimer)
+
+		lastRunAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		_, err = app.Sqlite.Exec(
+			`UPDATE task_runs SET last_run_at = ?, last_run_success = true, last_run_duration = 123 WHERE task_id = ?`,
+			lastRunAt, taskID,
+		)
+		assert.NoError(t, err)
+
+		// Remove schedule via content update
+		unscheduledContent := "SELECT 1;"
+		_, err = app.Sqlite.Exec(`UPDATE apps SET content = ? WHERE id = ?`, unscheduledContent, taskID)
+		assert.NoError(t, err)
+		scheduleAndTrackNextTaskRun(app, ctx, taskID, unscheduledContent)
+
+		// Timer should be removed
+		_, hasTimer = app.TaskTimers[taskID]
+		assert.False(t, hasTimer)
+
+		// DB should have next_run_at cleared while preserving last run info
+		var row struct {
+			NextRunAt       *time.Time `db:"next_run_at"`
+			NextRunType     string     `db:"next_run_type"`
+			LastRunAt       *time.Time `db:"last_run_at"`
+			LastRunSuccess  *bool      `db:"last_run_success"`
+			LastRunDuration *int64     `db:"last_run_duration"`
+		}
+		err = app.Sqlite.Get(&row, `SELECT next_run_at, next_run_type, last_run_at, last_run_success, last_run_duration FROM task_runs WHERE task_id = ?`, taskID)
+		assert.NoError(t, err)
+		assert.Nil(t, row.NextRunAt)
+		assert.Equal(t, "single", row.NextRunType)
+		assert.NotNil(t, row.LastRunAt)
+		if assert.NotNil(t, row.LastRunSuccess) {
+			assert.True(t, *row.LastRunSuccess)
+		}
+		if assert.NotNil(t, row.LastRunDuration) {
+			assert.Equal(t, int64(123), *row.LastRunDuration)
+		}
+
+		// Simulate server restart: scheduleExistingTasks must not schedule the task
+		app.TaskTimers = make(map[string]*time.Timer)
+		err = scheduleExistingTasks(app, ctx)
+		assert.NoError(t, err)
+		_, hasTimer = app.TaskTimers[taskID]
+		assert.False(t, hasTimer)
+	})
+
+	t.Run("Removing init schedule clears DB and prevents running on restart", func(t *testing.T) {
+		app, cleanup := setupTestApp(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		taskID := "t_init_remove"
+		initContent := "SELECT 'init'::SCHEDULE; CREATE TABLE should_not_run_on_restart (val INT);"
+
+		_, err := app.Sqlite.Exec(
+			`INSERT INTO apps (id, type, name, content, created_at, updated_at) VALUES (?, 'task', 'init_task', ?, datetime('now'), datetime('now'))`,
+			taskID, initContent,
+		)
+		assert.NoError(t, err)
+		_, err = app.Sqlite.Exec(`INSERT INTO task_runs (task_id, next_run_type) VALUES (?, 'init')`, taskID)
+		assert.NoError(t, err)
+
+		// Remove init schedule
+		unscheduledContent := "CREATE TABLE should_not_run_on_restart (val INT);"
+		_, err = app.Sqlite.Exec(`UPDATE apps SET content = ? WHERE id = ?`, unscheduledContent, taskID)
+		assert.NoError(t, err)
+		scheduleAndTrackNextTaskRun(app, ctx, taskID, unscheduledContent)
+
+		// DB should no longer mark it as init
+		var nextRunType string
+		var nextRunAt *time.Time
+		err = app.Sqlite.QueryRow(`SELECT next_run_at, next_run_type FROM task_runs WHERE task_id = ?`, taskID).Scan(&nextRunAt, &nextRunType)
+		assert.NoError(t, err)
+		assert.Nil(t, nextRunAt)
+		assert.Equal(t, "single", nextRunType)
+
+		// GetInitTasks should not return it
+		initTasks, err := GetInitTasks(app, ctx)
+		assert.NoError(t, err)
+		assert.Empty(t, initTasks)
+
+		// Simulate server restart: scheduleExistingTasks must not run it
+		err = scheduleExistingTasks(app, ctx)
+		assert.NoError(t, err)
+
+		var exists int
+		err = app.DuckDB.Get(&exists, "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'should_not_run_on_restart'")
+		assert.NoError(t, err)
+		assert.Equal(t, 0, exists)
+	})
+}

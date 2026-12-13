@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -115,54 +114,42 @@ func applyCustomHeaders(req *http.Request) error {
 	return nil
 }
 
-// resolveCLIAuthPaths resolves the explicit --auth-file path (when provided) or
-// the legacy ./.shaper-auth fallback path (when using the default XDG store).
-func resolveCLIAuthPaths(authFile, configPath string) (explicitAuthFile string, legacyAuthFile string, err error) {
-	if strings.TrimSpace(authFile) != "" {
-		explicitAuthFile, err = resolvePathRelativeToConfig(authFile, configPath)
-		if err != nil {
-			return "", "", fmt.Errorf("failed to resolve auth file path: %w", err)
+// cleanupLegacyAuthFile removes any legacy ./.shaper-auth file next to configPath
+// and logs that it was deleted.
+func cleanupLegacyAuthFile(configPath string) {
+	legacyPath, err := resolvePathRelativeToConfig(defaultAuthFile, configPath)
+	if err != nil || legacyPath == "" {
+		return
+	}
+	info, err := os.Lstat(legacyPath)
+	if err != nil || info.IsDir() {
+		return
+	}
+	if err := os.Remove(legacyPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "Warning: found legacy auth file %s but could not remove it: %v\n", legacyPath, err)
 		}
-		return explicitAuthFile, "", nil
+		return
 	}
-	legacyAuthFile, err = resolvePathRelativeToConfig(defaultAuthFile, configPath)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to resolve legacy auth file path: %w", err)
-	}
-	return "", legacyAuthFile, nil
+	fmt.Fprintf(os.Stderr, "Removed legacy auth file %s (CLI credentials are now stored in the user config directory)\n", legacyPath)
 }
 
-func readTokenFile(path string) string {
-	if path == "" {
-		return ""
-	}
-	tokenBytes, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(tokenBytes))
-}
-
-func resolveAuthToken(authFile string) string {
-	return resolveAuthTokenForURL("", authFile, "")
-}
-
-func resolveAuthTokenForURL(baseURL, explicitAuthFile, legacyAuthFile string) string {
+func resolveAuthTokenForURL(baseURL string, store *CredentialStore) string {
 	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
 		return apiKey
 	}
-	if explicitAuthFile != "" {
-		return readTokenFile(explicitAuthFile)
-	}
 	if baseURL != "" {
-		if store, err := DefaultCredentialStore(); err == nil {
-			if token, err := store.GetToken(baseURL); err == nil && token != "" {
-				return token
-			}
+		var err error
+		if store == nil {
+			store, err = DefaultCredentialStore()
 		}
-	}
-	if legacyAuthFile != "" {
-		return readTokenFile(legacyAuthFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not open credential store: %v\n", err)
+		} else if token, err := store.GetToken(baseURL); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not read credential store: %v\n", err)
+		} else if token != "" {
+			return token
+		}
 	}
 	return ""
 }
@@ -183,7 +170,7 @@ func newCLIHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-func fetchSystemConfig(ctx context.Context, baseURL string, authFiles ...string) (SystemConfig, error) {
+func fetchSystemConfig(ctx context.Context, baseURL string, store *CredentialStore) (SystemConfig, error) {
 	var cfg SystemConfig
 	base := strings.TrimSuffix(baseURL, "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/system/config", nil)
@@ -193,14 +180,7 @@ func fetchSystemConfig(ctx context.Context, baseURL string, authFiles ...string)
 	if err := applyCustomHeaders(req); err != nil {
 		return cfg, err
 	}
-	var explicitAuthFile, legacyAuthFile string
-	if len(authFiles) > 0 {
-		explicitAuthFile = authFiles[0]
-	}
-	if len(authFiles) > 1 {
-		legacyAuthFile = authFiles[1]
-	}
-	if token := resolveAuthTokenForURL(baseURL, explicitAuthFile, legacyAuthFile); token != "" && req.Header.Get("Authorization") == "" {
+	if token := resolveAuthTokenForURL(baseURL, store); token != "" && req.Header.Get("Authorization") == "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	client := newCLIHTTPClient(15 * time.Second)
@@ -223,20 +203,17 @@ func fetchSystemConfig(ctx context.Context, baseURL string, authFiles ...string)
 }
 
 type AuthManager struct {
-	ctx            context.Context
-	baseURL        string
-	allowedOrigin  string
-	authFile       string
-	legacyAuthFile string
-	credStore      *CredentialStore
-	warnedLegacy   bool
-	loginRequired  bool
-	noOpen         bool
-	sessionToken   string
-	mu             sync.Mutex
+	ctx           context.Context
+	baseURL       string
+	allowedOrigin string
+	credStore     *CredentialStore
+	loginRequired bool
+	noOpen        bool
+	sessionToken  string
+	mu            sync.Mutex
 }
 
-func NewAuthManager(ctx context.Context, baseURL, authFile string, loginRequired bool) *AuthManager {
+func NewAuthManager(ctx context.Context, baseURL string, store *CredentialStore, loginRequired bool) *AuthManager {
 	trimmedBase := strings.TrimSuffix(baseURL, "/")
 	var allowedOrigin string
 	if parsed, err := url.Parse(trimmedBase); err == nil && parsed.Scheme != "" && parsed.Host != "" {
@@ -249,21 +226,9 @@ func NewAuthManager(ctx context.Context, baseURL, authFile string, loginRequired
 		ctx:           ctx,
 		baseURL:       trimmedBase,
 		allowedOrigin: allowedOrigin,
-		authFile:      authFile,
+		credStore:     store,
 		loginRequired: loginRequired,
 	}
-}
-
-func (a *AuthManager) SetLegacyAuthFile(path string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.legacyAuthFile = path
-}
-
-func (a *AuthManager) SetCredentialStore(store *CredentialStore) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.credStore = store
 }
 
 func (a *AuthManager) getCredentialStoreLocked() (*CredentialStore, error) {
@@ -301,27 +266,12 @@ func (a *AuthManager) SessionToken() (string, error) {
 	defer a.mu.Unlock()
 
 	if a.sessionToken == "" {
-		if a.authFile != "" {
-			a.sessionToken = readTokenFile(a.authFile)
-		} else {
-			if store, err := a.getCredentialStoreLocked(); err == nil {
-				if token, err := store.GetToken(a.baseURL); err == nil && token != "" {
-					a.sessionToken = token
-				}
-			}
-			if a.sessionToken == "" && a.legacyAuthFile != "" {
-				if legacyToken := readTokenFile(a.legacyAuthFile); legacyToken != "" {
-					a.sessionToken = legacyToken
-					if !a.warnedLegacy {
-						a.warnedLegacy = true
-						storePath := "~/.config/shaper/credentials.json"
-						if p, err := DefaultCredentialsFilePath(); err == nil {
-							storePath = p
-						}
-						fmt.Fprintf(os.Stderr, "NOTE: Using legacy %s; run 'shaper login' to migrate credentials to %s\n", a.legacyAuthFile, storePath)
-					}
-				}
-			}
+		if store, err := a.getCredentialStoreLocked(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not open credential store: %v\n", err)
+		} else if token, err := store.GetToken(a.baseURL); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not read credential store: %v\n", err)
+		} else if token != "" {
+			a.sessionToken = token
 		}
 	}
 
@@ -485,19 +435,6 @@ func (a *AuthManager) promptForLoginLocked() (string, error) {
 }
 
 func (a *AuthManager) saveTokenLocked(token string) (string, error) {
-	if a.authFile != "" {
-		dir := filepath.Dir(a.authFile)
-		if dir != "." && dir != "" {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return "", fmt.Errorf("failed to create auth directory: %w", err)
-			}
-		}
-		if err := os.WriteFile(a.authFile, []byte(token+"\n"), 0o600); err != nil {
-			return "", fmt.Errorf("failed to save auth token: %w", err)
-		}
-		return a.authFile, nil
-	}
-
 	store, err := a.getCredentialStoreLocked()
 	if err != nil {
 		return "", err
