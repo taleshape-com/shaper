@@ -3,6 +3,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   testLogin,
+  refreshJwt,
+  areVariablesLocked,
+  getVariablesString,
   localStorageJwtKey,
   localStorageTokenKey,
   localStorageVariablesKey,
@@ -27,6 +30,7 @@ describe("auth", () => {
     vi.stubGlobal("window", {
       shaper: { defaultBaseUrl: "/" },
       location: { reload: vi.fn(), search: "", hash: "", pathname: "/" },
+      atob: globalThis.atob.bind(globalThis),
     });
     vi.stubGlobal("localStorage", {
       getItem: (key: string) => storage.get(key) ?? null,
@@ -214,5 +218,104 @@ describe("auth", () => {
     await fetchSystemConfig();
 
     expect(storage.has(localStorageTokenKey)).toBe(false);
+  });
+
+  const makeJwt = (payload: Record<string, unknown>) => {
+    const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    const body = btoa(JSON.stringify(payload))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    return `${header}.${body}.sig`;
+  };
+
+  it("areVariablesLocked locks SSO user JWT variables unless variablesEditable is true", async () => {
+    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(ssoConfig), { status: 200 })),
+    );
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+
+    const lockedJwt = makeJwt({
+      userId: "u1",
+      variables: { tenant: "acme", regions: ["eu", "us"] },
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const editableJwt = makeJwt({
+      userId: "admin",
+      variables: { city: "Berlin" },
+      variablesEditable: true,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const emptyVarsJwt = makeJwt({
+      userId: "admin",
+      variables: {},
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const noVarsJwt = makeJwt({
+      userId: "admin",
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+
+    expect(areVariablesLocked(lockedJwt)).toBe(true);
+    expect(areVariablesLocked(editableJwt)).toBe(false);
+    expect(areVariablesLocked(emptyVarsJwt)).toBe(false);
+    expect(areVariablesLocked(noVarsJwt)).toBe(false);
+
+    // Non-SSO mode never locks variables
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(systemConfig), { status: 200 })),
+    );
+    await fetchSystemConfig();
+    expect(areVariablesLocked(lockedJwt)).toBe(false);
+  });
+
+  it("getVariablesString, testLogin, and refreshJwt respect locked SSO variables and ignore stale localStorage variables", async () => {
+    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const lockedJwt = makeJwt({
+      userId: "u1",
+      variables: { tenant: "acme" },
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+
+    const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        fetchCalls.push({ url, init });
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(ssoConfig), { status: 200 });
+        }
+        return new Response(JSON.stringify({ jwt: lockedJwt }), { status: 200 });
+      }),
+    );
+
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+    fetchCalls.length = 0;
+
+    storage.set(localStorageJwtKey, lockedJwt);
+    storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "tampered" }));
+
+    expect(JSON.parse(getVariablesString())).toEqual({ tenant: "acme" });
+
+    const ok = await testLogin();
+    expect(ok).toBe(true);
+    const testLoginCall = fetchCalls.find((c) => c.url.endsWith("api/auth/token"));
+    expect(testLoginCall).toBeDefined();
+    expect(JSON.parse(testLoginCall!.init!.body as string)).toEqual({});
+
+    fetchCalls.length = 0;
+    const refreshed = await refreshJwt("", { tenant: "tampered" });
+    expect(refreshed).toBe(lockedJwt);
+    const refreshCall = fetchCalls.find((c) => c.url.endsWith("api/auth/token"));
+    expect(refreshCall).toBeDefined();
+    expect(JSON.parse(refreshCall!.init!.body as string)).toEqual({});
   });
 });

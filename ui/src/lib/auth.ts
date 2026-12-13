@@ -18,6 +18,7 @@ export interface IAuthContext {
   loginWithToken: (token: string, variables?: Variables) => Promise<boolean>;
   hash: string;
   variables: Variables;
+  variablesLocked: boolean;
   updateVariables: (text: string) => Promise<boolean>;
   userName: string;
   userId: string;
@@ -120,24 +121,75 @@ export async function logout () {
   return goToLoginPage(true);
 }
 
+export const getJwtVariables = (jwt: string | null): Variables | null => {
+  if (!jwt) {
+    return null;
+  }
+  try {
+    const claims = parseJwt(jwt);
+    if (
+      claims &&
+      claims.variables &&
+      typeof claims.variables === "object" &&
+      !Array.isArray(claims.variables)
+    ) {
+      return zVariables.parse(claims.variables);
+    }
+  } catch {
+    // Ignore invalid JWT format or variables claim
+  }
+  return null;
+};
+
+export const areVariablesLocked = (jwt?: string | null): boolean => {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  try {
+    if (!getSystemConfig().ssoLoginUrl) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  const token = jwt !== undefined ? jwt : localStorage.getItem(localStorageJwtKey);
+  if (!token) {
+    return false;
+  }
+  try {
+    const claims = parseJwt(token);
+    if (
+      claims &&
+      claims.variablesEditable !== true &&
+      claims.variables &&
+      typeof claims.variables === "object" &&
+      !Array.isArray(claims.variables) &&
+      Object.keys(claims.variables).length > 0
+    ) {
+      return true;
+    }
+  } catch {
+    // Ignore invalid JWT format
+  }
+  return false;
+};
+
 export const getVariablesString = () => {
   if (typeof window === "undefined") {
     return "{}";
+  }
+  const jwt = localStorage.getItem(localStorageJwtKey);
+  if (areVariablesLocked(jwt)) {
+    const jwtVars = getJwtVariables(jwt);
+    return JSON.stringify(jwtVars ?? {});
   }
   const stored = localStorage.getItem(localStorageVariablesKey);
   if (stored != null) {
     return stored;
   }
-  const jwt = localStorage.getItem(localStorageJwtKey);
-  if (jwt) {
-    try {
-      const claims = parseJwt(jwt);
-      if (claims && claims.variables && typeof claims.variables === "object") {
-        return JSON.stringify(claims.variables);
-      }
-    } catch {
-      // Ignore invalid JWT format
-    }
+  const jwtVars = getJwtVariables(jwt);
+  if (jwtVars) {
+    return JSON.stringify(jwtVars);
   }
   return "{}";
 };
@@ -145,10 +197,11 @@ export const getVariables = (s: string): Variables => {
   return zVariables.parse(JSON.parse(s));
 };
 
-export const refreshJwt = async (token: string, vars: Variables) => {
+export const refreshJwt = async (token: string, vars?: Variables) => {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
+  const locked = areVariablesLocked();
   if (getSystemConfig().loginRequired) {
     const jwt = localStorage.getItem(localStorageJwtKey);
     if (jwt) {
@@ -167,7 +220,7 @@ export const refreshJwt = async (token: string, vars: Variables) => {
     headers,
     body: JSON.stringify({
       token: token === "" ? undefined : token,
-      variables: vars ?? {},
+      variables: locked ? undefined : (vars ?? {}),
     }),
   }).then(async (response) => {
     if (response.status !== 200) {
@@ -213,11 +266,14 @@ export const testLogin = async () => {
   if (!jwt && !token) {
     return false;
   }
-  let vars: Variables;
-  try {
-    vars = getVariables(getVariablesString());
-  } catch {
-    vars = {};
+  const locked = areVariablesLocked(jwt);
+  let vars: Variables | undefined;
+  if (!locked) {
+    try {
+      vars = getVariables(getVariablesString());
+    } catch {
+      vars = {};
+    }
   }
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (jwt) {

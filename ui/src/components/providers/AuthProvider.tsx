@@ -8,6 +8,8 @@ import {
   localStorageJwtKey,
   AuthContext,
   Variables,
+  areVariablesLocked,
+  getJwtVariables,
   getVariables,
   getVariablesString,
   refreshJwt,
@@ -32,6 +34,9 @@ const getSessionToken = async (email: string, password: string) => {
 export function AuthProvider ({ children }: { children: React.ReactNode }) {
   const [variables, setVariables] = useState<Variables>(
     getVariables(getVariablesString()),
+  );
+  const [variablesLocked, setVariablesLocked] = useState<boolean>(() =>
+    areVariablesLocked(),
   );
   const [hash, setHash] = useState<string>(getVariablesString());
   const [userName, setUserName] = useState<string>(() => {
@@ -64,6 +69,8 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
   });
 
   const updateUserInfoFromJwt = useCallback((jwt: string | null) => {
+    const locked = areVariablesLocked(jwt);
+    setVariablesLocked(locked);
     if (!jwt) {
       setUserName("");
       setUserId("");
@@ -73,6 +80,12 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
       const decoded = parseJwt(jwt);
       setUserName(decoded.userName || "");
       setUserId(decoded.userId || "");
+      if (locked) {
+        localStorage.removeItem(localStorageVariablesKey);
+        const jwtVars = getJwtVariables(jwt) ?? {};
+        setVariables(jwtVars);
+        setHash(JSON.stringify(jwtVars));
+      }
     } catch {
       setUserName("");
       setUserId("");
@@ -90,9 +103,11 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
     if (token !== "") {
       localStorage.setItem(localStorageTokenKey, token);
     }
-    localStorage.setItem(localStorageVariablesKey, JSON.stringify(vars));
-    setHash(JSON.stringify(vars));
-    setVariables(vars);
+    if (!areVariablesLocked(jwt)) {
+      localStorage.setItem(localStorageVariablesKey, JSON.stringify(vars));
+      setHash(JSON.stringify(vars));
+      setVariables(vars);
+    }
     updateUserInfoFromJwt(jwt);
     return true;
   }, [updateUserInfoFromJwt]);
@@ -125,6 +140,9 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
   );
 
   const updateVariables = useCallback(async (text: string) => {
+    if (areVariablesLocked()) {
+      return false;
+    }
     try {
       const vars = getVariables(text);
       if (isEqual(vars, getVariables(getVariablesString()))) {
@@ -147,6 +165,7 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
         loginWithToken,
         hash,
         variables,
+        variablesLocked,
         updateVariables,
         userName,
         userId,

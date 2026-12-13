@@ -7,6 +7,7 @@ import {
   RiCloseLine,
   RiEqualizerLine,
   RiEditLine,
+  RiLockLine,
   RiAlertLine,
 } from "@remixicon/react";
 import { cx } from "../lib/utils";
@@ -81,6 +82,7 @@ export function VariablesMenu ({
   unsetVariables = [],
 }: VariablesMenuProps) {
   const auth = useAuth();
+  const isReadOnly = auth.variablesLocked;
   const [isOpen, setIsOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [items, setItems] = useState<VariableItem[]>(() =>
@@ -89,7 +91,7 @@ export function VariablesMenu ({
 
   const currentItemKeys = new Set(items.map((i) => i.key.trim()));
   const missingVariables = unsetVariables.filter(
-    (v) => !(v in auth.variables) && !currentItemKeys.has(v),
+    (v) => !(v in auth.variables) && (isReadOnly || !currentItemKeys.has(v)),
   );
 
   const handleOpenChange = (open: boolean) => {
@@ -281,7 +283,11 @@ export function VariablesMenu ({
                       : "Set Variables"}
                 </span>
               </span>
-              <RiEditLine className="size-3.5 text-ctext2 dark:text-dtext2 shrink-0" />
+              {isReadOnly ? (
+                <RiLockLine className="size-3.5 text-ctext2 dark:text-dtext2 shrink-0" />
+              ) : (
+                <RiEditLine className="size-3.5 text-ctext2 dark:text-dtext2 shrink-0" />
+              )}
             </button>
           </DialogTrigger>
         </Tooltip>
@@ -290,7 +296,9 @@ export function VariablesMenu ({
           <DialogHeader>
             <DialogTitle>Variables</DialogTitle>
             <DialogDescription>
-              Set variables to simulate parameters passed when embedding a dashboard in another application.
+              {isReadOnly
+                ? "Variables are provided by your SSO login and cannot be edited."
+                : "Set variables to simulate parameters passed when embedding a dashboard in another application."}
             </DialogDescription>
           </DialogHeader>
 
@@ -308,155 +316,224 @@ export function VariablesMenu ({
                   </span>
                 </div>
               </div>
-              <Button
-                type="button"
-                variant="secondary"
-                className="shrink-0 text-xs py-1 px-2.5"
-                onClick={handleQuickAddMissing}
-              >
-                Add Missing
-              </Button>
+              {!isReadOnly && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="shrink-0 text-xs py-1 px-2.5"
+                  onClick={handleQuickAddMissing}
+                >
+                  Add Missing
+                </Button>
+              )}
             </div>
           )}
 
           <div className="space-y-3 my-2 max-h-[60vh] overflow-y-auto pr-1">
-            {items.length === 0 ? (
-              <div className="text-xs text-ctext2 dark:text-dtext2 italic py-4 text-center">
-                No variables defined.
-              </div>
-            ) : (
-              items.map((item) => (
+            {isReadOnly ? (
+              entries.map(([key, value]) => (
                 <div
-                  key={item.id}
+                  key={key}
                   className="p-3 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded-md space-y-2 text-xs shadow-sm"
                 >
-                  {/* Header Row: Key + Type Selector + Delete */}
-                  <div className="flex items-center space-x-2">
-                    <Input
-                      placeholder="Variable key"
-                      value={item.key}
-                      onChange={(e) => handleKeyChange(item.id, e.target.value)}
-                      className="flex-grow text-xs py-1"
-                    />
-                    <div className="flex border border-cb dark:border-db rounded-md overflow-hidden shrink-0">
-                      <button
-                        type="button"
-                        className={cx(
-                          "px-2.5 py-1 text-xs font-medium transition-colors",
-                          item.type === "string"
-                            ? "bg-cbg dark:bg-dbg text-ctext dark:text-dtext font-semibold"
-                            : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
-                        )}
-                        onClick={() => handleTypeChange(item.id, "string")}
-                      >
-                        String
-                      </button>
-                      <button
-                        type="button"
-                        className={cx(
-                          "px-2.5 py-1 text-xs font-medium transition-colors border-l border-cb dark:border-db",
-                          item.type === "array"
-                            ? "bg-cbg dark:bg-dbg text-ctext dark:text-dtext font-semibold"
-                            : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
-                        )}
-                        onClick={() => handleTypeChange(item.id, "array")}
-                      >
-                        Array
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveVariable(item.id)}
-                      className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded shrink-0 transition-colors"
-                      title="Delete variable"
-                    >
-                      <RiDeleteBinLine className="size-4" />
-                    </button>
+                  <div className="flex items-center justify-between space-x-2">
+                    <span className="font-mono font-semibold text-ctext dark:text-dtext break-all select-text">
+                      {key}
+                    </span>
+                    <span className="px-2 py-0.5 rounded border border-cb dark:border-db bg-cbg dark:bg-dbg text-[11px] font-medium text-ctext2 dark:text-dtext2 shrink-0">
+                      {Array.isArray(value) ? "Array" : "String"}
+                    </span>
                   </div>
-
-                  {/* Value Section */}
-                  {item.type === "string" ? (
-                    <Input
-                      placeholder="Value"
-                      value={item.stringValue}
-                      onChange={(e) =>
-                        handleStringValueChange(item.id, e.target.value)
-                      }
-                      className="w-full text-xs py-1"
-                    />
-                  ) : (
-                    <div className="space-y-1.5 pl-1">
-                      {item.arrayValues.map((arrVal, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-center space-x-1.5"
-                        >
-                          <Input
-                            placeholder={`Value ${idx + 1}`}
-                            value={arrVal}
-                            onChange={(e) =>
-                              handleArrayValueChange(
-                                item.id,
-                                idx,
-                                e.target.value,
-                              )
-                            }
-                            className="flex-grow text-xs py-1"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveArrayItem(item.id, idx)}
-                            className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded shrink-0 transition-colors"
-                            title="Remove item"
+                  {Array.isArray(value) ? (
+                    value.length === 0 ? (
+                      <div className="px-2.5 py-1.5 rounded bg-cbg dark:bg-dbg border border-cb dark:border-db text-xs text-ctext2 dark:text-dtext2 italic">
+                        Empty array
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 pl-1">
+                        {value.map((arrVal, idx) => (
+                          <div
+                            key={idx}
+                            className="px-2.5 py-1.5 rounded bg-cbg dark:bg-dbg border border-cb dark:border-db font-mono text-xs text-ctext dark:text-dtext break-all select-text"
                           >
-                            <RiCloseLine className="size-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => handleAddArrayItem(item.id)}
-                        className="text-xs text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext flex items-center space-x-1 pt-0.5 transition-colors font-medium"
-                      >
-                        <RiAddLine className="size-3.5" />
-                        <span>Add item</span>
-                      </button>
+                            {arrVal === "" ? (
+                              <span className="italic text-ctext2 dark:text-dtext2 font-sans">
+                                Empty string
+                              </span>
+                            ) : (
+                              arrVal
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : (
+                    <div className="px-2.5 py-1.5 rounded bg-cbg dark:bg-dbg border border-cb dark:border-db font-mono text-xs text-ctext dark:text-dtext break-all select-text">
+                      {value === "" ? (
+                        <span className="italic text-ctext2 dark:text-dtext2 font-sans">
+                          Empty string
+                        </span>
+                      ) : (
+                        value
+                      )}
                     </div>
                   )}
                 </div>
               ))
-            )}
+            ) : (
+              <>
+                {items.length === 0 ? (
+                  <div className="text-xs text-ctext2 dark:text-dtext2 italic py-4 text-center">
+                    No variables defined.
+                  </div>
+                ) : (
+                  items.map((item) => (
+                    <div
+                      key={item.id}
+                      className="p-3 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded-md space-y-2 text-xs shadow-sm"
+                    >
+                      {/* Header Row: Key + Type Selector + Delete */}
+                      <div className="flex items-center space-x-2">
+                        <Input
+                          placeholder="Variable key"
+                          value={item.key}
+                          onChange={(e) => handleKeyChange(item.id, e.target.value)}
+                          className="flex-grow text-xs py-1"
+                        />
+                        <div className="flex border border-cb dark:border-db rounded-md overflow-hidden shrink-0">
+                          <button
+                            type="button"
+                            className={cx(
+                              "px-2.5 py-1 text-xs font-medium transition-colors",
+                              item.type === "string"
+                                ? "bg-cbg dark:bg-dbg text-ctext dark:text-dtext font-semibold"
+                                : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
+                            )}
+                            onClick={() => handleTypeChange(item.id, "string")}
+                          >
+                            String
+                          </button>
+                          <button
+                            type="button"
+                            className={cx(
+                              "px-2.5 py-1 text-xs font-medium transition-colors border-l border-cb dark:border-db",
+                              item.type === "array"
+                                ? "bg-cbg dark:bg-dbg text-ctext dark:text-dtext font-semibold"
+                                : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
+                            )}
+                            onClick={() => handleTypeChange(item.id, "array")}
+                          >
+                            Array
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveVariable(item.id)}
+                          className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded shrink-0 transition-colors"
+                          title="Delete variable"
+                        >
+                          <RiDeleteBinLine className="size-4" />
+                        </button>
+                      </div>
 
-            <Button
-              type="button"
-              variant="secondary"
-              className="w-full py-1.5 text-xs font-medium flex items-center justify-center space-x-1"
-              onClick={handleAddVariable}
-            >
-              <RiAddLine className="size-3.5 inline" />
-              <span>Add Variable</span>
-            </Button>
+                      {/* Value Section */}
+                      {item.type === "string" ? (
+                        <Input
+                          placeholder="Value"
+                          value={item.stringValue}
+                          onChange={(e) =>
+                            handleStringValueChange(item.id, e.target.value)
+                          }
+                          className="w-full text-xs py-1"
+                        />
+                      ) : (
+                        <div className="space-y-1.5 pl-1">
+                          {item.arrayValues.map((arrVal, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-center space-x-1.5"
+                            >
+                              <Input
+                                placeholder={`Value ${idx + 1}`}
+                                value={arrVal}
+                                onChange={(e) =>
+                                  handleArrayValueChange(
+                                    item.id,
+                                    idx,
+                                    e.target.value,
+                                  )
+                                }
+                                className="flex-grow text-xs py-1"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveArrayItem(item.id, idx)}
+                                className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded shrink-0 transition-colors"
+                                title="Remove item"
+                              >
+                                <RiCloseLine className="size-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => handleAddArrayItem(item.id)}
+                            className="text-xs text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext flex items-center space-x-1 pt-0.5 transition-colors font-medium"
+                          >
+                            <RiAddLine className="size-3.5" />
+                            <span>Add item</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="w-full py-1.5 text-xs font-medium flex items-center justify-center space-x-1"
+                  onClick={handleAddVariable}
+                >
+                  <RiAddLine className="size-3.5 inline" />
+                  <span>Add Variable</span>
+                </Button>
+              </>
+            )}
           </div>
 
           <DialogFooter className="mt-4 flex items-center justify-end space-x-2">
-            <Button
-              type="button"
-              variant="secondary"
-              className="py-1.5 px-3 text-xs font-medium"
-              onClick={handleCancel}
-              disabled={isSaving}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="primary"
-              className="py-1.5 px-3 text-xs font-medium"
-              onClick={handleSave}
-              disabled={isSaving}
-            >
-              {isSaving ? "Saving..." : "Save"}
-            </Button>
+            {isReadOnly ? (
+              <Button
+                type="button"
+                variant="secondary"
+                className="py-1.5 px-3 text-xs font-medium"
+                onClick={handleCancel}
+              >
+                Close
+              </Button>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="py-1.5 px-3 text-xs font-medium"
+                  onClick={handleCancel}
+                  disabled={isSaving}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  className="py-1.5 px-3 text-xs font-medium"
+                  onClick={handleSave}
+                  disabled={isSaving}
+                >
+                  {isSaving ? "Saving..." : "Save"}
+                </Button>
+              </>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

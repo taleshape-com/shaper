@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"shaper/server/core"
 	"shaper/server/web/webutil"
 	"strings"
@@ -108,6 +109,23 @@ func validateVariables(mixedMap map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// hasLockedSSOVariables reports whether an SSO user JWT carries variables provided by the IdP
+// that must remain read-only. Variables set later via Shaper's variable editor on an SSO JWT that
+// originally had no variables carry variablesEditable=true and remain editable.
+func hasLockedSSOVariables(app *core.App, actor *core.Actor, claims jwt.MapClaims) (map[string]any, bool) {
+	if app.SSOLoginURL == "" || actor == nil || actor.Type != core.ActorUser {
+		return nil, false
+	}
+	if editable, ok := claims["variablesEditable"].(bool); ok && editable {
+		return nil, false
+	}
+	existingVars, ok := claims["variables"].(map[string]any)
+	if !ok || len(existingVars) == 0 {
+		return nil, false
+	}
+	return existingVars, true
 }
 
 func resolveCLILongLivedPermissions(app *core.App, requested *[]string) ([]string, error) {
@@ -230,6 +248,11 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 						return c.JSON(http.StatusForbidden, map[string]string{"error": "Missing required permission: " + core.PermissionGenerateJWT})
 					}
 
+					existingSSOVars, variablesLocked := hasLockedSSOVariables(app, actor, claims)
+					if variablesLocked && hasVariablesField && !reflect.DeepEqual(existingSSOVars, varsMap) {
+						return c.JSON(http.StatusForbidden, map[string]string{"error": "Variables set by SSO cannot be modified"})
+					}
+
 					var cliPermissions []string
 					if loginRequest.LongLived {
 						if (actor.Type != core.ActorUser && (app.LoginRequired || actor.Type != core.ActorNoAuth)) || loginRequest.DashboardID != "" {
@@ -263,11 +286,17 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 					if loginRequest.DashboardID != "" {
 						newClaims["dashboardId"] = loginRequest.DashboardID
 					}
-					if hasVariablesField {
+					if variablesLocked {
+						delete(newClaims, "variablesEditable")
+					} else if hasVariablesField {
 						if len(varsMap) > 0 {
 							newClaims["variables"] = varsMap
+							if app.SSOLoginURL != "" && actor.Type == core.ActorUser {
+								newClaims["variablesEditable"] = true
+							}
 						} else {
 							delete(newClaims, "variables")
+							delete(newClaims, "variablesEditable")
 						}
 					}
 					newToken := jwt.NewWithClaims(jwt.SigningMethodHS256, newClaims)
