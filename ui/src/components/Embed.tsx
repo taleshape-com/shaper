@@ -56,10 +56,12 @@ const PasswordDialog = ({
   open,
   onSubmit,
   error,
+  container,
 }: {
   open: boolean;
   onSubmit: (password: string) => void;
   error?: string;
+  container?: HTMLElement | null;
 }) => {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -70,8 +72,8 @@ const PasswordDialog = ({
   };
 
   return (
-    <Dialog open={open}>
-      <DialogContent className="max-w-md">
+    <Dialog open={open} modal={false}>
+      <DialogContent className="max-w-md" container={container}>
         <DialogHeader>
           <DialogTitle>{translate("Password Required")}</DialogTitle>
           <DialogDescription>
@@ -130,9 +132,11 @@ const PasswordDialog = ({
 export function EmbedComponent ({
   initialProps,
   updateSubscriber,
+  container,
 }: {
   initialProps: EmbedProps;
   updateSubscriber: (updateFn: (props: Partial<EmbedProps>) => void) => void;
+  container?: HTMLElement;
 }) {
   const [props, setProps] = useState<EmbedProps>(initialProps);
   const { onVarsChanged, onTitleChanged, getJwt } = props;
@@ -240,6 +244,13 @@ export function EmbedComponent ({
     return newJwt;
   }, [baseUrl, getJwt, props.dashboardId, waitForPassword]);
 
+  const dialogContainer =
+    container &&
+    typeof document !== "undefined" &&
+    !document.documentElement.classList.contains("shaper-scope")
+      ? container
+      : undefined;
+
   return (
     <DarkModeProvider>
       <Dashboard
@@ -256,6 +267,7 @@ export function EmbedComponent ({
           open={showPasswordDialog}
           onSubmit={handlePasswordSubmit}
           error={passwordError}
+          container={dialogContainer}
         />
       )}
     </DarkModeProvider>

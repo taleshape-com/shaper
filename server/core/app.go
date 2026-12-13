@@ -11,6 +11,7 @@ import (
 	"net/mail"
 	"shaper/server/util"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -465,12 +466,15 @@ func (app *App) setupStreamAndConsumer() error {
 	if err != nil {
 		return fmt.Errorf("failed to get state consumer start sequence: %w", err)
 	}
+	streamState := stream.CachedInfo().State
 	// If NATS has less data than seq in DB we only process new messages in NATS.
 	// This likely means we restored a snapshot with empty NATS.
 	consumerCfg := jetstream.OrderedConsumerConfig{}
-	if startSeq <= stream.CachedInfo().State.LastSeq {
+	var targetSeq uint64
+	if streamState.Msgs > 0 && startSeq <= streamState.LastSeq {
 		consumerCfg.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
 		consumerCfg.OptStartSeq = startSeq
+		targetSeq = streamState.LastSeq
 	} else {
 		consumerCfg.DeliverPolicy = jetstream.DeliverNewPolicy
 	}
@@ -573,11 +577,72 @@ func (app *App) setupStreamAndConsumer() error {
 		app.TaskConsumeCtx = taskConsumeCtx
 	}
 
-	stateConsumeCtx, err := stateConsumer.Consume(app.HandleState)
+	var catchUpDone chan struct{}
+	var progressCh chan struct{}
+	if targetSeq > 0 {
+		if info := stateConsumer.CachedInfo(); info == nil || info.NumPending > 0 {
+			catchUpDone = make(chan struct{})
+			progressCh = make(chan struct{}, 1)
+		}
+	}
+
+	var catchUpOnce sync.Once
+	stateHandler := func(msg jetstream.Msg) {
+		app.HandleState(msg)
+		if catchUpDone != nil {
+			select {
+			case progressCh <- struct{}{}:
+			default:
+			}
+			if meta, err := msg.Metadata(); err == nil && meta.Sequence.Stream >= targetSeq {
+				catchUpOnce.Do(func() {
+					close(catchUpDone)
+				})
+			}
+		}
+	}
+
+	stateConsumeCtx, err := stateConsumer.Consume(stateHandler)
 	if err != nil {
 		return fmt.Errorf("failed to consume state: %w", err)
 	}
 	app.StateConsumeCtx = stateConsumeCtx
+
+	if catchUpDone != nil {
+		app.Logger.Info("Waiting for state DB to catch up with NATS",
+			slog.Uint64("start_seq", startSeq),
+			slog.Uint64("target_seq", targetSeq),
+		)
+		const catchUpIdleTimeout = 30 * time.Second
+		timer := time.NewTimer(catchUpIdleTimeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-catchUpDone:
+				app.Logger.Info("State DB caught up with NATS", slog.Uint64("target_seq", targetSeq))
+				return nil
+			case <-progressCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(catchUpIdleTimeout)
+			case <-timer.C:
+				checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				info, infoErr := stateConsumer.Info(checkCtx)
+				checkCancel()
+				if infoErr == nil && info.NumPending == 0 {
+					app.Logger.Info("State DB caught up with NATS (no pending messages)", slog.Uint64("target_seq", targetSeq))
+					return nil
+				}
+				stateConsumeCtx.Stop()
+				app.StateConsumeCtx = nil
+				return fmt.Errorf("timed out waiting for state DB to catch up with NATS (target seq %d)", targetSeq)
+			}
+		}
+	}
 
 	return nil
 }

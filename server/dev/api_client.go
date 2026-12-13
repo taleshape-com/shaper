@@ -149,12 +149,28 @@ func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequir
 	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
 		return newAPIKeyClient(baseURL, apiKey)
 	}
+	var legacy string
+	if len(legacyAuthFile) > 0 {
+		legacy = legacyAuthFile[0]
+	}
 	if !loginRequired {
+		if token := resolveAuthTokenForURL(baseURL, authFilePath, legacy); token != "" {
+			authManager := NewAuthManager(ctx, baseURL, authFilePath, false)
+			if legacy != "" {
+				authManager.SetLegacyAuthFile(legacy)
+			}
+			if err := authManager.EnsureSession(); err == nil {
+				if client, err := NewAPIClient(ctx, baseURL, authManager); err == nil {
+					return client, nil
+				}
+			}
+			fmt.Println("Warning: stored credentials found but session could not be established. Using unauthenticated client.")
+		}
 		return newOpenClient(baseURL), nil
 	}
 	authManager := NewAuthManager(ctx, baseURL, authFilePath, true)
-	if len(legacyAuthFile) > 0 && legacyAuthFile[0] != "" {
-		authManager.SetLegacyAuthFile(legacyAuthFile[0])
+	if legacy != "" {
+		authManager.SetLegacyAuthFile(legacy)
 	}
 	if err := authManager.EnsureSession(); err != nil {
 		return nil, err

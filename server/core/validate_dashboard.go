@@ -34,14 +34,15 @@ func (e *safeValidationError) Error() string {
 }
 
 var (
-	pivotKeywordRegex      = regexp.MustCompile(`(?i)\bPIVOT\b`)
-	conversionStringRegex  = regexp.MustCompile(`(?i)Could not convert string\s+'(?:[^']|'')*'\s+to\s+([A-Za-z0-9_()\[\], ]+)`)
-	conversionTypeRegex    = regexp.MustCompile(`(?i)Unimplemented type for cast\s*\(([^)]+)\)`)
-	conversionGeneralRegex = regexp.MustCompile(`(?i)Conversion Error:\s*Failed to cast value(?:[^:]*?)\s+to\s+type\s+([A-Za-z0-9_()\[\], ]+)`)
-	doubleQuotedIdentRegex = regexp.MustCompile(`"([^"]+)"`)
-	sqlWordTokenRegex      = regexp.MustCompile(`[A-Za-z0-9_]+`)
-	candidateBindingsRegex = regexp.MustCompile(`(?is)\n?\s*Candidate bindings:.*$`)
-	didYouMeanRegex        = regexp.MustCompile(`(?is)\n?\s*Did you mean:.*$`)
+	pivotKeywordRegex       = regexp.MustCompile(`(?i)\bPIVOT\b`)
+	conversionStringRegex   = regexp.MustCompile(`(?i)Could not convert string\s+'(?:[^']|'')*'\s+to\s+([A-Za-z0-9_()\[\], ]+)`)
+	conversionTypeRegex     = regexp.MustCompile(`(?i)Unimplemented type for cast\s*\(([^)]+)\)`)
+	conversionTypeCastRegex = regexp.MustCompile(`(?i)Conversion Error:\s*Type\s+\S.*?\s+can't be cast (?:as|to)\s+`)
+	conversionGeneralRegex  = regexp.MustCompile(`(?i)Conversion Error:\s*Failed to cast value(?:[^:]*?)\s+to\s+type\s+([A-Za-z0-9_()\[\], ]+)`)
+	doubleQuotedIdentRegex  = regexp.MustCompile(`"([^"]+)"`)
+	sqlWordTokenRegex       = regexp.MustCompile(`[A-Za-z0-9_]+`)
+	candidateBindingsRegex  = regexp.MustCompile(`(?is)\n?\s*Candidate bindings:.*$`)
+	didYouMeanRegex         = regexp.MustCompile(`(?is)\n?\s*Did you mean:.*$`)
 )
 
 // ValidateDashboard validates a Shaper dashboard SQL document. When
@@ -182,7 +183,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 }
 
 func containsPivotKeyword(sqlString string) bool {
-	stripped := stripSingleQuotedStrings(sqlString)
+	stripped := stripStringsAndComments(sqlString)
 	stripped = stripDoubleQuotedIdentifiers(stripped)
 	return pivotKeywordRegex.MatchString(stripped)
 }
@@ -279,6 +280,17 @@ func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive
 		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
 	}
 
+	// Safe compile-time type-level conversion errors (e.g. casting an incompatible
+	// type to a Shaper UNION type like RELOAD, DATEPICKER, or LINECHART). These
+	// contain only SQL type names and no row values, except on PIVOT-tainted
+	// queries where a STRUCT type could embed data-derived column names.
+	if hasDuckDBErrorPrefix(msg, "Conversion Error:") && conversionTypeCastRegex.MatchString(msg) {
+		if pivotSensitive {
+			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (details redacted for PIVOT query)", queryNum)
+		}
+		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
+	}
+
 	// Any other error during Phase 1 (e.g. CSV sniffing Invalid Input Error or
 	// IO Error reading external files) goes through the fail-closed sanitizer.
 	return sanitizeRuntimeError(queryNum, err)
@@ -304,7 +316,7 @@ func extractSQLTokens(sqlString string) map[string]bool {
 			tokens[strings.ToLower(m[1])] = true
 		}
 	}
-	stripped := stripSingleQuotedStrings(sqlString)
+	stripped := stripStringsAndComments(sqlString)
 	for _, tok := range sqlWordTokenRegex.FindAllString(stripped, -1) {
 		tokens[strings.ToLower(tok)] = true
 	}
