@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -112,15 +111,41 @@ func applyCustomHeaders(req *http.Request) error {
 	return nil
 }
 
-func resolveAuthToken(authFile string) string {
+// cleanupLegacyAuthFile removes any legacy ./.shaper-auth file next to configPath
+// and logs that it was deleted.
+func cleanupLegacyAuthFile(configPath string) {
+	legacyPath, err := resolvePathRelativeToConfig(defaultAuthFile, configPath)
+	if err != nil || legacyPath == "" {
+		return
+	}
+	info, err := os.Lstat(legacyPath)
+	if err != nil || info.IsDir() {
+		return
+	}
+	if err := os.Remove(legacyPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "Warning: found legacy auth file %s but could not remove it: %v\n", legacyPath, err)
+		}
+		return
+	}
+	fmt.Fprintf(os.Stderr, "Removed legacy auth file %s (CLI credentials are now stored in the user config directory)\n", legacyPath)
+}
+
+func resolveAuthTokenForURL(baseURL string, store *CredentialStore) string {
 	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
 		return apiKey
 	}
-	if authFile != "" {
-		if tokenBytes, err := os.ReadFile(authFile); err == nil {
-			if trimmed := strings.TrimSpace(string(tokenBytes)); trimmed != "" {
-				return trimmed
-			}
+	if baseURL != "" {
+		var err error
+		if store == nil {
+			store, err = DefaultCredentialStore()
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not open credential store: %v\n", err)
+		} else if token, err := store.GetToken(baseURL); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not read credential store: %v\n", err)
+		} else if token != "" {
+			return token
 		}
 	}
 	return ""
@@ -142,7 +167,7 @@ func newCLIHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-func fetchSystemConfig(ctx context.Context, baseURL string, authFile ...string) (SystemConfig, error) {
+func fetchSystemConfig(ctx context.Context, baseURL string, store *CredentialStore) (SystemConfig, error) {
 	var cfg SystemConfig
 	base := strings.TrimSuffix(baseURL, "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/system/config", nil)
@@ -152,11 +177,7 @@ func fetchSystemConfig(ctx context.Context, baseURL string, authFile ...string) 
 	if err := applyCustomHeaders(req); err != nil {
 		return cfg, err
 	}
-	var authFilePath string
-	if len(authFile) > 0 {
-		authFilePath = authFile[0]
-	}
-	if token := resolveAuthToken(authFilePath); token != "" && req.Header.Get("Authorization") == "" {
+	if token := resolveAuthTokenForURL(baseURL, store); token != "" && req.Header.Get("Authorization") == "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	client := newCLIHTTPClient(15 * time.Second)
@@ -182,14 +203,14 @@ type AuthManager struct {
 	ctx           context.Context
 	baseURL       string
 	allowedOrigin string
-	authFile      string
+	credStore     *CredentialStore
 	loginRequired bool
 	noOpen        bool
 	sessionToken  string
 	mu            sync.Mutex
 }
 
-func NewAuthManager(ctx context.Context, baseURL, authFile string, loginRequired bool) *AuthManager {
+func NewAuthManager(ctx context.Context, baseURL string, store *CredentialStore, loginRequired bool) *AuthManager {
 	trimmedBase := strings.TrimSuffix(baseURL, "/")
 	var allowedOrigin string
 	if parsed, err := url.Parse(trimmedBase); err == nil && parsed.Scheme != "" && parsed.Host != "" {
@@ -202,9 +223,21 @@ func NewAuthManager(ctx context.Context, baseURL, authFile string, loginRequired
 		ctx:           ctx,
 		baseURL:       trimmedBase,
 		allowedOrigin: allowedOrigin,
-		authFile:      authFile,
+		credStore:     store,
 		loginRequired: loginRequired,
 	}
+}
+
+func (a *AuthManager) getCredentialStoreLocked() (*CredentialStore, error) {
+	if a.credStore != nil {
+		return a.credStore, nil
+	}
+	store, err := DefaultCredentialStore()
+	if err != nil {
+		return nil, err
+	}
+	a.credStore = store
+	return store, nil
 }
 
 func (a *AuthManager) SetNoOpen(noOpen bool) {
@@ -230,10 +263,12 @@ func (a *AuthManager) SessionToken() (string, error) {
 	defer a.mu.Unlock()
 
 	if a.sessionToken == "" {
-		if token, err := os.ReadFile(a.authFile); err == nil {
-			if trimmed := strings.TrimSpace(string(token)); trimmed != "" {
-				a.sessionToken = trimmed
-			}
+		if store, err := a.getCredentialStoreLocked(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not open credential store: %v\n", err)
+		} else if token, err := store.GetToken(a.baseURL); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not read credential store: %v\n", err)
+		} else if token != "" {
+			a.sessionToken = token
 		}
 	}
 
@@ -364,24 +399,27 @@ func (a *AuthManager) promptForLoginLocked() (string, error) {
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)
 
-	if err := a.saveTokenLocked(token); err != nil {
+	savedLocation, err := a.saveTokenLocked(token)
+	if err != nil {
 		return "", err
 	}
-	fmt.Fprintf(os.Stdout, "\nAuthentication successful!\n\nToken saved to %s\n", a.authFile)
+	fmt.Fprintf(os.Stdout, "\nAuthentication successful!\n\nToken saved to %s\n", savedLocation)
 	return token, nil
 }
 
-func (a *AuthManager) saveTokenLocked(token string) error {
-	dir := filepath.Dir(a.authFile)
-	if dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("failed to create auth directory: %w", err)
-		}
+func (a *AuthManager) saveTokenLocked(token string) (string, error) {
+	store, err := a.getCredentialStoreLocked()
+	if err != nil {
+		return "", err
 	}
-	if err := os.WriteFile(a.authFile, []byte(token+"\n"), 0o600); err != nil {
-		return fmt.Errorf("failed to save auth token: %w", err)
+	if err := store.SetToken(a.baseURL, token); err != nil {
+		return "", fmt.Errorf("failed to save auth token: %w", err)
 	}
-	return nil
+	normalized, _ := normalizeServerURL(a.baseURL)
+	if normalized == "" {
+		normalized = a.baseURL
+	}
+	return fmt.Sprintf("%s (for %s)", store.Path(), normalized), nil
 }
 
 func setCORSHeaders(w http.ResponseWriter, origin string) {

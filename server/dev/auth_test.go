@@ -48,15 +48,15 @@ func TestFetchSystemConfig_SendsAuthAndCustomHeaders(t *testing.T) {
 	defer srv.Close()
 
 	tmpDir := t.TempDir()
-	authFile := filepath.Join(tmpDir, ".shaper-auth")
+	store := NewCredentialStore(filepath.Join(tmpDir, "credentials.json"))
 	testToken := makeTestJWT(t, time.Now().Add(time.Hour))
-	if err := os.WriteFile(authFile, []byte(testToken+"\n"), 0o600); err != nil {
-		t.Fatalf("failed to write auth file: %v", err)
+	if err := store.SetToken(srv.URL, testToken); err != nil {
+		t.Fatalf("failed to write credential store: %v", err)
 	}
 
 	t.Setenv("SHAPER_HEADERS", "X-Proxy-Token: proxy-secret-123")
 
-	cfg, err := fetchSystemConfig(context.Background(), srv.URL, authFile)
+	cfg, err := fetchSystemConfig(context.Background(), srv.URL, store)
 	if err != nil {
 		t.Fatalf("fetchSystemConfig failed: %v", err)
 	}
@@ -108,9 +108,13 @@ func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 
 			tmpDir := t.TempDir()
 			cfgPath := filepath.Join(tmpDir, "shaper.json")
-			authFile := filepath.Join(tmpDir, ".shaper-auth")
+			credsFile := filepath.Join(tmpDir, "credentials.json")
+			legacyFile := filepath.Join(tmpDir, ".shaper-auth")
 			if err := SaveConfig(cfgPath, Config{URL: srv.URL, Directory: tmpDir}); err != nil {
 				t.Fatalf("SaveConfig failed: %v", err)
+			}
+			if err := os.WriteFile(legacyFile, []byte("old-token\n"), 0o600); err != nil {
+				t.Fatalf("failed to write legacy auth file: %v", err)
 			}
 
 			origStdout := os.Stdout
@@ -126,7 +130,7 @@ func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- RunLoginCommand(ctx, cfgPath, "", authFile, true)
+				errCh <- RunLoginCommand(ctx, cfgPath, "", credsFile, true)
 			}()
 
 			// Read stdout until the callback port is printed, then send a token to it
@@ -198,12 +202,15 @@ func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 				t.Fatalf("RunLoginCommand returned error: %v", loginErr)
 			}
 
-			savedBytes, err := os.ReadFile(authFile)
+			savedToken, err := NewCredentialStore(credsFile).GetToken(srv.URL)
 			if err != nil {
-				t.Fatalf("failed to read saved auth file: %v", err)
+				t.Fatalf("failed to read saved credentials: %v", err)
 			}
-			if strings.TrimSpace(string(savedBytes)) != expectedToken {
-				t.Fatalf("expected saved token %q, got %q", expectedToken, strings.TrimSpace(string(savedBytes)))
+			if savedToken != expectedToken {
+				t.Fatalf("expected saved token %q, got %q", expectedToken, savedToken)
+			}
+			if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
+				t.Fatalf("expected RunLoginCommand to remove legacy .shaper-auth, stat err=%v", err)
 			}
 		})
 	}
@@ -262,12 +269,12 @@ func TestAPIClient_SendsCustomHeadersAndBearerTokenDirectlyWithoutTokenEndpoint(
 	defer srv.Close()
 
 	tmpDir := t.TempDir()
-	authFile := filepath.Join(tmpDir, ".shaper-auth")
-	if err := os.WriteFile(authFile, []byte(cliJWT+"\n"), 0o600); err != nil {
-		t.Fatalf("failed to write auth file: %v", err)
+	store := NewCredentialStore(filepath.Join(tmpDir, "credentials.json"))
+	if err := store.SetToken(srv.URL, cliJWT); err != nil {
+		t.Fatalf("failed to store token: %v", err)
 	}
 
-	auth := NewAuthManager(context.Background(), srv.URL, authFile, true)
+	auth := NewAuthManager(context.Background(), srv.URL, store, true)
 
 	client, err := NewAPIClient(context.Background(), srv.URL, auth)
 	if err != nil {
@@ -281,7 +288,7 @@ func TestAPIClient_SendsCustomHeadersAndBearerTokenDirectlyWithoutTokenEndpoint(
 	resp.Body.Close()
 
 	if tokenEndpointCalled {
-		t.Errorf("expected /api/auth/token NOT to be called when .shaper-auth contains a JWT")
+		t.Errorf("expected /api/auth/token NOT to be called when credential store contains a JWT")
 	}
 	if apiReqCustomHeader != "cf-id-42" {
 		t.Errorf("expected API request CF-Access-Client-Id='cf-id-42', got %q", apiReqCustomHeader)
@@ -293,11 +300,11 @@ func TestAPIClient_SendsCustomHeadersAndBearerTokenDirectlyWithoutTokenEndpoint(
 	t.Run("expired JWT fails locally without calling /api/auth/token", func(t *testing.T) {
 		tokenEndpointCalled = false
 		expiredJWT := makeTestJWT(t, time.Now().Add(-time.Hour))
-		expiredFile := filepath.Join(tmpDir, ".shaper-auth-expired")
-		if err := os.WriteFile(expiredFile, []byte(expiredJWT+"\n"), 0o600); err != nil {
-			t.Fatalf("failed to write expired auth file: %v", err)
+		expiredStore := NewCredentialStore(filepath.Join(tmpDir, "credentials-expired.json"))
+		if err := expiredStore.SetToken(srv.URL, expiredJWT); err != nil {
+			t.Fatalf("failed to store expired token: %v", err)
 		}
-		expiredAuth := NewAuthManager(context.Background(), srv.URL, expiredFile, true)
+		expiredAuth := NewAuthManager(context.Background(), srv.URL, expiredStore, true)
 		_, err := NewAPIClient(context.Background(), srv.URL, expiredAuth)
 		if err == nil {
 			t.Fatal("expected error for expired JWT, got nil")
@@ -323,7 +330,7 @@ func TestCLIHTTPClient_DoesNotLeakHeadersOnCrossOriginRedirect(t *testing.T) {
 	}))
 	defer proxySrv.Close()
 
-	_, err := fetchSystemConfig(context.Background(), proxySrv.URL, "")
+	_, err := fetchSystemConfig(context.Background(), proxySrv.URL, NewCredentialStore(filepath.Join(t.TempDir(), "credentials.json")))
 	if err == nil {
 		t.Fatal("expected error when proxy redirects to external login page")
 	}
@@ -337,21 +344,8 @@ func TestCLIHTTPClient_DoesNotLeakHeadersOnCrossOriginRedirect(t *testing.T) {
 
 func TestResolveAPIKeyAndCLIClient(t *testing.T) {
 	tmpDir := t.TempDir()
-	authFile := filepath.Join(tmpDir, ".shaper-auth")
+	store := NewCredentialStore(filepath.Join(tmpDir, "credentials.json"))
 	fileToken := makeTestJWT(t, time.Now().Add(time.Hour))
-	if err := os.WriteFile(authFile, []byte(fileToken+"\n"), 0o600); err != nil {
-		t.Fatalf("failed to write auth file: %v", err)
-	}
-
-	// SHAPER_API_KEY takes precedence over SHAPER_DEPLOY_API_KEY and .shaper-auth
-	t.Setenv(deployAPIKeyEnv, "shaperkey.deployid.0123456789abcdef")
-	if got := resolveAuthToken(authFile); got != "shaperkey.deployid.0123456789abcdef" {
-		t.Fatalf("expected SHAPER_DEPLOY_API_KEY, got %q", got)
-	}
-	t.Setenv(apiKeyEnv, "shaperkey.agentid.0123456789abcdef")
-	if got := resolveAuthToken(authFile); got != "shaperkey.agentid.0123456789abcdef" {
-		t.Fatalf("expected SHAPER_API_KEY, got %q", got)
-	}
 
 	var gotCreateAuth, gotSaveAuth string
 	var gotTemporary bool
@@ -374,7 +368,21 @@ func TestResolveAPIKeyAndCLIClient(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := newCLIClient(context.Background(), srv.URL, authFile, true)
+	if err := store.SetToken(srv.URL, fileToken); err != nil {
+		t.Fatalf("failed to store token: %v", err)
+	}
+
+	// SHAPER_API_KEY takes precedence over SHAPER_DEPLOY_API_KEY and credential store
+	t.Setenv(deployAPIKeyEnv, "shaperkey.deployid.0123456789abcdef")
+	if got := resolveAuthTokenForURL(srv.URL, store); got != "shaperkey.deployid.0123456789abcdef" {
+		t.Fatalf("expected SHAPER_DEPLOY_API_KEY, got %q", got)
+	}
+	t.Setenv(apiKeyEnv, "shaperkey.agentid.0123456789abcdef")
+	if got := resolveAuthTokenForURL(srv.URL, store); got != "shaperkey.agentid.0123456789abcdef" {
+		t.Fatalf("expected SHAPER_API_KEY, got %q", got)
+	}
+
+	client, err := newCLIClient(context.Background(), srv.URL, store, true)
 	if err != nil {
 		t.Fatalf("newCLIClient failed: %v", err)
 	}

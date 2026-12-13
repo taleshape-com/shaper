@@ -12,26 +12,23 @@ import (
 	"strings"
 )
 
-func RunSchemaCommand(ctx context.Context, configPath, urlOverride, authFile string) error {
+func RunSchemaCommand(ctx context.Context, configPath, urlOverride, credentialsFile string) error {
 	cfg, err := LoadConfig(configPath, urlOverride)
 	if err != nil {
 		return err
 	}
 
-	if authFile == "" {
-		authFile = defaultAuthFile
-	}
-	authFilePath, err := resolvePathRelativeToConfig(authFile, configPath)
+	store, err := CredentialStoreForPath(credentialsFile)
 	if err != nil {
 		return err
 	}
 
-	sysCfg, err := fetchSystemConfig(ctx, cfg.URL, authFilePath)
+	sysCfg, err := fetchSystemConfig(ctx, cfg.URL, store)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, authFilePath, sysCfg.LoginRequired)
+	client, err := newCLIClient(ctx, cfg.URL, store, sysCfg.LoginRequired)
 	if err != nil {
 		return err
 	}

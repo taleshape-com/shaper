@@ -4,26 +4,25 @@ package dev
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 )
 
-func RunLoginCommand(ctx context.Context, configPath, urlOverride, authFile string, noOpen bool) error {
+func RunLoginCommand(ctx context.Context, configPath, urlOverride, credentialsFile string, noOpen bool) error {
 	cfg, err := loadOrPromptConfig(configPath, urlOverride)
 	if err != nil {
 		return err
 	}
 
-	if authFile == "" {
-		authFile = defaultAuthFile
-	}
-	authFilePath, err := resolvePathRelativeToConfig(authFile, configPath)
+	store, err := CredentialStoreForPath(credentialsFile)
 	if err != nil {
-		return fmt.Errorf("failed to resolve auth file path: %w", err)
+		return err
 	}
 
 	fmt.Println("Connecting to Shaper at: " + cfg.URL)
 
-	systemCfg, sysErr := fetchSystemConfig(ctx, cfg.URL, authFilePath)
+	systemCfg, sysErr := fetchSystemConfig(ctx, cfg.URL, store)
 	if sysErr != nil && !isAuthOrProxyBlockError(sysErr) {
 		return sysErr
 	}
@@ -33,13 +32,59 @@ func RunLoginCommand(ctx context.Context, configPath, urlOverride, authFile stri
 		loginRequired = systemCfg.LoginRequired
 	}
 
-	authManager := NewAuthManager(ctx, cfg.URL, authFilePath, loginRequired)
+	authManager := NewAuthManager(ctx, cfg.URL, store, loginRequired)
 	authManager.SetNoOpen(noOpen)
 
 	if !loginRequired {
 		fmt.Println("Already logged in.")
+		cleanupLegacyAuthFile(configPath)
 		return nil
 	}
 
-	return authManager.Login()
+	if err := authManager.Login(); err != nil {
+		return err
+	}
+	cleanupLegacyAuthFile(configPath)
+	return nil
+}
+
+func RunLogoutCommand(configPath, urlOverride, credentialsFile string) error {
+	store, err := CredentialStoreForPath(credentialsFile)
+	if err != nil {
+		return err
+	}
+
+	var serverURL string
+	if strings.TrimSpace(urlOverride) != "" {
+		cfg, err := normalizeConfig(Config{URL: urlOverride})
+		if err != nil {
+			return err
+		}
+		serverURL = cfg.URL
+	} else {
+		cfg, err := LoadConfig(configPath, urlOverride)
+		if err != nil {
+			if errors.Is(err, ErrConfigNotFound) {
+				return fmt.Errorf("no config file found; specify the server with --url or create a shaper.json config file")
+			}
+			return err
+		}
+		serverURL = cfg.URL
+	}
+
+	removed, err := store.DeleteToken(serverURL)
+	if err != nil {
+		return err
+	}
+	normalized, _ := normalizeServerURL(serverURL)
+	if normalized == "" {
+		normalized = serverURL
+	}
+	if !removed {
+		fmt.Printf("No stored credentials found for %s\n", normalized)
+	} else {
+		fmt.Printf("Logged out of %s (removed from %s)\n", normalized, store.Path())
+	}
+	cleanupLegacyAuthFile(configPath)
+	return nil
 }

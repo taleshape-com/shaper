@@ -99,7 +99,7 @@ type deployHTTPClient interface {
 	Actor() string
 }
 
-func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile string, validateOnly bool) error {
+func RunDeployCommand(ctx context.Context, configPath, urlOverride, credentialsFile string, validateOnly bool) error {
 	cfg, err := LoadConfig(configPath, urlOverride)
 	if err != nil {
 		return err
@@ -117,20 +117,17 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, authFile str
 	fmt.Println("Current time: ", time.Now().Format(time.RFC3339))
 	fmt.Println()
 
-	if authFile == "" {
-		authFile = defaultAuthFile
-	}
-	authFilePath, err := resolvePathRelativeToConfig(authFile, configPath)
-	if err != nil {
-		return fmt.Errorf("failed to resolve auth file path: %w", err)
-	}
-
-	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, authFilePath)
+	store, err := CredentialStoreForPath(credentialsFile)
 	if err != nil {
 		return err
 	}
 
-	client, err := newCLIClient(ctx, cfg.URL, authFilePath, systemCfg.LoginRequired)
+	systemCfg, err := fetchSystemConfig(ctx, cfg.URL, store)
+	if err != nil {
+		return err
+	}
+
+	client, err := newCLIClient(ctx, cfg.URL, store, systemCfg.LoginRequired)
 	if err != nil {
 		return fmt.Errorf("deploy failed (set %s or %s, or log in): %w", apiKeyEnv, deployAPIKeyEnv, err)
 	}
