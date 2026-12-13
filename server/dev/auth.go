@@ -152,10 +152,12 @@ func resolveAuthTokenForURL(baseURL, explicitAuthFile, legacyAuthFile string) st
 		return readTokenFile(explicitAuthFile)
 	}
 	if baseURL != "" {
-		if store, err := DefaultCredentialStore(); err == nil {
-			if token, err := store.GetToken(baseURL); err == nil && token != "" {
-				return token
-			}
+		if store, err := DefaultCredentialStore(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not open credential store: %v\n", err)
+		} else if token, err := store.GetToken(baseURL); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not read credential store: %v\n", err)
+		} else if token != "" {
+			return token
 		}
 	}
 	if legacyAuthFile != "" {
@@ -257,12 +259,6 @@ func (a *AuthManager) SetLegacyAuthFile(path string) {
 	a.legacyAuthFile = path
 }
 
-func (a *AuthManager) SetCredentialStore(store *CredentialStore) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.credStore = store
-}
-
 func (a *AuthManager) getCredentialStoreLocked() (*CredentialStore, error) {
 	if a.credStore != nil {
 		return a.credStore, nil
@@ -301,10 +297,12 @@ func (a *AuthManager) SessionToken() (string, error) {
 		if a.authFile != "" {
 			a.sessionToken = readTokenFile(a.authFile)
 		} else {
-			if store, err := a.getCredentialStoreLocked(); err == nil {
-				if token, err := store.GetToken(a.baseURL); err == nil && token != "" {
-					a.sessionToken = token
-				}
+			if store, err := a.getCredentialStoreLocked(); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not open credential store: %v\n", err)
+			} else if token, err := store.GetToken(a.baseURL); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not read credential store: %v\n", err)
+			} else if token != "" {
+				a.sessionToken = token
 			}
 			if a.sessionToken == "" && a.legacyAuthFile != "" {
 				if legacyToken := readTokenFile(a.legacyAuthFile); legacyToken != "" {

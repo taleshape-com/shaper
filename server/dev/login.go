@@ -74,6 +74,9 @@ func RunLogoutCommand(configPath, urlOverride, authFile string) error {
 	} else {
 		cfg, err := LoadConfig(configPath, urlOverride)
 		if err != nil {
+			if errors.Is(err, ErrConfigNotFound) {
+				return fmt.Errorf("no config file found; specify the server with --url or create a shaper.json config file")
+			}
 			return err
 		}
 		serverURL = cfg.URL
@@ -96,5 +99,11 @@ func RunLogoutCommand(configPath, urlOverride, authFile string) error {
 		return nil
 	}
 	fmt.Printf("Logged out of %s (removed from %s)\n", normalized, store.Path())
+
+	if legacyPath, err := resolvePathRelativeToConfig(defaultAuthFile, configPath); err == nil {
+		if _, err := os.Stat(legacyPath); err == nil {
+			fmt.Fprintf(os.Stderr, "Note: legacy auth file %s still exists; remove it to fully log out\n", legacyPath)
+		}
+	}
 	return nil
 }
