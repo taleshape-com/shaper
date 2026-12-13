@@ -403,7 +403,7 @@ func (a *AuthManager) promptForLoginLocked() (string, error) {
 		}
 	}()
 
-	loginURL := fmt.Sprintf("%s/dev-login?port=%d&state=%s", a.baseURL, port, expectedState)
+	loginURL := fmt.Sprintf("%s/dev-login?port=%d&state=%s", a.baseURL, port, url.QueryEscape(expectedState))
 	fmt.Fprintf(os.Stdout, "\nDev auth callback listening on port %d\n\n", port)
 	if !a.noOpen {
 		fmt.Fprintf(os.Stdout, "Opening %s ...\n", loginURL)
