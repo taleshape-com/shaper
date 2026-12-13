@@ -145,27 +145,13 @@ type cliClient interface {
 	Actor() string
 }
 
-func newCLIClient(ctx context.Context, baseURL, authFilePath string, loginRequired bool, legacyAuthFile ...string) (cliClient, error) {
-	authCfg := cliAuthConfig{explicitAuthFile: authFilePath}
-	if len(legacyAuthFile) > 0 {
-		authCfg.legacyAuthFile = legacyAuthFile[0]
-	}
-	return newCLIClientWithAuth(ctx, baseURL, loginRequired, authCfg)
-}
-
-func newCLIClientWithAuth(ctx context.Context, baseURL string, loginRequired bool, authCfg cliAuthConfig) (cliClient, error) {
+func newCLIClient(ctx context.Context, baseURL string, store *CredentialStore, loginRequired bool) (cliClient, error) {
 	if apiKey := resolveAPIKeyFromEnv(); apiKey != "" {
 		return newAPIKeyClient(baseURL, apiKey)
 	}
 	if !loginRequired {
-		if token := resolveAuthTokenWithConfig(baseURL, authCfg); token != "" {
-			authManager := NewAuthManager(ctx, baseURL, authCfg.explicitAuthFile, false)
-			if authCfg.credStore != nil {
-				authManager.SetCredentialStore(authCfg.credStore)
-			}
-			if authCfg.legacyAuthFile != "" {
-				authManager.SetLegacyAuthFile(authCfg.legacyAuthFile)
-			}
+		if token := resolveAuthTokenForURL(baseURL, store); token != "" {
+			authManager := NewAuthManager(ctx, baseURL, store, false)
 			if err := authManager.EnsureSession(); err == nil {
 				if client, err := NewAPIClient(ctx, baseURL, authManager); err == nil {
 					return client, nil
@@ -175,13 +161,7 @@ func newCLIClientWithAuth(ctx context.Context, baseURL string, loginRequired boo
 		}
 		return newOpenClient(baseURL), nil
 	}
-	authManager := NewAuthManager(ctx, baseURL, authCfg.explicitAuthFile, true)
-	if authCfg.credStore != nil {
-		authManager.SetCredentialStore(authCfg.credStore)
-	}
-	if authCfg.legacyAuthFile != "" {
-		authManager.SetLegacyAuthFile(authCfg.legacyAuthFile)
-	}
+	authManager := NewAuthManager(ctx, baseURL, store, true)
 	if err := authManager.EnsureSession(); err != nil {
 		return nil, err
 	}
