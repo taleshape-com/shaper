@@ -697,7 +697,8 @@ const DataView = ({
               <div
                 key={sectionIndex}
                 id={toCssId(`${keyPrefix}content${sectionIndex}`)}
-                className={cx("shaper-section-content grid grid-cols-1 ml-4", {
+                className={cx("shaper-section-content grid grid-cols-1 ml-4 transition-opacity duration-200", {
+                  "opacity-50 print:opacity-100": loading && !fullscreenId,
                   "@sm:grid-cols-2 print:grid-cols-2": numQueriesInSection > 1,
                   "@sm:grid-cols-3 print:grid-cols-3":
                     numQueriesInSection === 3 && section.queries.every(q => q.render.type === "value"),
@@ -899,54 +900,71 @@ const DataView = ({
       {safeCSS && (
         <style dangerouslySetInnerHTML={{ __html: safeCSS }} />
       )}
-      <div className={cx("shaper-custom-dashboard-header", { "mx-4 mt-6 mb-6": !!data.headerImage })} data-header-image={data.headerImage}>
-        {data.headerImage && (
-          <img
-            src={data.headerImage}
-            alt="Header Image"
-            className="max-h-16 object-contain"
-          />
+      <div className="min-h-full">
+        {loading && (
+          <div
+            aria-hidden="true"
+            className="shaper-loading-bar sticky top-0 z-[45] h-0 pointer-events-none print:hidden"
+          >
+            <div className="h-1 w-full overflow-hidden bg-cbga dark:bg-dbga">
+              <div className="h-full w-1/3 rounded-full bg-cprimary dark:bg-dprimary animate-loadingBar" />
+            </div>
+          </div>
+        )}
+        <div className={cx("shaper-custom-dashboard-header", { "mx-4 mt-6 mb-6": !!data.headerImage })} data-header-image={data.headerImage}>
+          {data.headerImage && (
+            <img
+              src={data.headerImage}
+              alt="Header Image"
+              className="max-h-16 object-contain"
+            />
+          )}
+        </div>
+        {renderSections(sections, "", true)}
+        {
+          numContentSections === 0 && !sections.some((s) => s.type === "tabs") ? (
+            <div className="mt-32 flex flex-col items-center justify-center text-ctext2 dark:text-dtext2">
+              <RiLayoutFill
+                className="mx-auto size-9"
+                aria-hidden={true}
+              />
+              <p className="mt-3 font-medium">
+                {translate("Nothing to show yet")}
+              </p>
+            </div>
+          ) : null
+        }
+        <div
+          className={cx("shaper-custom-dashboard-footer", {
+            "grow mx-4 mt-14 pb-4 flex items-end": !!data.footerLink,
+          })}
+          data-footer-link={data.footerLink}
+          data-footer-link-text={data.footerLinkText}
+        >
+          {data.footerLink && (/^(https?:|mailto:)/i.test(data.footerLink) ? (
+            <a
+              href={data.footerLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="no-underline text-ctext2 dark:text-dtext2 text-xs"
+            >{data.footerLinkText || data.footerLink.replace(/^(https?:\/\/)|(mailto:)/, "")}</a>
+          ) : (
+            <span className="text-ctext2 dark:text-dtext2 text-xs">{data.footerLinkText || data.footerLink}</span>
+          ))}
+        </div>
+        {loading && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="shaper-loading-indicator sticky bottom-0 h-0 z-[45] pointer-events-none w-full flex justify-center print:hidden"
+          >
+            <div className="absolute bottom-6 flex items-center gap-2.5 px-4 py-2 rounded-full bg-cbgi dark:bg-dbgi text-ctexti dark:text-dtexti shadow-lg text-sm font-medium whitespace-nowrap">
+              <RiLoader3Fill className="size-5 fill-ctexti dark:fill-dtexti animate-spin shrink-0" aria-hidden="true" />
+              <span>{translate("Loading...")}</span>
+            </div>
+          </div>
         )}
       </div>
-      {renderSections(sections, "", true)}
-      {
-        numContentSections === 0 && !sections.some((s) => s.type === "tabs") ? (
-          <div className="mt-32 flex flex-col items-center justify-center text-ctext2 dark:text-dtext2">
-            <RiLayoutFill
-              className="mx-auto size-9"
-              aria-hidden={true}
-            />
-            <p className="mt-3 font-medium">
-              {translate("Nothing to show yet")}
-            </p>
-          </div>
-        ) : null
-      }
-      <div
-        className={cx("shaper-custom-dashboard-footer", {
-          "grow mx-4 mt-14 pb-4 flex items-end": !!data.footerLink,
-        })}
-        data-footer-link={data.footerLink}
-        data-footer-link-text={data.footerLinkText}
-      >
-        {data.footerLink && (/^(https?:|mailto:)/i.test(data.footerLink) ? (
-          <a
-            href={data.footerLink}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="no-underline text-ctext2 dark:text-dtext2 text-xs"
-          >{data.footerLinkText || data.footerLink.replace(/^(https?:\/\/)|(mailto:)/, "")}</a>
-        ) : (
-          <span className="text-ctext2 dark:text-dtext2 text-xs">{data.footerLinkText || data.footerLink}</span>
-        ))}
-      </div>
-      {loading && (
-        <div className="sticky bottom-0 h-0 z-50 pointer-events-none w-full relative">
-          <div className="p-1 bg-cbgs dark:bg-dbgs rounded-md shadow-md absolute right-2 bottom-2">
-            <RiLoader3Fill className="size-7 fill-ctext dark:fill-dtext animate-spin" />
-          </div>
-        </div>
-      )}
     </div>
   </ChartHoverProvider></DateFormatContext.Provider>);
 };
