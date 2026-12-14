@@ -5,6 +5,7 @@ package core
 import (
 	"fmt"
 	"path/filepath"
+	"shaper/server/util"
 	"strings"
 )
 
@@ -60,6 +61,26 @@ var disallowedTaskStatements = [][]string{
 	{"PRAGMA"},
 }
 
+var transactionControlStatements = [][]string{
+	{"BEGIN"},
+	{"COMMIT"},
+	{"ROLLBACK"},
+	{"ABORT"},
+}
+
+// isTransactionControlStatement returns true for SQL statements that start or
+// end a transaction. These must be rejected when Shaper manages an active
+// transaction (e.g. for PostgreSQL SET LOCAL session variable isolation).
+func isTransactionControlStatement(sqlString string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	for _, stmt := range transactionControlStatements {
+		if matchesPrefix(upper, stmt) {
+			return true
+		}
+	}
+	return false
+}
+
 // Some SQL statements are only used for their side effects and should not be shown on the dashboard.
 // We ignore case and extra whitespace when matching the statements
 func isSideEffect(app *App, sqlString string) bool {
@@ -92,27 +113,33 @@ func matchesPrefix(upperSql string, prefix []string) bool {
 }
 
 // disallowedDashboardFunctions lists DuckDB functions that execute DML on an
-// attached remote database, open new remote connections, send arbitrary SQL to
-// a remote database, or intentionally raise arbitrary error messages (which
+// attached remote database, open new remote connections (which bypass attached
+// database transactions and SET LOCAL session variables), send arbitrary SQL to
+// a remote database or dynamically execute SQL inside DuckDB, modify PostgreSQL
+// session variables, or intentionally raise arbitrary error messages (which
 // could exfiltrate data through error output).
-// Read-oriented scan functions (*_scan, *_scan_pushdown) are intentionally
-// allowed because DuckDB generates their pushdown queries internally.
 var disallowedDashboardFunctions = []string{
 	"postgres_execute",
 	"postgres_attach",
 	"postgres_configure_pool",
+	"postgres_query",
+	"postgres_scan",
+	"postgres_scan_pushdown",
 	"mysql_execute",
 	"mysql_attach",
 	"sqlite_attach",
 	"error",
 	"set_config",
-	"postgres_query",
+	"query",
+	"json_execute_serialized_sql",
 }
 
-// stripStringsAndComments replaces the contents of single-quoted SQL string
-// literals and SQL comments (-- line comments and /* */ block comments) with
-// spaces so function-name checks do not false-positive on text inside strings
-// or comments (e.g. WHERE msg LIKE '%error(%' or -- handle error(s)).
+// stripStringsAndComments replaces the contents of SQL string literals
+// (single-quoted, E-strings, and dollar-quoted $tag$...$tag$) and SQL comments
+// (-- line comments and nested /* */ block comments) with spaces so
+// function-name checks do not false-positive on text inside strings or comments
+// and cannot be desynchronized by quotes inside dollar-quoted strings or
+// double-quoted identifiers.
 func stripStringsAndComments(sql string) string {
 	var sb strings.Builder
 	sb.Grow(len(sql))
@@ -152,33 +179,81 @@ func stripStringsAndComments(sql string) string {
 					i++
 				}
 			}
+			i--
 			continue
 		}
 
-		// E-string with backslash escapes: E'...'
-		if (c == 'E' || c == 'e') && i+1 < len(sql) && sql[i+1] == '\'' {
-			sb.WriteByte(c)
-			sb.WriteByte('\'')
-			i += 2
+		// Double-quoted identifier: copy verbatim (preserving quoted function
+		// names like "postgres_execute"() for detection) while preventing any
+		// single quotes inside the identifier from starting a string literal.
+		if c == '"' {
+			sb.WriteByte('"')
+			i++
 			for i < len(sql) {
-				if sql[i] == '\\' && i+1 < len(sql) {
-					sb.WriteString("  ")
-					i += 2
-					continue
+				if sql[i] == '"' {
+					if i+1 < len(sql) && sql[i+1] == '"' {
+						sb.WriteString(`""`)
+						i += 2
+						continue
+					}
+					sb.WriteByte('"')
+					break
 				}
-				if sql[i] == '\'' {
-					if i+1 < len(sql) && sql[i+1] == '\'' {
+				sb.WriteByte(sql[i])
+				i++
+			}
+			continue
+		}
+
+		// Dollar-quoted string ($tag$...$tag$, including $$...$$): blank interior
+		if c == '$' {
+			if tag, ok := util.MatchDollarQuoteTag(sql, i); ok {
+				sb.WriteString(tag)
+				i += len(tag)
+				for i < len(sql) {
+					if strings.HasPrefix(sql[i:], tag) {
+						sb.WriteString(tag)
+						i += len(tag) - 1
+						break
+					}
+					sb.WriteByte(' ')
+					i++
+				}
+				continue
+			}
+		}
+
+		// E-string with backslash escapes: E'...' (only when E is not part of a preceding identifier, e.g. CASE'...')
+		if (c == 'E' || c == 'e') && i+1 < len(sql) && sql[i+1] == '\'' {
+			prevIsIdent := false
+			if i > 0 {
+				prev := sql[i-1]
+				prevIsIdent = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_'
+			}
+			if !prevIsIdent {
+				sb.WriteByte(c)
+				sb.WriteByte('\'')
+				i += 2
+				for i < len(sql) {
+					if sql[i] == '\\' && i+1 < len(sql) {
 						sb.WriteString("  ")
 						i += 2
 						continue
 					}
-					sb.WriteByte('\'')
-					break
+					if sql[i] == '\'' {
+						if i+1 < len(sql) && sql[i+1] == '\'' {
+							sb.WriteString("  ")
+							i += 2
+							continue
+						}
+						sb.WriteByte('\'')
+						break
+					}
+					sb.WriteByte(' ')
+					i++
 				}
-				sb.WriteByte(' ')
-				i++
+				continue
 			}
-			continue
 		}
 
 		// Regular single-quoted string
@@ -653,6 +728,28 @@ func findClosingParen(sql string, startPos int) (int, error) {
 	depth := 0
 	for i := startPos; i < len(sql); i++ {
 		c := sql[i]
+		// Skip line comments
+		if c == '-' && !inSingleQuote && !inDoubleQuote && i+1 < len(sql) && sql[i+1] == '-' {
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Skip dollar-quoted strings
+		if c == '$' && !inSingleQuote && !inDoubleQuote {
+			if tag, ok := util.MatchDollarQuoteTag(sql, i); ok {
+				i += len(tag)
+				for i < len(sql) {
+					if strings.HasPrefix(sql[i:], tag) {
+						i += len(tag) - 1
+						break
+					}
+					i++
+				}
+				continue
+			}
+		}
 		// Skip block comments
 		if c == '/' && !inSingleQuote && !inDoubleQuote && i+1 < len(sql) && sql[i+1] == '*' {
 			commentDepth := 1

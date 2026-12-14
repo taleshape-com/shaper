@@ -3,12 +3,14 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,6 +64,14 @@ func setupRLSSchema(t *testing.T, connStr string) {
 		`CREATE POLICY tenant_isolation ON tenants USING (tenant_id = current_setting('shaper.tenant_id'))`,
 		`GRANT SELECT ON tenants TO shaper_reader`,
 		`ALTER TABLE tenants FORCE ROW LEVEL SECURITY`,
+
+		// Table with array-based RLS policy to verify PG text[] literal quoting
+		`CREATE TABLE tenant_regions (id SERIAL PRIMARY KEY, region TEXT NOT NULL, data TEXT NOT NULL)`,
+		`INSERT INTO tenant_regions (region, data) VALUES ('us-east', 'r1'), ('eu-west', 'r2'), ('admin', 'secret')`,
+		`ALTER TABLE tenant_regions ENABLE ROW LEVEL SECURITY`,
+		`CREATE POLICY region_isolation ON tenant_regions USING (region = ANY(current_setting('shaper.regions')::text[]))`,
+		`GRANT SELECT ON tenant_regions TO shaper_reader`,
+		`ALTER TABLE tenant_regions FORCE ROW LEVEL SECURITY`,
 	}
 	for _, stmt := range stmts {
 		_, err := db.Exec(stmt)
@@ -90,6 +100,8 @@ func newTestAppWithPg(t *testing.T, pgConnStr string, opts ...func(*App)) *App {
 	duckdbPath := t.TempDir() + "/test.duckdb"
 	ddb, err := sqlx.Open("duckdb", duckdbPath)
 	require.NoError(t, err)
+	// Match production: never reuse DuckDB connections across requests.
+	ddb.SetMaxIdleConns(0)
 	t.Cleanup(func() { ddb.Close() })
 
 	initSQL := fmt.Sprintf("INSTALL postgres; LOAD postgres; ATTACH '%s' AS pgdb (TYPE POSTGRES);", pgConnStr)
@@ -102,11 +114,20 @@ func newTestAppWithPg(t *testing.T, pgConnStr string, opts ...func(*App)) *App {
 		DuckDB:              ddb,
 		DuckDBDSN:           duckdbPath,
 		Logger:              logger,
-		PgSessionVarsPrefix: "shaper",
+		PgSessionVarsPrefix: DefaultPgSessionVarsPrefix,
 	}
 	for _, opt := range opts {
 		opt(app)
 	}
+
+	// Match production initialization order: disable pg_use_ctid_scan before
+	// locking DuckDB configuration.
+	if !app.NoPgSessionVars {
+		require.NoError(t, disablePgCtidScanIfAvailable(context.Background(), ddb))
+	}
+	_, err = ddb.Exec("SET lock_configuration = true")
+	require.NoError(t, err)
+
 	return app
 }
 
@@ -121,56 +142,166 @@ func TestPgSessionVarsIntegration(t *testing.T) {
 	setupRLSSchema(t, connStr)
 	readerConn := readerConnStr(connStr)
 
-	t.Run("tenant A sees only its data", func(t *testing.T) {
+	t.Run("tenant isolation and no variable leakage on shared App", func(t *testing.T) {
 		app := newTestAppWithPg(t, readerConn)
 		ctx := context.Background()
 		dashSQL := "SELECT tenant_id, data FROM pgdb.public.tenants ORDER BY data;"
-		result, err := QueryDashboard(app, ctx, DashboardQuery{
+
+		// Request 1: tenant-a
+		resultA, err := QueryDashboard(app, ctx, DashboardQuery{
 			ID: "rls-a", Content: dashSQL,
 		}, url.Values{}, map[string]any{"tenant_id": "tenant-a"})
 		require.NoError(t, err)
-		require.Len(t, result.Sections, 1)
-		rows := result.Sections[0].Queries[0].Rows
-		assert.Len(t, rows, 2)
-		for _, row := range rows {
+		require.Len(t, resultA.Sections, 1)
+		rowsA := resultA.Sections[0].Queries[0].Rows
+		assert.Len(t, rowsA, 2)
+		for _, row := range rowsA {
 			assert.Equal(t, "tenant-a", row[0])
 		}
-	})
 
-	t.Run("tenant B sees only its data", func(t *testing.T) {
-		app := newTestAppWithPg(t, readerConn)
-		ctx := context.Background()
-		dashSQL := "SELECT tenant_id, data FROM pgdb.public.tenants ORDER BY data;"
-		result, err := QueryDashboard(app, ctx, DashboardQuery{
+		// Request 2 on SAME App: tenant-b
+		resultB, err := QueryDashboard(app, ctx, DashboardQuery{
 			ID: "rls-b", Content: dashSQL,
 		}, url.Values{}, map[string]any{"tenant_id": "tenant-b"})
 		require.NoError(t, err)
-		require.Len(t, result.Sections, 1)
-		rows := result.Sections[0].Queries[0].Rows
-		assert.Len(t, rows, 1)
-		assert.Equal(t, "tenant-b", rows[0][0])
+		require.Len(t, resultB.Sections, 1)
+		rowsB := resultB.Sections[0].Queries[0].Rows
+		assert.Len(t, rowsB, 1)
+		assert.Equal(t, "tenant-b", rowsB[0][0])
+
+		// Request 3 on SAME App: no variables -> must NOT inherit tenant-b.
+		// Note: In PostgreSQL, once a custom placeholder GUC (shaper.tenant_id)
+		// has been set via SET LOCAL on a backend connection and rolled back,
+		// PostgreSQL resets its value to '' (empty string) rather than removing
+		// the placeholder, so current_setting('shaper.tenant_id') either errors
+		// (fresh connection) or returns '' (0 matching rows, never tenant-b).
+		resultNone, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "rls-none", Content: dashSQL,
+		}, url.Values{}, map[string]any{})
+		if err == nil {
+			require.Len(t, resultNone.Sections, 1)
+			assert.Empty(t, resultNone.Sections[0].Queries[0].Rows, "expected 0 rows when no tenant_id variable is passed, got leaked rows: %v", resultNone.Sections[0].Queries[0].Rows)
+		}
 	})
 
-	t.Run("no variable leakage between requests", func(t *testing.T) {
+	t.Run("concurrent requests on shared App stay isolated", func(t *testing.T) {
+		app := newTestAppWithPg(t, readerConn)
 		ctx := context.Background()
 		dashSQL := "SELECT tenant_id, data FROM pgdb.public.tenants ORDER BY data;"
 
-		app1 := newTestAppWithPg(t, readerConn)
-		result1, err := QueryDashboard(app1, ctx, DashboardQuery{
-			ID: "leak-1", Content: dashSQL,
-		}, url.Values{}, map[string]any{"tenant_id": "tenant-a"})
-		require.NoError(t, err)
-		require.Len(t, result1.Sections, 1)
-		assert.Len(t, result1.Sections[0].Queries[0].Rows, 2)
+		type testCase struct {
+			tenant   string
+			expected int
+		}
+		cases := []testCase{
+			{"tenant-a", 2},
+			{"tenant-b", 1},
+			{"tenant-c", 1},
+		}
 
-		app2 := newTestAppWithPg(t, readerConn)
-		result2, err := QueryDashboard(app2, ctx, DashboardQuery{
-			ID: "leak-2", Content: dashSQL,
+		var wg sync.WaitGroup
+		for i := 0; i < 12; i++ {
+			tc := cases[i%len(cases)]
+			wg.Add(1)
+			go func(idx int, tc testCase) {
+				defer wg.Done()
+				res, err := QueryDashboard(app, ctx, DashboardQuery{
+					ID: fmt.Sprintf("conc-%d", idx), Content: dashSQL,
+				}, url.Values{}, map[string]any{"tenant_id": tc.tenant})
+				if !assert.NoError(t, err) {
+					return
+				}
+				if !assert.Len(t, res.Sections, 1) {
+					return
+				}
+				rows := res.Sections[0].Queries[0].Rows
+				assert.Len(t, rows, tc.expected)
+				for _, row := range rows {
+					assert.Equal(t, tc.tenant, row[0])
+				}
+			}(i, tc)
+		}
+		wg.Wait()
+	})
+
+	t.Run("query error cleans up transaction without leaking to next request", func(t *testing.T) {
+		app := newTestAppWithPg(t, readerConn)
+		ctx := context.Background()
+
+		_, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "err-q", Content: "SELECT * FROM pgdb.public.nonexistent_table;",
+		}, url.Values{}, map[string]any{"tenant_id": "tenant-a"})
+		assert.Error(t, err)
+
+		res, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "after-err", Content: "SELECT tenant_id, data FROM pgdb.public.tenants ORDER BY data;",
 		}, url.Values{}, map[string]any{"tenant_id": "tenant-c"})
 		require.NoError(t, err)
-		require.Len(t, result2.Sections, 1)
-		assert.Len(t, result2.Sections[0].Queries[0].Rows, 1)
-		assert.Equal(t, "tenant-c", result2.Sections[0].Queries[0].Rows[0][0])
+		require.Len(t, res.Sections, 1)
+		assert.Len(t, res.Sections[0].Queries[0].Rows, 1)
+		assert.Equal(t, "tenant-c", res.Sections[0].Queries[0].Rows[0][0])
+	})
+
+	t.Run("transaction control statements are rejected when PG session vars are active", func(t *testing.T) {
+		app := newTestAppWithPg(t, readerConn)
+		ctx := context.Background()
+
+		for _, txStmt := range []string{"COMMIT;", "ROLLBACK;", "BEGIN;", "ABORT;"} {
+			_, err := QueryDashboard(app, ctx, DashboardQuery{
+				ID:      "tx-block",
+				Content: txStmt + " SELECT tenant_id FROM pgdb.public.tenants;",
+			}, url.Values{}, map[string]any{"tenant_id": "tenant-a"})
+			require.Error(t, err, "expected %s to be rejected", txStmt)
+			assert.Contains(t, err.Error(), "Disallowed SQL statement")
+		}
+	})
+
+	t.Run("array variables prevent comma injection into PG text[] RLS", func(t *testing.T) {
+		app := newTestAppWithPg(t, readerConn)
+		ctx := context.Background()
+		dashSQL := "SELECT region, data FROM pgdb.public.tenant_regions ORDER BY region;"
+
+		// Attempt comma injection to gain access to 'admin'
+		res, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "arr-inj", Content: dashSQL,
+		}, url.Values{}, map[string]any{
+			"regions": []any{"us-east,admin", "eu-west"},
+		})
+		require.NoError(t, err)
+		require.Len(t, res.Sections, 1)
+		rows := res.Sections[0].Queries[0].Rows
+		// Only 'eu-west' matches; 'us-east,admin' is treated as one literal element, NOT 'us-east' + 'admin'.
+		require.Len(t, rows, 1)
+		assert.Equal(t, "eu-west", rows[0][0])
+	})
+
+	t.Run("SQL injection payload in variable value is safely escaped", func(t *testing.T) {
+		app := newTestAppWithPg(t, readerConn)
+		ctx := context.Background()
+		dashSQL := "SELECT tenant_id, data FROM pgdb.public.tenants ORDER BY data;"
+
+		res, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "sqli-var", Content: dashSQL,
+		}, url.Values{}, map[string]any{
+			"tenant_id": `\'; SET LOCAL shaper.tenant_id = 'tenant-b'; --`,
+		})
+		require.NoError(t, err)
+		require.Len(t, res.Sections, 1)
+		assert.Empty(t, res.Sections[0].Queries[0].Rows)
+	})
+
+	t.Run("CSV download enforces RLS session variables", func(t *testing.T) {
+		app := newTestAppWithPg(t, readerConn)
+		ctx := context.Background()
+		dashSQL := "SELECT tenant_id, data FROM pgdb.public.tenants ORDER BY data;"
+		_, err := app.Sqlite.Exec(`INSERT INTO apps (id, name, content, type, created_at, updated_at) VALUES ('dl-rls', 'DL RLS', ?, 'dashboard', datetime('now'), datetime('now'))`, dashSQL)
+		require.NoError(t, err)
+
+		var buf bytes.Buffer
+		err = StreamQueryCSV(app, ctx, "dl-rls", url.Values{}, 0, map[string]any{"tenant_id": "tenant-b"}, &buf)
+		require.NoError(t, err)
+		assert.Contains(t, buf.String(), "tenant-b,data-b1")
+		assert.NotContains(t, buf.String(), "tenant-a")
 	})
 
 	t.Run("disabled with NoPgSessionVars", func(t *testing.T) {
@@ -189,7 +320,6 @@ func TestPgSessionVarsIntegration(t *testing.T) {
 	})
 
 	t.Run("custom prefix", func(t *testing.T) {
-		// Set up a separate policy using a custom prefix
 		db, err := sql.Open("postgres", connStr)
 		require.NoError(t, err)
 		defer db.Close()

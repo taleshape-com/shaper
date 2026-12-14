@@ -80,7 +80,7 @@ func prepareDownloadQuery(
 	variables map[string]any,
 ) (*sqlx.Conn, func(), string, string, string, error) {
 	if queryID == -1 {
-		discConn, discCleanup, err := app.getDashboardConn(ctx, variables)
+		discConn, discInPgTx, discCleanup, err := app.getDashboardConn(ctx, variables)
 		if err != nil {
 			return nil, nil, "", "", "", err
 		}
@@ -105,7 +105,7 @@ func prepareDownloadQuery(
 				return false, err
 			},
 		}
-		discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks)
+		discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks, discInPgTx)
 		if err != nil {
 			discCleanup()
 			return nil, nil, "", "", "", err
@@ -137,9 +137,13 @@ func prepareDownloadQuery(
 		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
 	}
 
-	conn, cleanup, err := app.getDashboardConn(ctx, variables)
+	conn, inPgTx, cleanup, err := app.getDashboardConn(ctx, variables)
 	if err != nil {
 		return nil, nil, "", "", "", err
+	}
+	if inPgTx && isTransactionControlStatement(query) {
+		cleanup()
+		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
 	}
 
 	targetReached := false
@@ -158,7 +162,7 @@ func prepareDownloadQuery(
 		},
 	}
 
-	exec, err = newSQLExecRunner(app, ctx, conn, dashboardID, sqls, params, variables, hooks)
+	exec, err = newSQLExecRunner(app, ctx, conn, dashboardID, sqls, params, variables, hooks, inPgTx)
 	if err != nil {
 		cleanup()
 		return nil, nil, "", "", "", fmt.Errorf("failed to get variable prefix: %w", err)
@@ -541,6 +545,9 @@ func StreamQueryXLSX(
 			if rows != nil {
 				_ = rows.Close()
 			}
+			if err != nil {
+				return fmt.Errorf("error executing query: %w", err)
+			}
 			return fmt.Errorf("Error cleaning up vars in query %d: %v", queryID, cleanupErr)
 		}
 	}
@@ -804,7 +811,7 @@ func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []s
 	}
 
 	var err error
-	exec, err = newSQLExecRunner(app, ctx, conn, "", sqlQueries, queryParams, variables, hooks)
+	exec, err = newSQLExecRunner(app, ctx, conn, "", sqlQueries, queryParams, variables, hooks, false)
 	if err != nil {
 		return "", "", err
 	}

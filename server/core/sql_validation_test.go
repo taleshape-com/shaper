@@ -93,16 +93,24 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Error In E-string", `SELECT E'can\'t call error(handler)' AS msg`, true},
 		{"Error After E-string", `SELECT E'safe\'' || error('x')`, false},
 
-		// Remote database functions: arbitrary SQL (blocked)
+		// Remote database functions: arbitrary SQL & unattached connections (blocked)
 		{"Postgres Query", "SELECT * FROM postgres_query('catalog', 'SELECT 1')", false},
+		{"Postgres Scan", "SELECT * FROM postgres_scan('connstr', 'schema', 'table')", false},
+		{"Postgres Scan Pushdown", "SELECT * FROM postgres_scan_pushdown('connstr', 'schema', 'table')", false},
 		{"MySQL Query", "SELECT * FROM mysql_query('catalog', 'SELECT 1')", true},
 
-		// Remote database functions: scan/pushdown (allowed — DuckDB generates the SQL)
-		{"Postgres Scan", "SELECT * FROM postgres_scan('catalog', 'schema', 'table')", true},
-		{"Postgres Scan Pushdown", "SELECT * FROM postgres_scan_pushdown('catalog', 'schema', 'table')", true},
+		// Remote database functions: non-postgres scan/pushdown
 		{"MySQL Scan", "SELECT * FROM mysql_scan('catalog', 'schema', 'table')", true},
 		{"MySQL Scan Pushdown", "SELECT * FROM mysql_scan_pushdown('catalog', 'schema', 'table')", true},
 		{"SQLite Scan", "SELECT * FROM sqlite_scan('file.db', 'table')", true},
+
+		// Dynamic SQL execution functions (blocked — could invoke any disallowed function)
+		{"DuckDB Query Function", "SELECT * FROM query('SELECT 1')", false},
+		{"DuckDB Query Function Quoted", `SELECT * FROM "query"('SELECT 1')`, false},
+		{"DuckDB Query Function Case Insensitive", "SELECT * FROM QUERY('SELECT 1')", false},
+		{"DuckDB Query Function In String", "SELECT 'query(1)' AS label", true},
+		{"Not Query Function", "SELECT my_query(1) FROM t", true},
+		{"JSON Execute Serialized SQL", "SELECT * FROM json_execute_serialized_sql('{}')", false},
 
 		// set_config blocked (prevents overriding PostgreSQL session variables)
 		{"Set Config Direct", "SELECT set_config('shaper.tenant_id', 'evil', true)", false},
@@ -110,6 +118,16 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Set Config Case Insensitive", "SELECT SET_CONFIG('x', 'y', true)", false},
 		{"Set Config In String", "SELECT 'set_config is a function' AS label", true},
 		{"Set Config In Comment", "SELECT 1 -- set_config('x', 'y', true)", true},
+
+		// Parser desync bypass regression tests
+		{"Dollar-Quote Desync Postgres Execute", `SELECT $$'$$ AS a, postgres_execute($$pgdb$$, $$SET LOCAL shaper.tenant_id = 'evil'$$) AS b, $$'$$ AS c`, false},
+		{"Dollar-Quote Desync Tagged", `SELECT $tag$'$tag$ AS a, set_config($$shaper.tenant_id$$, $$evil$$, true) AS b, $tag$'$tag$ AS c`, false},
+		{"Dollar-Quote Desync Error", `SELECT $$'$$ AS a, error($$leaked$$) AS b, $$'$$ AS c`, false},
+		{"Function Name Inside Dollar-Quote Allowed", `SELECT $$postgres_execute('pgdb', 'x')$$ AS label`, true},
+		{"Double-Quote Identifier Single-Quote Desync", `SELECT 1 AS "'", error(chr(80)), 1 AS "'"`, false},
+		{"Double-Quote Identifier Postgres Execute Desync", `SELECT 1 AS "'", * FROM postgres_execute($$pgdb$$, $$x$$), (SELECT 1 AS "'")`, false},
+		{"Adjacent Block Comment Before Disallowed Function", `SELECT /* */postgres_execute('catalog', 'x')`, false},
+		{"Identifier Ending With E Before Single Quote Desync", `SELECT CASE'abc\' || error('x') || ''`, false},
 
 		// Edge Cases
 		{"Leading Spaces", "   SELECT 1", true},
@@ -126,6 +144,17 @@ func TestIsAllowedStatement(t *testing.T) {
 			assert.Equal(t, tt.expected, IsAllowedStatement(nil, tt.sql), "SQL: %s", tt.sql)
 		})
 	}
+}
+
+func TestIsTransactionControlStatement(t *testing.T) {
+	assert.True(t, isTransactionControlStatement("BEGIN"))
+	assert.True(t, isTransactionControlStatement("  begin transaction;"))
+	assert.True(t, isTransactionControlStatement("BEGIN READ ONLY"))
+	assert.True(t, isTransactionControlStatement("COMMIT"))
+	assert.True(t, isTransactionControlStatement("ROLLBACK;"))
+	assert.True(t, isTransactionControlStatement("ABORT"))
+	assert.False(t, isTransactionControlStatement("SELECT 1"))
+	assert.False(t, isTransactionControlStatement("SET VARIABLE x = 'commit'"))
 }
 
 func TestIsAllowedTaskStatement(t *testing.T) {

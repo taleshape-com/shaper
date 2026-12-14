@@ -50,14 +50,15 @@ type sqlExecHooks struct {
 // sqlExecRunner is the single canonical execution engine for Shaper dashboard SQL,
 // shared by QueryDashboard, ValidateDashboardDownload, and StreamQuery*.
 type sqlExecRunner struct {
-	app         *App
-	ctx         context.Context
-	conn        *sqlx.Conn
-	dashboardID string
-	queryParams url.Values
-	variables   map[string]any
-	sqls        []string
-	hooks       sqlExecHooks
+	app             *App
+	ctx             context.Context
+	conn            *sqlx.Conn
+	dashboardID     string
+	queryParams     url.Values
+	variables       map[string]any
+	sqls            []string
+	hooks           sqlExecHooks
+	inPgTransaction bool
 
 	singleVars             map[string]string
 	multiVars              map[string][]string
@@ -85,6 +86,7 @@ func newSQLExecRunner(
 	queryParams url.Values,
 	variables map[string]any,
 	hooks sqlExecHooks,
+	inPgTransaction bool,
 ) (*sqlExecRunner, error) {
 	variables = withDefaultRenderMode(variables)
 	singleVars, multiVars, err := getTokenVars(variables)
@@ -99,19 +101,20 @@ func newSQLExecRunner(
 		definedVars[k] = true
 	}
 	return &sqlExecRunner{
-		app:            app,
-		ctx:            ctx,
-		conn:           conn,
-		dashboardID:    dashboardID,
-		queryParams:    queryParams,
-		variables:      variables,
-		sqls:           sqls,
-		hooks:          hooks,
-		singleVars:     singleVars,
-		multiVars:      multiVars,
-		definedVars:    definedVars,
-		sqlDefaultVars: make(map[string]any),
-		nextMarkLines:  []MarkLine{},
+		app:             app,
+		ctx:             ctx,
+		conn:            conn,
+		dashboardID:     dashboardID,
+		queryParams:     queryParams,
+		variables:       variables,
+		sqls:            sqls,
+		hooks:           hooks,
+		inPgTransaction: inPgTransaction,
+		singleVars:      singleVars,
+		multiVars:       multiVars,
+		definedVars:     definedVars,
+		sqlDefaultVars:  make(map[string]any),
+		nextMarkLines:   []MarkLine{},
 	}, nil
 }
 
@@ -216,6 +219,9 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 		}
 
 		if !IsAllowedStatement(r.app, sqlString) {
+			return fmt.Errorf("Disallowed SQL statement in query %d", queryIndex+1)
+		}
+		if r.inPgTransaction && isTransactionControlStatement(sqlString) {
 			return fmt.Errorf("Disallowed SQL statement in query %d", queryIndex+1)
 		}
 

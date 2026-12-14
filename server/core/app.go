@@ -150,6 +150,11 @@ func New(
 		}
 	}
 
+	validPgPrefix, err := ValidatePgSessionVarsPrefix(pgSessionVarsPrefix)
+	if err != nil {
+		return nil, err
+	}
+
 	logger.Info("Setting up SQLite")
 	if err := InitSQLite(sqliteDbx); err != nil {
 		return nil, err
@@ -189,6 +194,12 @@ func New(
 
 			if _, err := conn.ExecContext(context.Background(), varPrefix+initSQL); err != nil {
 				return nil, fmt.Errorf("failed to execute init-sql: %w", err)
+			}
+		}
+
+		if !noPgSessionVars {
+			if err := disablePgCtidScanIfAvailable(context.Background(), duckDbx); err != nil {
+				return nil, fmt.Errorf("failed to configure PostgreSQL session variables: %w", err)
 			}
 		}
 
@@ -235,6 +246,9 @@ func New(
 	}
 	if noDuckDBCommunityExtensions {
 		logger.Info("DuckDB community extensions disabled.")
+	}
+	if noPgSessionVars {
+		logger.Info("Automatic PostgreSQL session variable propagation disabled.")
 	}
 	var allowedExts []string
 	if allowedDuckDBExtensions != "" {
@@ -296,10 +310,7 @@ func New(
 		TaskTimers:                  make(map[string]*time.Timer),
 		InternalDBName:              internalDBName,
 		NoPgSessionVars:             noPgSessionVars,
-		PgSessionVarsPrefix:         pgSessionVarsPrefix,
-	}
-	if app.PgSessionVarsPrefix == "" {
-		app.PgSessionVarsPrefix = "shaper"
+		PgSessionVarsPrefix:         validPgPrefix,
 	}
 	return app, nil
 }
@@ -407,6 +418,13 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 			} else if !res.Success {
 				app.Logger.WithGroup("tasks").Error("Init task failed on memory db", slog.Any("errors", res.Queries))
 			}
+		}
+	}
+
+	if !app.NoPgSessionVars {
+		if err := disablePgCtidScanIfAvailable(ctx, dbx); err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("failed to configure PostgreSQL session variables: %w", err)
 		}
 	}
 
