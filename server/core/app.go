@@ -84,7 +84,9 @@ type App struct {
 	TaskBroadcastSubject       string
 	TaskBroadcastSubscription  *nats.Subscription
 	TaskTimers                 map[string]*time.Timer
-	InternalDBName             string
+	InternalDBName              string
+	NoPgSessionVars             bool
+	PgSessionVarsPrefix         string
 }
 
 func New(
@@ -132,6 +134,8 @@ func New(
 	jwtSecret string,
 	adminEmail string,
 	adminPassword string,
+	noPgSessionVars bool,
+	pgSessionVarsPrefix string,
 ) (*App, error) {
 	if adminEmail != "" && ssoLoginURL != "" {
 		return nil, fmt.Errorf("cannot set admin-email and sso-login-url at the same time")
@@ -291,6 +295,11 @@ func New(
 		TaskBroadcastSubject:        taskBroadcastSubject,
 		TaskTimers:                  make(map[string]*time.Timer),
 		InternalDBName:              internalDBName,
+		NoPgSessionVars:             noPgSessionVars,
+		PgSessionVarsPrefix:         pgSessionVarsPrefix,
+	}
+	if app.PgSessionVarsPrefix == "" {
+		app.PgSessionVarsPrefix = "shaper"
 	}
 	return app, nil
 }

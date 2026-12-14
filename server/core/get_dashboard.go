@@ -85,7 +85,7 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 		return result, err
 	}
 
-	conn, cleanup, err := app.getDashboardConn(ctx)
+	conn, cleanup, err := app.getDashboardConn(ctx, variables)
 	if err != nil {
 		return result, err
 	}
@@ -485,7 +485,7 @@ func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId 
 		return false, err
 	}
 
-	conn, cleanup, err := app.getDashboardConn(ctx)
+	conn, cleanup, err := app.getDashboardConn(ctx, variables)
 	if err != nil {
 		return false, err
 	}
@@ -2599,15 +2599,15 @@ func getSingleValue(rows Rows) string {
 	return getUnionStringValue(rows, 0)
 }
 
-func (app *App) getDashboardConn(ctx context.Context) (*sqlx.Conn, func(), error) {
-	db, cleanup, err := app.GetDuckDB(ctx)
+func (app *App) getDashboardConn(ctx context.Context, variables map[string]any) (*sqlx.Conn, func(), error) {
+	db, dbCleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Error getting DB: %v", err)
 	}
 
 	conn, err := db.Connx(ctx)
 	if err != nil {
-		cleanup()
+		dbCleanup()
 		return nil, nil, fmt.Errorf("Error getting conn: %v", err)
 	}
 
@@ -2615,14 +2615,27 @@ func (app *App) getDashboardConn(ctx context.Context) (*sqlx.Conn, func(), error
 		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
 		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
 			conn.Close()
-			cleanup()
+			dbCleanup()
 			return nil, nil, fmt.Errorf("Error setting search path: %v", err)
 		}
 	}
 
+	inTransaction := false
+	if !app.NoPgSessionVars && variables != nil {
+		inTransaction, err = setupPgSessionVars(ctx, conn, app, variables)
+		if err != nil {
+			conn.Close()
+			dbCleanup()
+			return nil, nil, fmt.Errorf("Error setting up PostgreSQL session variables: %v", err)
+		}
+	}
+
 	return conn, func() {
+		if inTransaction {
+			conn.ExecContext(ctx, "COMMIT;")
+		}
 		conn.Close()
-		cleanup()
+		dbCleanup()
 	}, nil
 }
 

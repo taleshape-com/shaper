@@ -80,7 +80,7 @@ func prepareDownloadQuery(
 	variables map[string]any,
 ) (*sqlx.Conn, func(), string, string, string, error) {
 	if queryID == -1 {
-		discConn, discCleanup, err := app.getDashboardConn(ctx)
+		discConn, discCleanup, err := app.getDashboardConn(ctx, variables)
 		if err != nil {
 			return nil, nil, "", "", "", err
 		}
@@ -137,7 +137,7 @@ func prepareDownloadQuery(
 		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
 	}
 
-	conn, cleanup, err := app.getDashboardConn(ctx)
+	conn, cleanup, err := app.getDashboardConn(ctx, variables)
 	if err != nil {
 		return nil, nil, "", "", "", err
 	}

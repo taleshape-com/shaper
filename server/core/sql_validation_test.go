@@ -93,14 +93,23 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Error In E-string", `SELECT E'can\'t call error(handler)' AS msg`, true},
 		{"Error After E-string", `SELECT E'safe\'' || error('x')`, false},
 
-		// Remote database functions: read/pushdown (allowed for legitimate use)
-		{"Postgres Query", "SELECT * FROM postgres_query('catalog', 'SELECT 1')", true},
+		// Remote database functions: arbitrary SQL (blocked)
+		{"Postgres Query", "SELECT * FROM postgres_query('catalog', 'SELECT 1')", false},
+		{"MySQL Query", "SELECT * FROM mysql_query('catalog', 'SELECT 1')", true},
+
+		// Remote database functions: scan/pushdown (allowed — DuckDB generates the SQL)
 		{"Postgres Scan", "SELECT * FROM postgres_scan('catalog', 'schema', 'table')", true},
 		{"Postgres Scan Pushdown", "SELECT * FROM postgres_scan_pushdown('catalog', 'schema', 'table')", true},
-		{"MySQL Query", "SELECT * FROM mysql_query('catalog', 'SELECT 1')", true},
 		{"MySQL Scan", "SELECT * FROM mysql_scan('catalog', 'schema', 'table')", true},
 		{"MySQL Scan Pushdown", "SELECT * FROM mysql_scan_pushdown('catalog', 'schema', 'table')", true},
 		{"SQLite Scan", "SELECT * FROM sqlite_scan('file.db', 'table')", true},
+
+		// set_config blocked (prevents overriding PostgreSQL session variables)
+		{"Set Config Direct", "SELECT set_config('shaper.tenant_id', 'evil', true)", false},
+		{"Set Config In Subquery", "SELECT * FROM (SELECT set_config('x', 'y', true))", false},
+		{"Set Config Case Insensitive", "SELECT SET_CONFIG('x', 'y', true)", false},
+		{"Set Config In String", "SELECT 'set_config is a function' AS label", true},
+		{"Set Config In Comment", "SELECT 1 -- set_config('x', 'y', true)", true},
 
 		// Edge Cases
 		{"Leading Spaces", "   SELECT 1", true},

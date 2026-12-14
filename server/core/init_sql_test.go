@@ -82,6 +82,8 @@ func TestInitSQLConfigurationOption(t *testing.T) {
 		"",
 		"",
 		"",
+		false,
+		"",
 	)
 	require.NoError(t, err)
 	require.NotNil(t, app)
@@ -156,6 +158,8 @@ func TestInitSQLConfigurationOptionMemoryMode(t *testing.T) {
 		"",
 		"",
 		"",
+		"",
+		false,
 		"",
 	)
 	require.NoError(t, err)
@@ -240,6 +244,8 @@ func TestNewAdminEmailValidation(t *testing.T) {
 			"",
 			adminEmail,
 			adminPassword,
+			false,
+			"",
 		)
 	}
 
