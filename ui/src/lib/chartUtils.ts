@@ -608,3 +608,127 @@ export function getMarkLineLabelAlignment (
 
   return { align: "center" };
 }
+
+let measureContext: CanvasRenderingContext2D | null | undefined;
+
+// Measures the rendered width of a text in pixels.
+// Falls back to a rough per-character estimate when no canvas is available.
+export const measureTextWidth = (text: string, font: string): number => {
+  if (measureContext === undefined) {
+    try {
+      measureContext = typeof document !== "undefined"
+        ? document.createElement("canvas").getContext("2d")
+        : null;
+    } catch {
+      measureContext = null;
+    }
+  }
+  if (!measureContext) {
+    return text.length * 7;
+  }
+  measureContext.font = font;
+  return measureContext.measureText(text).width;
+};
+
+export interface CategoryAxisLabelLayout {
+  // ECharts axisLabel.interval: show every (interval + 1)th label.
+  interval: number;
+  // Max label width in pixels. Longer labels are truncated with an ellipsis.
+  width?: number;
+  rotate: number;
+  // Approximate vertical space the labels take up below the axis, in pixels.
+  labelHeight: number;
+}
+
+const categoryLabelGap = 4;
+const categoryLabelLineHeight = 14;
+const categoryLabelPadding = 4;
+// Minimal horizontal distance between two labels rotated by 45 degrees.
+const rotatedLabelStep = 16;
+const maxRotatedLabelWidth = 120;
+
+// Computes a label layout for a horizontal category axis so labels never overlap.
+// Instead of relying on ECharts hideOverlap (which hides labels irregularly),
+// labels are shown horizontally if they fit, and otherwise rotated by 45 degrees.
+// If there is not enough space for all rotated labels, every n-th label is shown at a regular interval.
+export function getCategoryXAxisLabelLayout ({
+  labelWidths,
+  axisLength,
+}: {
+  labelWidths: number[];
+  axisLength: number;
+}): CategoryAxisLabelLayout {
+  const horizontalLabelHeight = categoryLabelLineHeight + 2 * categoryLabelPadding;
+  const count = labelWidths.length;
+  if (count === 0 || axisLength <= 0) {
+    return { interval: 0, rotate: 0, labelHeight: horizontalLabelHeight };
+  }
+  const slot = axisLength / count;
+  const maxWidth = Math.max(...labelWidths);
+  if (maxWidth + categoryLabelGap <= slot) {
+    return { interval: 0, rotate: 0, labelHeight: horizontalLabelHeight };
+  }
+  const rotatedWidth = Math.min(maxWidth, maxRotatedLabelWidth);
+  return {
+    interval: Math.max(0, Math.ceil(rotatedLabelStep / slot) - 1),
+    width: maxRotatedLabelWidth,
+    rotate: 45,
+    labelHeight: Math.ceil(Math.SQRT1_2 * (rotatedWidth + categoryLabelLineHeight)) + 2 * categoryLabelPadding,
+  };
+}
+
+// Default ECharts distance between axis line and axis labels.
+const axisLabelMargin = 8;
+const defaultAxisNameGap = 36;
+
+// Returns the nameGap for an x axis so the axis name does not overlap rotated labels.
+export const getCategoryXAxisNameGap = (layout: CategoryAxisLabelLayout | undefined): number => {
+  if (!layout || layout.rotate === 0) {
+    return defaultAxisNameGap;
+  }
+  return Math.max(defaultAxisNameGap, axisLabelMargin + layout.labelHeight + categoryLabelLineHeight);
+};
+
+export interface CategoryYAxisLabelLayout {
+  // ECharts axisLabel.interval: show every (interval + 1)th label.
+  interval: number;
+  fontSize: number;
+}
+
+const categoryLabelFontSizes = [12, 11];
+
+// Computes the label layout for a vertical category axis so labels never overlap.
+// Labels are spaced one font size apart. If they do not fit, a smaller font is tried
+// before falling back to showing every n-th label.
+export function getCategoryYAxisLabelLayout (count: number, axisLength: number): CategoryYAxisLabelLayout {
+  const defaultFontSize = categoryLabelFontSizes[0];
+  if (count === 0 || axisLength <= 0) {
+    return { interval: 0, fontSize: defaultFontSize };
+  }
+  for (const fontSize of categoryLabelFontSizes) {
+    if (fontSize * count <= axisLength) {
+      return { interval: 0, fontSize };
+    }
+  }
+  const smallestFontSize = categoryLabelFontSizes[categoryLabelFontSizes.length - 1];
+  return {
+    interval: Math.max(0, Math.ceil((smallestFontSize * count) / axisLength) - 1),
+    fontSize: smallestFontSize,
+  };
+}
+
+// Measures the distance in pixels between two neighboring categories on a rendered category axis.
+export const measureCategorySlotSize = (chart: ECharts, axis: "x" | "y"): number | undefined => {
+  try {
+    const finder = axis === "x" ? { xAxisIndex: 0 } : { yAxisIndex: 0 };
+    const first = chart.convertToPixel(finder, 0);
+    const second = chart.convertToPixel(finder, 1);
+    if (typeof first !== "number" || typeof second !== "number" || isNaN(first) || isNaN(second)) {
+      return undefined;
+    }
+    const slot = Math.abs(second - first);
+    return slot > 0 ? slot : undefined;
+  } catch {
+    return undefined;
+  }
+};

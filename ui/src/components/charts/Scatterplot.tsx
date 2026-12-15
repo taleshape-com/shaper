@@ -12,6 +12,9 @@ import {
   extractMarkLineNumber,
   getMarkLineAxisBounds,
   getMarkLineLabelAlignment,
+  measureTextWidth,
+  getCategoryXAxisLabelLayout,
+  getCategoryXAxisNameGap,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
@@ -21,6 +24,7 @@ import { Column, isDatableType, MarkLine } from "../../lib/types";
 import { formatValue, echartsEncode } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { EChart } from "./EChart";
+import { useCategorySlotSize } from "./useCategorySlotSize";
 
 interface ScatterplotProps extends React.HTMLAttributes<HTMLDivElement> {
   chartId: string;
@@ -66,6 +70,7 @@ const Scatterplot = (props: ScatterplotProps) => {
   } = props;
 
   const chartRef = useRef<ECharts | null>(null);
+  const [categorySlotSize, measureCategorySlot] = useCategorySlotSize(chartRef, "x");
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
   const hoveredChartIdRef = useRef<string | null>(null);
@@ -285,19 +290,23 @@ const Scatterplot = (props: ScatterplotProps) => {
     const xSpace = (chartWidth - 2 * chartPadding + (cleanYAxisLabel ? 50 : 30));
     const shortenLabel = xValues && xValues.length > 0 ? (xSpace / xValues.length) * (0.10 + (0.00004 * xSpace)) : true;
 
-    let maxLabelLen = 0;
-    (xValues ?? []).forEach(x => {
-      const v = indexFormatter(indexType === "duration" || indexType === "time" ? new Date(x).getTime() : x, shortenLabel);
-      if (v.length > maxLabelLen) {
-        maxLabelLen = v.length;
-      }
-    });
     const hasManyLabels = typeof shortenLabel === "number" && shortenLabel <= 12;
-    const shouldRotateXLabel = !isContinuousData && !cleanXAxisLabel && hasManyLabels;
     const isEmpty = data.length === 0;
     const hasMarkLines = Boolean(markLines && markLines.length > 0);
     const isCompletelyEmpty = isEmpty && !hasMarkLines;
     const customValues = hasManyLabels || isCompletelyEmpty ? undefined : rawCustomValues;
+
+    // Category axis labels are laid out at a regular interval instead of relying on hideOverlap,
+    // which would hide labels irregularly.
+    // 30px is a rough estimate of the space taken by the value axis labels.
+    const xCategoryLabelLayout = xData && !isCompletelyEmpty
+      ? getCategoryXAxisLabelLayout({
+        labelWidths: xData.map((x) => measureTextWidth(toSingleLine(indexFormatter(indexType === "duration" || indexType === "time" ? new Date(x).getTime() : x, shortenLabel)), `12px ${chartFont}`)),
+        axisLength: categorySlotSize !== undefined && xData.length > 1
+          ? categorySlotSize * xData.length
+          : chartWidth - ((cleanYAxisLabel ? 45 : 15) + chartPadding) - (16 + chartPadding + (cleanYAxisLabel ? 20 : 0)) - 30,
+      })
+      : undefined;
 
     return {
       title: {
@@ -558,7 +567,7 @@ const Scatterplot = (props: ScatterplotProps) => {
           show: true,
           customValues,
           showMinLabel: true,
-          showMaxLabel: true,
+          showMaxLabel: xCategoryLabelLayout ? xCategoryLabelLayout.interval === 0 : true,
           formatter: (value: any) => {
             if (isCompletelyEmpty) {
               return " ";
@@ -568,10 +577,12 @@ const Scatterplot = (props: ScatterplotProps) => {
           color: isCompletelyEmpty ? "transparent" : textColorSecondary,
           fontFamily: chartFont,
           fontSize: 12,
-          interval: xData && !shouldRotateXLabel ? Math.floor((maxLabelLen / 13) * xData.length / (chartWidth / 80)) : undefined,
-          rotate: shouldRotateXLabel ? 45 : 0,
+          interval: xCategoryLabelLayout?.interval,
+          rotate: xCategoryLabelLayout?.rotate ?? 0,
+          width: xCategoryLabelLayout?.width,
+          overflow: "truncate",
           padding: [4, 8, 4, 8],
-          hideOverlap: true,
+          hideOverlap: !xCategoryLabelLayout,
         },
         axisPointer: {
           type: "line",
@@ -605,7 +616,7 @@ const Scatterplot = (props: ScatterplotProps) => {
         },
         name: cleanXAxisLabel,
         nameLocation: "middle",
-        nameGap: 36,
+        nameGap: getCategoryXAxisNameGap(xCategoryLabelLayout),
         nameTextStyle: {
           color: textColor,
           fontFamily: chartFont,
@@ -703,6 +714,7 @@ const Scatterplot = (props: ScatterplotProps) => {
     markLines,
     chartId,
     dateFormats,
+    categorySlotSize,
   ]);
 
   useEffect(() => {
@@ -743,6 +755,7 @@ const Scatterplot = (props: ScatterplotProps) => {
   // Event handlers for the EChart component
   const chartEvents = React.useMemo(() => {
     return {
+      finished: measureCategorySlot,
       showTip: (params: any) => {
         let indexValue: any;
 
@@ -765,7 +778,7 @@ const Scatterplot = (props: ScatterplotProps) => {
         }
       },
     };
-  }, [indexType, data, index, chartId, setHoverState]);
+  }, [indexType, data, index, chartId, setHoverState, measureCategorySlot]);
 
   const handleChartReady = useCallback((chart: ECharts) => {
     chartRef.current = chart;

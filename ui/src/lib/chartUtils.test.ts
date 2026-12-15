@@ -14,6 +14,9 @@ import {
   extractMarkLineNumber,
   getMarkLineAxisBounds,
   getMarkLineLabelAlignment,
+  getCategoryXAxisLabelLayout,
+  getCategoryYAxisLabelLayout,
+  getCategoryXAxisNameGap,
 } from "./chartUtils";
 
 describe("toSingleLine", () => {
@@ -747,5 +750,69 @@ describe("getMarkLineLabelAlignment", () => {
       expect(svg).toContain(">100%</text>");
       expect(svg).not.toContain(">120%</text>");
     });
+  });
+});
+
+describe("getCategoryXAxisLabelLayout", () => {
+  it("shows all labels horizontally when they fit", () => {
+    expect(getCategoryXAxisLabelLayout({ labelWidths: [40, 50, 45], axisLength: 300 }))
+      .toEqual({ interval: 0, rotate: 0, labelHeight: 22 });
+  });
+
+  it("rotates all labels when they do not fit horizontally", () => {
+    // 5 labels in 210px => 42px slots, "Stage IIIA" style labels of 62px do not fit.
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: [50, 55, 62, 62, 52], axisLength: 210 });
+    expect(layout.rotate).toBe(45);
+    expect(layout.interval).toBe(0);
+    expect(layout.labelHeight).toBe(Math.ceil(Math.SQRT1_2 * (62 + 14)) + 8);
+  });
+
+  it("shows every n-th rotated label when there is not enough space", () => {
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: Array(40).fill(100), axisLength: 400 });
+    expect(layout.rotate).toBe(45);
+    // 10px slots, rotated labels need 16px => every 2nd label
+    expect(layout.interval).toBe(1);
+  });
+
+  it("caps the height of long rotated labels", () => {
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: [400, 400], axisLength: 100 });
+    expect(layout.width).toBe(120);
+    expect(layout.labelHeight).toBe(Math.ceil(Math.SQRT1_2 * (120 + 14)) + 8);
+  });
+
+  it("handles empty input", () => {
+    expect(getCategoryXAxisLabelLayout({ labelWidths: [], axisLength: 400 }))
+      .toEqual({ interval: 0, rotate: 0, labelHeight: 22 });
+  });
+});
+
+describe("getCategoryXAxisNameGap", () => {
+  it("uses the default gap for horizontal labels", () => {
+    expect(getCategoryXAxisNameGap(undefined)).toBe(36);
+    expect(getCategoryXAxisNameGap({ interval: 0, rotate: 0, labelHeight: 22 })).toBe(36);
+  });
+
+  it("moves the axis name below rotated labels", () => {
+    expect(getCategoryXAxisNameGap({ interval: 0, rotate: 45, width: 120, labelHeight: 62 })).toBe(84);
+  });
+});
+
+describe("getCategoryYAxisLabelLayout", () => {
+  it("shows all labels when they fit", () => {
+    expect(getCategoryYAxisLabelLayout(10, 200)).toEqual({ interval: 0, fontSize: 12 });
+  });
+
+  it("uses a smaller font before hiding labels", () => {
+    // 14 categories in 164px => 11.7px per row
+    expect(getCategoryYAxisLabelLayout(14, 164)).toEqual({ interval: 0, fontSize: 11 });
+  });
+
+  it("shows every n-th label when there is not enough space", () => {
+    expect(getCategoryYAxisLabelLayout(30, 160)).toEqual({ interval: 2, fontSize: 11 });
+  });
+
+  it("handles empty input", () => {
+    expect(getCategoryYAxisLabelLayout(0, 160)).toEqual({ interval: 0, fontSize: 12 });
+    expect(getCategoryYAxisLabelLayout(10, 0)).toEqual({ interval: 0, fontSize: 12 });
   });
 });

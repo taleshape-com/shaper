@@ -12,6 +12,10 @@ import {
   extractMarkLineNumber,
   getMarkLineAxisBounds,
   getMarkLineLabelAlignment,
+  measureTextWidth,
+  getCategoryXAxisLabelLayout,
+  getCategoryXAxisNameGap,
+  getCategoryYAxisLabelLayout,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
@@ -22,6 +26,7 @@ import { formatValue, echartsEncode } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { translate } from "../../lib/translate";
 import { EChart } from "./EChart";
+import { useCategorySlotSize } from "./useCategorySlotSize";
 
 const chartPadding = 16;
 
@@ -74,6 +79,7 @@ const BarChart = (props: BarChartProps) => {
   const hoveredChartIdRef = useRef<string | null>(null);
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
+  const [categorySlotSize, measureCategorySlot] = useCategorySlotSize(chartRef, layout === "vertical" ? "y" : "x");
 
   const { hoveredIndex, hoveredChartId, hoveredIndexType, setHoverState } =
     React.useContext(ChartHoverContext);
@@ -380,19 +386,37 @@ const BarChart = (props: BarChartProps) => {
     const xValues = layout === "horizontal" ? (isContinuousData ? rawCustomValues : xData) : undefined;
     const xSpace = (chartWidth - 2 * chartPadding + (cleanYAxisLabel ? 50 : 30));
     const shortenLabel = layout === "horizontal" ? xValues && xValues.length > 0 ? (xSpace / xValues.length) * (0.10 + (0.00004 * xSpace)) : true : false;
-    let maxLabelLen = 0;
-    (xValues ?? []).forEach(x => {
-      const v = layout === "horizontal" ? indexFormatter(indexType === "duration" || indexType === "time" ? new Date(x).getTime() : x, shortenLabel) : valueFormatter(x, true);
-      if (v.length > maxLabelLen) {
-        maxLabelLen = v.length;
-      }
-    });
     const hasManyLabels = typeof shortenLabel === "number" && shortenLabel <= 12;
-    const shouldRotateXLabel = !isContinuousData && !cleanXAxisLabel && hasManyLabels;
     const hasMarkLines = Boolean(markLines && markLines.length > 0);
     const isEmpty = dataCopy.length === 0;
     const isCompletelyEmpty = isEmpty && !hasMarkLines;
     const customValues = hasManyLabels || isCompletelyEmpty ? undefined : rawCustomValues;
+
+    const gridLeft = (cleanYAxisLabel ? 45 : 15) + chartPadding;
+    const gridRight = 16 + chartPadding + (cleanYAxisLabel ? 20 : 0);
+    const gridTop = 10 + legendTopOffset + labelTopOffset + chartPadding;
+    const gridBottom = (cleanXAxisLabel ? 32 : 8) + chartPadding;
+    const labelFont = `12px ${chartFont}`;
+    // Rough estimate of the width taken by the value axis labels.
+    const valueAxisLabelSpace = 30;
+    // Category axis labels are laid out at a regular interval instead of relying on hideOverlap,
+    // which would hide labels irregularly.
+    const xCategoryLabelLayout = layout === "horizontal" && xData && !isCompletelyEmpty
+      ? getCategoryXAxisLabelLayout({
+        labelWidths: xData.map((x) => measureTextWidth(toSingleLine(indexFormatter(indexType === "duration" || indexType === "time" ? new Date(x).getTime() : x, shortenLabel)), labelFont)),
+        axisLength: categorySlotSize !== undefined && xData.length > 1
+          ? categorySlotSize * xData.length
+          : chartWidth - gridLeft - gridRight - valueAxisLabelSpace,
+      })
+      : undefined;
+    const yCategoryLabelLayout = layout === "vertical" && !isCompletelyEmpty
+      ? getCategoryYAxisLabelLayout(
+        dataCopy.length,
+        categorySlotSize !== undefined && dataCopy.length > 1
+          ? categorySlotSize * dataCopy.length
+          : chartHeight - gridTop - gridBottom - 20,
+      )
+      : undefined;
 
     return {
       title: {
@@ -645,10 +669,10 @@ const BarChart = (props: BarChartProps) => {
         },
       },
       grid: {
-        left: (cleanYAxisLabel ? 45 : 15) + chartPadding,
-        right: 16 + chartPadding + (cleanYAxisLabel ? 20 : 0),
-        top: 10 + legendTopOffset + labelTopOffset + chartPadding,
-        bottom: (cleanXAxisLabel ? 32 : 8) + chartPadding,
+        left: gridLeft,
+        right: gridRight,
+        top: gridTop,
+        bottom: gridBottom,
         outerBoundsMode: "same",
         outerBoundsContain: "axisLabel",
       },
@@ -670,7 +694,7 @@ const BarChart = (props: BarChartProps) => {
           show: true,
           customValues,
           showMinLabel: true,
-          showMaxLabel: true,
+          showMaxLabel: xCategoryLabelLayout ? xCategoryLabelLayout.interval === 0 : true,
           formatter: (value: any) => {
             if (isCompletelyEmpty) {
               return layout === "vertical" ? "000" : " ";
@@ -683,9 +707,11 @@ const BarChart = (props: BarChartProps) => {
           color: isCompletelyEmpty ? "transparent" : textColorSecondary,
           fontFamily: chartFont,
           fontSize: 12,
-          interval: xData && !shouldRotateXLabel ? Math.floor((maxLabelLen / 13) * xData.length / (chartWidth / 80)) : undefined,
-          rotate: shouldRotateXLabel ? 45 : 0,
-          hideOverlap: true,
+          interval: xCategoryLabelLayout?.interval,
+          rotate: xCategoryLabelLayout?.rotate ?? 0,
+          width: xCategoryLabelLayout?.width,
+          overflow: "truncate",
+          hideOverlap: !xCategoryLabelLayout,
           padding: [4, 8, 4, 8],
         },
         axisPointer: {
@@ -728,7 +754,7 @@ const BarChart = (props: BarChartProps) => {
         },
         name: cleanXAxisLabel,
         nameLocation: "middle",
-        nameGap: 36,
+        nameGap: getCategoryXAxisNameGap(xCategoryLabelLayout),
         nameTextStyle: {
           color: textColor,
           fontFamily: chartFont,
@@ -762,11 +788,14 @@ const BarChart = (props: BarChartProps) => {
           },
           color: isCompletelyEmpty ? "transparent" : textColorSecondary,
           fontFamily: chartFont,
-          fontSize: 12,
+          fontSize: yCategoryLabelLayout?.fontSize ?? 12,
           showMinLabel: true,
-          showMaxLabel: true,
-          padding: [4, 8, 4, 8], // Add padding around labels
-          hideOverlap: true,
+          showMaxLabel: !yCategoryLabelLayout || yCategoryLabelLayout.interval === 0,
+          interval: yCategoryLabelLayout?.interval,
+          width: layout === "vertical" ? Math.max(60, Math.floor(chartWidth * 0.35)) : undefined,
+          overflow: "truncate",
+          padding: layout === "vertical" ? [0, 8, 0, 8] : [4, 8, 4, 8], // Add padding around labels
+          hideOverlap: !yCategoryLabelLayout,
         },
         axisPointer: {
           type: "line",
@@ -847,6 +876,7 @@ const BarChart = (props: BarChartProps) => {
     markLines,
     chartId,
     dateFormats,
+    categorySlotSize,
   ]);
 
   useEffect(() => {
@@ -895,6 +925,7 @@ const BarChart = (props: BarChartProps) => {
   // Event handlers for the EChart component
   const chartEvents = React.useMemo(() => {
     return {
+      finished: measureCategorySlot,
       // Add tooltip event handler
       showTip: (params: any) => {
         let dataIndex = -1;
@@ -940,7 +971,7 @@ const BarChart = (props: BarChartProps) => {
         }
       },
     };
-  }, [data, index, chartId, setHoverState, indexType, layout]);
+  }, [data, index, chartId, setHoverState, indexType, layout, measureCategorySlot]);
 
   // Handle chart instance reference
   const handleChartReady = useCallback((chart: ECharts) => {
