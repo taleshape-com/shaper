@@ -124,6 +124,8 @@ func ContextWithActor(ctx context.Context, actor *Actor) context.Context {
 
 const SESSION_TOKEN_PREFIX = "shapersession."
 
+const MinAPITokenLength = 16
+
 type Session struct {
 	Hash      string    `db:"hash"`
 	Salt      string    `db:"salt"`
@@ -160,6 +162,14 @@ func ComputePasswordRevision(passwordHash string) string {
 		return ""
 	}
 	h := sha256.Sum256([]byte(passwordHash))
+	return hex.EncodeToString(h[:16])
+}
+
+func ComputeAPITokenRevision(apiToken string) string {
+	if apiToken == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(apiToken))
 	return hex.EncodeToString(h[:16])
 }
 
@@ -311,8 +321,18 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 		}
 	}
 
-	if _, hasAPIToken := claims["apiToken"]; hasAPIToken {
-		if app.APIToken == "" {
+	if rawAPIToken, hasAPIToken := claims["apiToken"]; hasAPIToken {
+		isAPIToken, ok := rawAPIToken.(bool)
+		if !ok || !isAPIToken || app.APIToken == "" {
+			return nil
+		}
+		dashboardID, _ := claims["dashboardId"].(string)
+		if dashboardID == "" {
+			return nil
+		}
+		tokenRev, _ := claims["tokenRev"].(string)
+		expectedRev := ComputeAPITokenRevision(app.APIToken)
+		if subtle.ConstantTimeCompare([]byte(expectedRev), []byte(tokenRev)) != 1 {
 			return nil
 		}
 		return &Actor{
@@ -610,18 +630,14 @@ func IsAPIKeyToken(token string) bool {
 }
 
 // ValidateAPIToken checks whether the given token matches the static API token
-// configured via --api-token / SHAPER_API_TOKEN using constant-time comparison.
+// configured via --api-token / SHAPER_API_TOKEN using constant-time digest comparison.
 func ValidateAPIToken(app *App, token string) bool {
 	if app == nil || app.APIToken == "" || token == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(app.APIToken)) == 1
-}
-
-// IsAPITokenValue reports whether the token matches the configured API token.
-// Unlike ValidateAPIToken it is safe to call with a nil app.
-func IsAPITokenValue(app *App, token string) bool {
-	return ValidateAPIToken(app, token)
+	tokenDigest := sha256.Sum256([]byte(token))
+	expectedDigest := sha256.Sum256([]byte(app.APIToken))
+	return subtle.ConstantTimeCompare(tokenDigest[:], expectedDigest[:]) == 1
 }
 
 func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {

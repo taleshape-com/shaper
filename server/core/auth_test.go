@@ -505,18 +505,16 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		assert.False(t, ValidateAPIToken(&App{}, "token"))
 		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, ""))
 		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, "wrong"))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, "much-longer-wrong-token"))
 		assert.True(t, ValidateAPIToken(&App{APIToken: "secret"}, "secret"))
-
-		assert.True(t, IsAPITokenValue(&App{APIToken: "secret"}, "secret"))
-		assert.False(t, IsAPITokenValue(nil, "secret"))
 
 		appWithToken := &App{
 			LoginRequired: true,
-			APIToken:      "my-api-token",
+			APIToken:      "my-api-token-value-1234",
 			SessionExp:    24 * time.Hour,
 			Sqlite:        sdb,
 		}
-		info, err := ValidToken(appWithToken, t.Context(), "my-api-token")
+		info, err := ValidToken(appWithToken, t.Context(), "my-api-token-value-1234")
 		require.NoError(t, err)
 		assert.True(t, info.Valid)
 		assert.True(t, info.IsAPIToken)
@@ -528,19 +526,24 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		assert.False(t, info.Valid)
 	})
 
-	t.Run("ValidateJWTClaims accepts apiToken claim when APIToken configured and rejects when not", func(t *testing.T) {
+	t.Run("ValidateJWTClaims validates apiToken claim value, dashboardId, and tokenRev", func(t *testing.T) {
+		tokenVal := "configured-token-value-1234"
 		appWithToken := &App{
 			LoginRequired: true,
-			APIToken:      "configured-token",
+			APIToken:      tokenVal,
 			Sqlite:        sdb,
 		}
+		rev := ComputeAPITokenRevision(tokenVal)
+
 		actor := ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
 			"apiToken":    true,
 			"dashboardId": "dash-1",
+			"tokenRev":    rev,
 		})
 		require.NotNil(t, actor)
 		assert.Equal(t, ActorAPIToken, actor.Type)
 
+		// Reject when APIToken is not configured
 		appNoToken := &App{
 			LoginRequired: true,
 			Sqlite:        sdb,
@@ -548,6 +551,34 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		assert.Nil(t, ValidateJWTClaims(appNoToken, t.Context(), map[string]any{
 			"apiToken":    true,
 			"dashboardId": "dash-1",
+			"tokenRev":    rev,
+		}))
+
+		// Reject non-true apiToken values even if userId is also present
+		for _, badVal := range []any{false, "", nil, 1, "true"} {
+			assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+				"apiToken":    badVal,
+				"dashboardId": "dash-1",
+				"tokenRev":    rev,
+				"userId":      "user-1",
+			}), "expected nil for apiToken=%v", badVal)
+		}
+
+		// Reject apiToken JWT without dashboardId
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken": true,
+			"tokenRev": rev,
+		}))
+
+		// Reject apiToken JWT with missing or rotated tokenRev
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+		}))
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    ComputeAPITokenRevision("rotated-different-token-value"),
 		}))
 	})
 

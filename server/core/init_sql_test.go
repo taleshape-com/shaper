@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,6 +280,113 @@ func TestNewAdminEmailValidation(t *testing.T) {
 		assert.True(t, app.LoginRequired)
 		assert.Equal(t, "admin@example.com", app.AdminEmail)
 		assert.Equal(t, "secret", app.AdminPassword)
+	})
+}
+
+func TestNewAPITokenValidation(t *testing.T) {
+	validToken := "valid-static-api-token-123456"
+
+	newApp := func(t *testing.T, logBuf *strings.Builder, ssoLoginURL, apiToken, adminEmail, adminPassword string) (*App, error) {
+		t.Helper()
+		sdb, err := sqlx.Open("sqlite", ":memory:")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sdb.Close() })
+
+		ddb, err := sqlx.Open("duckdb", ":memory:")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ddb.Close() })
+
+		logger := slog.New(slog.NewTextHandler(logBuf, nil))
+		return New(
+			"test",
+			"node-1",
+			"dev",
+			sdb,
+			ddb,
+			":memory:",
+			"",
+			"",
+			"",
+			false,
+			"",
+			"_shaper",
+			logger,
+			"/",
+			15*time.Minute,
+			24*time.Hour,
+			7*24*time.Hour,
+			false,
+			false,
+			true,
+			false,
+			false,
+			false,
+			true,
+			"shaper.ingest.",
+			"shaper.state.",
+			"state-stream",
+			0,
+			"config-bucket",
+			"dash-bucket",
+			24*time.Hour,
+			"dl-bucket",
+			10*time.Minute,
+			"tasks-stream",
+			"shaper.tasks.",
+			"task-consumer",
+			"results-stream",
+			"shaper.task-results.",
+			0,
+			"broadcast",
+			ssoLoginURL,
+			"",
+			apiToken,
+			adminEmail,
+			adminPassword,
+		)
+	}
+
+	t.Run("fails when apiToken is set without sso or admin credentials", func(t *testing.T) {
+		var logs strings.Builder
+		_, err := newApp(t, &logs, "", validToken, "", "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "api-token requires either sso-login-url or both admin-email and admin-password")
+	})
+
+	t.Run("fails when apiToken is too short", func(t *testing.T) {
+		var logs strings.Builder
+		_, err := newApp(t, &logs, "https://sso.example.com/login", "short", "", "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "at least")
+	})
+
+	t.Run("fails when apiToken has leading or trailing whitespace", func(t *testing.T) {
+		for _, bad := range []string{" " + validToken, validToken + " ", "                "} {
+			var logs strings.Builder
+			_, err := newApp(t, &logs, "https://sso.example.com/login", bad, "", "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "whitespace")
+		}
+	})
+
+	t.Run("succeeds with ssoLoginURL without logging auth-disabled warning", func(t *testing.T) {
+		var logs strings.Builder
+		app, err := newApp(t, &logs, "https://sso.example.com/login", validToken, "", "")
+		require.NoError(t, err)
+		require.NotNil(t, app)
+		assert.True(t, app.LoginRequired)
+		assert.Equal(t, validToken, app.APIToken)
+		assert.NotContains(t, logs.String(), "Authentication is disabled")
+	})
+
+	t.Run("succeeds with admin credentials without logging auth-disabled warning", func(t *testing.T) {
+		var logs strings.Builder
+		app, err := newApp(t, &logs, "", validToken, "admin@example.com", "secret-password")
+		require.NoError(t, err)
+		require.NotNil(t, app)
+		assert.True(t, app.LoginRequired)
+		assert.Equal(t, validToken, app.APIToken)
+		assert.NotContains(t, logs.String(), "Authentication is disabled")
 	})
 }
 

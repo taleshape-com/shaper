@@ -147,6 +147,17 @@ func New(
 			return nil, fmt.Errorf("admin-email must be a valid email address")
 		}
 	}
+	if apiToken != "" {
+		if strings.TrimSpace(apiToken) != apiToken {
+			return nil, fmt.Errorf("api-token must not contain leading or trailing whitespace")
+		}
+		if len(apiToken) < MinAPITokenLength {
+			return nil, fmt.Errorf("api-token must be at least %d characters long", MinAPITokenLength)
+		}
+		if ssoLoginURL == "" && (adminEmail == "" || adminPassword == "") {
+			return nil, fmt.Errorf("api-token requires either sso-login-url or both admin-email and admin-password to be set")
+		}
+	}
 
 	logger.Info("Setting up SQLite")
 	if err := InitSQLite(sqliteDbx); err != nil {
@@ -203,7 +214,7 @@ func New(
 	if err != nil {
 		return nil, err
 	}
-	if ssoLoginURL != "" || adminEmail != "" {
+	if ssoLoginURL != "" || adminEmail != "" || apiToken != "" {
 		loginRequired = true
 	}
 	if !loginRequired && ssoLoginURL == "" {
@@ -230,7 +241,6 @@ func New(
 	}
 	if apiToken != "" {
 		logger.Info("Static API token configured (SHAPER_API_TOKEN). Login is required.")
-		loginRequired = true
 	}
 	if noChromeSandbox {
 		logger.Info("Chrome sandbox disabled for PDF/PNG generation.")

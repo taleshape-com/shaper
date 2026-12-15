@@ -112,7 +112,7 @@ func SetAPIKeyActor(app *core.App, contextKey string) func(next echo.HandlerFunc
 			}
 
 			// Check if this request was authenticated via the static API token
-			if c.Get(apiTokenContextKey) != nil {
+			if isAPIToken, _ := c.Get(apiTokenContextKey).(bool); isAPIToken {
 				actor := &core.Actor{
 					Type: core.ActorAPIToken,
 				}
@@ -378,6 +378,8 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	}
 	apiKeyActor := SetAPIKeyActor(app, keyAuthContextKey)
 
+	hasAPIKeyAuth := !app.NoAPIKeys || app.APIToken != ""
+
 	e.HEAD("/", func(c echo.Context) error {
 		return c.NoContent(http.StatusOK)
 	})
@@ -387,7 +389,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	e.HEAD("/health", func(c echo.Context) error {
 		return c.NoContent(http.StatusOK)
 	})
-	if !app.NoAPIKeys {
+	if hasAPIKeyAuth {
 		e.GET("/metrics", echoprometheus.NewHandler(), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionReadMetrics))
 	}
 
@@ -410,16 +412,16 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		e.GET("/api/invites/:code", handler.GetInvite(app), inviteLimiter)
 		e.POST("/api/invites/:code/claim", handler.ClaimInvite(app), inviteLimiter)
 	}
-	if !app.NoIngest && !app.NoAPIKeys {
+	if !app.NoIngest && hasAPIKeyAuth {
 		e.POST("/api/data/:table_name", handler.PostEvent(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionIngestData))
 	}
 	e.POST("/api/deploy", handler.Deploy(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy))
 	e.POST("/api/validate", handler.Validate(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployDryRun), validateLimiter)
-	if !app.NoAPIKeys {
+	if hasAPIKeyAuth {
 		e.POST("/api/sql", handler.ExecuteSQL(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionQueryData))
 	}
 	e.GET("/api/schema", handler.GetSchema(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionReadSchema))
-	if !app.NoAPIKeys {
+	if hasAPIKeyAuth {
 		e.POST("/api/download/:filename", handler.DownloadSQL(app, internalUrl, pdfDateFormat), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionQueryData), downloadLimiter)
 	}
 	e.GET("/api/apps", handler.ListApps(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployDryRun))
@@ -514,7 +516,7 @@ func jwtOrAPIKeyMiddleware(app *core.App, jwtMiddleware echo.MiddlewareFunc, set
 		apiKeyChain := keyAuthMiddleware(apiKeyActorMid(next))
 		return func(c echo.Context) error {
 			token := extractAuthorizationToken(c)
-			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || core.IsAPITokenValue(app, token) || (!app.LoginRequired && token == "") {
+			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || core.ValidateAPIToken(app, token) || (!app.LoginRequired && token == "") {
 				return apiKeyChain(c)
 			}
 			return jwtChain(c)

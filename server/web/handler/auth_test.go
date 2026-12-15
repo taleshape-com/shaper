@@ -730,6 +730,9 @@ func TestTokenAuth_APIToken(t *testing.T) {
 		if claims["apiToken"] != true {
 			t.Errorf("expected apiToken claim to be true, got %v", claims["apiToken"])
 		}
+		if claims["tokenRev"] != core.ComputeAPITokenRevision(app.APIToken) {
+			t.Errorf("expected tokenRev %q, got %v", core.ComputeAPITokenRevision(app.APIToken), claims["tokenRev"])
+		}
 		if claims["dashboardId"] != "dash-123" {
 			t.Errorf("expected dashboardId dash-123, got %v", claims["dashboardId"])
 		}
@@ -742,6 +745,14 @@ func TestTokenAuth_APIToken(t *testing.T) {
 		}
 		if claims["apiKeyId"] != nil {
 			t.Errorf("expected no apiKeyId claim, got %v", claims["apiKeyId"])
+		}
+		if actor := core.ValidateJWTClaims(app, t.Context(), claims); actor == nil || actor.Type != core.ActorAPIToken {
+			t.Errorf("expected ValidateJWTClaims to accept minted apiToken JWT, got %v", actor)
+		}
+		rotatedApp := *app
+		rotatedApp.APIToken = "rotated-api-token-value-9999"
+		if actor := core.ValidateJWTClaims(&rotatedApp, t.Context(), claims); actor != nil {
+			t.Errorf("expected ValidateJWTClaims to reject apiToken JWT after token rotation, got %v", actor)
 		}
 	})
 

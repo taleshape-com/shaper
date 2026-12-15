@@ -28,6 +28,9 @@ func Logout(app *core.App) echo.HandlerFunc {
 		if _, hasAPIKey := claims["apiKeyId"]; hasAPIKey {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Cannot logout with API key"})
 		}
+		if _, hasAPIToken := claims["apiToken"]; hasAPIToken {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Cannot logout with API token"})
+		}
 
 		sessionID, ok := claims["sessionId"].(string)
 		if !ok || sessionID == "" {
@@ -289,35 +292,12 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid token"})
 		}
 
-		// API token: requires dashboardId, cannot request long-lived tokens
-		if authInfo.IsAPIToken {
-			if loginRequest.LongLived {
-				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are not supported with API token authentication"})
-			}
-			if loginRequest.DashboardID == "" {
-				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Missing dashboardId"})
-			}
-			claims := jwt.MapClaims{
-				"exp":         time.Now().Add(app.JWTExp).Unix(),
-				"dashboardId": loginRequest.DashboardID,
-				"apiToken":    true,
-			}
-			if hasVariablesField && len(varsMap) > 0 {
-				claims["variables"] = varsMap
-			}
-			jwtToken := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-			signedToken, err := jwtToken.SignedString(app.JWTSecret)
-			if err != nil {
-				c.Logger().Error("Failed to sign token", slog.Any("error", err))
-				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to sign token"})
-			}
-			return c.JSON(http.StatusOK, map[string]string{"jwt": signedToken})
-		}
-
 		// Check permission
 		var actor *core.Actor
 		if authInfo.IsUser {
 			actor = &core.Actor{Type: core.ActorUser, ID: authInfo.UserID}
+		} else if authInfo.IsAPIToken {
+			actor = &core.Actor{Type: core.ActorAPIToken}
 		} else if authInfo.APIKeyID != "" {
 			actor = &core.Actor{Type: core.ActorAPIKey, ID: authInfo.APIKeyID}
 		}
@@ -328,7 +308,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 
 		var cliPermissions []string
 		if loginRequest.LongLived {
-			if (!authInfo.IsUser && (app.LoginRequired || authInfo.APIKeyID != "")) || loginRequest.DashboardID != "" {
+			if (!authInfo.IsUser && (app.LoginRequired || authInfo.APIKeyID != "" || authInfo.IsAPIToken)) || loginRequest.DashboardID != "" {
 				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are only supported for user tokens without dashboardId"})
 			}
 			var permErr error
@@ -357,12 +337,15 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 			claims["userName"] = authInfo.UserName
 			claims["sessionId"] = authInfo.SessionID
 			claims["pwdRev"] = authInfo.PasswordRev
+		} else if authInfo.IsAPIToken {
+			claims["apiToken"] = true
+			claims["tokenRev"] = core.ComputeAPITokenRevision(app.APIToken)
 		} else if authInfo.APIKeyID != "" {
 			claims["apiKeyId"] = authInfo.APIKeyID
 			claims["apiKeyName"] = authInfo.APIKeyName
 		}
 		if loginRequest.DashboardID == "" {
-			if authInfo.APIKeyID != "" {
+			if authInfo.APIKeyID != "" || authInfo.IsAPIToken {
 				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Missing dashboardId"})
 			}
 		} else {
@@ -476,7 +459,7 @@ func PublicAuth(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.
 
 func Setup(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.AdminEmail != "" {
+		if app.LoginRequired || app.AdminEmail != "" || app.APIToken != "" {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "User setup already completed"})
 		}
 

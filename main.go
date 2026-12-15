@@ -445,7 +445,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	jwtExp := flags.DurationLong("jwtexp", 15*time.Minute, "JWT expiration duration")
 	ssoLoginURL := flags.StringLong("sso-login-url", "", "SSO Login URL to redirect users when authentication is missing or expired")
 	jwtSecret := flags.StringLong("jwt-secret", "", "Static shared secret for signing and validating JWTs")
-	apiToken := flags.StringLong("api-token", "", "Static API token for server-to-server authentication. Acts as a pre-configured API key with all permissions, allowing programmatic access without manual API key creation in the UI")
+	apiToken := flags.StringLong("api-token", "", "Static API token for server-to-server authentication (prefer setting via SHAPER_API_TOKEN env var). Acts as a pre-configured API key with all permissions, requires either --sso-login-url or --admin-email/--admin-password, and must be at least 16 characters")
 	adminEmail := flags.StringLong("admin-email", "", "Email address for the initial admin user to be automatically created on startup")
 	adminPassword := flags.StringLong("admin-password", "", "Password for the initial admin user to be automatically created on startup")
 	sessionExp := flags.DurationLong("sessionexp", 30*24*time.Hour, "Session expiration duration")
@@ -552,6 +552,17 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			addr, err := mail.ParseAddress(*adminEmail)
 			if err != nil || addr.Address != *adminEmail {
 				return fmt.Errorf("--admin-email must be a valid email address")
+			}
+		}
+		if *apiToken != "" {
+			if strings.TrimSpace(*apiToken) != *apiToken {
+				return fmt.Errorf("--api-token must not contain leading or trailing whitespace")
+			}
+			if len(*apiToken) < core.MinAPITokenLength {
+				return fmt.Errorf("--api-token must be at least %d characters long", core.MinAPITokenLength)
+			}
+			if *ssoLoginURL == "" && (*adminEmail == "" || *adminPassword == "") {
+				return fmt.Errorf("--api-token requires either --sso-login-url or both --admin-email and --admin-password to be set")
 			}
 		}
 

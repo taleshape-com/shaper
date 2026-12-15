@@ -283,4 +283,61 @@ func TestAdminEmailFlagsValidation(t *testing.T) {
 	})
 }
 
+func TestAPITokenFlagValidation(t *testing.T) {
+	ctx := context.Background()
+	validToken := "valid-static-api-token-123456"
+
+	t.Run("flag is registered with empty default", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		flag, ok := rootCmd.Flags.GetFlag("api-token")
+		if !ok {
+			t.Fatal("expected --api-token flag to be registered on root command")
+		}
+		if flag.GetDefault() != "" {
+			t.Errorf("expected default empty string for --api-token, got %q", flag.GetDefault())
+		}
+	})
+
+	t.Run("fails when api-token is set without sso or admin credentials", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{"--api-token", validToken})
+		if err == nil {
+			t.Fatal("expected error when --api-token is set without SSO or admin credentials, got nil")
+		}
+	})
+
+	t.Run("fails when SHAPER_API_TOKEN env var is set without sso or admin credentials", func(t *testing.T) {
+		t.Setenv("SHAPER_API_TOKEN", validToken)
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{}, ff.WithEnvVarPrefix("SHAPER"))
+		if err == nil {
+			t.Fatal("expected error when SHAPER_API_TOKEN is set without SSO or admin credentials, got nil")
+		}
+	})
+
+	t.Run("fails when api-token is shorter than minimum length", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{
+			"--api-token", "too-short",
+			"--sso-login-url", "https://sso.example.com/login",
+		})
+		if err == nil {
+			t.Fatal("expected error when --api-token is too short, got nil")
+		}
+	})
+
+	t.Run("fails when api-token has leading or trailing whitespace", func(t *testing.T) {
+		for _, bad := range []string{" " + validToken, validToken + " ", "                "} {
+			rootCmd := buildRootCommand(ctx)
+			err := rootCmd.ParseAndRun(ctx, []string{
+				"--api-token", bad,
+				"--sso-login-url", "https://sso.example.com/login",
+			})
+			if err == nil {
+				t.Fatalf("expected error for --api-token %q, got nil", bad)
+			}
+		}
+	})
+}
+
 

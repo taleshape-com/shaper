@@ -86,7 +86,7 @@ func CreateDashboard(app *core.App) echo.HandlerFunc {
 		}
 
 		// API keys and scoped tokens can only create temporary dashboards
-		if actor != nil && (actor.Type == core.ActorAPIKey || actor.IsScoped()) && !request.Temporary {
+		if actor != nil && (actor.Type == core.ActorAPIKey || actor.Type == core.ActorAPIToken || actor.IsScoped()) && !request.Temporary {
 			return c.JSONPretty(http.StatusForbidden,
 				struct {
 					Error string `json:"error"`
@@ -315,7 +315,7 @@ func SaveDashboardQuery(app *core.App) echo.HandlerFunc {
 		}
 
 		// API keys and scoped tokens can only update temporary dashboards
-		if actor != nil && (actor.Type == core.ActorAPIKey || actor.IsScoped()) && !strings.HasPrefix(c.Param("id"), core.TMP_DASHBOARD_PREFIX) {
+		if actor != nil && (actor.Type == core.ActorAPIKey || actor.Type == core.ActorAPIToken || actor.IsScoped()) && !strings.HasPrefix(c.Param("id"), core.TMP_DASHBOARD_PREFIX) {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "API keys and scoped tokens are only allowed to update temporary dashboards"}, "  ")
@@ -456,6 +456,9 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		} else if actor.Type == core.ActorAPIKey {
 			// TODO: should we also set apiKeyName here? this code is messy
 			claims["apiKeyId"] = actor.ID
+		} else if actor.Type == core.ActorAPIToken {
+			claims["apiToken"] = true
+			claims["tokenRev"] = core.ComputeAPITokenRevision(app.APIToken)
 		}
 		idParam := c.Param("id")
 		filename := c.Param("filename")
@@ -668,16 +671,6 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 				}{Error: "SQL is required"}, "  ")
 		}
 
-		// Create temporary dashboard
-		id, err := core.CreateDashboard(app, c.Request().Context(), "Download", sql, "", true, "")
-		if err != nil {
-			c.Logger().Error("error creating temporary dashboard for download:", slog.Any("error", err))
-			return c.JSONPretty(http.StatusInternalServerError,
-				struct {
-					Error string `json:"error"`
-				}{Error: err.Error()}, "  ")
-		}
-
 		filename := c.Param("filename")
 		fileType, ok := parseDownloadFileType(filename)
 		if !ok {
@@ -691,6 +684,11 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 			claims = jwt.MapClaims{
 				"apiKeyId": actor.ID,
 			}
+		} else if actor.Type == core.ActorAPIToken {
+			claims = jwt.MapClaims{
+				"apiToken": true,
+				"tokenRev": core.ComputeAPITokenRevision(app.APIToken),
+			}
 		} else if actor.Type == core.ActorNoAuth {
 			claims = jwt.MapClaims{}
 		} else {
@@ -698,6 +696,16 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 				struct {
 					Error string `json:"error"`
 				}{Error: "This endpoint only supports API key authentication"}, "  ")
+		}
+
+		// Create temporary dashboard
+		id, err := core.CreateDashboard(app, c.Request().Context(), "Download", sql, "", true, "")
+		if err != nil {
+			c.Logger().Error("error creating temporary dashboard for download:", slog.Any("error", err))
+			return c.JSONPretty(http.StatusInternalServerError,
+				struct {
+					Error string `json:"error"`
+				}{Error: err.Error()}, "  ")
 		}
 
 		claims["exp"] = time.Now().Add(app.JWTExp).Unix()
