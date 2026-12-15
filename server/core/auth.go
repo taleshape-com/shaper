@@ -29,11 +29,12 @@ const ACTOR_CONTEXT_KEY contextKey = "actor"
 type ActorType string
 
 const (
-	ActorUser   ActorType = "user"
-	ActorAPIKey ActorType = "api_key"
-	ActorNoAuth ActorType = "no_auth"
-	ActorTask   ActorType = "task"
-	ActorPublic ActorType = "public"
+	ActorUser     ActorType = "user"
+	ActorAPIKey   ActorType = "api_key"
+	ActorAPIToken ActorType = "api_token"
+	ActorNoAuth   ActorType = "no_auth"
+	ActorTask     ActorType = "task"
+	ActorPublic   ActorType = "public"
 )
 
 type Actor struct {
@@ -144,6 +145,7 @@ type DeleteSessionPayload struct {
 type AuthInfo struct {
 	Valid       bool
 	IsUser      bool
+	IsAPIToken  bool
 	UserID      string
 	UserEmail   string
 	UserName    string
@@ -306,6 +308,16 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 		shareDashID, ok := rawShareDashID.(string)
 		if !ok || shareDashID == "" {
 			return nil
+		}
+	}
+
+	if _, hasAPIToken := claims["apiToken"]; hasAPIToken {
+		if app.APIToken == "" {
+			return nil
+		}
+		return &Actor{
+			Type:        ActorAPIToken,
+			Permissions: tokenPermissions,
 		}
 	}
 
@@ -597,9 +609,29 @@ func IsAPIKeyToken(token string) bool {
 	return strings.HasPrefix(token, API_KEY_PREFIX)
 }
 
+// ValidateAPIToken checks whether the given token matches the static API token
+// configured via --api-token / SHAPER_API_TOKEN using constant-time comparison.
+func ValidateAPIToken(app *App, token string) bool {
+	if app == nil || app.APIToken == "" || token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(app.APIToken)) == 1
+}
+
+// IsAPITokenValue reports whether the token matches the configured API token.
+// Unlike ValidateAPIToken it is safe to call with a nil app.
+func IsAPITokenValue(app *App, token string) bool {
+	return ValidateAPIToken(app, token)
+}
+
 func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
 	if !app.LoginRequired && (token == "" || strings.HasPrefix(token, SESSION_TOKEN_PREFIX)) {
 		return AuthInfo{Valid: true}, nil
+	}
+
+	// Check static API token (SHAPER_API_TOKEN)
+	if ValidateAPIToken(app, token) {
+		return AuthInfo{Valid: true, IsAPIToken: true}, nil
 	}
 
 	// Check session token first (only when built-in auth is active)

@@ -82,6 +82,7 @@ func TestInitSQLConfigurationOption(t *testing.T) {
 		"",
 		"",
 		"",
+		"",
 	)
 	require.NoError(t, err)
 	require.NotNil(t, app)
@@ -153,6 +154,7 @@ func TestInitSQLConfigurationOptionMemoryMode(t *testing.T) {
 		"shaper.task-results.",
 		0,
 		"broadcast",
+		"",
 		"",
 		"",
 		"",
@@ -237,6 +239,7 @@ func TestNewAdminEmailValidation(t *testing.T) {
 			0,
 			"broadcast",
 			ssoLoginURL,
+			"",
 			"",
 			adminEmail,
 			adminPassword,

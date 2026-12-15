@@ -499,4 +499,63 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{123}}))
 		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{""}}))
 	})
+
+	t.Run("ValidateAPIToken and ValidToken handle static API token", func(t *testing.T) {
+		assert.False(t, ValidateAPIToken(nil, "token"))
+		assert.False(t, ValidateAPIToken(&App{}, "token"))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, ""))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, "wrong"))
+		assert.True(t, ValidateAPIToken(&App{APIToken: "secret"}, "secret"))
+
+		assert.True(t, IsAPITokenValue(&App{APIToken: "secret"}, "secret"))
+		assert.False(t, IsAPITokenValue(nil, "secret"))
+
+		appWithToken := &App{
+			LoginRequired: true,
+			APIToken:      "my-api-token",
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		info, err := ValidToken(appWithToken, t.Context(), "my-api-token")
+		require.NoError(t, err)
+		assert.True(t, info.Valid)
+		assert.True(t, info.IsAPIToken)
+		assert.False(t, info.IsUser)
+		assert.Empty(t, info.APIKeyID)
+
+		info, err = ValidToken(appWithToken, t.Context(), "wrong-token")
+		require.NoError(t, err)
+		assert.False(t, info.Valid)
+	})
+
+	t.Run("ValidateJWTClaims accepts apiToken claim when APIToken configured and rejects when not", func(t *testing.T) {
+		appWithToken := &App{
+			LoginRequired: true,
+			APIToken:      "configured-token",
+			Sqlite:        sdb,
+		}
+		actor := ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+		})
+		require.NotNil(t, actor)
+		assert.Equal(t, ActorAPIToken, actor.Type)
+
+		appNoToken := &App{
+			LoginRequired: true,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(appNoToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+		}))
+	})
+
+	t.Run("ActorAPIToken has all permissions without DB lookup", func(t *testing.T) {
+		actor := Actor{Type: ActorAPIToken}
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionDeploy))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionReadMetrics))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionGenerateJWT))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionQueryData))
+	})
 }

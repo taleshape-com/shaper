@@ -46,6 +46,7 @@ type App struct {
 	AdminPassword               string
 	JWTSecret                   []byte
 	JWTSecretStatic             bool
+	APIToken                    string
 
 	JWTExp                     time.Duration
 	SessionExp                 time.Duration
@@ -130,6 +131,7 @@ func New(
 	taskBroadcastSubject string,
 	ssoLoginURL string,
 	jwtSecret string,
+	apiToken string,
 	adminEmail string,
 	adminPassword string,
 ) (*App, error) {
@@ -226,6 +228,10 @@ func New(
 	if noIngest {
 		logger.Info("Data ingestion disabled.")
 	}
+	if apiToken != "" {
+		logger.Info("Static API token configured (SHAPER_API_TOKEN). Login is required.")
+		loginRequired = true
+	}
 	if noChromeSandbox {
 		logger.Info("Chrome sandbox disabled for PDF/PNG generation.")
 	}
@@ -263,6 +269,7 @@ func New(
 		AdminPassword:               adminPassword,
 		JWTSecret:                   []byte(jwtSecret),
 		JWTSecretStatic:             jwtSecret != "",
+		APIToken:                    apiToken,
 		JWTExp:                      jwtExp,
 		SessionExp:                  sessionExp,
 		InviteExp:                   inviteExp,

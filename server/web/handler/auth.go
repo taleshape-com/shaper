@@ -289,6 +289,31 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid token"})
 		}
 
+		// API token: requires dashboardId, cannot request long-lived tokens
+		if authInfo.IsAPIToken {
+			if loginRequest.LongLived {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are not supported with API token authentication"})
+			}
+			if loginRequest.DashboardID == "" {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Missing dashboardId"})
+			}
+			claims := jwt.MapClaims{
+				"exp":         time.Now().Add(app.JWTExp).Unix(),
+				"dashboardId": loginRequest.DashboardID,
+				"apiToken":    true,
+			}
+			if hasVariablesField && len(varsMap) > 0 {
+				claims["variables"] = varsMap
+			}
+			jwtToken := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+			signedToken, err := jwtToken.SignedString(app.JWTSecret)
+			if err != nil {
+				c.Logger().Error("Failed to sign token", slog.Any("error", err))
+				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to sign token"})
+			}
+			return c.JSON(http.StatusOK, map[string]string{"jwt": signedToken})
+		}
+
 		// Check permission
 		var actor *core.Actor
 		if authInfo.IsUser {

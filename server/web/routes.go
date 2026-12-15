@@ -111,6 +111,16 @@ func SetAPIKeyActor(app *core.App, contextKey string) func(next echo.HandlerFunc
 				return next(c)
 			}
 
+			// Check if this request was authenticated via the static API token
+			if c.Get(apiTokenContextKey) != nil {
+				actor := &core.Actor{
+					Type: core.ActorAPIToken,
+				}
+				ctx := core.ContextWithActor(c.Request().Context(), actor)
+				c.SetRequest(c.Request().WithContext(ctx))
+				return next(c)
+			}
+
 			if app.NoAPIKeys {
 				return next(c)
 			}
@@ -139,6 +149,7 @@ func SetAPIKeyActor(app *core.App, contextKey string) func(next echo.HandlerFunc
 }
 
 const keyAuthContextKey = "api_key_token"
+const apiTokenContextKey = "api_token_auth"
 
 func RejectScopedTokens() echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -348,6 +359,10 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		KeyLookup:  "header:" + echo.HeaderAuthorization,
 		AuthScheme: "Bearer",
 		Validator: func(key string, c echo.Context) (bool, error) {
+			if core.ValidateAPIToken(app, key) {
+				c.Set(apiTokenContextKey, true)
+				return true, nil
+			}
 			if app.NoAPIKeys {
 				return false, nil
 			}
@@ -499,7 +514,7 @@ func jwtOrAPIKeyMiddleware(app *core.App, jwtMiddleware echo.MiddlewareFunc, set
 		apiKeyChain := keyAuthMiddleware(apiKeyActorMid(next))
 		return func(c echo.Context) error {
 			token := extractAuthorizationToken(c)
-			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || (!app.LoginRequired && token == "") {
+			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || core.IsAPITokenValue(app, token) || (!app.LoginRequired && token == "") {
 				return apiKeyChain(c)
 			}
 			return jwtChain(c)

@@ -144,6 +144,7 @@ type Config struct {
 	NoChromeSandbox             bool
 	SSOLoginURL                 string
 	JWTSecret                   string
+	APIToken                    string
 	AdminEmail                  string
 	AdminPassword               string
 	Deploy                      string
@@ -444,6 +445,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	jwtExp := flags.DurationLong("jwtexp", 15*time.Minute, "JWT expiration duration")
 	ssoLoginURL := flags.StringLong("sso-login-url", "", "SSO Login URL to redirect users when authentication is missing or expired")
 	jwtSecret := flags.StringLong("jwt-secret", "", "Static shared secret for signing and validating JWTs")
+	apiToken := flags.StringLong("api-token", "", "Static API token for server-to-server authentication. Acts as a pre-configured API key with all permissions, allowing programmatic access without manual API key creation in the UI")
 	adminEmail := flags.StringLong("admin-email", "", "Email address for the initial admin user to be automatically created on startup")
 	adminPassword := flags.StringLong("admin-password", "", "Password for the initial admin user to be automatically created on startup")
 	sessionExp := flags.DurationLong("sessionexp", 30*24*time.Hour, "Session expiration duration")
@@ -668,6 +670,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			NoChromeSandbox:             *noChromeSandbox,
 			SSOLoginURL:                 *ssoLoginURL,
 			JWTSecret:                   *jwtSecret,
+			APIToken:                    *apiToken,
 			AdminEmail:                  *adminEmail,
 			AdminPassword:               *adminPassword,
 			Deploy:                      *deployDir,
@@ -1221,6 +1224,7 @@ func Run(cfg Config) func(context.Context) {
 		cfg.TaskBroadcastSubject,
 		cfg.SSOLoginURL,
 		cfg.JWTSecret,
+		cfg.APIToken,
 		cfg.AdminEmail,
 		cfg.AdminPassword,
 	)

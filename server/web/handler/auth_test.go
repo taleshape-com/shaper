@@ -688,6 +688,118 @@ func TestTokenAuth_DashboardIDRestriction(t *testing.T) {
 	})
 }
 
+func TestTokenAuth_APIToken(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+	app.APIToken = "test-api-token-value"
+	app.LoginRequired = true
+
+	parseJWT := func(tokenStr string) jwt.MapClaims {
+		token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+			return app.JWTSecret, nil
+		})
+		if err != nil || !token.Valid {
+			t.Fatalf("failed to parse returned token: %v", err)
+		}
+		return token.Claims.(jwt.MapClaims)
+	}
+
+	t.Run("API token with dashboardId returns JWT with apiToken claim", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"token":       "test-api-token-value",
+			"dashboardId": "dash-123",
+			"variables":   map[string]any{"region": "us"},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var res struct {
+			JWT string `json:"jwt"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		claims := parseJWT(res.JWT)
+		if claims["apiToken"] != true {
+			t.Errorf("expected apiToken claim to be true, got %v", claims["apiToken"])
+		}
+		if claims["dashboardId"] != "dash-123" {
+			t.Errorf("expected dashboardId dash-123, got %v", claims["dashboardId"])
+		}
+		vars, ok := claims["variables"].(map[string]any)
+		if !ok || vars["region"] != "us" {
+			t.Errorf("expected variables {region: us}, got %v", claims["variables"])
+		}
+		if claims["userId"] != nil {
+			t.Errorf("expected no userId claim, got %v", claims["userId"])
+		}
+		if claims["apiKeyId"] != nil {
+			t.Errorf("expected no apiKeyId claim, got %v", claims["apiKeyId"])
+		}
+	})
+
+	t.Run("API token without dashboardId is rejected", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"token": "test-api-token-value",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("API token with longLived is rejected", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"token":       "test-api-token-value",
+			"dashboardId": "dash-123",
+			"longLived":   true,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("wrong API token is rejected", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"token":       "wrong-api-token",
+			"dashboardId": "dash-123",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("expected 401, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
 func TestResetJWTSecret_DashboardIDRestriction(t *testing.T) {
 	e := echo.New()
 	app := setupTestApp(t)
