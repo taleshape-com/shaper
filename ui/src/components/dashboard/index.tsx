@@ -748,7 +748,7 @@ const DataView = ({
                         query.render.class,
                         "mr-4 mb-4 bg-cbg dark:bg-dbg border border-cbga rounded flex flex-col group",
                         isFullscreen ? cx(
-                          "absolute inset-0 z-[100] m-0 h-full w-full overflow-auto p-8 border-none",
+                          "shaper-fullscreen-card visible absolute inset-0 z-[100] m-0 h-full w-full overflow-auto p-8 border-none",
                           query.render.type === "table" && !query.render.label && !query.render.subtitle && !query.render.tooltip && "pt-16",
                         ) : {
                           "break-inside-avoid": !singleTable,
@@ -896,7 +896,7 @@ const DataView = ({
   };
 
   return (<DateFormatContext.Provider value={dateFormats}><ChartHoverProvider>
-    <div ref={containerRef} className={cx("relative w-full h-full shaper-scope min-h-0", scopeClass, { "overflow-hidden max-h-screen": !!fullscreenId })}>
+    <div ref={containerRef} className={cx("relative w-full h-full shaper-scope min-h-0", scopeClass, { "shaper-fullscreen-active invisible overflow-hidden max-h-screen": !!fullscreenId })}>
       {safeCSS && (
         <style dangerouslySetInnerHTML={{ __html: safeCSS }} />
       )}
