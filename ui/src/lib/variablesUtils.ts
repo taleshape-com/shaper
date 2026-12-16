@@ -34,3 +34,21 @@ export function computeMissingVariables (
     return true;
   });
 }
+
+/**
+ * Returns the first duplicate variable key (matched case-insensitively, ignoring
+ * blank keys) or null when all non-empty keys are unique.
+ */
+export function findDuplicateVariableKey (keys: string[]): string | null {
+  const seen = new Set<string>();
+  for (const raw of keys) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) {
+      return trimmed;
+    }
+    seen.add(lower);
+  }
+  return null;
+}

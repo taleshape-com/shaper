@@ -9,6 +9,7 @@ import {
   getJwtVariables,
   getStoredVariables,
   getVariablesString,
+  getFinalSSORedirectUrl,
   localStorageJwtKey,
   localStorageTokenKey,
   localStorageVariablesKey,
@@ -170,10 +171,68 @@ describe("auth", () => {
     }
   });
 
-  it("extractAndClearTokenFromUrl extracts hash token and strips it from URL", () => {
+  it("extractAndClearTokenFromUrl extracts hash token, strips it from URL, and collapses leading slashes", () => {
     const res = extractAndClearTokenFromUrl("?foo=1", "#token=eyJ.abc.def&bar=2", "/dashboards");
     expect(res.token).toBe("eyJ.abc.def");
     expect(res.cleanUrl).toBe("/dashboards?foo=1#bar=2");
+
+    const slashRes = extractAndClearTokenFromUrl("", "#token=eyJ.abc.def", "//dashboards");
+    expect(slashRes.token).toBe("eyJ.abc.def");
+    expect(slashRes.cleanUrl).toBe("/dashboards");
+  });
+
+  it("getFinalSSORedirectUrl enforces same-origin and basepath boundaries", () => {
+    const origin = "https://app.example.com";
+
+    // Root base path
+    expect(getFinalSSORedirectUrl("/dashboards/1?x=1#top", origin, "/")).toBe(
+      "https://app.example.com/dashboards/1?x=1#top",
+    );
+    expect(getFinalSSORedirectUrl("HTTPS://app.example.com/dashboards/1", origin, "/")).toBe(
+      "https://app.example.com/dashboards/1",
+    );
+    expect(getFinalSSORedirectUrl("https://evil.example.com/steal", origin, "/")).toBe(
+      "https://app.example.com/",
+    );
+    expect(getFinalSSORedirectUrl("//evil.example.com/steal", origin, "/")).toBe(
+      "https://app.example.com/",
+    );
+    expect(getFinalSSORedirectUrl("/\\evil.example.com/steal", origin, "/")).toBe(
+      "https://app.example.com/",
+    );
+    expect(getFinalSSORedirectUrl("https://user:pass@app.example.com/dash", origin, "/")).toBe(
+      "https://app.example.com/",
+    );
+    expect(getFinalSSORedirectUrl("javascript:alert(1)", origin, "/")).toBe(
+      "https://app.example.com/javascript:alert(1)",
+    );
+
+    // Subpath deployment (/shaper/)
+    expect(getFinalSSORedirectUrl("/dashboards/1", origin, "/shaper/")).toBe(
+      "https://app.example.com/shaper/dashboards/1",
+    );
+    expect(getFinalSSORedirectUrl("/shaper/dashboards/1?a=1", origin, "/shaper/")).toBe(
+      "https://app.example.com/shaper/dashboards/1?a=1",
+    );
+    expect(getFinalSSORedirectUrl("https://app.example.com/shaper/dashboards/1", origin, "/shaper/")).toBe(
+      "https://app.example.com/shaper/dashboards/1",
+    );
+    // Subpath escapes fall back to /shaper/
+    expect(getFinalSSORedirectUrl("https://app.example.com/other-app", origin, "/shaper/")).toBe(
+      "https://app.example.com/shaper/",
+    );
+    expect(getFinalSSORedirectUrl("/shaper/../other-app", origin, "/shaper/")).toBe(
+      "https://app.example.com/shaper/",
+    );
+    expect(getFinalSSORedirectUrl("/../other-app", origin, "/shaper/")).toBe(
+      "https://app.example.com/shaper/",
+    );
+    expect(getFinalSSORedirectUrl("https://app.example.com/shaper-other", origin, "/shaper/")).toBe(
+      "https://app.example.com/shaper/",
+    );
+    expect(getFinalSSORedirectUrl("/shaper-other", origin, "/shaper/")).toBe(
+      "https://app.example.com/shaper/shaper-other",
+    );
   });
 
   it("reloadSystemConfig clears stale shaper-session-token and shaper-jwt when switching to no-auth or SSO mode", async () => {
@@ -260,6 +319,16 @@ describe("auth", () => {
       variables: {},
       exp,
     });
+    const nullVarsJwt = makeJwt({
+      userId: "u1",
+      variables: null,
+      exp,
+    });
+    const arrayVarsJwt = makeJwt({
+      userId: "u1",
+      variables: ["bad"],
+      exp,
+    });
     const editableJwt = makeJwt({
       userId: "admin",
       variables: { city: "Berlin" },
@@ -296,6 +365,8 @@ describe("auth", () => {
     expect(areVariablesLocked(lockedJwt)).toBe(true);
     expect(areVariablesLocked(nonStringVarJwt)).toBe(true);
     expect(areVariablesLocked(emptyVarsJwt)).toBe(true);
+    expect(areVariablesLocked(nullVarsJwt)).toBe(true);
+    expect(areVariablesLocked(arrayVarsJwt)).toBe(true);
     expect(areVariablesLocked(falseEditableJwt)).toBe(true);
     expect(areVariablesLocked(stringEditableJwt)).toBe(true);
     expect(areVariablesLocked(editableJwt)).toBe(false);
@@ -397,7 +468,7 @@ describe("auth", () => {
     expect(refreshCall).toBeDefined();
     expect(JSON.parse(refreshCall!.init!.body as string)).toEqual({});
 
-    // Malformed shaper-jwt and corrupt shaper-variables in unlocked mode do not crash getJwt
+    // Malformed shaper-jwt and corrupt shaper-variables with a valid session token recover cleanly
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
@@ -409,9 +480,146 @@ describe("auth", () => {
     );
     await fetchSystemConfig();
     storage.set(localStorageJwtKey, "not-a-valid-jwt");
+    storage.set(localStorageTokenKey, "shapersession.valid.secret");
     storage.set(localStorageVariablesKey, "{corrupt-json");
     const recovered = await getJwt();
     expect(recovered).toBe(lockedJwt);
+  });
+
+  it("getJwt redirects immediately without posting variables when locked SSO JWT is expired and no session token exists", async () => {
+    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const expiredLockedJwt = makeJwt({
+      userId: "u1",
+      variables: { tenant: "acme" },
+      exp: Math.floor(Date.now() / 1000) - 60,
+    });
+    const tokenCalls: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(ssoConfig), { status: 200 });
+        }
+        tokenCalls.push(init?.body);
+        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+      }),
+    );
+    vi.stubGlobal("location", { pathname: "/dashboards/1", search: "", hash: "" });
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+    storage.set(localStorageJwtKey, expiredLockedJwt);
+
+    await expect(getJwt()).rejects.toBeDefined();
+    expect(tokenCalls).toEqual([]);
+    expect(storage.has(localStorageJwtKey)).toBe(false);
+  });
+
+  it("getJwt and testLogin do not leak a locked external JWT's variables onto a built-in session token exchange", async () => {
+    const staticSecretConfig = { ...systemConfig, jwtSecretStatic: true };
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const lockedExternalJwt = makeJwt({ userId: "ext-1", variables: { tenant: "acme" }, exp });
+    const builtInJwt = makeJwt({ userId: "u1", sessionId: "s1", exp });
+    const bodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(staticSecretConfig), { status: 200 });
+        }
+        bodies.push(JSON.parse(init!.body as string));
+        return new Response(JSON.stringify({ jwt: builtInJwt }), { status: 200 });
+      }),
+    );
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+
+    // Case 1: no shaper-variables stored -> must send {}, NOT { tenant: "acme" }
+    storage.set(localStorageJwtKey, lockedExternalJwt);
+    storage.set(localStorageTokenKey, "shapersession.valid.secret");
+    expect(await testLogin()).toBe(true);
+
+    // Case 2: editable shaper-variables stored -> sends editable vars, NOT locked JWT vars
+    storage.set(localStorageJwtKey, lockedExternalJwt);
+    storage.set(localStorageVariablesKey, JSON.stringify({ city: "Berlin" }));
+    await getJwt(true);
+
+    expect(bodies).toEqual([
+      { token: "shapersession.valid.secret", variables: {} },
+      { token: "shapersession.valid.secret", variables: { city: "Berlin" } },
+    ]);
+  });
+
+  it("SSO mode with leftover shapersession.* in localStorage still treats Authorization SSO JWT as locked", async () => {
+    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const lockedJwt = makeJwt({ userId: "u1", variables: { tenant: "acme" }, exp });
+    const bodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(ssoConfig), { status: 200 });
+        }
+        bodies.push(JSON.parse(init!.body as string));
+        return new Response(JSON.stringify({ jwt: lockedJwt }), { status: 200 });
+      }),
+    );
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+
+    storage.set(localStorageJwtKey, lockedJwt);
+    storage.set(localStorageTokenKey, "shapersession.stale.secret");
+    storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "tampered" }));
+
+    await refreshJwt("shapersession.stale.secret", { tenant: "tampered" });
+    expect(bodies).toEqual([{ token: "shapersession.stale.secret" }]);
+  });
+
+  it("testLogin clears credentials when SSO-lock retry fails or 403 returns non-JSON", async () => {
+    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const clientUnlockedJwt = makeJwt({ userId: "u1", exp });
+
+    // Retry fails with 401
+    let callCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(ssoConfig), { status: 200 });
+        }
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({ error: "Variables set by SSO cannot be modified" }),
+            { status: 403 },
+          );
+        }
+        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+      }),
+    );
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+    storage.set(localStorageJwtKey, clientUnlockedJwt);
+    storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "other" }));
+
+    expect(await testLogin()).toBe(false);
+    expect(callCount).toBe(2);
+    expect(storage.has(localStorageJwtKey)).toBe(false);
+
+    // Non-JSON 403 clears credentials without throwing
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(ssoConfig), { status: 200 });
+        }
+        return new Response("Forbidden", { status: 403 });
+      }),
+    );
+    storage.set(localStorageJwtKey, clientUnlockedJwt);
+    expect(await testLogin()).toBe(false);
+    expect(storage.has(localStorageJwtKey)).toBe(false);
   });
 
   it("testLogin clears credentials on a permission 403 even when variables were sent", async () => {

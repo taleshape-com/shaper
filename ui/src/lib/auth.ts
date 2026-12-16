@@ -23,6 +23,7 @@ export interface IAuthContext {
   userName: string;
   userId: string;
   refreshUserName: () => Promise<void>;
+  syncFromStorage: () => void;
 }
 
 const zVariables = z.record(
@@ -34,6 +35,88 @@ export type Variables = z.infer<typeof zVariables>;
 export const localStorageTokenKey = "shaper-session-token";
 export const localStorageJwtKey = "shaper-jwt";
 export const localStorageVariablesKey = "shaper-variables";
+
+export const sessionTokenPrefix = "shapersession.";
+const ssoVariablesLockedError = "Variables set by SSO cannot be modified";
+
+export const isCompactJwt = (token: string) =>
+  token.startsWith("ey") && token.split(".").length === 3;
+
+const httpSchemeRegex = /^https?:\/\//i;
+
+/**
+ * Resolves a redirect target to an allowed same-origin URL within Shaper's configured base path,
+ * preventing cross-origin open redirects and subpath escapes (e.g. `/shaper/../other-app`).
+ */
+export function getFinalSSORedirectUrl (
+  redirectTarget?: string,
+  origin = typeof window !== "undefined" ? window.location.origin : "",
+  baseUrl = typeof window !== "undefined" ? (window.shaper.defaultBaseUrl || "/") : "/",
+): string {
+  let basePath = baseUrl;
+  if (httpSchemeRegex.test(baseUrl)) {
+    try {
+      basePath = new URL(baseUrl).pathname;
+    } catch {
+      basePath = "/";
+    }
+  }
+
+  if (!basePath.startsWith("/")) {
+    basePath = "/" + basePath;
+  }
+
+  const cleanBase = basePath.replace(/\/+$/, "");
+  const fallbackUrl = new URL(`${cleanBase}/`, origin).toString();
+
+  const isAllowedUrl = (url: URL) =>
+    (url.protocol === "http:" || url.protocol === "https:") &&
+    url.origin === origin &&
+    url.username === "" &&
+    url.password === "" &&
+    (cleanBase === "" ||
+      url.pathname === cleanBase ||
+      url.pathname.startsWith(cleanBase + "/"));
+
+  if (redirectTarget && httpSchemeRegex.test(redirectTarget)) {
+    try {
+      const parsed = new URL(redirectTarget);
+      if (isAllowedUrl(parsed)) {
+        return parsed.toString();
+      }
+    } catch {
+      // Fall back to default app URL on invalid redirect URL
+    }
+    return fallbackUrl;
+  }
+
+  const pathAndQuery = redirectTarget || "/";
+
+  if (cleanBase !== "") {
+    if (
+      pathAndQuery === cleanBase ||
+      pathAndQuery.startsWith(cleanBase + "/") ||
+      pathAndQuery.startsWith(cleanBase + "?") ||
+      pathAndQuery.startsWith(cleanBase + "#")
+    ) {
+      try {
+        const resolved = new URL(pathAndQuery, origin);
+        return isAllowedUrl(resolved) ? resolved.toString() : fallbackUrl;
+      } catch {
+        return fallbackUrl;
+      }
+    }
+  }
+
+  const cleanTarget = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
+  const fullPath = `${cleanBase}${cleanTarget}`;
+  try {
+    const resolved = new URL(fullPath, origin);
+    return isAllowedUrl(resolved) ? resolved.toString() : fallbackUrl;
+  } catch {
+    return fallbackUrl;
+  }
+}
 
 /**
  * Extracts authentication token from URL hash fragment (#token=...) or search query (?token=...).
@@ -61,8 +144,7 @@ export function extractAndClearTokenFromUrl (
     rawHash = rawHash.slice(1);
   }
 
-  const isDirectJwt =
-    rawHash.startsWith("ey") && rawHash.split(".").length === 3;
+  const isDirectJwt = isCompactJwt(rawHash);
   const hashParams = new URLSearchParams(rawHash);
 
   const tokenFromHash = isDirectJwt ? rawHash : hashParams.get("token");
@@ -90,7 +172,8 @@ export function extractAndClearTokenFromUrl (
 
   const newSearch = urlParams.toString();
   const cleanSearch = newSearch ? "?" + newSearch : "";
-  const cleanUrl = pathname + cleanSearch + newHash;
+  const normalizedPathname = pathname.replace(/^\/+/, "/");
+  const cleanUrl = normalizedPathname + cleanSearch + newHash;
 
   return { token, cleanUrl };
 }
@@ -176,11 +259,7 @@ const areClaimsVariablesLocked = (claims: Record<string, unknown> | null): boole
   if (claims[ssoVariablesEditableClaim] === true) {
     return false;
   }
-  return (
-    claims.variables !== null &&
-    typeof claims.variables === "object" &&
-    !Array.isArray(claims.variables)
-  );
+  return Object.prototype.hasOwnProperty.call(claims, "variables");
 };
 
 export const getJwtVariables = (jwt: string | null): Variables | null => {
@@ -228,11 +307,21 @@ export const getStoredVariables = (): Variables => {
   }
 };
 
-const sessionTokenPrefix = "shapersession.";
-const ssoVariablesLockedError = "Variables set by SSO cannot be modified";
-
-const isCompactJwt = (token: string) =>
-  token.startsWith("ey") && token.split(".").length === 3;
+// Reads only editable user-stored variables (never falling back to a locked external JWT).
+const getEditableStoredVariables = (): Variables => {
+  if (typeof window === "undefined") {
+    return {};
+  }
+  const stored = localStorage.getItem(localStorageVariablesKey);
+  if (stored == null) {
+    return {};
+  }
+  try {
+    return getVariables(stored);
+  } catch {
+    return {};
+  }
+};
 
 // Mirrors the server's TokenAuth choice of which credential it exchanges, so the
 // variables lock is judged on that credential rather than on a stale stored JWT.
@@ -251,6 +340,9 @@ const claimsForExchange = (
     (Boolean(getSystemConfig().ssoLoginUrl) && bodyToken.startsWith(sessionTokenPrefix));
   return headerUsed ? parseJwtSafe(headerJwt) : null;
 };
+
+const isExchangingSessionToken = (bodyToken: string) =>
+  bodyToken !== "" && !isCompactJwt(bodyToken) && !getSystemConfig().ssoLoginUrl;
 
 export const refreshJwt = async (token: string, vars?: Variables) => {
   const headers: Record<string, string> = {
@@ -278,6 +370,9 @@ export const refreshJwt = async (token: string, vars?: Variables) => {
       return null;
     }
     const res = await response.json();
+    if (!res.jwt) {
+      return null;
+    }
     localStorage.setItem(localStorageJwtKey, res.jwt);
     return res.jwt;
   });
@@ -293,14 +388,19 @@ export const getJwt = async (force = false) => {
       return jwt;
     }
   }
-  // refreshJwt omits variables when the exchanged JWT is locked; otherwise these are
-  // either the user's editable variables or, when no JWT is sent, the locked JWT's own.
-  const vars = getStoredVariables();
   if (!getSystemConfig().loginRequired) {
-    return (await refreshJwt("", vars)) ?? "";
+    return (await refreshJwt("", getStoredVariables())) ?? "";
   }
-  const token = localStorage.getItem(localStorageTokenKey);
-  const newJwt = await refreshJwt(token || "", vars);
+  const token = localStorage.getItem(localStorageTokenKey) || "";
+  const headerValid = Boolean(jwt && claims && typeof claims.exp === "number" && Date.now() / 1000 < claims.exp);
+  if (token === "" && !headerValid) {
+    localStorage.removeItem(localStorageJwtKey);
+    throw goToLoginPage();
+  }
+  const vars = isExchangingSessionToken(token)
+    ? getEditableStoredVariables()
+    : getStoredVariables();
+  const newJwt = await refreshJwt(token, vars);
   if (newJwt == null) {
     localStorage.removeItem(localStorageJwtKey);
     throw goToLoginPage();
@@ -314,11 +414,11 @@ export const testLogin = async () => {
     return true;
   }
   const jwt = localStorage.getItem(localStorageJwtKey);
-  const token = localStorage.getItem(localStorageTokenKey);
+  const token = localStorage.getItem(localStorageTokenKey) || "";
   if (!jwt && !token) {
     return false;
   }
-  const locked = areClaimsVariablesLocked(claimsForExchange(token || "", jwt));
+  const locked = areClaimsVariablesLocked(claimsForExchange(token, jwt));
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (jwt) {
     headers["Authorization"] = jwt.startsWith("Bearer ") ? jwt : `Bearer ${jwt}`;
@@ -333,7 +433,11 @@ export const testLogin = async () => {
       }),
     });
   try {
-    const vars = locked ? undefined : getStoredVariables();
+    const vars = locked
+      ? undefined
+      : isExchangingSessionToken(token)
+        ? getEditableStoredVariables()
+        : getStoredVariables();
     let response = await exchange(vars);
     if (response.status === 403 && vars !== undefined) {
       const res = await response.json().catch(() => null);

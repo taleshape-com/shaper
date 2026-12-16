@@ -12,65 +12,15 @@ import { ErrorComponentProps } from "@tanstack/react-router";
 import { Input } from "../components/tremor/Input";
 import { Helmet } from "react-helmet";
 import { RiCheckLine, RiFileCopyLine } from "@remixicon/react";
-import { useAuth, testLogin } from "../lib/auth";
+import { useAuth, testLogin, getFinalSSORedirectUrl } from "../lib/auth";
 import { getSystemConfig } from "../lib/system";
 import { Button } from "../components/tremor/Button";
 import { copyToClipboard } from "../lib/utils";
 
-function getFinalSSORedirectUrl (redirectTarget?: string): string {
-  const origin = window.location.origin;
-  const baseUrl = window.shaper.defaultBaseUrl || "/";
-
-  let basePath = baseUrl;
-  if (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
-    basePath = new URL(baseUrl).pathname;
-  }
-
-  if (!basePath.startsWith("/")) {
-    basePath = "/" + basePath;
-  }
-
-  const cleanBase = basePath === "/" ? "" : (basePath.endsWith("/") ? basePath.slice(0, -1) : basePath);
-  const fallbackUrl = new URL(`${cleanBase}/`, origin).toString();
-
-  if (redirectTarget && (redirectTarget.startsWith("http://") || redirectTarget.startsWith("https://"))) {
-    try {
-      const parsed = new URL(redirectTarget);
-      if (parsed.origin === origin) {
-        return parsed.toString();
-      }
-    } catch {
-      // Fall back to default app URL on invalid redirect URL
-    }
-    return fallbackUrl;
-  }
-
-  const pathAndQuery = redirectTarget || "/";
-
-  if (cleanBase !== "") {
-    if (
-      pathAndQuery === cleanBase ||
-      pathAndQuery.startsWith(cleanBase + "/") ||
-      pathAndQuery.startsWith(cleanBase + "?") ||
-      pathAndQuery.startsWith(cleanBase + "#")
-    ) {
-      try {
-        const resolved = new URL(pathAndQuery, origin);
-        return resolved.origin === origin ? resolved.toString() : fallbackUrl;
-      } catch {
-        return fallbackUrl;
-      }
-    }
-  }
-
-  const cleanTarget = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
-  const fullPath = `${cleanBase}${cleanTarget}`;
-  try {
-    const resolved = new URL(fullPath, origin);
-    return resolved.origin === origin ? resolved.toString() : fallbackUrl;
-  } catch {
-    return fallbackUrl;
-  }
+function buildSSOLoginUrl (ssoLoginUrl: string, redirectTarget?: string): string {
+  const ssoUrl = new URL(ssoLoginUrl, window.location.href);
+  ssoUrl.searchParams.set("redirect", getFinalSSORedirectUrl(redirectTarget));
+  return ssoUrl.toString();
 }
 
 export const Route = createFileRoute("/login")({
@@ -83,22 +33,21 @@ export const Route = createFileRoute("/login")({
     logout: !!logout,
   }),
   loader: async ({
+    context,
     deps: { redirectUrl, logout },
   }) => {
     if (logout) {
       return;
     }
     if (await testLogin()) {
+      context.auth.syncFromStorage();
       throw redirect({
         to: redirectUrl || "/",
       });
     }
     const config = getSystemConfig();
     if (config.ssoLoginUrl) {
-      const ssoUrl = new URL(config.ssoLoginUrl, window.location.href);
-      const finalRedirect = getFinalSSORedirectUrl(redirectUrl);
-      ssoUrl.searchParams.set("redirect", finalRedirect);
-      window.location.href = ssoUrl.toString();
+      window.location.href = buildSSOLoginUrl(config.ssoLoginUrl, redirectUrl);
     }
   },
   component: LoginComponent,
@@ -145,10 +94,7 @@ function LoginComponent () {
 
   if (config.ssoLoginUrl) {
     const handleSSOLogin = () => {
-      const ssoUrl = new URL(config.ssoLoginUrl!, window.location.href);
-      const finalRedirect = getFinalSSORedirectUrl(search.redirect);
-      ssoUrl.searchParams.set("redirect", finalRedirect);
-      window.location.href = ssoUrl.toString();
+      window.location.href = buildSSOLoginUrl(config.ssoLoginUrl!, search.redirect);
     };
 
     return (

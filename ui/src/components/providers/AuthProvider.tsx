@@ -6,6 +6,8 @@ import {
   localStorageTokenKey,
   localStorageVariablesKey,
   localStorageJwtKey,
+  sessionTokenPrefix,
+  isCompactJwt,
   AuthContext,
   Variables,
   areVariablesLocked,
@@ -34,45 +36,66 @@ const getSessionToken = async (email: string, password: string) => {
 // A locked JWT's variables belong to its identity and must not carry over to a new login.
 const getLoginVariables = () => (areVariablesLocked() ? {} : getStoredVariables());
 
-export function AuthProvider ({ children }: { children: React.ReactNode }) {
-  const [variables, setVariables] = useState<Variables>(() => getStoredVariables());
-  const [variablesLocked, setVariablesLocked] = useState<boolean>(() =>
-    areVariablesLocked(),
-  );
-  const [hash, setHash] = useState<string>(() => JSON.stringify(getStoredVariables()));
-  const [userName, setUserName] = useState<string>(() => {
-    if (typeof window !== "undefined") {
-      const decoded = parseJwtSafe(localStorage.getItem(localStorageJwtKey));
-      return typeof decoded?.userName === "string" ? decoded.userName : "";
-    }
-    return "";
-  });
-  const [userId, setUserId] = useState<string>(() => {
-    if (typeof window !== "undefined") {
-      const decoded = parseJwtSafe(localStorage.getItem(localStorageJwtKey));
-      return typeof decoded?.userId === "string" ? decoded.userId : "";
-    }
-    return "";
-  });
+const readInitialAuthState = () => {
+  if (typeof window === "undefined") {
+    return {
+      variables: {} as Variables,
+      variablesLocked: false,
+      hash: "{}",
+      userName: "",
+      userId: "",
+    };
+  }
+  const jwt = localStorage.getItem(localStorageJwtKey);
+  const decoded = parseJwtSafe(jwt);
+  const variables = getStoredVariables();
+  return {
+    variables,
+    variablesLocked: areVariablesLocked(jwt),
+    hash: JSON.stringify(variables),
+    userName: typeof decoded?.userName === "string" ? decoded.userName : "",
+    userId: typeof decoded?.userId === "string" ? decoded.userId : "",
+  };
+};
 
-  const updateUserInfoFromJwt = useCallback((jwt: string | null) => {
+export function AuthProvider ({ children }: { children: React.ReactNode }) {
+  const [initial] = useState(readInitialAuthState);
+  const [variables, setVariables] = useState<Variables>(initial.variables);
+  const [variablesLocked, setVariablesLocked] = useState<boolean>(initial.variablesLocked);
+  const [hash, setHash] = useState<string>(initial.hash);
+  const [userName, setUserName] = useState<string>(initial.userName);
+  const [userId, setUserId] = useState<string>(initial.userId);
+
+  const syncAuthStateFromJwt = useCallback((jwt: string | null, persistUnlockedVars = false) => {
     const locked = areVariablesLocked(jwt);
     setVariablesLocked(locked);
     const decoded = parseJwtSafe(jwt);
     if (!decoded) {
       setUserName("");
       setUserId("");
+      const fallbackVars = getStoredVariables();
+      setVariables(fallbackVars);
+      setHash(JSON.stringify(fallbackVars));
       return;
     }
     setUserName(typeof decoded.userName === "string" ? decoded.userName : "");
     setUserId(typeof decoded.userId === "string" ? decoded.userId : "");
+    const jwtVars = getJwtVariables(jwt) ?? {};
     if (locked) {
       localStorage.removeItem(localStorageVariablesKey);
-      const jwtVars = getJwtVariables(jwt) ?? {};
-      setVariables(jwtVars);
-      setHash(JSON.stringify(jwtVars));
+    } else if (persistUnlockedVars) {
+      localStorage.setItem(localStorageVariablesKey, JSON.stringify(jwtVars));
     }
+    setVariables(jwtVars);
+    setHash(JSON.stringify(jwtVars));
   }, []);
+
+  const syncFromStorage = useCallback(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    syncAuthStateFromJwt(localStorage.getItem(localStorageJwtKey));
+  }, [syncAuthStateFromJwt]);
 
   const updateJwtWithVars = useCallback(async (token: string, vars: Variables) => {
     const jwt = await refreshJwt(token, vars);
@@ -80,26 +103,24 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
       return false;
     }
     if (token !== "") {
-      localStorage.setItem(localStorageTokenKey, token);
+      if (token.startsWith(sessionTokenPrefix) && !getSystemConfig().ssoLoginUrl) {
+        localStorage.setItem(localStorageTokenKey, token);
+      } else if (isCompactJwt(token)) {
+        localStorage.removeItem(localStorageTokenKey);
+      }
     }
-    if (!areVariablesLocked(jwt)) {
-      const applied = getJwtVariables(jwt) ?? {};
-      localStorage.setItem(localStorageVariablesKey, JSON.stringify(applied));
-      setHash(JSON.stringify(applied));
-      setVariables(applied);
-    }
-    updateUserInfoFromJwt(jwt);
+    syncAuthStateFromJwt(jwt, true);
     return true;
-  }, [updateUserInfoFromJwt]);
+  }, [syncAuthStateFromJwt]);
 
   const refreshUserName = useCallback(async () => {
     try {
       const jwt = await getJwt(true);
-      updateUserInfoFromJwt(jwt);
+      syncAuthStateFromJwt(jwt);
     } catch (error) {
       console.error("Failed to refresh username:", error);
     }
-  }, [updateUserInfoFromJwt]);
+  }, [syncAuthStateFromJwt]);
 
   const login = useCallback(
     async (email: string, password: string, vars?: Variables) => {
@@ -120,15 +141,16 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
   );
 
   const updateVariables = useCallback(async (text: string) => {
-    if (areVariablesLocked()) {
-      setVariablesLocked(true);
+    const currentJwt = localStorage.getItem(localStorageJwtKey);
+    if (areVariablesLocked(currentJwt)) {
+      syncAuthStateFromJwt(currentJwt);
       return false;
     }
     try {
       const vars = getVariables(text);
-      const hasRawStored = localStorage.getItem(localStorageVariablesKey) != null;
-      if (isEqual(vars, getStoredVariables())) {
-        if (hasRawStored) {
+      const currentJwtVars = getJwtVariables(currentJwt) ?? {};
+      if (isEqual(vars, currentJwtVars) && isEqual(vars, getStoredVariables())) {
+        if (localStorage.getItem(localStorageVariablesKey) != null) {
           localStorage.setItem(localStorageVariablesKey, JSON.stringify(vars));
         }
         return true;
@@ -141,7 +163,7 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
       console.error(error);
       return false;
     }
-  }, [updateJwtWithVars]);
+  }, [syncAuthStateFromJwt, updateJwtWithVars]);
 
   return (
     <AuthContext.Provider
@@ -155,6 +177,7 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
         userName,
         userId,
         refreshUserName,
+        syncFromStorage,
       }}
     >
       {children}

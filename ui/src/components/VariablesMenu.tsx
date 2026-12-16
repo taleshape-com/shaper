@@ -12,7 +12,11 @@ import {
 } from "@remixicon/react";
 import { cx } from "../lib/utils";
 import { useAuth, Variables } from "../lib/auth";
-import { computeMissingVariables } from "../lib/variablesUtils";
+import { getSystemConfig } from "../lib/system";
+import {
+  computeMissingVariables,
+  findDuplicateVariableKey,
+} from "../lib/variablesUtils";
 import { Input } from "./tremor/Input";
 import { Button } from "./tremor/Button";
 import { Tooltip } from "./tremor/Tooltip";
@@ -60,10 +64,7 @@ function variablesToItems (vars: Variables): VariableItem[] {
         key,
         type: "array",
         stringValue: "",
-        arrayValues:
-          value.length > 0
-            ? value.map((v) => makeArrayItem(v))
-            : [makeArrayItem("")],
+        arrayValues: value.map((v) => makeArrayItem(v)),
       };
     }
     return {
@@ -77,7 +78,7 @@ function variablesToItems (vars: Variables): VariableItem[] {
 }
 
 function itemsToVariables (items: VariableItem[]): Variables {
-  const result: Variables = {};
+  const result: Variables = Object.create(null);
   for (const item of items) {
     const trimmedKey = item.key.trim();
     if (!trimmedKey) continue;
@@ -130,6 +131,9 @@ export function VariablesMenu ({
   );
 
   const handleOpenChange = (open: boolean) => {
+    if (!open && isSaving) {
+      return;
+    }
     if (open) {
       setItems(variablesToItems(auth.variables));
       setSaveError(null);
@@ -206,10 +210,9 @@ export function VariablesMenu ({
     setItems((prev) =>
       prev.map((item) => {
         if (item.id !== id) return item;
-        const newArr = item.arrayValues.filter((entry) => entry.id !== arrayItemId);
         return {
           ...item,
-          arrayValues: newArr.length > 0 ? newArr : [makeArrayItem("")],
+          arrayValues: item.arrayValues.filter((entry) => entry.id !== arrayItemId),
         };
       }),
     );
@@ -229,21 +232,21 @@ export function VariablesMenu ({
 
   const handleQuickAddMissing = () => {
     setSaveError(null);
-    const existingKeysLower = new Set(
-      items.map((i) => i.key.trim().toLowerCase()).filter(Boolean),
-    );
-    const newItems: VariableItem[] = dialogMissingVariables
-      .filter((v) => !existingKeysLower.has(v.toLowerCase()))
-      .map((v) => ({
-        id: generateId(),
-        key: v,
-        type: "string",
-        stringValue: "",
-        arrayValues: [makeArrayItem("")],
-      }));
-    if (newItems.length > 0) {
-      setItems((prev) => [...prev, ...newItems]);
-    }
+    setItems((prev) => {
+      const existingKeysLower = new Set(
+        prev.map((i) => i.key.trim().toLowerCase()).filter(Boolean),
+      );
+      const newItems: VariableItem[] = dialogMissingVariables
+        .filter((v) => !existingKeysLower.has(v.toLowerCase()))
+        .map((v) => ({
+          id: generateId(),
+          key: v,
+          type: "string",
+          stringValue: "",
+          arrayValues: [makeArrayItem("")],
+        }));
+      return newItems.length > 0 ? [...prev, ...newItems] : prev;
+    });
   };
 
   const handleRemoveVariable = (id: string) => {
@@ -252,6 +255,13 @@ export function VariablesMenu ({
   };
 
   const handleSave = async () => {
+    const duplicateKey = findDuplicateVariableKey(items.map((i) => i.key));
+    if (duplicateKey) {
+      setSaveError(
+        `Duplicate variable key "${duplicateKey}" (variable names are case-insensitive).`,
+      );
+      return;
+    }
     setIsSaving(true);
     setSaveError(null);
     const vars = itemsToVariables(items);
@@ -356,7 +366,9 @@ export function VariablesMenu ({
             <DialogTitle>Variables</DialogTitle>
             <DialogDescription>
               {isReadOnly
-                ? "Variables are provided by your SSO login and cannot be edited."
+                ? getSystemConfig().ssoLoginUrl
+                  ? "Variables are provided by your SSO login and cannot be edited."
+                  : "Variables are provided by your login token and cannot be edited."
                 : "Set variables to simulate parameters passed when embedding a dashboard in another application."}
             </DialogDescription>
           </DialogHeader>
@@ -507,35 +519,41 @@ export function VariablesMenu ({
                         />
                       ) : (
                         <div className="space-y-1.5 pl-1">
-                          {item.arrayValues.map((entry, idx) => (
-                            <div
-                              key={entry.id}
-                              className="flex items-center space-x-1.5"
-                            >
-                              <Input
-                                placeholder={`Value ${idx + 1}`}
-                                aria-label={`Value ${idx + 1}`}
-                                value={entry.value}
-                                onChange={(e) =>
-                                  handleArrayValueChange(
-                                    item.id,
-                                    entry.id,
-                                    e.target.value,
-                                  )
-                                }
-                                className="flex-grow text-xs py-1"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveArrayItem(item.id, entry.id)}
-                                className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded shrink-0 transition-colors"
-                                title="Remove item"
-                                aria-label="Remove item"
-                              >
-                                <RiCloseLine aria-hidden="true" className="size-3.5" />
-                              </button>
+                          {item.arrayValues.length === 0 ? (
+                            <div className="px-2.5 py-1.5 rounded bg-cbg dark:bg-dbg border border-cb dark:border-db text-xs text-ctext2 dark:text-dtext2 italic">
+                              Empty array
                             </div>
-                          ))}
+                          ) : (
+                            item.arrayValues.map((entry, idx) => (
+                              <div
+                                key={entry.id}
+                                className="flex items-center space-x-1.5"
+                              >
+                                <Input
+                                  placeholder={`Value ${idx + 1}`}
+                                  aria-label={`Value ${idx + 1}`}
+                                  value={entry.value}
+                                  onChange={(e) =>
+                                    handleArrayValueChange(
+                                      item.id,
+                                      entry.id,
+                                      e.target.value,
+                                    )
+                                  }
+                                  className="flex-grow text-xs py-1"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveArrayItem(item.id, entry.id)}
+                                  className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded shrink-0 transition-colors"
+                                  title="Remove item"
+                                  aria-label="Remove item"
+                                >
+                                  <RiCloseLine aria-hidden="true" className="size-3.5" />
+                                </button>
+                              </div>
+                            ))
+                          )}
                           <button
                             type="button"
                             onClick={() => handleAddArrayItem(item.id)}

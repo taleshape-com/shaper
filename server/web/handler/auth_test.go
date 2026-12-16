@@ -809,6 +809,14 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 			if rec.Code != http.StatusForbidden {
 				t.Errorf("expected 403 for body %v, got %d: %s", body, rec.Code, rec.Body.String())
 			}
+			var errRes struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &errRes); err != nil {
+				t.Errorf("failed to unmarshal error response for body %v: %v", body, err)
+			} else if errRes.Error != errSSOVariablesLocked {
+				t.Errorf("expected error %q, got %q", errSSOVariablesLocked, errRes.Error)
+			}
 		}
 
 		// Also blocked when SSO JWT is sent in the JSON body instead of Authorization header
@@ -818,6 +826,46 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		})
 		if recBodyTok.Code != http.StatusForbidden {
 			t.Errorf("expected 403 for JWT in body with modified variables, got %d: %s", recBodyTok.Code, recBodyTok.Body.String())
+		}
+
+		// SSO JWT carrying its own sessionId (without pwdRev) is still locked in SSO mode
+		ssoWithOwnSession := signJWT(jwt.MapClaims{
+			"userId":    "sso-user-1",
+			"sessionId": "idp-session-1",
+			"variables": map[string]any{"tenant": "acme"},
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		recOwnSess := callTokenAuth(&ssoApp, ssoWithOwnSession, map[string]any{
+			"variables": map[string]any{"tenant": "other"},
+		})
+		if recOwnSess.Code != http.StatusForbidden {
+			t.Errorf("expected 403 for SSO JWT with IdP sessionId, got %d: %s", recOwnSess.Code, recOwnSess.Body.String())
+		}
+
+		// SSO JWT with leftover shapersession.* in body still enforces lock on Authorization SSO JWT
+		recLeftover := callTokenAuth(&ssoApp, ssoJWTWithVars, map[string]any{
+			"token":     "shapersession.stale.0123456789abcdef",
+			"variables": map[string]any{"tenant": "other"},
+		})
+		if recLeftover.Code != http.StatusForbidden {
+			t.Errorf("expected 403 for SSO JWT with leftover session token in body, got %d: %s", recLeftover.Code, recLeftover.Body.String())
+		}
+
+		// SSO JWT with non-string variable value stays locked on tamper and allows omitted-variable refresh
+		nonStrJWT := signJWT(jwt.MapClaims{
+			"userId":    "sso-user-1",
+			"variables": map[string]any{"tenant": "acme", "orgId": 42},
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		recNonStrBlock := callTokenAuth(&ssoApp, nonStrJWT, map[string]any{
+			"variables": map[string]any{"tenant": "acme"},
+		})
+		if recNonStrBlock.Code != http.StatusForbidden {
+			t.Errorf("expected 403 modifying non-string SSO variables, got %d: %s", recNonStrBlock.Code, recNonStrBlock.Body.String())
+		}
+		recNonStrRef := callTokenAuth(&ssoApp, nonStrJWT, map[string]any{})
+		if recNonStrRef.Code != http.StatusOK {
+			t.Errorf("expected 200 refreshing non-string SSO variables with omitted field, got %d: %s", recNonStrRef.Code, recNonStrRef.Body.String())
 		}
 	})
 
@@ -952,6 +1000,48 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		}
 	})
 
+	t.Run("SSO JWT with null or non-object variables claim is locked fail-closed", func(t *testing.T) {
+		ssoJWTNullVars := signJWT(jwt.MapClaims{
+			"userId":    "sso-restricted-null",
+			"variables": nil,
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		for _, body := range []any{
+			map[string]any{"variables": map[string]any{"tenant": "victim"}},
+			map[string]any{"variables": map[string]any{}},
+		} {
+			rec := callTokenAuth(&ssoApp, ssoJWTNullVars, body)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("expected 403 for null-variables SSO JWT with body %v, got %d: %s", body, rec.Code, rec.Body.String())
+			}
+		}
+		for _, okBody := range []any{map[string]any{}, `{"variables": null}`} {
+			rec := callTokenAuth(&ssoApp, ssoJWTNullVars, okBody)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 for null-variables SSO JWT with body %v, got %d: %s", okBody, rec.Code, rec.Body.String())
+			}
+		}
+
+		ssoJWTBadType := signJWT(jwt.MapClaims{
+			"userId":    "sso-restricted-str",
+			"variables": "invalid",
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		for _, body := range []any{
+			map[string]any{"variables": map[string]any{"tenant": "victim"}},
+			map[string]any{"variables": map[string]any{}},
+			`{"variables": null}`,
+		} {
+			rec := callTokenAuth(&ssoApp, ssoJWTBadType, body)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("expected 403 for non-object variables SSO JWT with body %v, got %d: %s", body, rec.Code, rec.Body.String())
+			}
+		}
+		if rec := callTokenAuth(&ssoApp, ssoJWTBadType, map[string]any{}); rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 refreshing non-object variables SSO JWT with omitted variables, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
 	t.Run("non-boolean or false shaperVariablesEditable stays locked and is stripped on refresh", func(t *testing.T) {
 		for _, badVal := range []any{false, "true", 1} {
 			tok := signJWT(jwt.MapClaims{
@@ -1037,6 +1127,20 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 			t.Fatalf("expected %s omitted from long-lived token", ssoVariablesEditableClaim)
 		}
 
+		recDash := callTokenAuth(&ssoApp, res1.JWT, map[string]any{"dashboardId": "dash-1"})
+		if recDash.Code != http.StatusOK {
+			t.Fatalf("expected 200 minting dashboard-scoped token, got %d: %s", recDash.Code, recDash.Body.String())
+		}
+		var dashRes struct {
+			JWT string `json:"jwt"`
+		}
+		if err := json.Unmarshal(recDash.Body.Bytes(), &dashRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		if _, exists := parseJWT(dashRes.JWT)[ssoVariablesEditableClaim]; exists {
+			t.Fatalf("expected %s omitted from dashboard-scoped token", ssoVariablesEditableClaim)
+		}
+
 		// Update variables on the refreshed JWT
 		rec2 := callTokenAuth(&ssoApp, refRes.JWT, map[string]any{
 			"variables": map[string]any{"city": "Paris"},
@@ -1120,12 +1224,17 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 
 		// Built-in SQLite session JWT (has sessionId + pwdRev) stays editable without shaperVariablesEditable
 		pwdRev := core.ComputePasswordRevision("pw-hash")
+		sessToken := "shapersession.builtin-s1.0123456789abcdef0123456789abcdef"
+		sessSalt := "testsalt123456789012345678901234"
+		sessMac := hmac.New(sha256.New, []byte(sessSalt))
+		sessMac.Write([]byte(sessToken))
+		sessHash := hex.EncodeToString(sessMac.Sum(nil))
 		if _, err := staticApp.Sqlite.Exec(`
 			INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
 			VALUES ('builtin-u1', 'b1@example.com', 'B1', 'pw-hash', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
 			INSERT INTO sessions (id, user_id, hash, salt, created_at)
-			VALUES ('builtin-s1', 'builtin-u1', 'h1', 's1', CURRENT_TIMESTAMP);
-		`); err != nil {
+			VALUES ('builtin-s1', 'builtin-u1', ?, ?, CURRENT_TIMESTAMP);
+		`, sessHash, sessSalt); err != nil {
 			t.Fatalf("failed to seed built-in user: %v", err)
 		}
 		builtInJWT := signJWT(jwt.MapClaims{
@@ -1150,6 +1259,29 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		if _, exists := parseJWT(biRes.JWT)[ssoVariablesEditableClaim]; exists {
 			t.Fatalf("expected %s absent on built-in session JWT", ssoVariablesEditableClaim)
 		}
+
+		// With locked external JWT in Authorization AND valid built-in session token in body,
+		// server prefers the body session token and allows variables.
+		recMixed := callTokenAuth(&staticApp, extLocked, map[string]any{
+			"token":     sessToken,
+			"variables": map[string]any{"city": "Berlin"},
+		})
+		if recMixed.Code != http.StatusOK {
+			t.Fatalf("expected 200 exchanging body session token despite locked Authorization JWT, got %d: %s", recMixed.Code, recMixed.Body.String())
+		}
+		var mixedRes struct {
+			JWT string `json:"jwt"`
+		}
+		if err := json.Unmarshal(recMixed.Body.Bytes(), &mixedRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		mixedClaims := parseJWT(mixedRes.JWT)
+		if mixedClaims["userId"] != "builtin-u1" {
+			t.Fatalf("expected built-in userId builtin-u1, got %v", mixedClaims["userId"])
+		}
+		if mixedVars, _ := mixedClaims["variables"].(map[string]any); mixedVars["city"] != "Berlin" {
+			t.Fatalf("expected city=Berlin on built-in JWT, got %v", mixedClaims["variables"])
+		}
 	})
 
 	t.Run("API key in SSO mode can still mint dashboard JWT with variables", func(t *testing.T) {
@@ -1168,7 +1300,9 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 			Permissions: []string{core.PermissionGenerateJWT},
 			CreatedBy:   "user:sso-admin",
 		})
-		core.HandleCreateAPIKey(&ssoApp, payloadBytes)
+		if !core.HandleCreateAPIKey(&ssoApp, payloadBytes) {
+			t.Fatalf("failed to seed API key")
+		}
 
 		rec := callTokenAuth(&ssoApp, "", map[string]any{
 			"token":       apiKeyToken,
