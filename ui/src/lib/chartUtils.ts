@@ -691,8 +691,9 @@ export function getCategoryXAxisLabelLayout ({
   // Size labelHeight (and thus axis nameGap) from visible labels only so hidden wide
   // labels do not push the axis name past the bottom of the chart container.
   const step = interval + 1;
+  const offset = getBalancedLabelOffset(count - 1, step);
   let visibleMaxWidth = 0;
-  for (let i = getBalancedLabelOffset(count - 1, step); i < count; i += step) {
+  for (let i = offset; i < count; i += step) {
     if (labelWidths[i] > visibleMaxWidth) {
       visibleMaxWidth = labelWidths[i];
     }
@@ -700,7 +701,7 @@ export function getCategoryXAxisLabelLayout ({
   const rotatedWidth = Math.min(visibleMaxWidth, maxRotatedLabelWidth);
   return {
     interval,
-    offset: getBalancedLabelOffset(count - 1, step),
+    offset,
     width: maxRotatedLabelWidth,
     rotate: 45,
     labelHeight: Math.ceil(Math.SQRT1_2 * (rotatedWidth + categoryLabelLineHeight)) + 2 * categoryLabelPadding,
@@ -829,6 +830,9 @@ const timeLabelSteps: { delta: number; tolerance: number; steps: number[] }[] = 
 
 // Returns the smallest 1-2-5 step (1, 2, 5, 10, 20, 50, ...) that is at least minStep.
 const getOneTwoFiveStep = (minStep: number): number => {
+  if (!Number.isFinite(minStep) || minStep <= 1) {
+    return 1;
+  }
   let magnitude = 1;
   for (;;) {
     for (const factor of [1, 2, 5]) {
@@ -855,12 +859,14 @@ const getNiceLabelStep = (minStep: number, typicalDelta: number, isTime: boolean
   return getOneTwoFiveStep(minStep);
 };
 
-// Offset of the first labeled step so the space left over at the start and end of the axis is balanced.
-// Avoids labeling the first data point while the last few are left without a label.
 // Returns a step >= minStep (at most 1.5x larger) that labels both the first and the last index,
 // e.g. every 5th of 31 days (1, 6, ..., 31) instead of every 4th (2, 6, ..., 30). Falls back to minStep.
 export function getEndAlignedLabelStep (lastIndex: number, minStep: number): number {
-  for (let step = minStep; step <= Math.floor(minStep * 1.5); step++) {
+  if (lastIndex <= 0) {
+    return minStep;
+  }
+  const maxStep = Math.min(Math.floor(minStep * 1.5), lastIndex);
+  for (let step = minStep; step <= maxStep; step++) {
     if (step > 1 && lastIndex % step === 0) {
       return step;
     }
@@ -868,9 +874,40 @@ export function getEndAlignedLabelStep (lastIndex: number, minStep: number): num
   return minStep;
 }
 
+// Offset of the first labeled step so the space left over at the start and end of the axis is balanced.
+// Avoids labeling the first data point while the last few are left without a label.
 export function getBalancedLabelOffset (lastIndex: number, step: number): number {
   return step <= 1 ? 0 : Math.floor((lastIndex % step) / 2);
 }
+
+// Finds the value in a strictly ascending grid-position list closest to target within maxShift.
+// Ties break toward the larger grid position (+shift before -shift).
+const findNearestGridValue = (
+  gridPositions: number[],
+  gridValues: number[],
+  target: number,
+  maxShift: number,
+): number | undefined => {
+  let lo = 0;
+  let hi = gridPositions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (gridPositions[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const rightDist = hi < gridPositions.length ? gridPositions[hi] - target : Infinity;
+  const leftDist = hi > 0 ? target - gridPositions[hi - 1] : Infinity;
+  if (rightDist <= maxShift && rightDist <= leftDist) {
+    return gridValues[hi];
+  }
+  if (leftDist <= maxShift) {
+    return gridValues[hi - 1];
+  }
+  return undefined;
+};
 
 // Picks the data points to label on a continuous x axis (time or number) so labels never overlap
 // and appear at a regular step instead of the irregular gaps left by ECharts hideOverlap.
@@ -914,8 +951,8 @@ export function getContinuousAxisLabelValues ({
   for (let i = 1; i < count; i++) {
     deltas.push(values[i] - values[i - 1]);
   }
-  const sortedDeltas = [...deltas].sort((a, b) => a - b);
-  const typicalDelta = sortedDeltas[Math.floor(sortedDeltas.length / 2)];
+  deltas.sort((a, b) => a - b);
+  const typicalDelta = deltas[Math.floor(deltas.length / 2)];
   if (!(typicalDelta > 0)) {
     return [first];
   }
@@ -926,31 +963,40 @@ export function getContinuousAxisLabelValues ({
     }
   }
   const minDistancePx = maxWidth + continuousLabelGap;
-  const step = getNiceLabelStep(Math.ceil(minDistancePx / (typicalDelta * pxPerUnit)), typicalDelta, isTime);
+  const rawMinStep = Math.ceil(minDistancePx / (typicalDelta * pxPerUnit));
+  if (!Number.isFinite(rawMinStep)) {
+    return [first];
+  }
+  const step = getNiceLabelStep(rawMinStep, typicalDelta, isTime);
   // Data without gaps (e.g. months with 28-31 days) is stepped by index; data with gaps by grid position.
-  const hasGaps = sortedDeltas[sortedDeltas.length - 1] > 1.5 * typicalDelta;
-  const indexByGrid = new Map<number, number>();
-  for (let i = 0; i < count; i++) {
-    const gridIndex = hasGaps ? Math.round((values[i] - first) / typicalDelta) : i;
-    if (!indexByGrid.has(gridIndex)) {
-      indexByGrid.set(gridIndex, i);
+  const hasGaps = deltas[deltas.length - 1] > 1.5 * typicalDelta;
+  const gridPositions: number[] = [];
+  const gridValues: number[] = [];
+  if (hasGaps) {
+    for (let i = 0; i < count; i++) {
+      const gridIndex = Math.round((values[i] - first) / typicalDelta);
+      if (gridPositions.length === 0 || gridPositions[gridPositions.length - 1] !== gridIndex) {
+        gridPositions.push(gridIndex);
+        gridValues.push(values[i]);
+      }
     }
   }
   const lastGrid = hasGaps ? Math.round(range / typicalDelta) : count - 1;
   const firstUnits = first / typicalDelta;
-  const offset = alignToValue && Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
+  const alignedOffset = alignToValue && Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
     ? (((-Math.round(firstUnits)) % step) + step) % step
+    : undefined;
+  const offset = alignedOffset !== undefined && alignedOffset <= lastGrid
+    ? alignedOffset
     : getBalancedLabelOffset(lastGrid, step);
   // How far (in grid units) a label may move to the closest data point when its grid position has no data.
   const maxShift = hasGaps && !alignToValue ? Math.floor(step / 3) : 0;
   const result: number[] = [];
   let lastPx = -Infinity;
   for (let target = offset; target <= lastGrid; target += step) {
-    let value: number | undefined;
-    for (let shift = 0; shift <= maxShift && value === undefined; shift++) {
-      const index = indexByGrid.get(target + shift) ?? indexByGrid.get(target - shift);
-      value = index === undefined ? undefined : values[index];
-    }
+    let value = hasGaps
+      ? findNearestGridValue(gridPositions, gridValues, target, maxShift)
+      : values[target];
     if (value === undefined && alignToValue) {
       value = first + target * typicalDelta;
     }
@@ -965,6 +1011,9 @@ export function getContinuousAxisLabelValues ({
     result.push(value);
     lastPx = px;
   }
+  if (result.length === 0) {
+    return [values[Math.floor(count / 2)]];
+  }
   return result;
 }
 
@@ -972,9 +1021,9 @@ export function getContinuousAxisLabelValues ({
 export const toContinuousNumber = (value: unknown): number =>
   typeof value === "number" ? value : new Date(value as string | number | Date).getTime();
 
-// Returns the unique non-null values of a continuous index column sorted ascending.
+// Returns the unique valid non-null values of a continuous index column sorted ascending.
 export const getSortedContinuousValues = (rows: Record<string, any>[], index: string): any[] =>
-  Array.from(new Set(rows.map((item) => item[index]).filter((val) => val != null)))
+  Array.from(new Set(rows.map((item) => item[index]).filter((val) => val != null && !Number.isNaN(toContinuousNumber(val)))))
     .sort((a, b) => toContinuousNumber(a) - toContinuousNumber(b));
 
 // Converts a category label layout to an ECharts axisLabel.interval (number or callback for an offset).

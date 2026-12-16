@@ -145,7 +145,7 @@ const LineChart = (props: LineChartProps) => {
     isCategoryAxis ? dataCopy.length : (continuousXValues?.length ?? 0),
     chartWidth,
     chartHeight,
-    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle],
+    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, markLines],
     isCategoryAxis ? undefined : continuousXSpan,
   );
   const hoveredChartIdRef = useRef<string | null>(null);

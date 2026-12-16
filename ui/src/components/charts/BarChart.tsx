@@ -170,7 +170,7 @@ const BarChart = (props: BarChartProps) => {
     isCategoryAxis ? dataCopy.length : (continuousXValues?.length ?? 0),
     chartWidth,
     chartHeight,
-    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, type],
+    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, type, markLines],
     isCategoryAxis ? undefined : continuousXSpan,
   );
 

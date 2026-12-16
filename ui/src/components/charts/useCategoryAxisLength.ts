@@ -70,7 +70,8 @@ export const useCategoryAxisLength = (
     setLayoutGeneration(generation);
   }
 
-  const containerKey = `${axis}:${containerWidth}x${containerHeight}`;
+  const mode = spanFirst !== undefined && spanLast !== undefined ? "continuous" : "category";
+  const containerKey = `${axis}:${mode}:${containerWidth}x${containerHeight}`;
   const measureKey = `${containerKey}:${categoryCount}:${spanFirst}-${spanLast}:${generation}`;
 
   const measure = useCallback(() => {

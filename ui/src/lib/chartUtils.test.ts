@@ -19,6 +19,7 @@ import {
   getCategoryXAxisNameGap,
   measureCategoryAxisLength,
   getContinuousAxisLabelValues,
+  getSortedContinuousValues,
 } from "./chartUtils";
 
 describe("toSingleLine", () => {
@@ -972,5 +973,60 @@ describe("getContinuousAxisLabelValues", () => {
     expect(getContinuousAxisLabelValues({ values: [], labelWidths: [], spanPx: 100 })).toEqual([]);
     expect(getContinuousAxisLabelValues({ values: [5], labelWidths: [10], spanPx: 100 })).toEqual([5]);
     expect(getContinuousAxisLabelValues({ values: [5, 5], labelWidths: [10, 10], spanPx: 100 })).toEqual([5]);
+  });
+
+  it("handles bursty millisecond timestamps over a wide range without slow scanning", () => {
+    // 1ms bursts spanning 1 year => huge step and maxShift; binary search keeps it instant.
+    const year = 365 * day;
+    const values = [0, 1, 2, 3, year];
+    const labels = getContinuousAxisLabelValues({
+      values,
+      labelWidths: Array(values.length).fill(80),
+      spanPx: 500,
+      isTime: true,
+    });
+    expect(labels.length).toBeGreaterThan(0);
+  });
+
+  it("always returns at least one label on narrow aligned or heavily gapped axes", () => {
+    // alignToValue: step 5 on [10, 20, 30] would put aligned offset at 4 > lastGrid (2).
+    expect(getContinuousAxisLabelValues({
+      values: [10, 20, 30],
+      labelWidths: [60, 60, 60],
+      spanPx: 50,
+      alignToValue: true,
+    })).toEqual([20]);
+
+    // Heavily gapped data where balanced offset lands farther than maxShift from every point.
+    expect(getContinuousAxisLabelValues({
+      values: [0, 1, 2, 150],
+      labelWidths: [60, 60, 60, 60],
+      spanPx: 100,
+    })).toEqual([2]);
+  });
+
+  it("handles non-finite step calculations safely", () => {
+    expect(getContinuousAxisLabelValues({
+      values: [0, 1e-300, 2e-300, 1e20],
+      labelWidths: [50, 50, 50, 50],
+      spanPx: 200,
+      alignToValue: true,
+    })).toEqual([0]);
+  });
+});
+
+describe("getSortedContinuousValues", () => {
+  it("deduplicates, filters null and invalid dates, and sorts ascending", () => {
+    const rows = [
+      { x: "2024-03-01T00:00:00Z" },
+      { x: null },
+      { x: "not-a-date" },
+      { x: "2024-01-01T00:00:00Z" },
+      { x: "2024-01-01T00:00:00Z" },
+    ];
+    expect(getSortedContinuousValues(rows, "x")).toEqual([
+      "2024-01-01T00:00:00Z",
+      "2024-03-01T00:00:00Z",
+    ]);
   });
 });
