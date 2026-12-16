@@ -102,7 +102,36 @@ func TestContainsDisallowedFunctionStringLiterals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, containsDisallowedFunction(tt.sql), "SQL: %s", tt.sql)
+			assert.Equal(t, tt.expected, containsDisallowedFunction(nil, tt.sql), "SQL: %s", tt.sql)
 		})
 	}
+}
+
+func TestBlockedDuckDBFunctions(t *testing.T) {
+	blocked, err := ParseBlockedDuckDBFunctions(" Query_Table, read_text,,read_text ")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"query_table", "read_text"}, blocked)
+
+	for _, invalid := range []string{"query(", "a b", "1abc", "main.query", `"query"`} {
+		_, err := ParseBlockedDuckDBFunctions(invalid)
+		assert.Error(t, err, invalid)
+	}
+
+	app := &App{BlockedDuckDBFunctions: blocked}
+	for _, sql := range []string{
+		"SELECT * FROM query_table('t')",
+		"SELECT * FROM QUERY_TABLE ('t')",
+		"SELECT * FROM main.query_table('t')",
+		`SELECT * FROM "read_text"('/tmp/x')`,
+		"SELECT content FROM read_text($$/tmp/x$$)",
+	} {
+		assert.False(t, IsAllowedStatement(app, sql), sql)
+		assert.True(t, IsAllowedStatement(nil, sql), "allowed without blocklist: %s", sql)
+	}
+	// Built-in blocklist still applies.
+	assert.False(t, IsAllowedStatement(app, "SELECT error('x')"))
+	assert.False(t, IsAllowedStatement(app, "SELECT * FROM query('SELECT 1')"))
+	// Column names and strings matching a blocked function are fine.
+	assert.True(t, IsAllowedStatement(app, "SELECT read_text FROM (SELECT 1 AS read_text)"))
+	assert.True(t, IsAllowedStatement(app, "SELECT 'query_table(x)' AS s"))
 }

@@ -272,6 +272,29 @@ func stripStringsAndComments(sql string) string {
 	return sb.String()
 }
 
+var functionNameRegex = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+// ParseBlockedDuckDBFunctions parses the comma-separated list of additional
+// DuckDB function names that dashboards are not allowed to call.
+func ParseBlockedDuckDBFunctions(list string) ([]string, error) {
+	var result []string
+	seen := map[string]bool{}
+	for _, name := range strings.Split(list, ",") {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		if !functionNameRegex.MatchString(name) {
+			return nil, fmt.Errorf("invalid DuckDB function name %q", name)
+		}
+		if !seen[name] {
+			seen[name] = true
+			result = append(result, name)
+		}
+	}
+	return result, nil
+}
+
 func matchesFunctionCall(lower string, fn string) bool {
 	for idx := 0; idx < len(lower); {
 		pos := strings.Index(lower[idx:], fn)
@@ -302,8 +325,13 @@ func matchesFunctionCall(lower string, fn string) bool {
 	return false
 }
 
-func containsDisallowedFunction(sql string) bool {
-	return checkDisallowedFunctions(nil, sql) != nil
+// containsDisallowedFunction reports whether sql calls one of the built-in
+// disallowed functions or a function blocked via --blocked-duckdb-functions.
+// This is a text check: function names inside string literals are not
+// detected, so dynamic SQL functions such as query() must be blocked as well
+// for a blocklist to be effective.
+func containsDisallowedFunction(app *App, sql string) bool {
+	return checkDisallowedFunctions(app, sql) != nil
 }
 
 func checkDisallowedFunctions(app *App, sql string) error {
@@ -326,6 +354,13 @@ func checkDisallowedFunctions(app *App, sql string) error {
 			}
 			if matchesFunctionCall(lower, fn) {
 				return fmt.Errorf("function %q is not allowed while PostgreSQL session variables are enabled (pass --no-pg-session-vars if you do not use PostgreSQL RLS)", fn)
+			}
+		}
+	}
+	if app != nil {
+		for _, fn := range app.BlockedDuckDBFunctions {
+			if matchesFunctionCall(lower, fn) {
+				return fmt.Errorf("function %q is not allowed in dashboards", fn)
 			}
 		}
 	}

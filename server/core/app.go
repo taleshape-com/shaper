@@ -37,15 +37,17 @@ type App struct {
 	DuckDBSecretDir             string
 	AllowedDuckDBExtensions     []string
 	NoDuckDBCommunityExtensions bool
-	InitSQL                     string
-	Logger                      *slog.Logger
-	LoginRequired               bool
-	BasePath                    string
-	SSOLoginURL                 string
-	AdminEmail                  string
-	AdminPassword               string
-	JWTSecret                   []byte
-	JWTSecretStatic             bool
+	// BlockedDuckDBFunctions are additional functions dashboards may not call.
+	BlockedDuckDBFunctions []string
+	InitSQL                string
+	Logger                 *slog.Logger
+	LoginRequired          bool
+	BasePath               string
+	SSOLoginURL            string
+	AdminEmail             string
+	AdminPassword          string
+	JWTSecret              []byte
+	JWTSecretStatic        bool
 
 	JWTExp                     time.Duration
 	SessionExp                 time.Duration

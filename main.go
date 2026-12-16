@@ -128,6 +128,7 @@ type Config struct {
 	DuckDBSecretDir             string
 	AllowedDuckDBExtensions     string
 	NoDuckDBCommunityExtensions bool
+	BlockedDuckDBFunctions      string
 	InitSQL                     string
 	InitSQLFile                 string
 	SnapshotTime                string
@@ -446,6 +447,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	duckdbSecretDir := flags.StringLong("duckdb-secret-dir", "", "Override DuckDB secret directory (default: ~/.duckdb/stored_secrets/)")
 	allowedDuckDBExtensions := flags.StringLong("allowed-duckdb-extensions", "", "Comma-separated list of allowed DuckDB extensions (e.g. 'httpfs,parquet,json')")
 	noDuckDBCommunityExtensions := flags.BoolLong("no-duckdb-community-extensions", "Disable installing DuckDB community extensions")
+	blockedDuckDBFunctions := flags.StringLong("blocked-duckdb-functions", "", "Comma-separated list of DuckDB functions that dashboard SQL may not call (e.g. 'query_table,read_text')")
 	deprecatedSchema := flags.StringLong("schema", "_shaper", "DEPRECATED: Was used for system state in DuckDB, not used in Sqlite after data is migrated")
 	jwtExp := flags.DurationLong("jwtexp", 15*time.Minute, "JWT expiration duration")
 	ssoLoginURL := flags.StringLong("sso-login-url", "", "SSO Login URL to redirect users when authentication is missing or expired")
@@ -658,6 +660,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			DuckDBSecretDir:             *duckdbSecretDir,
 			AllowedDuckDBExtensions:     *allowedDuckDBExtensions,
 			NoDuckDBCommunityExtensions: *noDuckDBCommunityExtensions,
+			BlockedDuckDBFunctions:      *blockedDuckDBFunctions,
 			InitSQL:                     *initSQL,
 			InitSQLFile:                 initSQLFilePath,
 			SnapshotTime:                *snapshotTime,
@@ -1239,6 +1242,15 @@ func Run(cfg Config) func(context.Context) {
 	if err != nil {
 		logger.Error("Failed to create application core", slog.Any("error", err))
 		os.Exit(1)
+	}
+	blockedFunctions, err := core.ParseBlockedDuckDBFunctions(cfg.BlockedDuckDBFunctions)
+	if err != nil {
+		logger.Error("Invalid --blocked-duckdb-functions", slog.Any("error", err))
+		os.Exit(1)
+	}
+	if len(blockedFunctions) > 0 {
+		app.BlockedDuckDBFunctions = blockedFunctions
+		logger.Info("Blocked DuckDB functions configured", slog.Any("functions", blockedFunctions))
 	}
 
 	// TODO: refactor - comms should be part of core
