@@ -18,6 +18,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	_ "github.com/duckdb/duckdb-go/v2"
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v4"
@@ -2047,4 +2048,203 @@ func TestValidateRateLimiter(t *testing.T) {
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+}
+
+func TestRoutes_APIToken(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	ddb, err := sqlx.Open("duckdb", "")
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	now := time.Now()
+	_, err = sdb.Exec(
+		`INSERT INTO apps (id, name, content, created_at, updated_at, type) VALUES (?, ?, ?, ?, ?, 'dashboard')`,
+		"dash-1", "Sales", "SELECT 1 AS value", now, now,
+	)
+	require.NoError(t, err)
+
+	secret := []byte("test-secret-key-32-bytes-long!")
+	apiToken := "static-api-token-for-route-tests-123"
+	tmpKV := &memKV{}
+	dlKV := &memKV{}
+
+	app := &core.App{
+		LoginRequired:   true,
+		APIToken:        apiToken,
+		NoTasks:         true,
+		JWTSecret:       secret,
+		JWTExp:          time.Hour,
+		Sqlite:          sdb,
+		DuckDB:          ddb,
+		TmpDashboardsKv: tmpKV,
+		DownloadsKv:     dlKV,
+		Logger:          slog.Default(),
+	}
+
+	e := echo.New()
+	mockFS := fstest.MapFS{
+		"dist/index.html": &fstest.MapFile{Data: []byte("<html></html>")},
+	}
+	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+	t.Run("setup endpoint is rejected when APIToken is configured", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"email":"attacker@example.com","password":"pass","name":"Attacker"}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusConflict, rec.Code)
+	})
+
+	t.Run("direct API token authenticates API routes and downloads", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/metrics", ""},
+			{http.MethodGet, "/api/apps", ""},
+			{http.MethodGet, "/api/schema", ""},
+			{http.MethodPost, "/api/sql", `{"sql":"SELECT 1 AS a"}`},
+			{http.MethodPost, "/api/download/out.csv", `{"sql":"SELECT 1 AS a"}`},
+			{http.MethodGet, "/api/dashboards/dash-1/download/out.csv", ""},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+apiToken)
+			if tc.body != "" {
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusOK, rec.Code, "%s %s failed: %s", tc.method, tc.path, rec.Body.String())
+		}
+	})
+
+	t.Run("direct API token cannot create or update permanent dashboards outside deploy", func(t *testing.T) {
+		reqCreate := httptest.NewRequest(http.MethodPost, "/api/dashboards", strings.NewReader(`{"name":"Perm","content":"SELECT 1","temporary":false}`))
+		reqCreate.Header.Set("Authorization", "Bearer "+apiToken)
+		reqCreate.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recCreate := httptest.NewRecorder()
+		e.ServeHTTP(recCreate, reqCreate)
+		assert.Equal(t, http.StatusForbidden, recCreate.Code)
+
+		reqSave := httptest.NewRequest(http.MethodPost, "/api/dashboards/dash-1/query", strings.NewReader(`{"content":"SELECT 2"}`))
+		reqSave.Header.Set("Authorization", "Bearer "+apiToken)
+		reqSave.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recSave := httptest.NewRecorder()
+		e.ServeHTTP(recSave, reqSave)
+		assert.Equal(t, http.StatusForbidden, recSave.Code)
+
+		// Temporary dashboards are allowed
+		reqTmp := httptest.NewRequest(http.MethodPost, "/api/dashboards", strings.NewReader(`{"name":"Tmp","content":"SELECT 1","temporary":true}`))
+		reqTmp.Header.Set("Authorization", "Bearer "+apiToken)
+		reqTmp.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recTmp := httptest.NewRecorder()
+		e.ServeHTTP(recTmp, reqTmp)
+		assert.Equal(t, http.StatusCreated, recTmp.Code)
+	})
+
+	t.Run("dashboard-scoped JWT minted via API token is scoped and revoked on rotation", func(t *testing.T) {
+		mintReq := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"token":"`+apiToken+`","dashboardId":"dash-1"}`))
+		mintReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		mintRec := httptest.NewRecorder()
+		e.ServeHTTP(mintRec, mintReq)
+		require.Equal(t, http.StatusOK, mintRec.Code)
+
+		var mintRes struct {
+			JWT string `json:"jwt"`
+		}
+		require.NoError(t, json.Unmarshal(mintRec.Body.Bytes(), &mintRes))
+		require.NotEmpty(t, mintRes.JWT)
+
+		// Allowed on its own dashboard
+		reqDash := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-1", nil)
+		reqDash.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+		recDash := httptest.NewRecorder()
+		e.ServeHTTP(recDash, reqDash)
+		assert.Equal(t, http.StatusOK, recDash.Code)
+
+		// Rejected on other dashboards and non-dashboard routes
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/dashboards/other-dash"},
+			{http.MethodGet, "/api/apps"},
+			{http.MethodGet, "/api/users"},
+			{http.MethodPost, "/api/auth/token"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s should be 401", tc.method, tc.path)
+		}
+
+		// Rotating APIToken immediately invalidates previously minted JWTs
+		app.APIToken = "rotated-static-api-token-value-999"
+		reqAfterRotate := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-1", nil)
+		reqAfterRotate.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+		recAfterRotate := httptest.NewRecorder()
+		e.ServeHTTP(recAfterRotate, reqAfterRotate)
+		assert.Equal(t, http.StatusUnauthorized, recAfterRotate.Code)
+
+		// Restore for any subsequent tests
+		app.APIToken = apiToken
+	})
+
+	t.Run("NoAPIKeys with APIToken keeps data/sql/metrics/download routes enabled while disabling /api/keys", func(t *testing.T) {
+		appNoKeys := &core.App{
+			LoginRequired:   true,
+			NoAPIKeys:       true,
+			APIToken:        apiToken,
+			NoTasks:         true,
+			JWTSecret:       secret,
+			JWTExp:          time.Hour,
+			Sqlite:          sdb,
+			DuckDB:          ddb,
+			TmpDashboardsKv: &memKV{},
+			DownloadsKv:     &memKV{},
+			Logger:          slog.Default(),
+		}
+		eNoKeys := echo.New()
+		routes(eNoKeys, appNoKeys, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+		registered := make(map[string]bool)
+		for _, r := range eNoKeys.Routes() {
+			registered[r.Method+" "+r.Path] = true
+		}
+
+		// Key management UI endpoints remain disabled
+		for _, route := range []string{
+			http.MethodGet + " /api/keys",
+			http.MethodPost + " /api/keys",
+			http.MethodPost + " /api/keys/:id/permissions",
+			http.MethodDelete + " /api/keys/:id",
+		} {
+			assert.False(t, registered[route], "route %s should remain unregistered when NoAPIKeys is true", route)
+		}
+
+		// Programmatic API endpoints remain enabled for APIToken
+		for _, route := range []string{
+			http.MethodGet + " /metrics",
+			http.MethodPost + " /api/data/:table_name",
+			http.MethodPost + " /api/sql",
+			http.MethodPost + " /api/download/:filename",
+		} {
+			assert.True(t, registered[route], "route %s should be registered when APIToken is configured", route)
+		}
+
+		reqSQL := httptest.NewRequest(http.MethodPost, "/api/sql", strings.NewReader(`{"sql":"SELECT 1 AS a"}`))
+		reqSQL.Header.Set("Authorization", "Bearer "+apiToken)
+		reqSQL.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recSQL := httptest.NewRecorder()
+		eNoKeys.ServeHTTP(recSQL, reqSQL)
+		assert.Equal(t, http.StatusOK, recSQL.Code)
+	})
 }

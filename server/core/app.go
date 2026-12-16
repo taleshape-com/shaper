@@ -46,6 +46,7 @@ type App struct {
 	AdminPassword               string
 	JWTSecret                   []byte
 	JWTSecretStatic             bool
+	APIToken                    string
 
 	JWTExp                     time.Duration
 	SessionExp                 time.Duration
@@ -130,6 +131,7 @@ func New(
 	taskBroadcastSubject string,
 	ssoLoginURL string,
 	jwtSecret string,
+	apiToken string,
 	adminEmail string,
 	adminPassword string,
 ) (*App, error) {
@@ -143,6 +145,17 @@ func New(
 		addr, err := mail.ParseAddress(adminEmail)
 		if err != nil || addr.Address != adminEmail {
 			return nil, fmt.Errorf("admin-email must be a valid email address")
+		}
+	}
+	if apiToken != "" {
+		if strings.TrimSpace(apiToken) != apiToken {
+			return nil, fmt.Errorf("api-token must not contain leading or trailing whitespace")
+		}
+		if len(apiToken) < MinAPITokenLength {
+			return nil, fmt.Errorf("api-token must be at least %d characters long", MinAPITokenLength)
+		}
+		if ssoLoginURL == "" && (adminEmail == "" || adminPassword == "") {
+			return nil, fmt.Errorf("api-token requires either sso-login-url or both admin-email and admin-password to be set")
 		}
 	}
 
@@ -201,7 +214,7 @@ func New(
 	if err != nil {
 		return nil, err
 	}
-	if ssoLoginURL != "" || adminEmail != "" {
+	if ssoLoginURL != "" || adminEmail != "" || apiToken != "" {
 		loginRequired = true
 	}
 	if !loginRequired && ssoLoginURL == "" {
@@ -225,6 +238,9 @@ func New(
 	}
 	if noIngest {
 		logger.Info("Data ingestion disabled.")
+	}
+	if apiToken != "" {
+		logger.Info("Static API token configured (SHAPER_API_TOKEN). Login is required.")
 	}
 	if noChromeSandbox {
 		logger.Info("Chrome sandbox disabled for PDF/PNG generation.")
@@ -263,6 +279,7 @@ func New(
 		AdminPassword:               adminPassword,
 		JWTSecret:                   []byte(jwtSecret),
 		JWTSecretStatic:             jwtSecret != "",
+		APIToken:                    apiToken,
 		JWTExp:                      jwtExp,
 		SessionExp:                  sessionExp,
 		InviteExp:                   inviteExp,
