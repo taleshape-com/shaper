@@ -219,6 +219,11 @@ const translations = {
     pt: "Detalhamento",
     fr: "Répartition",
   },
+  "Loading...": {
+    de: "Wird geladen...",
+    pt: "Carregando...",
+    fr: "Chargement...",
+  },
 };
 
 export function translate (s: keyof typeof translations) {

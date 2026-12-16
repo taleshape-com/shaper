@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useThrottledCallback } from "use-debounce";
 import * as SelectPrimitives from "@radix-ui/react-select";
 import { RiExpandUpDownLine } from "@remixicon/react";
 import { Column } from "../../lib/types";
@@ -15,6 +16,12 @@ import { formatValue, toCssId } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { translate } from "../../lib/translate";
 import { cx } from "../../lib/utils";
+
+const THROTTLE_MS = 3000;
+
+function arraysEqual (a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
 
 type DropdownProps = {
   label?: string;
@@ -49,13 +56,62 @@ function DashboardDropdownMulti ({
       headers[valueIndex].type,
     ).toString(),
   );
-  const selectedValArr = !isDefaultState
+  const externalValArr = !isDefaultState
     ? Array.isArray(selectedVal)
       ? selectedVal
       : [selectedVal]
     : defaultValue !== undefined
       ? defaultValue
       : allValues;
+
+  // Local state for immediate UI updates while throttling dashboard reloads
+  const [selectedValArr, setSelectedValArr] = useState<string[]>(externalValArr);
+  const [prevExternalValArr, setPrevExternalValArr] = useState<string[]>(externalValArr);
+  const [prevVarName, setPrevVarName] = useState<string>(varName);
+  const [lastEmittedValArr, setLastEmittedValArr] = useState<string[] | null>(null);
+  const [externalSyncCount, setExternalSyncCount] = useState(0);
+
+  if (varName !== prevVarName) {
+    setPrevVarName(varName);
+    setPrevExternalValArr(externalValArr);
+    setSelectedValArr(externalValArr);
+    setLastEmittedValArr(null);
+    setExternalSyncCount((c) => c + 1);
+  } else if (!arraysEqual(externalValArr, prevExternalValArr)) {
+    setPrevExternalValArr(externalValArr);
+    if (lastEmittedValArr && arraysEqual(externalValArr, lastEmittedValArr)) {
+      // Echo of our own throttled update; keep local selection intact in case more clicks occurred
+      setLastEmittedValArr(null);
+    } else {
+      setSelectedValArr(externalValArr);
+      setLastEmittedValArr(null);
+      setExternalSyncCount((c) => c + 1);
+    }
+  }
+
+  // Throttle onChange calls to at most once every 3 seconds when toggling options rapidly
+  const throttledOnChange = useThrottledCallback((newValArr: string[]) => {
+    if (!isDefaultState && arraysEqual(newValArr, externalValArr)) {
+      return;
+    }
+    setLastEmittedValArr(newValArr);
+    onChange({ ...vars, [varName]: newValArr });
+  }, THROTTLE_MS);
+
+  useEffect(() => {
+    if (externalSyncCount > 0) {
+      throttledOnChange.cancel();
+    }
+  }, [externalSyncCount, throttledOnChange]);
+
+  useEffect(() => () => {
+    throttledOnChange.cancel();
+  }, [throttledOnChange]);
+
+  const handleSelectionChange = (newValArr: string[]) => {
+    setSelectedValArr(newValArr);
+    throttledOnChange(newValArr);
+  };
 
   const allSelected = data.length > 0 && selectedValArr.length === data.length;
   const noneSelected = selectedValArr.length === 0;
@@ -99,7 +155,7 @@ function DashboardDropdownMulti ({
                   } else {
                     valSet.delete(value.toString());
                   }
-                  onChange({ ...vars, [varName]: Array.from(valSet) });
+                  handleSelectionChange(Array.from(valSet));
                 }}
                 hint={
                   hintIndex !== -1
@@ -124,10 +180,10 @@ function DashboardDropdownMulti ({
               onClick={() => {
                 if (allSelected && !noneSelected) {
                   // Unselect all - set to empty array
-                  onChange({ ...vars, [varName]: [] });
+                  handleSelectionChange([]);
                 } else {
                   // Select all - set to all values
-                  onChange({ ...vars, [varName]: allValues });
+                  handleSelectionChange(allValues);
                 }
               }}
             >
