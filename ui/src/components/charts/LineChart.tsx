@@ -128,6 +128,7 @@ const LineChart = (props: LineChartProps) => {
     isCategoryAxis,
     isCategoryAxis ? dataCopy.length : 0,
     chartWidth,
+    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle],
   );
   const hoveredChartIdRef = useRef<string | null>(null);
 

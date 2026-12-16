@@ -153,6 +153,7 @@ const BarChart = (props: BarChartProps) => {
     isCategoryAxis,
     isCategoryAxis ? dataCopy.length : 0,
     categoryAxis === "y" ? chartHeight : chartWidth,
+    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, type],
   );
 
   const { hoveredIndex, hoveredChartId, hoveredIndexType, setHoverState } =

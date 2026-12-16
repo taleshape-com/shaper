@@ -45,9 +45,15 @@ describe("reduceMeasuredAxisLength", () => {
       axisLength: 330,
     });
 
-    // Same container, different category count, unchanged length -> keeps previous object to avoid extra render.
+    // Same container, different category count, unchanged length -> keeps length but adopts new measureKey.
     const sameLength = reduceMeasuredAxisLength(newCount, "x:400", "x:400:5", 331);
-    expect(sameLength).toBe(newCount);
+    expect(sameLength).toEqual({
+      containerKey: "x:400",
+      measureKey: "x:400:5",
+      axisLength: 330,
+    });
+    // ...so the shrink-only guard applies to the new layout pass and a larger length is rejected.
+    expect(reduceMeasuredAxisLength(sameLength, "x:400", "x:400:5", 360)).toBe(sameLength);
 
     // Resized container -> stores new length.
     const resized = reduceMeasuredAxisLength(sameLength, "x:800", "x:800:5", 710);

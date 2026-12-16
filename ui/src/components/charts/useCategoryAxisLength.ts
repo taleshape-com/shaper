@@ -10,7 +10,7 @@ const minAxisLengthChange = 2;
 export interface MeasuredAxisLength {
   // Invalidates the cached axis length when the axis orientation or container dimension changes.
   containerKey: string;
-  // Identifies the layout pass (including category count) so oscillation prevention resets on data changes.
+  // Identifies the layout pass (category count and layout inputs) so oscillation prevention resets when they change.
   measureKey: string;
   axisLength: number;
 }
@@ -31,7 +31,8 @@ export const reduceMeasuredAxisLength = (
     return { containerKey, measureKey, axisLength: measured };
   }
   if (prev !== undefined && prev.containerKey === containerKey && Math.abs(prev.axisLength - measured) < minAxisLengthChange) {
-    return prev;
+    // Adopt the new measureKey so the shrink-only guard above applies to the rest of this layout pass.
+    return { ...prev, measureKey };
   }
   return { containerKey, measureKey, axisLength: measured };
 };
@@ -40,17 +41,30 @@ export const reduceMeasuredAxisLength = (
 // Use the returned callback as handler for the ECharts "rendered" event so layout refinement happens
 // on the first rendered frame rather than waiting for animations to finish.
 // Before the first measurement (or after an axis/dimension change), returns undefined so callers fall back to an estimate.
+// layoutDeps are the inputs that influence the grid's outer bounds (data, labels, legend, title, formatters).
+// When any of them changes identity, a larger axis length is accepted again. They must be referentially
+// stable across re-renders caused by this hook, otherwise oscillation prevention never kicks in.
 export const useCategoryAxisLength = (
   chartRef: RefObject<ECharts | null>,
   axis: "x" | "y",
   enabled: boolean,
   categoryCount: number,
   containerSize: number,
+  layoutDeps: readonly unknown[],
 ): [number | undefined, () => void] => {
   const [state, setState] = useState<MeasuredAxisLength | undefined>(undefined);
+  const [prevLayoutDeps, setPrevLayoutDeps] = useState(layoutDeps);
+  const [layoutGeneration, setLayoutGeneration] = useState(0);
+  let generation = layoutGeneration;
+  if (!shallowEqual(prevLayoutDeps, layoutDeps)) {
+    // Adjust state during render (https://react.dev/learn/you-might-not-need-an-effect).
+    generation = layoutGeneration + 1;
+    setPrevLayoutDeps(layoutDeps);
+    setLayoutGeneration(generation);
+  }
 
   const containerKey = `${axis}:${containerSize}`;
-  const measureKey = `${containerKey}:${categoryCount}`;
+  const measureKey = `${containerKey}:${categoryCount}:${generation}`;
 
   const measure = useCallback(() => {
     if (!enabled || categoryCount < 2) {
@@ -78,3 +92,6 @@ export const useCategoryAxisLength = (
 
   return [axisLength, measure];
 };
+
+const shallowEqual = (a: readonly unknown[], b: readonly unknown[]) =>
+  a.length === b.length && a.every((value, i) => Object.is(value, b[i]));

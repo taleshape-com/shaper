@@ -120,6 +120,7 @@ const Boxplot = (props: BoxplotProps) => {
     isCategoryAxis,
     isCategoryAxis ? cleanXData.length : 0,
     chartWidth,
+    [data, cleanXData, valueFormatter, indexFormatter, xAxisLabel, yAxisLabel, label, subtitle],
   );
   const hoveredChartIdRef = useRef<string | null>(null);
 
