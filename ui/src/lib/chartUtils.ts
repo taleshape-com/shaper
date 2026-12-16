@@ -949,6 +949,7 @@ export function getContinuousAxisLabelValues ({
   spanPx,
   isTime = false,
   alignToValue = false,
+  labelEnds = false,
 }: {
   values: number[];
   labelWidths: number[];
@@ -957,6 +958,9 @@ export function getContinuousAxisLabelValues ({
   isTime?: boolean;
   // Values have a meaningful zero (numbers, durations, time of day) and labels should land on multiples of the step.
   alignToValue?: boolean;
+  // With alignToValue, also label the first and last value (e.g. 04:00, 06:00, 12:00, 18:00, 21:00).
+  // Round labels too close to either end are dropped.
+  labelEnds?: boolean;
 }): number[] {
   const count = values.length;
   if (count <= 1 || spanPx <= 0) {
@@ -1057,6 +1061,15 @@ export function getContinuousAxisLabelValues ({
     }
     result.push(value);
     lastPx = px;
+  }
+  if (labelEnds) {
+    const last = values[count - 1];
+    if (spanPx < minDistancePx) {
+      return [first];
+    }
+    const inner = result.filter((value) =>
+      (value - first) * pxPerUnit >= minDistancePx && (last - value) * pxPerUnit >= minDistancePx);
+    return [first, ...inner, last];
   }
   if (result.length === 0) {
     return [values[Math.floor(count / 2)]];

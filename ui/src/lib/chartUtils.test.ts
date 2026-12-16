@@ -924,6 +924,21 @@ describe("getContinuousAxisLabelValues", () => {
     expect(labels.map((v) => v / hour)).toEqual([6, 12, 18]);
   });
 
+  it("labels first and last value with round values in between (time of day, durations)", () => {
+    // 04:00 - 21:00 on 170px => 10px per hour, 46px labels => step 6: 06:00, 12:00, 18:00
+    const hours = range(18, (i) => i + 4);
+    const opts = { values: hours.map((h) => h * hour), labelWidths: Array(18).fill(38), spanPx: 170, isTime: true, alignToValue: true };
+    // 06:00 is only 2 hours (20px) from 04:00 and 18:00 only 3 hours from 21:00 => both dropped
+    expect(getContinuousAxisLabelValues({ ...opts, labelEnds: true }).map((v) => v / hour)).toEqual([4, 12, 21]);
+    // Durations 1 - 293 minutes on 162px with 45px labels => 2h step: 1m, 2h, 4h53m (4h is too close to the end)
+    const minute = 60_000;
+    const minutes = [...range(60, (i) => i + 1), 120, 180, 240, 293];
+    const durations = getContinuousAxisLabelValues({ values: minutes.map((m) => m * minute), labelWidths: Array(minutes.length).fill(45), spanPx: 162, isTime: true, alignToValue: true, labelEnds: true });
+    expect(durations.map((v) => v / minute)).toEqual([1, 120, 293]);
+    // Too narrow for two labels => only the first
+    expect(getContinuousAxisLabelValues({ ...opts, spanPx: 30, labelEnds: true })).toEqual([4 * hour]);
+  });
+
   it("uses 1-2-5 steps for numbers", () => {
     const values = range(24);
     expect(getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(38), spanPx: 230, alignToValue: true })).toEqual([0, 5, 10, 15, 20]);

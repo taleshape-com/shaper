@@ -431,6 +431,7 @@ const LineChart = (props: LineChartProps) => {
         spanPx: categoryAxisLength ?? (chartWidth - gridLeft - gridRight - valueAxisLabelSpace),
         isTime: isTimestampData,
         alignToValue: indexType === "number" || indexType === "percent" || indexType === "time" || indexType === "duration",
+        labelEnds: indexType === "time" || indexType === "duration",
       })
       : undefined;
 

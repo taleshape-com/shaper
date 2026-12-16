@@ -339,6 +339,7 @@ const Scatterplot = (props: ScatterplotProps) => {
         spanPx: categoryAxisLength ?? (chartWidth - gridLeft - gridRight - valueAxisLabelSpace),
         isTime: isTimestampData,
         alignToValue: indexType === "number" || indexType === "percent" || indexType === "time" || indexType === "duration",
+        labelEnds: indexType === "time" || indexType === "duration",
       })
       : undefined;
 
