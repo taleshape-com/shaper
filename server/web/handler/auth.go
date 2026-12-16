@@ -126,7 +126,7 @@ func resolveCLILongLivedPermissions(app *core.App, requested *[]string) ([]strin
 	}
 	seen := make(map[string]bool, len(*requested))
 	perms := make([]string, 0, len(*requested))
-	for _, p := range *requested {
+	for _, p := range core.NormalizePermissions(*requested) {
 		if !core.IsAllowedCLIPermission(p) {
 			return nil, fmt.Errorf("Permission %q is not allowed on long-lived CLI tokens", p)
 		}

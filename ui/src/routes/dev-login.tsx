@@ -74,7 +74,7 @@ function DevLoginPage () {
 
       const permissions = [
         "schema:read",
-        "deploy:dry-run",
+        "deploy:validate",
         "dashboard:preview",
         ...(editEnabled && allowDeploy ? ["deploy"] : []),
       ];
@@ -161,7 +161,7 @@ function DevLoginPage () {
                     <p className="font-semibold">Token permissions</p>
                     <ul className="list-disc list-inside text-ctext2 dark:text-dtext2 space-y-1">
                       <li>Read database schema (<span className="font-mono text-xs">schema:read</span>)</li>
-                      <li>Validate &amp; pull dashboards (<span className="font-mono text-xs">deploy:dry-run</span>)</li>
+                      <li>Validate &amp; pull dashboards; validation runs your SQL with errors redacted (<span className="font-mono text-xs">deploy:validate</span>)</li>
                       <li>Create temporary previews (<span className="font-mono text-xs">dashboard:preview</span>)</li>
                     </ul>
                     {editEnabled && (

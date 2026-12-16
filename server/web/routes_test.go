@@ -1914,6 +1914,7 @@ func TestRoutes_ScopedCLITokenAndPreviewAPIKey(t *testing.T) {
 	mac := hmac.New(sha256.New, []byte(salt))
 	mac.Write([]byte(previewKeyToken))
 	keyHash := hex.EncodeToString(mac.Sum(nil))
+	// Uses the legacy deploy:dry-run name to cover keys created before the rename.
 	_, err = sdb.Exec(
 		`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at) VALUES (?, ?, ?, 'Preview Only', '["schema:read","deploy:dry-run","dashboard:preview"]', ?, ?)`,
 		previewKeyID, keyHash, salt, now, now,

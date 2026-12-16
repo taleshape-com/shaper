@@ -188,7 +188,7 @@ func TestValidate_RedactsDataAndTimingForScopedActor(t *testing.T) {
 	}
 	app := &core.App{DuckDB: db}
 
-	// Scoped actor (e.g. CLI token with only deploy:dry-run) gets redacted error and omitted duration
+	// Scoped actor (e.g. CLI token with only deploy:validate) gets redacted error and omitted duration
 	reqBody, _ := json.Marshal(ValidateRequest{
 		Type: "dashboard",
 		SQL:  "SELECT CAST(v AS INT) FROM s;",

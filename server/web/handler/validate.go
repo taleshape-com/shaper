@@ -12,9 +12,13 @@ import (
 )
 
 type ValidateRequest struct {
-	Type   string `json:"type"`
-	SQL    string `json:"sql"`
-	DryRun bool   `json:"dryRun,omitempty"`
+	Type string `json:"type"`
+	SQL  string `json:"sql"`
+	// StaticOnly only binds/plans queries without executing data-reading
+	// statements. Side-effect statements (e.g. SET VARIABLE) still run.
+	StaticOnly bool `json:"staticOnly,omitempty"`
+	// DryRun is the deprecated name of StaticOnly.
+	DryRun bool `json:"dryRun,omitempty"`
 }
 
 type ValidateResponse struct {
@@ -62,7 +66,7 @@ func Validate(app *core.App) echo.HandlerFunc {
 		start := time.Now()
 		err := core.ValidateDashboard(app, ctx, req.SQL, core.ValidateOptions{
 			RedactDataErrors: redact,
-			StaticOnly:       req.DryRun,
+			StaticOnly:       req.StaticOnly || req.DryRun,
 		})
 		var duration int64
 		if !redact {
