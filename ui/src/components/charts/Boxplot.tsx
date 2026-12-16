@@ -17,6 +17,8 @@ import {
   getMarkLineLabelAlignment,
   measureTextWidth,
   getCategoryXAxisLabelLayout,
+  getCategoryLabelInterval,
+  isCategoryLabelShown,
   getCategoryXAxisNameGap,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
@@ -120,6 +122,7 @@ const Boxplot = (props: BoxplotProps) => {
     isCategoryAxis,
     isCategoryAxis ? cleanXData.length : 0,
     chartWidth,
+    chartHeight,
     [data, cleanXData, valueFormatter, indexFormatter, xAxisLabel, yAxisLabel, label, subtitle],
   );
   const hoveredChartIdRef = useRef<string | null>(null);
@@ -432,8 +435,8 @@ const Boxplot = (props: BoxplotProps) => {
         show: true,
         axisLabel: {
           show: true,
-          showMinLabel: true,
-          showMaxLabel: xCategoryLabelLayout ? xCategoryLabelLayout.interval === 0 : true,
+          showMinLabel: xCategoryLabelLayout ? isCategoryLabelShown(xCategoryLabelLayout, 0) : true,
+          showMaxLabel: xCategoryLabelLayout ? isCategoryLabelShown(xCategoryLabelLayout, (cleanXData?.length ?? 1) - 1) : true,
           formatter: (value: string) => {
             if (isCompletelyEmpty) {
               return " ";
@@ -443,7 +446,7 @@ const Boxplot = (props: BoxplotProps) => {
           color: isCompletelyEmpty ? "transparent" : textColorSecondary,
           fontFamily: chartFont,
           fontSize: 12,
-          interval: xCategoryLabelLayout?.interval,
+          interval: getCategoryLabelInterval(xCategoryLabelLayout),
           rotate: xCategoryLabelLayout?.rotate ?? 0,
           width: xCategoryLabelLayout?.width,
           overflow: "truncate",
