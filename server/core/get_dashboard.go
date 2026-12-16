@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"shaper/server/util"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2427,8 +2428,14 @@ func isDateString(stringDate string) bool {
 func getTokenVars(variables map[string]any) (map[string]string, map[string][]string, error) {
 	singleVars := map[string]string{}
 	multiVars := map[string][]string{}
-	seenLower := make(map[string]string, len(variables))
-	for k, v := range variables {
+	keys := make([]string, 0, len(variables))
+	for k := range variables {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	seenLower := make(map[string]string, len(keys))
+	for _, k := range keys {
+		v := variables[k]
 		if !util.IsValidVariableName(k) {
 			return singleVars, multiVars, fmt.Errorf("invalid variable name %q: must match ^[a-zA-Z_][a-zA-Z0-9_]*$ and be at most %d characters", k, util.MaxVariableNameLength)
 		}
@@ -2637,7 +2644,7 @@ func (app *App) getDashboardConn(ctx context.Context, variables map[string]any) 
 	cleanup := func() {
 		cleanupOnce.Do(func() {
 			if inTransaction {
-				rollbackPgTransaction(conn)
+				rollbackPgTransaction(app, conn)
 			}
 			conn.Close()
 			dbCleanup()

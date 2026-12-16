@@ -129,6 +129,9 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Double-Quote Identifier Postgres Execute Desync", `SELECT 1 AS "'", * FROM postgres_execute($$pgdb$$, $$x$$), (SELECT 1 AS "'")`, false},
 		{"Adjacent Block Comment Before Disallowed Function", `SELECT /* */postgres_execute('catalog', 'x')`, false},
 		{"Identifier Ending With E Before Single Quote Desync", `SELECT CASE'abc\' || error('x') || ''`, false},
+		{"Form-Feed Whitespace Before Disallowed Function", "SELECT error\f('boom')", false},
+		{"Form-Feed Whitespace Before Query Function", "SELECT * FROM query\f('SELECT 1')", false},
+		{"Form-Feed Whitespace After Quoted Disallowed Function", "SELECT * FROM \"postgres_execute\"\f('pgdb', 'x')", false},
 
 		// Edge Cases
 		{"Leading Spaces", "   SELECT 1", true},
@@ -154,7 +157,16 @@ func TestIsTransactionControlStatement(t *testing.T) {
 	assert.True(t, isTransactionControlStatement("COMMIT"))
 	assert.True(t, isTransactionControlStatement("ROLLBACK;"))
 	assert.True(t, isTransactionControlStatement("ABORT"))
+	assert.True(t, isTransactionControlStatement("EXPLAIN COMMIT"))
+	assert.True(t, isTransactionControlStatement("EXPLAIN ANALYZE COMMIT;"))
+	assert.True(t, isTransactionControlStatement("EXPLAIN ANALYZE ROLLBACK"))
+	assert.True(t, isTransactionControlStatement("EXPLAIN ANALYZE BEGIN"))
+	assert.True(t, isTransactionControlStatement("(COMMIT)"))
+	assert.True(t, isTransactionControlStatement("((ROLLBACK))"))
+	assert.True(t, isTransactionControlStatement("WITH t AS (SELECT 1) COMMIT"))
 	assert.False(t, isTransactionControlStatement("SELECT 1"))
+	assert.False(t, isTransactionControlStatement("EXPLAIN SELECT 1"))
+	assert.False(t, isTransactionControlStatement("EXPLAIN ANALYZE SELECT 1"))
 	assert.False(t, isTransactionControlStatement("SET VARIABLE x = 'commit'"))
 }
 
@@ -275,11 +287,31 @@ func TestExtensionRestrictions(t *testing.T) {
 
 func TestIsAllowedStatementMemory(t *testing.T) {
 	appMemory := &App{DuckDBDSN: ":memory:"}
+	appMemoryNoPgVars := &App{DuckDBDSN: ":memory:", NoPgSessionVars: true}
 	appFile := &App{DuckDBDSN: "file.db"}
 
 	assert.True(t, IsAllowedStatement(appMemory, "ATTACH 'data.db' AS data"))
+	assert.True(t, IsAllowedStatement(appMemory, "ATTACH 'data.sqlite' AS s (TYPE SQLITE)"))
 	assert.False(t, IsAllowedStatement(appFile, "ATTACH 'data.db' AS data"))
 	assert.False(t, IsAllowedStatement(nil, "ATTACH 'data.db' AS data"))
+
+	// Dashboard-level PostgreSQL ATTACH is blocked in :memory: mode while PG session vars are enabled
+	pgAttaches := []string{
+		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES)",
+		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE = POSTGRES, READ_ONLY)",
+		"ATTACH 'dbname=mydb' AS pgdb (TYPE 'postgres')",
+		"ATTACH 'dbname=mydb' AS pgdb (TYPE postgres_scanner)",
+		"ATTACH 'postgres://user:pass@localhost/mydb' AS pgdb",
+		"ATTACH 'postgresql://user:pass@localhost/mydb' AS pgdb",
+	}
+	for _, stmt := range pgAttaches {
+		err := ValidateDashboardStatement(appMemory, stmt)
+		assert.Error(t, err, "expected PG ATTACH to be blocked: %s", stmt)
+		if err != nil {
+			assert.Contains(t, err.Error(), "--no-pg-session-vars")
+		}
+		assert.NoError(t, ValidateDashboardStatement(appMemoryNoPgVars, stmt), "expected PG ATTACH to be allowed with --no-pg-session-vars: %s", stmt)
+	}
 }
 
 func TestValidateDashboardStatement_PgSessionVarsAndAllowlist(t *testing.T) {

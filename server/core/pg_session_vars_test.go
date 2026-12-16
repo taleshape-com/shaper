@@ -53,8 +53,9 @@ func TestEscapePgEscapeString(t *testing.T) {
 	assert.Equal(t, "abc", escapePgEscapeString("abc"))
 	assert.Equal(t, "O''Brien", escapePgEscapeString("O'Brien"))
 	assert.Equal(t, `\\''; DROP TABLE x; --`, escapePgEscapeString(`\'; DROP TABLE x; --`))
-	assert.Equal(t, `line1\nline2\r`, escapePgEscapeString("line1\nline2\r"))
+	assert.Equal(t, "line1 line2 ", escapePgEscapeString("line1\nline2\r"))
 	assert.Equal(t, "ab", escapePgEscapeString("a\x00b"))
+	assert.Equal(t, "ab", escapePgEscapeString("a\x1ab"))
 }
 
 func TestBuildPgSetLocalStatements(t *testing.T) {
@@ -62,14 +63,27 @@ func TestBuildPgSetLocalStatements(t *testing.T) {
 		stmts, err := buildPgSetLocalStatements([]string{"mydb"}, map[string]any{"tenant_id": "abc"}, "shaper")
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
-		assert.Equal(t, `SELECT * FROM postgres_execute('mydb', 'SET LOCAL shaper.tenant_id = E''abc''')`, stmts[0])
+		assert.Equal(t, `SELECT * FROM postgres_query('mydb', 'SELECT set_config(''shaper.tenant_id'', E''abc'', true)')`, stmts[0])
+	})
+
+	t.Run("reserved keyword variable names are safely passed to set_config", func(t *testing.T) {
+		stmts, err := buildPgSetLocalStatements([]string{"mydb"}, map[string]any{
+			"user":  "alice",
+			"group": "eng",
+			"to":    "2026-01-01",
+		}, "shaper")
+		require.NoError(t, err)
+		require.Len(t, stmts, 3)
+		assert.Equal(t, `SELECT * FROM postgres_query('mydb', 'SELECT set_config(''shaper.group'', E''eng'', true)')`, stmts[0])
+		assert.Equal(t, `SELECT * FROM postgres_query('mydb', 'SELECT set_config(''shaper.to'', E''2026-01-01'', true)')`, stmts[1])
+		assert.Equal(t, `SELECT * FROM postgres_query('mydb', 'SELECT set_config(''shaper.user'', E''alice'', true)')`, stmts[2])
 	})
 
 	t.Run("array variable uses quoted postgres array literal", func(t *testing.T) {
 		stmts, err := buildPgSetLocalStatements([]string{"mydb"}, map[string]any{"regions": []any{"us-east", "eu-west"}}, "shaper")
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
-		assert.Equal(t, `SELECT * FROM postgres_execute('mydb', 'SET LOCAL shaper.regions = E''{"us-east","eu-west"}''')`, stmts[0])
+		assert.Equal(t, `SELECT * FROM postgres_query('mydb', 'SELECT set_config(''shaper.regions'', E''{"us-east","eu-west"}'', true)')`, stmts[0])
 	})
 
 	t.Run("array element with comma and quote is safely quoted", func(t *testing.T) {
@@ -120,14 +134,14 @@ func TestBuildPgSetLocalStatements(t *testing.T) {
 		stmts, err := buildPgSetLocalStatements([]string{"mydb"}, map[string]any{"tenant_id": "abc"}, "MyApp")
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
-		assert.Contains(t, stmts[0], "SET LOCAL myapp.tenant_id")
+		assert.Contains(t, stmts[0], "set_config(''myapp.tenant_id''")
 	})
 
 	t.Run("empty prefix defaults to shaper", func(t *testing.T) {
 		stmts, err := buildPgSetLocalStatements([]string{"mydb"}, map[string]any{"tenant_id": "abc"}, "")
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
-		assert.Contains(t, stmts[0], "SET LOCAL shaper.tenant_id")
+		assert.Contains(t, stmts[0], "set_config(''shaper.tenant_id''")
 	})
 
 	t.Run("invalid prefix returns error", func(t *testing.T) {

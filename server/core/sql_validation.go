@@ -5,6 +5,7 @@ package core
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"shaper/server/util"
 	"strings"
 )
@@ -68,11 +69,75 @@ var transactionControlStatements = [][]string{
 	{"ABORT"},
 }
 
+var (
+	pgAttachTypeRegex   = regexp.MustCompile(`(?i)\bTYPE(?:\s*=\s*|\s+)['"]?postgres(?:ql|_scanner)?['"]?\b`)
+	pgAttachSchemeRegex = regexp.MustCompile(`(?i)postgres(?:ql)?://`)
+)
+
 // isTransactionControlStatement returns true for SQL statements that start or
-// end a transaction. These must be rejected when Shaper manages an active
-// transaction (e.g. for PostgreSQL SET LOCAL session variable isolation).
+// end a transaction, including wrapped forms such as EXPLAIN [ANALYZE] COMMIT,
+// parenthesized statements, or WITH-prefixed statements. These must be rejected
+// when Shaper manages an active transaction (e.g. for PostgreSQL SET LOCAL
+// session variable isolation).
 func isTransactionControlStatement(sqlString string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	trimmed := strings.TrimSpace(sqlString)
+	if trimmed == "" {
+		return false
+	}
+	upper := strings.ToUpper(trimmed)
+
+	// Unwrap EXPLAIN [ANALYZE] <stmt>: DuckDB actually executes COMMIT/ROLLBACK
+	// inside EXPLAIN ANALYZE.
+	if matchesPrefix(upper, []string{"EXPLAIN"}) {
+		rest := strings.TrimSpace(trimmed[len("EXPLAIN"):])
+		if matchesPrefix(strings.ToUpper(rest), []string{"ANALYZE"}) {
+			rest = strings.TrimSpace(rest[len("ANALYZE"):])
+		}
+		return isTransactionControlStatement(rest)
+	}
+
+	// Unwrap parenthesized statements like (COMMIT) or (SELECT 1) UNION (COMMIT)
+	if strings.HasPrefix(trimmed, "(") {
+		inner, remaining, err := splitParenthesized(trimmed)
+		if err != nil {
+			return false
+		}
+		if isTransactionControlStatement(inner) {
+			return true
+		}
+		remaining = strings.TrimSpace(remaining)
+		if remaining != "" {
+			remUpper := strings.ToUpper(remaining)
+			for _, op := range []string{"UNION", "INTERSECT", "EXCEPT"} {
+				if matchesPrefix(remUpper, []string{op}) {
+					rest := strings.TrimSpace(remaining[len(op):])
+					restUpper := strings.ToUpper(rest)
+					if matchesPrefix(restUpper, []string{"ALL"}) {
+						rest = strings.TrimSpace(rest[len("ALL"):])
+					} else if matchesPrefix(restUpper, []string{"DISTINCT"}) {
+						rest = strings.TrimSpace(rest[len("DISTINCT"):])
+					}
+					return isTransactionControlStatement(rest)
+				}
+			}
+		}
+		return false
+	}
+
+	// Unwrap WITH ... <main>
+	if matchesPrefix(upper, []string{"WITH"}) {
+		remaining, ctes, err := splitWithStatement(trimmed)
+		if err != nil {
+			return false
+		}
+		for _, cte := range ctes {
+			if isTransactionControlStatement(cte) {
+				return true
+			}
+		}
+		return isTransactionControlStatement(remaining)
+	}
+
 	for _, stmt := range transactionControlStatements {
 		if matchesPrefix(upper, stmt) {
 			return true
@@ -81,11 +146,22 @@ func isTransactionControlStatement(sqlString string) bool {
 	return false
 }
 
+// isPostgresAttachStatement returns true for ATTACH statements that target a
+// PostgreSQL database (via TYPE POSTGRES / postgres_scanner or a postgres://
+// connection URI).
+func isPostgresAttachStatement(sqlString string) bool {
+	trimmed := strings.TrimSpace(sqlString)
+	if !matchesPrefix(strings.ToUpper(trimmed), []string{"ATTACH"}) {
+		return false
+	}
+	return pgAttachTypeRegex.MatchString(trimmed) || pgAttachSchemeRegex.MatchString(trimmed)
+}
+
 // Some SQL statements are only used for their side effects and should not be shown on the dashboard.
 // We ignore case and extra whitespace when matching the statements
 func isSideEffect(app *App, sqlString string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(sqlString))
-	if app != nil && app.DuckDBDSN == ":memory:" && strings.HasPrefix(upper, "ATTACH") {
+	if app != nil && app.DuckDBDSN == ":memory:" && matchesPrefix(upper, []string{"ATTACH"}) {
 		return true
 	}
 	for _, stmt := range sideEffectSQLStatements {
@@ -303,13 +379,13 @@ func matchesFunctionCall(lower string, fn string) bool {
 				continue
 			}
 		}
-		rest := strings.TrimLeft(lower[pos+len(fn):], " \t\r\n")
+		rest := strings.TrimLeft(lower[pos+len(fn):], " \t\r\n\f\v")
 		if strings.HasPrefix(rest, "(") {
 			return true
 		}
 		// Handle quoted identifiers: "postgres_query"(
 		if strings.HasPrefix(rest, "\"") {
-			rest2 := strings.TrimLeft(rest[1:], " \t\r\n")
+			rest2 := strings.TrimLeft(rest[1:], " \t\r\n\f\v")
 			if strings.HasPrefix(rest2, "(") {
 				return true
 			}
@@ -414,6 +490,9 @@ func validateAllowedStatementStructure(app *App, sql string) error {
 
 	// Check against side effects
 	if isSideEffect(app, sql) {
+		if (app == nil || !app.NoPgSessionVars) && isPostgresAttachStatement(sql) {
+			return fmt.Errorf("attaching PostgreSQL databases inside dashboards is not allowed while PostgreSQL session variables are enabled (attach PostgreSQL in init-sql or an init task, or pass --no-pg-session-vars)")
+		}
 		return nil
 	}
 
@@ -870,5 +949,5 @@ func skipIdentifier(sql string, pos int) (int, error) {
 }
 
 func isSpace(c byte) bool {
-	return c == ' ' || c == '\n' || c == '\t' || c == '\r'
+	return c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f' || c == '\v'
 }

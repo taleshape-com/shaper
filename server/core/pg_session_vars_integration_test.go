@@ -72,6 +72,14 @@ func setupRLSSchema(t *testing.T, connStr string) {
 		`CREATE POLICY region_isolation ON tenant_regions USING (region = ANY(current_setting('shaper.regions')::text[]))`,
 		`GRANT SELECT ON tenant_regions TO shaper_reader`,
 		`ALTER TABLE tenant_regions FORCE ROW LEVEL SECURITY`,
+
+		// Table with RLS policy using PostgreSQL reserved keyword variable name ("user")
+		`CREATE TABLE user_docs (id SERIAL PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL)`,
+		`INSERT INTO user_docs (owner, title) VALUES ('alice', 'alice-doc'), ('bob', 'bob-doc')`,
+		`ALTER TABLE user_docs ENABLE ROW LEVEL SECURITY`,
+		`CREATE POLICY user_isolation ON user_docs USING (owner = current_setting('shaper.user'))`,
+		`GRANT SELECT ON user_docs TO shaper_reader`,
+		`ALTER TABLE user_docs FORCE ROW LEVEL SECURITY`,
 	}
 	for _, stmt := range stmts {
 		_, err := db.Exec(stmt)
@@ -88,7 +96,7 @@ func readerConnStr(adminConnStr string) string {
 	return u.String()
 }
 
-func newTestAppWithPg(t *testing.T, pgConnStr string, opts ...func(*App)) *App {
+func newTestAppWithPgAttach(t *testing.T, pgConnStr string, attachOptions string, opts ...func(*App)) *App {
 	t.Helper()
 
 	sdb, err := sqlx.Open("sqlite", ":memory:")
@@ -104,7 +112,7 @@ func newTestAppWithPg(t *testing.T, pgConnStr string, opts ...func(*App)) *App {
 	ddb.SetMaxIdleConns(0)
 	t.Cleanup(func() { ddb.Close() })
 
-	initSQL := fmt.Sprintf("INSTALL postgres; LOAD postgres; ATTACH '%s' AS pgdb (TYPE POSTGRES);", pgConnStr)
+	initSQL := fmt.Sprintf("INSTALL postgres; LOAD postgres; ATTACH '%s' AS pgdb (%s);", pgConnStr, attachOptions)
 	_, err = ddb.Exec(initSQL)
 	require.NoError(t, err)
 
@@ -129,6 +137,11 @@ func newTestAppWithPg(t *testing.T, pgConnStr string, opts ...func(*App)) *App {
 	require.NoError(t, err)
 
 	return app
+}
+
+func newTestAppWithPg(t *testing.T, pgConnStr string, opts ...func(*App)) *App {
+	t.Helper()
+	return newTestAppWithPgAttach(t, pgConnStr, "TYPE POSTGRES", opts...)
 }
 
 func TestPgSessionVarsIntegration(t *testing.T) {
@@ -246,7 +259,7 @@ func TestPgSessionVarsIntegration(t *testing.T) {
 		app := newTestAppWithPg(t, readerConn)
 		ctx := context.Background()
 
-		for _, txStmt := range []string{"COMMIT;", "ROLLBACK;", "BEGIN;", "ABORT;"} {
+		for _, txStmt := range []string{"COMMIT;", "ROLLBACK;", "BEGIN;", "ABORT;", "EXPLAIN ANALYZE COMMIT;", "EXPLAIN ANALYZE ROLLBACK;"} {
 			_, err := QueryDashboard(app, ctx, DashboardQuery{
 				ID:      "tx-block",
 				Content: txStmt + " SELECT tenant_id FROM pgdb.public.tenants;",
@@ -254,6 +267,48 @@ func TestPgSessionVarsIntegration(t *testing.T) {
 			require.Error(t, err, "expected %s to be rejected", txStmt)
 			assert.Contains(t, err.Error(), "Disallowed SQL statement")
 		}
+	})
+
+	t.Run("reserved keyword variable names work with RLS", func(t *testing.T) {
+		app := newTestAppWithPg(t, readerConn)
+		ctx := context.Background()
+		dashSQL := "SELECT owner, title FROM pgdb.public.user_docs ORDER BY title;"
+
+		res, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "reserved-kw", Content: dashSQL,
+		}, url.Values{}, map[string]any{"user": "alice", "group": "eng", "order": "asc"})
+		require.NoError(t, err)
+		require.Len(t, res.Sections, 1)
+		rows := res.Sections[0].Queries[0].Rows
+		require.Len(t, rows, 1)
+		assert.Equal(t, "alice", rows[0][0])
+		assert.Equal(t, "alice-doc", rows[0][1])
+	})
+
+	t.Run("READ_ONLY attached PostgreSQL database enforces RLS session variables", func(t *testing.T) {
+		app := newTestAppWithPgAttach(t, readerConn, "TYPE POSTGRES, READ_ONLY")
+		ctx := context.Background()
+		dashSQL := "SELECT tenant_id, data FROM pgdb.public.tenants ORDER BY data;"
+
+		resA, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "ro-a", Content: dashSQL,
+		}, url.Values{}, map[string]any{"tenant_id": "tenant-a"})
+		require.NoError(t, err)
+		require.Len(t, resA.Sections, 1)
+		rowsA := resA.Sections[0].Queries[0].Rows
+		require.Len(t, rowsA, 2)
+		for _, row := range rowsA {
+			assert.Equal(t, "tenant-a", row[0])
+		}
+
+		resB, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "ro-b", Content: dashSQL,
+		}, url.Values{}, map[string]any{"tenant_id": "tenant-b"})
+		require.NoError(t, err)
+		require.Len(t, resB.Sections, 1)
+		rowsB := resB.Sections[0].Queries[0].Rows
+		require.Len(t, rowsB, 1)
+		assert.Equal(t, "tenant-b", rowsB[0][0])
 	})
 
 	t.Run("array variables prevent comma injection into PG text[] RLS", func(t *testing.T) {

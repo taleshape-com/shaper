@@ -72,10 +72,12 @@ func ensurePgCtidScanDisabled(ctx context.Context, conn *sqlx.Conn) error {
 	return nil
 }
 
-func rollbackPgTransaction(conn *sqlx.Conn) {
+func rollbackPgTransaction(app *App, conn *sqlx.Conn) {
 	rollbackCtx, cancel := context.WithTimeout(context.Background(), pgRollbackTimeout)
 	defer cancel()
-	_, _ = conn.ExecContext(rollbackCtx, "ROLLBACK;")
+	if _, err := conn.ExecContext(rollbackCtx, "ROLLBACK;"); err != nil && app != nil && app.Logger != nil {
+		app.Logger.Error("Failed to roll back PostgreSQL session variable transaction", "error", err)
+	}
 }
 
 func detectPostgresDatabases(ctx context.Context, conn *sqlx.Conn) ([]string, error) {
@@ -111,24 +113,23 @@ func formatPgArrayLiteral(items []string) string {
 
 // escapePgEscapeString escapes a value for a PostgreSQL E'...' string literal,
 // which behaves consistently regardless of standard_conforming_strings.
+// Control character handling (\x00, \x1a, \n, \r) matches util.EscapeSQLString
+// so DuckDB getvariable() and PostgreSQL current_setting() observe identical values.
 func escapePgEscapeString(s string) string {
 	var sb strings.Builder
 	sb.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '\x00':
-			// PostgreSQL text values cannot contain NUL bytes.
+		case '\x00', '\x1a':
+			// PostgreSQL text values cannot contain NUL bytes; also strip Ctrl+Z
+			// to match util.EscapeSQLString.
 			continue
 		case '\\':
 			sb.WriteString(`\\`)
 		case '\'':
 			sb.WriteString(`''`)
-		case '\n':
-			sb.WriteString(`\n`)
-		case '\r':
-			sb.WriteString(`\r`)
-		case '\x1a':
-			sb.WriteString(`\x1a`)
+		case '\n', '\r':
+			sb.WriteByte(' ')
 		default:
 			sb.WriteByte(s[i])
 		}
@@ -208,12 +209,17 @@ func buildPgSetLocalStatements(pgDatabases []string, variables map[string]any, p
 	for _, db := range pgDatabases {
 		escapedDB := util.EscapeSQLString(db)
 		for _, rv := range resolved {
-			// Inner PG SQL uses E'...' so escaping is independent of
-			// standard_conforming_strings. Outer DuckDB string literal escapes
-			// single quotes via util.EscapeSQLString.
-			innerSQL := fmt.Sprintf("SET LOCAL %s.%s = E'%s'", validPrefix, rv.lowerName, escapePgEscapeString(rv.rawValue))
+			// Use postgres_query with SELECT set_config(..., true) instead of
+			// postgres_execute + SET LOCAL so it works on READ_ONLY attached
+			// PostgreSQL catalogs, avoids PostgreSQL reserved-keyword syntax
+			// errors (e.g. "user", "group", "from", "to"), and avoids 63-byte
+			// identifier truncation. Inner PG SQL uses E'...' so escaping is
+			// independent of standard_conforming_strings; outer DuckDB string
+			// literal escapes single quotes via util.EscapeSQLString.
+			paramName := validPrefix + "." + rv.lowerName
+			innerSQL := fmt.Sprintf("SELECT set_config('%s', E'%s', true)", paramName, escapePgEscapeString(rv.rawValue))
 			outerSQL := util.EscapeSQLString(innerSQL)
-			stmts = append(stmts, fmt.Sprintf("SELECT * FROM postgres_execute('%s', '%s')", escapedDB, outerSQL))
+			stmts = append(stmts, fmt.Sprintf("SELECT * FROM postgres_query('%s', '%s')", escapedDB, outerSQL))
 		}
 	}
 	return stmts, nil
@@ -246,7 +252,7 @@ func setupPgSessionVars(ctx context.Context, conn *sqlx.Conn, app *App, variable
 
 	for _, stmt := range stmts {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
-			rollbackPgTransaction(conn)
+			rollbackPgTransaction(app, conn)
 			return false, fmt.Errorf("setting postgres session variables: %w", err)
 		}
 	}
