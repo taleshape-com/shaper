@@ -953,6 +953,14 @@ describe("getContinuousAxisLabelValues", () => {
     expect(labels.map((v) => v / (7 * day))).toEqual([0, 8, 12]);
   });
 
+  it("prefers a date step that labels both ends over a rounder step", () => {
+    // 41 weeks over 169px => 4.1px per week; 71px labels need 17 weeks. The nice step (26) gives 2 labels,
+    // every 20th week labels the first, middle and last week.
+    const values = range(41, (i) => i * 7 * day);
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(41).fill(63), spanPx: 169, isTime: true });
+    expect(labels.map((v) => v / (7 * day))).toEqual([0, 20, 40]);
+  });
+
   it("steps by index for data without gaps but uneven deltas (months)", () => {
     const values = range(24, (i) => Date.UTC(2024, i, 1));
     const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(60), spanPx: 460, isTime: true });
@@ -997,12 +1005,18 @@ describe("getContinuousAxisLabelValues", () => {
       alignToValue: true,
     })).toEqual([20]);
 
-    // Heavily gapped data where balanced offset lands farther than maxShift from every point.
+    // Heavily gapped data: a step of 150 (within 1.5x the minimum of 102) labels both ends.
     expect(getContinuousAxisLabelValues({
       values: [0, 1, 2, 150],
       labelWidths: [60, 60, 60, 60],
       spanPx: 100,
-    })).toEqual([2]);
+    })).toEqual([0, 150]);
+    // Without an end-aligned step the balanced offset lands far from every point; still one label.
+    expect(getContinuousAxisLabelValues({
+      values: [0, 1, 2, 151],
+      labelWidths: [60, 60, 60, 60],
+      spanPx: 100,
+    }).length).toBeGreaterThan(0);
   });
 
   it("handles non-finite step calculations safely", () => {

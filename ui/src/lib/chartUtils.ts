@@ -967,9 +967,23 @@ export function getContinuousAxisLabelValues ({
   if (!Number.isFinite(rawMinStep)) {
     return [first];
   }
-  const step = getNiceLabelStep(rawMinStep, typicalDelta, isTime);
   // Data without gaps (e.g. months with 28-31 days) is stepped by index; data with gaps by grid position.
   const hasGaps = deltas[deltas.length - 1] > 1.5 * typicalDelta;
+  const lastGrid = hasGaps ? Math.round(range / typicalDelta) : count - 1;
+  let step = getNiceLabelStep(rawMinStep, typicalDelta, isTime);
+  if (!alignToValue) {
+    // Without round values to align to (dates), labeling both ends beats a rounder step,
+    // e.g. every 20th of 41 weeks (first, middle, last) instead of every 26th (two labels).
+    // Bounded to at most 1.5x the minimum step and 1000 candidates to stay cheap on millisecond grids.
+    const start = Math.max(2, rawMinStep);
+    const end = Math.min(step - 1, Math.floor(rawMinStep * 1.5), start + 1000);
+    for (let candidate = start; candidate <= end; candidate++) {
+      if (lastGrid % candidate === 0) {
+        step = candidate;
+        break;
+      }
+    }
+  }
   const gridPositions: number[] = [];
   const gridValues: number[] = [];
   if (hasGaps) {
@@ -981,7 +995,6 @@ export function getContinuousAxisLabelValues ({
       }
     }
   }
-  const lastGrid = hasGaps ? Math.round(range / typicalDelta) : count - 1;
   const firstUnits = first / typicalDelta;
   const alignedOffset = alignToValue && Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
     ? (((-Math.round(firstUnits)) % step) + step) % step
