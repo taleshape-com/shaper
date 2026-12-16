@@ -927,30 +927,48 @@ describe("getContinuousAxisLabelValues", () => {
   it("uses 1-2-5 steps for numbers", () => {
     const values = range(24);
     expect(getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(38), spanPx: 230, alignToValue: true })).toEqual([0, 5, 10, 15, 20]);
-    // Without alignment the leftover (23 % 5 = 3) is split between both ends
-    expect(getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(38), spanPx: 230 })).toEqual([1, 6, 11, 16, 21]);
+    // Without alignment the first and last value are labeled and the rest spread in between
+    expect(getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(38), spanPx: 230 })).toEqual([0, 6, 12, 17, 23]);
   });
 
-  it("balances leftover space instead of always starting at the first point", () => {
-    // 30px per point, 50px labels + 8px gap need 58px => step 2
-    expect(getContinuousAxisLabelValues({ values: range(10), labelWidths: Array(10).fill(50), spanPx: 270 })).toEqual([0, 2, 4, 6, 8]);
+  it("labels the first and last date and spreads labels in between", () => {
+    // 30px per point, 50px labels + 8px gap need 58px => 4 segments over 9 steps
+    expect(getContinuousAxisLabelValues({ values: range(10), labelWidths: Array(10).fill(50), spanPx: 270 })).toEqual([0, 2, 5, 7, 9]);
     expect(getContinuousAxisLabelValues({ values: range(11), labelWidths: Array(11).fill(50), spanPx: 300 })).toEqual([0, 2, 4, 6, 8, 10]);
   });
 
-  it("labels the closest weekday when a date grid position falls on a weekend", () => {
+  it("labels first, middle and last month on a narrow axis", () => {
+    // 10 months (Dec - Sep) on 172px with 55px labels => 3 labels
+    const values = range(10, (i) => Date.UTC(2024, 11 + i, 1));
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(10).fill(55), spanPx: 172, isTime: true });
+    expect(labels).toEqual([0, 5, 9].map((i) => values[i]));
+    // On 134px a middle label does not fit => first and last
+    const narrow = getContinuousAxisLabelValues({ values, labelWidths: Array(10).fill(55), spanPx: 134, isTime: true });
+    expect(narrow).toEqual([values[0], values[9]]);
+  });
+
+  it("labels the closest weekday when a date position falls on a weekend", () => {
     const days = range(140).filter((d) => d % 7 < 5);
-    const labels = getContinuousAxisLabelValues({ values: days.map((d) => d * day), labelWidths: Array(days.length).fill(60), spanPx: 600, isTime: true });
-    // ~4.4px per day, 68px needed => step 28 days; last day 137 => offset (137 % 28) / 2 = 12.
-    // Day 12 is a Saturday without data, so each label moves to the closest weekday (Friday, day 11).
-    expect(labels.map((v) => v / day)).toEqual([11, 39, 67, 95, 123]);
+    const spanPx = 600;
+    const labels = getContinuousAxisLabelValues({ values: days.map((d) => d * day), labelWidths: Array(days.length).fill(60), spanPx, isTime: true });
+    const labeledDays = labels.map((v) => v / day);
+    expect(labeledDays[0]).toBe(0);
+    expect(labeledDays[labeledDays.length - 1]).toBe(137);
+    expect(labeledDays.length).toBeGreaterThanOrEqual(7);
+    for (const d of labeledDays) {
+      expect(d % 7).toBeLessThan(5);
+    }
+    for (let i = 1; i < labeledDays.length; i++) {
+      expect((labeledDays[i] - labeledDays[i - 1]) * (spanPx / 137)).toBeGreaterThanOrEqual(68);
+    }
   });
 
   it("keeps even on-screen spacing when dates have gaps", () => {
     // Weekly data with weeks 3-5 missing
     const weeks = [0, 1, 2, 6, 7, 8, 9, 10, 11, 12];
     const labels = getContinuousAxisLabelValues({ values: weeks.map((w) => w * 7 * day), labelWidths: Array(weeks.length).fill(60), spanPx: 240, isTime: true });
-    // 20px per week, 68px needed => step 4 on the weekly grid: weeks 0, 8, 12 (week 4 has no data nearby)
-    expect(labels.map((v) => v / (7 * day))).toEqual([0, 8, 12]);
+    // 240px with 68px labels => 2 segments: first, middle (week 6) and last
+    expect(labels.map((v) => v / (7 * day))).toEqual([0, 6, 12]);
   });
 
   it("prefers a date step that labels both ends over a rounder step", () => {
@@ -961,11 +979,23 @@ describe("getContinuousAxisLabelValues", () => {
     expect(labels.map((v) => v / (7 * day))).toEqual([0, 20, 40]);
   });
 
-  it("steps by index for data without gaps but uneven deltas (months)", () => {
+  it("spreads labels by axis position for uneven data (quarters followed by months)", () => {
+    // Quarterly Jan 2023 - Jan 2025, then monthly Feb - May 2025 (13 points over 28 months)
+    const months = [0, 3, 6, 9, 12, 15, 18, 21, 24, 25, 26, 27, 28];
+    const values = months.map((m) => Date.UTC(2023, m, 1));
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(13).fill(55), spanPx: 375, isTime: true });
+    const labeledMonths = labels.map((v) => months[values.indexOf(v)]);
+    expect(labeledMonths[0]).toBe(0);
+    expect(labeledMonths[labeledMonths.length - 1]).toBe(28);
+    // Spreading by index would bunch labels in the dense monthly tail and only fit 3
+    expect(labeledMonths.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it("spreads month labels by index for data without gaps", () => {
     const values = range(24, (i) => Date.UTC(2024, i, 1));
     const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(60), spanPx: 460, isTime: true });
-    // 20px per month, 68px needed => step 4 => next month-friendly step is 6; 23 % 6 = 5 => offset 2
-    expect(labels).toEqual([2, 8, 14, 20].map((i) => values[i]));
+    // 20px per month, 68px needed => 5 segments over 23 months
+    expect(labels).toEqual([0, 5, 9, 14, 18, 23].map((i) => values[i]));
   });
 
   it("never places labels closer than their width", () => {

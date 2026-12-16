@@ -880,6 +880,27 @@ export function getBalancedLabelOffset (lastIndex: number, step: number): number
   return step <= 1 ? 0 : Math.floor((lastIndex % step) / 2);
 }
 
+// Returns the value in an ascending list closest to target (ties go to the larger value, like Math.round).
+const findNearestValue = (values: number[], target: number): number => {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (values[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (hi === 0) {
+    return values[0];
+  }
+  if (hi === values.length) {
+    return values[values.length - 1];
+  }
+  return target - values[hi - 1] < values[hi] - target ? values[hi - 1] : values[hi];
+};
+
 // Finds the value in a strictly ascending grid-position list closest to target within maxShift.
 // Ties break toward the larger grid position (+shift before -shift).
 const findNearestGridValue = (
@@ -970,20 +991,7 @@ export function getContinuousAxisLabelValues ({
   // Data without gaps (e.g. months with 28-31 days) is stepped by index; data with gaps by grid position.
   const hasGaps = deltas[deltas.length - 1] > 1.5 * typicalDelta;
   const lastGrid = hasGaps ? Math.round(range / typicalDelta) : count - 1;
-  let step = getNiceLabelStep(rawMinStep, typicalDelta, isTime);
-  if (!alignToValue) {
-    // Without round values to align to (dates), labeling both ends beats a rounder step,
-    // e.g. every 20th of 41 weeks (first, middle, last) instead of every 26th (two labels).
-    // Bounded to at most 1.5x the minimum step and 1000 candidates to stay cheap on millisecond grids.
-    const start = Math.max(2, rawMinStep);
-    const end = Math.min(step - 1, Math.floor(rawMinStep * 1.5), start + 1000);
-    for (let candidate = start; candidate <= end; candidate++) {
-      if (lastGrid % candidate === 0) {
-        step = candidate;
-        break;
-      }
-    }
-  }
+  const step = getNiceLabelStep(rawMinStep, typicalDelta, isTime);
   const gridPositions: number[] = [];
   const gridValues: number[] = [];
   if (hasGaps) {
@@ -995,6 +1003,34 @@ export function getContinuousAxisLabelValues ({
       }
     }
   }
+  if (!alignToValue) {
+    // Dates have no round values to align to: label the first and last point and spread as many labels
+    // in between as fit. Each label goes to the data point closest to an evenly spaced position on the
+    // axis, so uneven data (quarters followed by months, missing weekends) still gets evenly spread labels.
+    const maxSegments = Math.min(count - 1, Math.floor(spanPx / minDistancePx));
+    for (let segments = maxSegments; segments >= 1; segments--) {
+      const picked: number[] = [];
+      let lastPx = -Infinity;
+      let fits = true;
+      for (let i = 0; i <= segments; i++) {
+        const value = findNearestValue(values, first + (i * range) / segments);
+        if (picked.length > 0 && value === picked[picked.length - 1]) {
+          continue;
+        }
+        const px = (value - first) * pxPerUnit;
+        if (px - lastPx < minDistancePx) {
+          fits = false;
+          break;
+        }
+        picked.push(value);
+        lastPx = px;
+      }
+      if (fits) {
+        return picked;
+      }
+    }
+    return [values[Math.floor(count / 2)]];
+  }
   const firstUnits = first / typicalDelta;
   const alignedOffset = alignToValue && Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
     ? (((-Math.round(firstUnits)) % step) + step) % step
@@ -1002,13 +1038,11 @@ export function getContinuousAxisLabelValues ({
   const offset = alignedOffset !== undefined && alignedOffset <= lastGrid
     ? alignedOffset
     : getBalancedLabelOffset(lastGrid, step);
-  // How far (in grid units) a label may move to the closest data point when its grid position has no data.
-  const maxShift = hasGaps && !alignToValue ? Math.floor(step / 3) : 0;
   const result: number[] = [];
   let lastPx = -Infinity;
   for (let target = offset; target <= lastGrid; target += step) {
     let value = hasGaps
-      ? findNearestGridValue(gridPositions, gridValues, target, maxShift)
+      ? findNearestGridValue(gridPositions, gridValues, target, 0)
       : values[target];
     if (value === undefined && alignToValue) {
       value = first + target * typicalDelta;
