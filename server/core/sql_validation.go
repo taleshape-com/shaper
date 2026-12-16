@@ -112,19 +112,16 @@ func matchesPrefix(upperSql string, prefix []string) bool {
 	return true
 }
 
-// disallowedDashboardFunctions lists DuckDB functions that execute DML on an
-// attached remote database, open new remote connections (which bypass attached
-// database transactions and SET LOCAL session variables), send arbitrary SQL to
-// a remote database or dynamically execute SQL inside DuckDB, modify PostgreSQL
-// session variables, or intentionally raise arbitrary error messages (which
-// could exfiltrate data through error output).
+// disallowedDashboardFunctions lists DuckDB/SQL functions that are always
+// blocked in dashboards (unless explicitly re-enabled via the deprecated
+// --allowed-sql-functions flag): DML/attachment on remote databases, dynamic
+// SQL execution (which bypasses static SQL validation), session configuration
+// mutation (set_config), or intentional error raising (which could exfiltrate
+// data through error output).
 var disallowedDashboardFunctions = []string{
 	"postgres_execute",
 	"postgres_attach",
 	"postgres_configure_pool",
-	"postgres_query",
-	"postgres_scan",
-	"postgres_scan_pushdown",
 	"mysql_execute",
 	"mysql_attach",
 	"sqlite_attach",
@@ -132,6 +129,17 @@ var disallowedDashboardFunctions = []string{
 	"set_config",
 	"query",
 	"json_execute_serialized_sql",
+}
+
+// pgSessionVarsDisallowedFunctions lists PostgreSQL read/pushdown functions
+// that send arbitrary SQL to PostgreSQL or open new unattached connections
+// (bypassing the request's BEGIN READ ONLY transaction and SET LOCAL session
+// variables). These are blocked when PostgreSQL session variable propagation
+// is enabled, and remain allowed when --no-pg-session-vars is set.
+var pgSessionVarsDisallowedFunctions = []string{
+	"postgres_query",
+	"postgres_scan",
+	"postgres_scan_pushdown",
 }
 
 // stripStringsAndComments replaces the contents of SQL string literals
@@ -281,46 +289,77 @@ func stripStringsAndComments(sql string) string {
 	return sb.String()
 }
 
-func containsDisallowedFunction(sql string) bool {
-	lower := strings.ToLower(stripStringsAndComments(sql))
-	for _, fn := range disallowedDashboardFunctions {
-		for idx := 0; idx < len(lower); {
-			pos := strings.Index(lower[idx:], fn)
-			if pos < 0 {
-				break
+func matchesFunctionCall(lower string, fn string) bool {
+	for idx := 0; idx < len(lower); {
+		pos := strings.Index(lower[idx:], fn)
+		if pos < 0 {
+			return false
+		}
+		pos += idx
+		if pos > 0 {
+			prev := lower[pos-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				idx = pos + len(fn)
+				continue
 			}
-			pos += idx
-			if pos > 0 {
-				prev := lower[pos-1]
-				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_' {
-					idx = pos + len(fn)
-					continue
-				}
-			}
-			rest := strings.TrimLeft(lower[pos+len(fn):], " \t\r\n")
-			if strings.HasPrefix(rest, "(") {
+		}
+		rest := strings.TrimLeft(lower[pos+len(fn):], " \t\r\n")
+		if strings.HasPrefix(rest, "(") {
+			return true
+		}
+		// Handle quoted identifiers: "postgres_query"(
+		if strings.HasPrefix(rest, "\"") {
+			rest2 := strings.TrimLeft(rest[1:], " \t\r\n")
+			if strings.HasPrefix(rest2, "(") {
 				return true
 			}
-			// Handle quoted identifiers: "postgres_query"(
-			if strings.HasPrefix(rest, "\"") {
-				rest2 := strings.TrimLeft(rest[1:], " \t\r\n")
-				if strings.HasPrefix(rest2, "(") {
-					return true
-				}
-			}
-			idx = pos + len(fn)
 		}
+		idx = pos + len(fn)
 	}
 	return false
 }
 
-func IsAllowedStatement(app *App, sql string) bool {
+func checkDisallowedFunctions(app *App, sql string) error {
+	lower := strings.ToLower(stripStringsAndComments(sql))
+	for _, fn := range disallowedDashboardFunctions {
+		if app.IsSQLFunctionAllowed(fn) {
+			continue
+		}
+		if matchesFunctionCall(lower, fn) {
+			if fn == "query" {
+				return fmt.Errorf("function %q is not allowed in dashboards (use query_table() for dynamic table names)", fn)
+			}
+			return fmt.Errorf("function %q is not allowed in dashboards", fn)
+		}
+	}
+	if app == nil || !app.NoPgSessionVars {
+		for _, fn := range pgSessionVarsDisallowedFunctions {
+			if app.IsSQLFunctionAllowed(fn) {
+				continue
+			}
+			if matchesFunctionCall(lower, fn) {
+				return fmt.Errorf("function %q is not allowed while PostgreSQL session variables are enabled (pass --no-pg-session-vars if you do not use PostgreSQL RLS)", fn)
+			}
+		}
+	}
+	return nil
+}
+
+func ValidateDashboardStatement(app *App, sql string) error {
 	sql = strings.TrimSpace(sql)
 	if sql == "" {
-		return true
+		return nil
 	}
-	if containsDisallowedFunction(sql) {
-		return false
+	if err := checkDisallowedFunctions(app, sql); err != nil {
+		return err
+	}
+	return validateAllowedStatementStructure(app, sql)
+}
+
+func validateAllowedStatementStructure(app *App, sql string) error {
+	sql = strings.TrimSpace(sql)
+	if sql == "" {
+		return nil
 	}
 	upper := strings.ToUpper(sql)
 
@@ -328,28 +367,28 @@ func IsAllowedStatement(app *App, sql string) bool {
 	if strings.HasPrefix(upper, "WITH") {
 		remaining, ctes, err := splitWithStatement(sql)
 		if err != nil {
-			return false
+			return fmt.Errorf("statement is not allowed in dashboards")
 		}
 		for _, cte := range ctes {
-			if !IsAllowedStatement(app, cte) {
-				return false
+			if err := validateAllowedStatementStructure(app, cte); err != nil {
+				return err
 			}
 		}
-		return IsAllowedStatement(app, remaining)
+		return validateAllowedStatementStructure(app, remaining)
 	}
 
 	// Handle parenthesized queries like (SELECT 1)
 	if strings.HasPrefix(upper, "(") {
 		inner, remaining, err := splitParenthesized(sql)
 		if err != nil {
-			return false
+			return fmt.Errorf("statement is not allowed in dashboards")
 		}
-		if !IsAllowedStatement(app, inner) {
-			return false
+		if err := validateAllowedStatementStructure(app, inner); err != nil {
+			return err
 		}
 		remaining = strings.TrimSpace(remaining)
 		if remaining == "" {
-			return true
+			return nil
 		}
 		remUpper := strings.ToUpper(remaining)
 		operators := []string{"UNION", "INTERSECT", "EXCEPT"}
@@ -363,19 +402,19 @@ func IsAllowedStatement(app *App, sql string) bool {
 				} else if strings.HasPrefix(restUpper, "DISTINCT") {
 					rest = strings.TrimSpace(rest[len("DISTINCT"):])
 				}
-				return IsAllowedStatement(app, rest)
+				return validateAllowedStatementStructure(app, rest)
 			}
 		}
 		// Also handle ORDER BY, LIMIT etc which can follow a parenthesized query
 		if strings.HasPrefix(remUpper, "ORDER") || strings.HasPrefix(remUpper, "LIMIT") || strings.HasPrefix(remUpper, "OFFSET") || strings.HasPrefix(remUpper, "FETCH") {
-			return true // These are reading-only modifiers
+			return nil // These are reading-only modifiers
 		}
-		return false
+		return fmt.Errorf("statement is not allowed in dashboards")
 	}
 
 	// Check against side effects
 	if isSideEffect(app, sql) {
-		return true
+		return nil
 	}
 
 	// Check against allowed reading statements
@@ -385,22 +424,26 @@ func IsAllowedStatement(app *App, sql string) bool {
 			if stmt[0] == "EXPLAIN" {
 				rest := strings.TrimSpace(sql[len("EXPLAIN"):])
 				if rest == "" {
-					return true
+					return nil
 				}
 				// Handle EXPLAIN ANALYZE
 				if strings.HasPrefix(strings.ToUpper(rest), "ANALYZE") {
 					rest = strings.TrimSpace(rest[len("ANALYZE"):])
 				}
 				if rest == "" {
-					return true
+					return nil
 				}
-				return IsAllowedStatement(app, rest)
+				return validateAllowedStatementStructure(app, rest)
 			}
-			return true
+			return nil
 		}
 	}
 
-	return false
+	return fmt.Errorf("statement is not allowed in dashboards")
+}
+
+func IsAllowedStatement(app *App, sql string) bool {
+	return ValidateDashboardStatement(app, sql) == nil
 }
 
 type extensionStatementInfo struct {

@@ -87,6 +87,7 @@ type App struct {
 	InternalDBName              string
 	NoPgSessionVars             bool
 	PgSessionVarsPrefix         string
+	AllowedSQLFunctions         []string
 }
 
 func New(
@@ -136,6 +137,7 @@ func New(
 	adminPassword string,
 	noPgSessionVars bool,
 	pgSessionVarsPrefix string,
+	allowedSQLFunctions string,
 ) (*App, error) {
 	if adminEmail != "" && ssoLoginURL != "" {
 		return nil, fmt.Errorf("cannot set admin-email and sso-login-url at the same time")
@@ -260,6 +262,18 @@ func New(
 		}
 		logger.Info("DuckDB allowed extensions configured", slog.Any("extensions", allowedExts))
 	}
+	var allowedSQLFuncs []string
+	if allowedSQLFunctions != "" {
+		for _, fn := range strings.Split(allowedSQLFunctions, ",") {
+			trimmed := strings.ToLower(strings.TrimSpace(fn))
+			if trimmed != "" {
+				allowedSQLFuncs = append(allowedSQLFuncs, trimmed)
+			}
+		}
+		if len(allowedSQLFuncs) > 0 {
+			logger.Warn("DEPRECATED: --allowed-sql-functions is set; allowing blocked SQL functions weakens dashboard SQL validation and will be removed in a future release", slog.Any("functions", allowedSQLFuncs))
+		}
+	}
 
 	app := &App{
 		Name:                        name,
@@ -311,6 +325,7 @@ func New(
 		InternalDBName:              internalDBName,
 		NoPgSessionVars:             noPgSessionVars,
 		PgSessionVarsPrefix:         validPgPrefix,
+		AllowedSQLFunctions:         allowedSQLFuncs,
 	}
 	return app, nil
 }
@@ -795,6 +810,19 @@ func (app *App) IsExtensionAllowed(name string) bool {
 		return true
 	}
 	for _, allowed := range app.AllowedDuckDBExtensions {
+		if strings.ToLower(strings.TrimSpace(allowed)) == clean {
+			return true
+		}
+	}
+	return false
+}
+
+func (app *App) IsSQLFunctionAllowed(name string) bool {
+	if app == nil || len(app.AllowedSQLFunctions) == 0 {
+		return false
+	}
+	clean := strings.ToLower(strings.TrimSpace(name))
+	for _, allowed := range app.AllowedSQLFunctions {
 		if strings.ToLower(strings.TrimSpace(allowed)) == clean {
 			return true
 		}

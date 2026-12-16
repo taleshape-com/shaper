@@ -218,11 +218,11 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			continue
 		}
 
-		if !IsAllowedStatement(r.app, sqlString) {
-			return fmt.Errorf("Disallowed SQL statement in query %d", queryIndex+1)
+		if err := ValidateDashboardStatement(r.app, sqlString); err != nil {
+			return fmt.Errorf("Disallowed SQL statement in query %d: %s", queryIndex+1, err.Error())
 		}
 		if r.inPgTransaction && isTransactionControlStatement(sqlString) {
-			return fmt.Errorf("Disallowed SQL statement in query %d", queryIndex+1)
+			return fmt.Errorf("Disallowed SQL statement in query %d: transaction control statements are not allowed while PostgreSQL session variables are enabled", queryIndex+1)
 		}
 
 		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString)

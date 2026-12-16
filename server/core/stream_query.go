@@ -133,8 +133,8 @@ func prepareDownloadQuery(
 		return nil, nil, "", "", "", fmt.Errorf("dashboard '%s' has no query for query index: %d", dashboardID, queryID)
 	}
 	query := sqls[queryID]
-	if !IsAllowedStatement(app, query) {
-		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
+	if err := ValidateDashboardStatement(app, query); err != nil {
+		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d: %s", queryID+1, err.Error())
 	}
 
 	conn, inPgTx, cleanup, err := app.getDashboardConn(ctx, variables)
@@ -143,7 +143,7 @@ func prepareDownloadQuery(
 	}
 	if inPgTx && isTransactionControlStatement(query) {
 		cleanup()
-		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
+		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d: transaction control statements are not allowed while PostgreSQL session variables are enabled", queryID+1)
 	}
 
 	targetReached := false
@@ -225,8 +225,8 @@ func StreamSQLToCSV(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
-	if !IsAllowedStatement(app, sqlQuery) {
-		return fmt.Errorf("disallowed SQL statement")
+	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
+		return fmt.Errorf("disallowed SQL statement: %s", err.Error())
 	}
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
@@ -288,8 +288,8 @@ func StreamSQLToJSON(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
-	if !IsAllowedStatement(app, sqlQuery) {
-		return fmt.Errorf("disallowed SQL statement")
+	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
+		return fmt.Errorf("disallowed SQL statement: %s", err.Error())
 	}
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {

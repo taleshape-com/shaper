@@ -109,6 +109,7 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"DuckDB Query Function Quoted", `SELECT * FROM "query"('SELECT 1')`, false},
 		{"DuckDB Query Function Case Insensitive", "SELECT * FROM QUERY('SELECT 1')", false},
 		{"DuckDB Query Function In String", "SELECT 'query(1)' AS label", true},
+		{"DuckDB Query Table Function Allowed", "SELECT * FROM query_table('users')", true},
 		{"Not Query Function", "SELECT my_query(1) FROM t", true},
 		{"JSON Execute Serialized SQL", "SELECT * FROM json_execute_serialized_sql('{}')", false},
 
@@ -279,6 +280,70 @@ func TestIsAllowedStatementMemory(t *testing.T) {
 	assert.True(t, IsAllowedStatement(appMemory, "ATTACH 'data.db' AS data"))
 	assert.False(t, IsAllowedStatement(appFile, "ATTACH 'data.db' AS data"))
 	assert.False(t, IsAllowedStatement(nil, "ATTACH 'data.db' AS data"))
+}
+
+func TestValidateDashboardStatement_PgSessionVarsAndAllowlist(t *testing.T) {
+	t.Run("PG read functions blocked when PG session vars enabled", func(t *testing.T) {
+		app := &App{NoPgSessionVars: false}
+		for _, tc := range []struct {
+			fn  string
+			sql string
+		}{
+			{"postgres_query", "SELECT * FROM postgres_query('pgdb', 'SELECT 1')"},
+			{"postgres_scan", "SELECT * FROM postgres_scan('dbname=test', 'public', 'users')"},
+			{"postgres_scan_pushdown", "SELECT * FROM postgres_scan_pushdown('dbname=test', 'public', 'users')"},
+		} {
+			err := ValidateDashboardStatement(app, tc.sql)
+			assert.Error(t, err, tc.fn)
+			assert.Contains(t, err.Error(), tc.fn)
+			assert.Contains(t, err.Error(), "--no-pg-session-vars")
+		}
+	})
+
+	t.Run("PG read functions allowed when --no-pg-session-vars is set, but set_config and query stay blocked", func(t *testing.T) {
+		app := &App{NoPgSessionVars: true}
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_query('pgdb', 'SELECT 1')"))
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_scan('dbname=test', 'public', 'users')"))
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_scan_pushdown('dbname=test', 'public', 'users')"))
+
+		err := ValidateDashboardStatement(app, "SELECT set_config('shaper.tenant_id', 'evil', true)")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), `"set_config"`)
+
+		err = ValidateDashboardStatement(app, "SELECT * FROM query('SELECT 1')")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), `"query"`)
+		assert.Contains(t, err.Error(), "query_table()")
+
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM json_execute_serialized_sql('{}')"))
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_execute('pgdb', 'DELETE FROM t')"))
+	})
+
+	t.Run("deprecated --allowed-sql-functions selectively allows listed functions", func(t *testing.T) {
+		app := &App{
+			NoPgSessionVars:     false,
+			AllowedSQLFunctions: []string{"query", " POSTGRES_QUERY ", "set_config"},
+		}
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM query('SELECT 1')"))
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_query('pgdb', 'SELECT 1')"))
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT set_config('shaper.tenant_id', 'ok', true)"))
+
+		// Unlisted disallowed functions remain blocked
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_scan('dbname=test', 'public', 'users')"))
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_execute('pgdb', 'DELETE FROM t')"))
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT error('boom')"))
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM json_execute_serialized_sql('{}')"))
+	})
+
+	t.Run("query_table remains allowed by default", func(t *testing.T) {
+		assert.NoError(t, ValidateDashboardStatement(&App{}, "SELECT * FROM query_table('users')"))
+	})
+
+	t.Run("disallowed statement returns error", func(t *testing.T) {
+		err := ValidateDashboardStatement(&App{}, "DROP TABLE users")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "not allowed")
+	})
 }
 
 func TestSplitWithStatement(t *testing.T) {
