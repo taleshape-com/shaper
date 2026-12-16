@@ -24,7 +24,7 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Explain", "EXPLAIN SELECT 1", true},
 		{"Explain Analyze", "EXPLAIN ANALYZE SELECT 1", true},
 		{"Pivot", "PIVOT sales ON region USING SUM(amount)", true},
-		{"Unpivot", "UNPIVOT sales ON region USING SUM(amount)", true},
+		{"Unpivot", "UNPIVOT sales ON jan, feb INTO NAME month VALUE amount", true},
 
 		// Basic Disallowed
 		{"Drop Table", "DROP TABLE users", false},
@@ -60,8 +60,10 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Disallowed in Parens", "(DROP TABLE x)", false},
 
 		// Explain cases
-		{"Explain only", "EXPLAIN", true},
-		{"Explain Analyze only", "EXPLAIN ANALYZE", true},
+		// Incomplete statements fail DuckDB's parser and are rejected before
+		// the allow-list is consulted.
+		{"Explain only", "EXPLAIN", false},
+		{"Explain Analyze only", "EXPLAIN ANALYZE", false},
 		{"Explain Disallowed", "EXPLAIN DROP TABLE x", false},
 		{"Explain Analyze Disallowed", "EXPLAIN ANALYZE DROP TABLE x", false},
 

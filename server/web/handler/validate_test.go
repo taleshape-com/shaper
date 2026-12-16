@@ -225,3 +225,58 @@ func TestValidate_RedactsDataAndTimingForScopedActor(t *testing.T) {
 	}
 }
 
+
+// Regression test: string literals that the statement splitter did not
+// understand (E'\'...' escape strings and $tag$...$tag$ dollar quotes) hid
+// semicolons from the splitter, so the allow-list only saw the first statement
+// while DuckDB executed all of them.
+func TestValidateHiddenStatementsAreNotExecuted(t *testing.T) {
+	e := echo.New()
+	db, err := sqlx.Open("duckdb", "")
+	if err != nil {
+		t.Fatalf("failed to open duckdb: %v", err)
+	}
+	defer db.Close()
+	app := &core.App{DuckDB: db}
+
+	payloads := map[string]string{
+		"e_string": "CREATE TEMP MACRO m() AS E'\\'x';\n" +
+			"CREATE TABLE injected_e_string (a VARCHAR);\n" +
+			"SELECT 1, E'\\'x'",
+		"dollar_quote": "SELECT 1 AS a, $q$ ' $q$;\n" +
+			"CREATE TABLE injected_dollar_quote (a VARCHAR);\n" +
+			"SELECT 2 AS b, $r$ ' $r$;",
+	}
+	actors := map[string]*core.Actor{
+		"scoped": {Type: core.ActorUser, ID: "u1", Permissions: core.CLIDevPermissions},
+		"full":   {Type: core.ActorUser, ID: "u2"},
+	}
+	for actorName, actor := range actors {
+		for name, sql := range payloads {
+			t.Run(actorName+"/"+name, func(t *testing.T) {
+				reqBody, _ := json.Marshal(ValidateRequest{Type: "dashboard", SQL: sql})
+				req := httptest.NewRequest(http.MethodPost, "/api/validate", bytes.NewReader(reqBody))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				req = req.WithContext(core.ContextWithActor(req.Context(), actor))
+				rec := httptest.NewRecorder()
+				if err := Validate(app)(e.NewContext(req, rec)); err != nil {
+					t.Fatalf("handler failed: %v", err)
+				}
+				var resp ValidateResponse
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal failed: %v", err)
+				}
+				if resp.Valid {
+					t.Errorf("expected valid=false, got %s", rec.Body.String())
+				}
+				var exists bool
+				if err := db.Get(&exists, `SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE table_name LIKE 'injected_%')`); err != nil {
+					t.Fatalf("check tables: %v", err)
+				}
+				if exists {
+					t.Fatalf("hidden CREATE TABLE was executed")
+				}
+			})
+		}
+	}
+}
