@@ -31,6 +31,9 @@ const getSessionToken = async (email: string, password: string) => {
   return data.token;
 };
 
+// A locked JWT's variables belong to its identity and must not carry over to a new login.
+const getLoginVariables = () => (areVariablesLocked() ? {} : getStoredVariables());
+
 export function AuthProvider ({ children }: { children: React.ReactNode }) {
   const [variables, setVariables] = useState<Variables>(() => getStoredVariables());
   const [variablesLocked, setVariablesLocked] = useState<boolean>(() =>
@@ -80,9 +83,10 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
       localStorage.setItem(localStorageTokenKey, token);
     }
     if (!areVariablesLocked(jwt)) {
-      localStorage.setItem(localStorageVariablesKey, JSON.stringify(vars));
-      setHash(JSON.stringify(vars));
-      setVariables(vars);
+      const applied = getJwtVariables(jwt) ?? {};
+      localStorage.setItem(localStorageVariablesKey, JSON.stringify(applied));
+      setHash(JSON.stringify(applied));
+      setVariables(applied);
     }
     updateUserInfoFromJwt(jwt);
     return true;
@@ -101,7 +105,7 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
     async (email: string, password: string, vars?: Variables) => {
       const sessionToken = await getSessionToken(email, password);
       if (!sessionToken) return false;
-      const v = vars ?? getStoredVariables();
+      const v = vars ?? getLoginVariables();
       return updateJwtWithVars(sessionToken, v);
     },
     [updateJwtWithVars],
@@ -109,7 +113,7 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
 
   const loginWithToken = useCallback(
     async (token: string, vars?: Variables) => {
-      const v = vars ?? getStoredVariables();
+      const v = vars ?? getLoginVariables();
       return updateJwtWithVars(token, v);
     },
     [updateJwtWithVars],

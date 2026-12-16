@@ -228,18 +228,44 @@ export const getStoredVariables = (): Variables => {
   }
 };
 
+const sessionTokenPrefix = "shapersession.";
+const ssoVariablesLockedError = "Variables set by SSO cannot be modified";
+
+const isCompactJwt = (token: string) =>
+  token.startsWith("ey") && token.split(".").length === 3;
+
+// Mirrors the server's TokenAuth choice of which credential it exchanges, so the
+// variables lock is judged on that credential rather than on a stale stored JWT.
+const claimsForExchange = (
+  bodyToken: string,
+  headerJwt: string | null,
+): Record<string, unknown> | null => {
+  if (bodyToken !== "" && isCompactJwt(bodyToken)) {
+    return parseJwtSafe(bodyToken);
+  }
+  if (!headerJwt) {
+    return null;
+  }
+  const headerUsed =
+    bodyToken === "" ||
+    (Boolean(getSystemConfig().ssoLoginUrl) && bodyToken.startsWith(sessionTokenPrefix));
+  return headerUsed ? parseJwtSafe(headerJwt) : null;
+};
+
 export const refreshJwt = async (token: string, vars?: Variables) => {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
   const jwt = localStorage.getItem(localStorageJwtKey);
   const claims = parseJwtSafe(jwt);
-  const locked = areClaimsVariablesLocked(claims);
+  let headerJwt: string | null = null;
   if (getSystemConfig().loginRequired && jwt && claims) {
     if (typeof claims.exp === "number" && Date.now() / 1000 < claims.exp) {
       headers["Authorization"] = jwt.startsWith("Bearer ") ? jwt : `Bearer ${jwt}`;
+      headerJwt = jwt;
     }
   }
+  const locked = areClaimsVariablesLocked(claimsForExchange(token, headerJwt));
   return fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
     method: "POST",
     headers,
@@ -267,8 +293,9 @@ export const getJwt = async (force = false) => {
       return jwt;
     }
   }
-  const locked = areClaimsVariablesLocked(claims);
-  const vars = locked ? undefined : getStoredVariables();
+  // refreshJwt omits variables when the exchanged JWT is locked; otherwise these are
+  // either the user's editable variables or, when no JWT is sent, the locked JWT's own.
+  const vars = getStoredVariables();
   if (!getSystemConfig().loginRequired) {
     return (await refreshJwt("", vars)) ?? "";
   }
@@ -291,15 +318,13 @@ export const testLogin = async () => {
   if (!jwt && !token) {
     return false;
   }
-  const claims = parseJwtSafe(jwt);
-  const locked = areClaimsVariablesLocked(claims);
-  const vars = locked ? undefined : getStoredVariables();
+  const locked = areClaimsVariablesLocked(claimsForExchange(token || "", jwt));
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (jwt) {
     headers["Authorization"] = jwt.startsWith("Bearer ") ? jwt : `Bearer ${jwt}`;
   }
-  try {
-    const response = await fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
+  const exchange = (vars: Variables | undefined) =>
+    fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -307,6 +332,16 @@ export const testLogin = async () => {
         variables: vars,
       }),
     });
+  try {
+    const vars = locked ? undefined : getStoredVariables();
+    let response = await exchange(vars);
+    if (response.status === 403 && vars !== undefined) {
+      const res = await response.json().catch(() => null);
+      if (res?.error === ssoVariablesLockedError) {
+        localStorage.removeItem(localStorageVariablesKey);
+        response = await exchange(undefined);
+      }
+    }
     if (response.status === 200) {
       const res = await response.json();
       if (res.jwt) {
@@ -314,11 +349,7 @@ export const testLogin = async () => {
       }
       return true;
     }
-    if (
-      response.status === 400 ||
-      response.status === 401 ||
-      (response.status === 403 && vars === undefined)
-    ) {
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
       localStorage.removeItem(localStorageJwtKey);
       localStorage.removeItem(localStorageTokenKey);
     }

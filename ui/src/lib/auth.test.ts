@@ -414,7 +414,7 @@ describe("auth", () => {
     expect(recovered).toBe(lockedJwt);
   });
 
-  it("testLogin preserves shaper-jwt when 403 occurs on a request that included variables", async () => {
+  it("testLogin clears credentials on a permission 403 even when variables were sent", async () => {
     const editableJwt = makeJwt({
       userId: "u1",
       exp: Math.floor(Date.now() / 1000) + 3600,
@@ -425,7 +425,10 @@ describe("auth", () => {
         if (url.endsWith("api/system/config")) {
           return new Response(JSON.stringify(systemConfig), { status: 200 });
         }
-        return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+        return new Response(
+          JSON.stringify({ error: "Missing required permission: generate_jwt" }),
+          { status: 403 },
+        );
       }),
     );
 
@@ -434,9 +437,103 @@ describe("auth", () => {
 
     storage.set(localStorageJwtKey, editableJwt);
     storage.set(localStorageTokenKey, "shapersession.valid.secret");
+    storage.set(localStorageVariablesKey, JSON.stringify({ city: "Berlin" }));
 
     const ok = await testLogin();
     expect(ok).toBe(false);
-    expect(storage.get(localStorageJwtKey)).toBe(editableJwt);
+    expect(storage.has(localStorageJwtKey)).toBe(false);
+    expect(storage.has(localStorageTokenKey)).toBe(false);
+  });
+
+  it("testLogin retries without variables when the server reports SSO-locked variables", async () => {
+    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    // The client sees this JWT as unlocked, but the server treats its variables as locked.
+    const clientUnlockedJwt = makeJwt({ userId: "u1", exp });
+    const lockedJwt = makeJwt({ userId: "u1", variables: { tenant: "acme" }, exp });
+    const bodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(ssoConfig), { status: 200 });
+        }
+        const body = JSON.parse(init!.body as string);
+        bodies.push(body);
+        if (body.variables !== undefined) {
+          return new Response(
+            JSON.stringify({ error: "Variables set by SSO cannot be modified" }),
+            { status: 403 },
+          );
+        }
+        return new Response(JSON.stringify({ jwt: lockedJwt }), { status: 200 });
+      }),
+    );
+
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+    storage.set(localStorageJwtKey, clientUnlockedJwt);
+    storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "other" }));
+
+    const ok = await testLogin();
+    expect(ok).toBe(true);
+    expect(bodies).toEqual([{ variables: { tenant: "other" } }, {}]);
+    expect(storage.get(localStorageJwtKey)).toBe(lockedJwt);
+    expect(storage.has(localStorageVariablesKey)).toBe(false);
+  });
+
+  it("refreshJwt judges the variables lock on the credential the server exchanges", async () => {
+    const staticSecretConfig = { ...systemConfig, jwtSecretStatic: true };
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const staleLockedJwt = makeJwt({ userId: "ext-1", variables: { tenant: "acme" }, exp });
+    const bodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(staticSecretConfig), { status: 200 });
+        }
+        bodies.push(JSON.parse(init!.body as string));
+        return new Response(JSON.stringify({ jwt: "new" }), { status: 200 });
+      }),
+    );
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+    storage.set(localStorageJwtKey, staleLockedJwt);
+
+    // A session token in the body is exchanged instead of the stored JWT, so variables are sent.
+    await refreshJwt("shapersession.valid.secret", { city: "Berlin" });
+    // A JWT in the body is exchanged itself; its lock applies.
+    await refreshJwt(staleLockedJwt, { tenant: "other" });
+    expect(bodies).toEqual([
+      { token: "shapersession.valid.secret", variables: { city: "Berlin" } },
+      { token: staleLockedJwt },
+    ]);
+  });
+
+  it("getJwt keeps a locked JWT's variables when login is not required and no JWT is sent", async () => {
+    const noLoginConfig = { ...systemConfig, loginRequired: false, jwtSecretStatic: true };
+    const expiredLockedJwt = makeJwt({
+      userId: "ext-1",
+      variables: { tenant: "acme" },
+      exp: Math.floor(Date.now() / 1000) - 60,
+    });
+    const bodies: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(noLoginConfig), { status: 200 });
+        }
+        bodies.push(JSON.parse(init!.body as string));
+        return new Response(JSON.stringify({ jwt: "new" }), { status: 200 });
+      }),
+    );
+    const { fetchSystemConfig } = await import("./system");
+    await fetchSystemConfig();
+    storage.set(localStorageJwtKey, expiredLockedJwt);
+
+    await getJwt();
+    expect(bodies).toEqual([{ variables: { tenant: "acme" } }]);
   });
 });
