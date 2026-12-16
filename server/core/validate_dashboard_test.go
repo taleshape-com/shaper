@@ -233,6 +233,119 @@ func TestValidateDashboard_LeakPrevention(t *testing.T) {
 		assert.NotContains(t, leakingErr.Error(), secretVal)
 		assert.Contains(t, leakingErr.Error(), "invalid union value for dropdown value (value redacted)")
 	})
+
+	t.Run("variable-derived catalog and binder errors never leak secrets", func(t *testing.T) {
+		// Insert secrets containing quotes, newlines, and "does not exist" to test regex edge cases.
+		trickySecret := "TRICKY\"SECRET\ndoes not exist TAIL_SECRET_777"
+		_, err := app.DuckDB.Exec(`CREATE TABLE tricky_secrets (v VARCHAR); INSERT INTO tricky_secrets VALUES (?);`, trickySecret)
+		require.NoError(t, err)
+
+		leakPayloads := []struct {
+			name       string
+			staticOnly bool
+			sql        string
+		}{
+			{
+				name: "query_table with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM query_table(getvariable('x'));
+				`,
+			},
+			{
+				name:       "query_table with variable in StaticOnly mode",
+				staticOnly: true,
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM query_table(getvariable('x'));
+				`,
+			},
+			{
+				name: "current_setting with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT current_setting(getvariable('x'));
+				`,
+			},
+			{
+				name: "current_setting with embedded double quote",
+				sql: `
+					SET VARIABLE x = (SELECT v FROM tricky_secrets LIMIT 1);
+					SELECT current_setting(getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_table_info with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM pragma_table_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "query_table with quote triggering dynamic QualifiedName Parser Error",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM query_table('"' || getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_table_info with tricky secret containing does not exist and newline",
+				sql: `
+					SET VARIABLE x = (SELECT v FROM tricky_secrets LIMIT 1);
+					SELECT * FROM pragma_table_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_storage_info with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM pragma_storage_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_metadata_info with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM pragma_metadata_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_metadata_info with embedded double quote",
+				sql: `
+					SET VARIABLE x = (SELECT v FROM tricky_secrets LIMIT 1);
+					SELECT * FROM pragma_metadata_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "non-preparable CALL Phase 2 error fails closed",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					CALL pragma_table_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "non-preparable CREATE TEMP MACRO Phase 2 error fails closed",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					CREATE TEMP MACRO leak_macro() AS (SELECT current_setting(getvariable('x')));
+				`,
+			},
+		}
+
+		for _, tc := range leakPayloads {
+			t.Run(tc.name, func(t *testing.T) {
+				err := ValidateDashboard(app, ctx, tc.sql, ValidateOptions{
+					RedactDataErrors: true,
+					StaticOnly:       tc.staticOnly,
+				})
+				require.Error(t, err)
+				lowerErr := strings.ToLower(err.Error())
+				assert.NotContains(t, lowerErr, strings.ToLower(secretVal), "leaked secret in %q", err.Error())
+				assert.NotContains(t, lowerErr, "tail_secret_777", "leaked tricky secret tail in %q", err.Error())
+				assert.NotContains(t, lowerErr, "tricky", "leaked tricky secret prefix in %q", err.Error())
+			})
+		}
+	})
 }
 
 type testSimpleErr struct{ s string }

@@ -1046,6 +1046,12 @@ func Run(cfg Config) func(context.Context) {
 
 	cssStore := web.NewCustomCSSStore(cfg.CustomCSSFile, inlineCSS, cfg.CustomCSS, initialModTime, logger)
 
+	blockedFunctions, err := core.ParseBlockedDuckDBFunctions(cfg.BlockedDuckDBFunctions)
+	if err != nil {
+		logger.Error("Invalid --blocked-duckdb-functions", slog.Any("error", err))
+		os.Exit(1)
+	}
+
 	// Make sure data directory exists
 	if _, err := os.Stat(cfg.DataDir); os.IsNotExist(err) {
 		err := os.Mkdir(cfg.DataDir, 0755)
@@ -1241,11 +1247,6 @@ func Run(cfg Config) func(context.Context) {
 	)
 	if err != nil {
 		logger.Error("Failed to create application core", slog.Any("error", err))
-		os.Exit(1)
-	}
-	blockedFunctions, err := core.ParseBlockedDuckDBFunctions(cfg.BlockedDuckDBFunctions)
-	if err != nil {
-		logger.Error("Invalid --blocked-duckdb-functions", slog.Any("error", err))
 		os.Exit(1)
 	}
 	if len(blockedFunctions) > 0 {

@@ -52,7 +52,7 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
 					Error string `json:"error"`
-				}{Error: "disallowed SQL statement: " + err.Error()}, "  ")
+				}{Error: err.Error()}, "  ")
 		}
 
 		// Set headers for CSV file download

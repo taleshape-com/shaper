@@ -115,6 +115,12 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Not Query Function", "SELECT my_query(1) FROM t", true},
 		{"JSON Execute Serialized SQL", "SELECT * FROM json_execute_serialized_sql('{}')", false},
 
+		// Global logging and checkpoint side-effect functions (blocked)
+		{"Enable Logging", "CALL enable_logging(storage='file', storage_config={'path': '/tmp/x'})", false},
+		{"Disable Logging", "CALL disable_logging()", false},
+		{"Checkpoint", "CALL checkpoint()", false},
+		{"Force Checkpoint", "CALL force_checkpoint()", false},
+
 		// set_config blocked (prevents overriding PostgreSQL session variables)
 		{"Set Config Direct", "SELECT set_config('shaper.tenant_id', 'evil', true)", false},
 		{"Set Config In Subquery", "SELECT * FROM (SELECT set_config('x', 'y', true))", false},
@@ -203,13 +209,18 @@ func TestIsAllowedTaskStatement(t *testing.T) {
 
 		// WITH Statements
 		{"With Select", "WITH t AS (SELECT 1) SELECT * FROM t", true},
-		{"With Install", "WITH t AS (SELECT 1) INSTALL httpfs", true},
-		{"With Disallowed in CTE", "WITH t AS (INSTALL httpfs) SELECT 1", true},
+		// Syntactically invalid combinations fail DuckDB's parser before allow-list checks.
+		{"With Install", "WITH t AS (SELECT 1) INSTALL httpfs", false},
+		{"With Disallowed in CTE", "WITH t AS (INSTALL httpfs) SELECT 1", false},
 
 		// Nested Queries
 		{"Parenthesized Select", "(SELECT 1)", true},
 		{"Union", "(SELECT 1) UNION SELECT 2", true},
-		{"Union with Disallowed", "(SELECT 1) UNION (INSTALL httpfs)", true},
+		{"Union with Disallowed", "(SELECT 1) UNION (INSTALL httpfs)", false},
+
+		// Multi-statement bypass attempts in tasks
+		{"Multi-statement hidden SET", "SELECT 1; SET threads = 4", false},
+		{"Multi-statement hidden PRAGMA via E-string", `SELECT E'\'x'; PRAGMA threads=4; SELECT E'\'x'`, false},
 	}
 
 	for _, tt := range tests {
@@ -300,7 +311,7 @@ func TestIsAllowedStatementMemory(t *testing.T) {
 	// Dashboard-level PostgreSQL ATTACH is blocked in :memory: mode while PG session vars are enabled
 	pgAttaches := []string{
 		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES)",
-		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE = POSTGRES, READ_ONLY)",
+		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES, READ_ONLY)",
 		"ATTACH 'dbname=mydb' AS pgdb (TYPE 'postgres')",
 		"ATTACH 'dbname=mydb' AS pgdb (TYPE postgres_scanner)",
 		"ATTACH 'postgres://user:pass@localhost/mydb' AS pgdb",

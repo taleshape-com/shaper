@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"shaper/server/core"
+	"strings"
 	"testing"
 
 	"github.com/jmoiron/sqlx"
@@ -278,5 +281,136 @@ func TestValidateHiddenStatementsAreNotExecuted(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestValidateScopedTokenBlocksBypassAndLeaks(t *testing.T) {
+	e := echo.New()
+	db, err := sqlx.Open("duckdb", "")
+	if err != nil {
+		t.Fatalf("failed to open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	const dbSecret = "TOPSECRET_ALICE_999"
+	const fileSecret = "FILE_SECRET_BOB_888"
+	if _, err := db.Exec(
+		`CREATE TABLE shaper_secret_data (secret VARCHAR);
+		 INSERT INTO shaper_secret_data VALUES (?);`,
+		dbSecret,
+	); err != nil {
+		t.Fatalf("seed duckdb: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	secretFile := filepath.Join(tmpDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte(fileSecret), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+	logTarget := filepath.Join(tmpDir, "should_not_exist.log")
+
+	scopedActor := &core.Actor{
+		Type:        core.ActorUser,
+		ID:          "cli-user",
+		Permissions: core.CLIDevPermissions,
+	}
+	app := &core.App{DuckDB: db}
+
+	postValidate := func(sql string, staticOnly bool) ValidateResponse {
+		t.Helper()
+		reqBody, _ := json.Marshal(ValidateRequest{
+			Type:       "dashboard",
+			SQL:        sql,
+			StaticOnly: staticOnly,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/validate", bytes.NewReader(reqBody))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req = req.WithContext(core.ContextWithActor(req.Context(), scopedActor))
+		rec := httptest.NewRecorder()
+		if err := Validate(app)(e.NewContext(req, rec)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp ValidateResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		return resp
+	}
+
+	readFileSQL := `SET VARIABLE y = (SELECT content FROM read_text('` + secretFile + `'));`
+
+	payloads := []struct {
+		name       string
+		staticOnly bool
+		sql        string
+	}{
+		{
+			name: "E-string splitter bypass + DDL + leak",
+			sql: strings.Join([]string{
+				`CREATE TEMP MACRO m() AS E'\'x';`,
+				`SET VARIABLE x = (SELECT secret FROM shaper_secret_data LIMIT 1);`,
+				readFileSQL,
+				`CREATE TABLE shaper_validate_bypass_state (marker VARCHAR);`,
+				`SELECT * FROM query_table(getvariable('x') || '-' || getvariable('y'));`,
+				`SELECT 1, E'\'x'`,
+			}, "\n"),
+		},
+		{
+			name: "SET VARIABLE + query_table catalog error leak",
+			sql: strings.Join([]string{
+				`SET VARIABLE x = (SELECT secret FROM shaper_secret_data LIMIT 1);`,
+				readFileSQL,
+				`SELECT * FROM query_table(getvariable('x') || '-' || getvariable('y'));`,
+			}, "\n"),
+		},
+		{
+			name:       "SET VARIABLE + query_table leak in StaticOnly mode",
+			staticOnly: true,
+			sql: strings.Join([]string{
+				`SET VARIABLE x = (SELECT secret FROM shaper_secret_data LIMIT 1);`,
+				readFileSQL,
+				`SELECT * FROM query_table(getvariable('x') || '-' || getvariable('y'));`,
+			}, "\n"),
+		},
+		{
+			name: "current_setting leak",
+			sql: strings.Join([]string{
+				`SET VARIABLE x = (SELECT secret FROM shaper_secret_data LIMIT 1);`,
+				`SELECT current_setting(getvariable('x'));`,
+			}, "\n"),
+		},
+		{
+			name: "CALL enable_logging blocked",
+			sql:  `CALL enable_logging(storage='file', storage_config={'path': '` + logTarget + `'});`,
+		},
+	}
+
+	for _, tc := range payloads {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := postValidate(tc.sql, tc.staticOnly)
+			if resp.Valid {
+				t.Fatalf("expected valid=false, got valid=true")
+			}
+			lowerErr := strings.ToLower(resp.Error)
+			if strings.Contains(lowerErr, strings.ToLower(dbSecret)) || strings.Contains(lowerErr, strings.ToLower(fileSecret)) {
+				t.Fatalf("response leaked secret: %s", resp.Error)
+			}
+		})
+	}
+
+	var stateTableExists bool
+	if err := db.Get(&stateTableExists,
+		`SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE table_name = 'shaper_validate_bypass_state')`,
+	); err != nil {
+		t.Fatalf("check injected table: %v", err)
+	}
+	if stateTableExists {
+		t.Fatalf("injected CREATE TABLE was executed")
+	}
+	if _, err := os.Stat(logTarget); !os.IsNotExist(err) {
+		t.Fatalf("enable_logging created path on filesystem: %v", err)
 	}
 }

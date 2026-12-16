@@ -58,6 +58,7 @@ func countSQLStatements(sql string) (int, error) {
 			return
 		}
 		if mapping.Connect(sqlParser.db, &sqlParser.conn) == mapping.StateError {
+			mapping.Close(&sqlParser.db)
 			sqlParser.err = errors.New("failed to connect to DuckDB parser instance")
 		}
 	})
@@ -71,7 +72,10 @@ func countSQLStatements(sql string) (int, error) {
 	count := mapping.ExtractStatements(sqlParser.conn, sql, &stmts)
 	defer mapping.DestroyExtracted(&stmts)
 	if count == 0 {
-		return 0, errors.New(mapping.ExtractStatementsError(stmts))
+		if errMsg := mapping.ExtractStatementsError(stmts); errMsg != "" {
+			return 0, errors.New(errMsg)
+		}
+		return 0, nil
 	}
 	return int(count), nil
 }
@@ -83,7 +87,7 @@ func checkSingleStatement(sql string) error {
 	if err != nil {
 		return err
 	}
-	if n == 1 {
+	if n <= 1 {
 		return nil
 	}
 	// DuckDB expands a dynamic PIVOT into several statements while parsing, so

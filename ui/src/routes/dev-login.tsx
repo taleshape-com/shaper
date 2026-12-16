@@ -180,9 +180,9 @@ function DevLoginPage () {
                     <p className="text-xs text-ctext2 dark:text-dtext2">
                       {editEnabled && allowDeploy
                         ? tasksEnabled
-                          ? "With deploy enabled, this token can create, update, and delete dashboards and scheduled tasks (which can execute SQL queries). It cannot directly read data or manage users and API keys."
-                          : "With deploy enabled, this token can create, update, and delete dashboards. It cannot run SQL queries, directly read dashboard data, or manage users and API keys."
-                        : "This token cannot read dashboard data, run SQL queries, or manage users and API keys."}
+                          ? "With deploy enabled, this token can create, update, and delete dashboards and scheduled tasks (which can execute SQL queries). It cannot directly read query results or manage users and API keys."
+                          : "With deploy enabled, this token can create, update, and delete dashboards. It cannot directly read query results or manage users and API keys."
+                        : "This token cannot directly read query results or manage users and API keys."}
                     </p>
                   </div>
                 )

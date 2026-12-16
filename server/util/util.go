@@ -208,9 +208,9 @@ func StripSQLComments(sql string) string {
 			continue
 		}
 
-		// Line comment: skip to end of line, keeping the newline
+		// Line comment: skip to end of line (\n or \r), keeping the line break
 		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
-			for i < len(sql) && sql[i] != '\n' {
+			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
 				i++
 			}
 			if i < len(sql) {
@@ -239,11 +239,11 @@ func SplitSQLQueries(sql string) ([]string, error) {
 			if !closed {
 				switch kind {
 				case SQLQuoteDouble:
-					return nil, fmt.Errorf("unclosed double quote starting in line %d", lineNum+1)
+					return nil, fmt.Errorf("unclosed double quote starting in line %d", lineNum)
 				case SQLQuoteDollar:
-					return nil, fmt.Errorf("unclosed dollar-quoted string starting in line %d", lineNum+1)
+					return nil, fmt.Errorf("unclosed dollar-quoted string starting in line %d", lineNum)
 				default:
-					return nil, fmt.Errorf("unclosed single quote starting in line %d", lineNum+1)
+					return nil, fmt.Errorf("unclosed single quote starting in line %d", lineNum)
 				}
 			}
 			currentQuery.WriteString(sql[i:end])

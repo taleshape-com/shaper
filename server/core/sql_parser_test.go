@@ -69,6 +69,8 @@ func TestCheckStatement(t *testing.T) {
 		{"hidden statement after pivot", "PIVOT (SELECT 'a' AS k, 1 AS v) ON k USING sum(v); CREATE TABLE t (a INT)", errMultipleStatements},
 		{"hidden statement via E-string", `SELECT E'\'x'; CREATE TABLE t (a INT); SELECT E'\'x'`, errMultipleStatements},
 		{"disallowed statement", "CREATE TABLE t (a INT)", errDisallowedStatement},
+		{"comment-only input", "/* only a comment */", errDisallowedStatement},
+		{"semicolon-only input", ";", errDisallowedStatement},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -99,6 +101,7 @@ func TestContainsDisallowedFunctionStringLiterals(t *testing.T) {
 		{"name inside dollar string", "SELECT $x$ error('a') $x$", false},
 		{"name inside E-string", `SELECT E'\' error(' '`, false},
 		{"name inside comment", "SELECT 1 /* error('a') */", false},
+		{"call after CR-terminated line comment", "SELECT -- comment\rerror('a')", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

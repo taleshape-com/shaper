@@ -193,8 +193,9 @@ func matchesPrefix(upperSql string, prefix []string) bool {
 // blocked in dashboards (unless explicitly re-enabled via the deprecated
 // --allowed-sql-functions flag): DML/attachment on remote databases, dynamic
 // SQL execution (which bypasses static SQL validation), session configuration
-// mutation (set_config), or intentional error raising (which could exfiltrate
-// data through error output).
+// mutation (set_config), mutating global DuckDB logging/checkpoint state or
+// writing log files on the server filesystem, or intentional error raising
+// (which could exfiltrate data through error output).
 var disallowedDashboardFunctions = []string{
 	"postgres_execute",
 	"postgres_attach",
@@ -206,6 +207,10 @@ var disallowedDashboardFunctions = []string{
 	"set_config",
 	"query",
 	"json_execute_serialized_sql",
+	"enable_logging",
+	"disable_logging",
+	"checkpoint",
+	"force_checkpoint",
 }
 
 // pgSessionVarsDisallowedFunctions lists PostgreSQL read/pushdown functions
@@ -230,8 +235,8 @@ func stripStringsAndComments(sql string) string {
 	sb.Grow(len(sql))
 	blank := func(s string) {
 		for k := 0; k < len(s); k++ {
-			if s[k] == '\n' {
-				sb.WriteByte('\n')
+			if s[k] == '\n' || s[k] == '\r' {
+				sb.WriteByte(s[k])
 			} else {
 				sb.WriteByte(' ')
 			}
@@ -256,9 +261,9 @@ func stripStringsAndComments(sql string) string {
 			continue
 		}
 
-		// Line comment: replace through end of line
+		// Line comment: replace through end of line (\n or \r)
 		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
-			end := strings.IndexByte(sql[i:], '\n')
+			end := strings.IndexAny(sql[i:], "\n\r")
 			if end < 0 {
 				end = len(sql) - i
 			}
@@ -641,6 +646,19 @@ func ValidateTaskStatement(app *App, sql string) error {
 	if sql == "" {
 		return nil
 	}
+	// Ensure DuckDB parses this as a single statement so task restrictions
+	// cannot be bypassed by hiding a second statement behind string quoting.
+	if err := checkSingleStatement(sql); err != nil {
+		return err
+	}
+	return validateTaskStatement(app, sql)
+}
+
+func validateTaskStatement(app *App, sql string) error {
+	sql = strings.TrimSpace(sql)
+	if sql == "" {
+		return nil
+	}
 	upper := strings.ToUpper(sql)
 
 	// Handle WITH
@@ -650,11 +668,11 @@ func ValidateTaskStatement(app *App, sql string) error {
 			return fmt.Errorf("invalid WITH statement: %w", err)
 		}
 		for _, cte := range ctes {
-			if err := ValidateTaskStatement(app, cte); err != nil {
+			if err := validateTaskStatement(app, cte); err != nil {
 				return err
 			}
 		}
-		return ValidateTaskStatement(app, remaining)
+		return validateTaskStatement(app, remaining)
 	}
 
 	// Handle parenthesized queries like (SELECT 1)
@@ -663,7 +681,7 @@ func ValidateTaskStatement(app *App, sql string) error {
 		if err != nil {
 			return fmt.Errorf("invalid parenthesized statement: %w", err)
 		}
-		if err := ValidateTaskStatement(app, inner); err != nil {
+		if err := validateTaskStatement(app, inner); err != nil {
 			return err
 		}
 		remaining = strings.TrimSpace(remaining)
@@ -682,7 +700,7 @@ func ValidateTaskStatement(app *App, sql string) error {
 				} else if strings.HasPrefix(restUpper, "DISTINCT") {
 					rest = strings.TrimSpace(rest[len("DISTINCT"):])
 				}
-				return ValidateTaskStatement(app, rest)
+				return validateTaskStatement(app, rest)
 			}
 		}
 		// Also handle ORDER BY, LIMIT etc which can follow a parenthesized query

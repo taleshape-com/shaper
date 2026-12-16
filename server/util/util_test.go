@@ -223,13 +223,14 @@ func TestSplitSQLQueriesStringLiterals(t *testing.T) {
 	}
 
 	_, err := SplitSQLQueries("SELECT 1;\nSELECT $a$ ;")
-	assert.ErrorContains(t, err, "unclosed dollar-quoted string")
+	assert.ErrorContains(t, err, "unclosed dollar-quoted string starting in line 2")
 	_, err = SplitSQLQueries(`SELECT E'\'`)
-	assert.ErrorContains(t, err, "unclosed single quote")
+	assert.ErrorContains(t, err, "unclosed single quote starting in line 1")
 }
 
 func TestStripSQLCommentsStringLiterals(t *testing.T) {
 	assert.Equal(t, "SELECT $a$ -- x $a$, 1 \n", StripSQLComments("SELECT $a$ -- x $a$, 1 -- c\n"))
 	assert.Equal(t, `SELECT E'\' /* x */', 1  `, StripSQLComments(`SELECT E'\' /* x */', 1 /* c */`))
 	assert.Equal(t, `SELECT "a--b" `, StripSQLComments(`SELECT "a--b" -- c`))
+	assert.Equal(t, "SELECT 1 \rSELECT 2", StripSQLComments("SELECT 1 -- c\rSELECT 2"))
 }

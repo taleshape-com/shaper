@@ -124,19 +124,16 @@ func resolveCLILongLivedPermissions(app *core.App, requested *[]string) ([]strin
 	if len(*requested) == 0 {
 		return nil, fmt.Errorf("At least one permission is required")
 	}
-	seen := make(map[string]bool, len(*requested))
-	perms := make([]string, 0, len(*requested))
-	for _, p := range core.NormalizePermissions(*requested) {
+	normalized := core.NormalizePermissions(*requested)
+	perms := make([]string, 0, len(normalized))
+	for _, p := range normalized {
 		if !core.IsAllowedCLIPermission(p) {
 			return nil, fmt.Errorf("Permission %q is not allowed on long-lived CLI tokens", p)
 		}
 		if p == core.PermissionDeploy && app.NoEdit {
 			return nil, fmt.Errorf("Deploy permission is not allowed when editing is disabled")
 		}
-		if !seen[p] {
-			seen[p] = true
-			perms = append(perms, p)
-		}
+		perms = append(perms, p)
 	}
 	return perms, nil
 }

@@ -226,7 +226,7 @@ func StreamSQLToCSV(
 	writer io.Writer,
 ) error {
 	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
-		return fmt.Errorf("disallowed SQL statement: %s", err.Error())
+		return err
 	}
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
@@ -289,7 +289,7 @@ func StreamSQLToJSON(
 	writer io.Writer,
 ) error {
 	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
-		return fmt.Errorf("disallowed SQL statement: %s", err.Error())
+		return err
 	}
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
