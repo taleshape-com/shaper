@@ -643,8 +643,9 @@ export interface CategoryAxisLabelLayout {
 const categoryLabelGap = 4;
 const categoryLabelLineHeight = 14;
 const categoryLabelPadding = 4;
-// Minimal horizontal distance between two labels rotated by 45 degrees.
-const rotatedLabelStep = 16;
+// Minimal horizontal distance between two labels rotated by 45 degrees so their
+// perpendicular distance (step / sqrt(2)) is at least one line height.
+const rotatedLabelStep = Math.ceil(categoryLabelLineHeight * Math.SQRT2);
 const maxRotatedLabelWidth = 120;
 
 // Computes a label layout for a horizontal category axis so labels never overlap.
@@ -664,13 +665,28 @@ export function getCategoryXAxisLabelLayout ({
     return { interval: 0, rotate: 0, labelHeight: horizontalLabelHeight };
   }
   const slot = axisLength / count;
-  const maxWidth = Math.max(...labelWidths);
+  let maxWidth = 0;
+  for (let i = 0; i < count; i++) {
+    if (labelWidths[i] > maxWidth) {
+      maxWidth = labelWidths[i];
+    }
+  }
   if (maxWidth + categoryLabelGap <= slot) {
     return { interval: 0, rotate: 0, labelHeight: horizontalLabelHeight };
   }
-  const rotatedWidth = Math.min(maxWidth, maxRotatedLabelWidth);
+  const interval = Math.max(0, Math.ceil(rotatedLabelStep / slot) - 1);
+  // Size labelHeight (and thus axis nameGap) from visible labels only so hidden wide
+  // labels do not push the axis name past the bottom of the chart container.
+  const step = interval + 1;
+  let visibleMaxWidth = 0;
+  for (let i = 0; i < count; i += step) {
+    if (labelWidths[i] > visibleMaxWidth) {
+      visibleMaxWidth = labelWidths[i];
+    }
+  }
+  const rotatedWidth = Math.min(visibleMaxWidth, maxRotatedLabelWidth);
   return {
-    interval: Math.max(0, Math.ceil(rotatedLabelStep / slot) - 1),
+    interval,
     width: maxRotatedLabelWidth,
     rotate: 45,
     labelHeight: Math.ceil(Math.SQRT1_2 * (rotatedWidth + categoryLabelLineHeight)) + 2 * categoryLabelPadding,
@@ -695,39 +711,53 @@ export interface CategoryYAxisLabelLayout {
   fontSize: number;
 }
 
-const categoryLabelFontSizes = [12, 11];
+const categoryYAxisLabelLevels = [
+  { fontSize: 12, lineHeight: 14 },
+  { fontSize: 11, lineHeight: 13 },
+];
 
 // Computes the label layout for a vertical category axis so labels never overlap.
-// Labels are spaced one font size apart. If they do not fit, a smaller font is tried
-// before falling back to showing every n-th label.
+// Reserves lineHeight (fontSize + 2px leading) per label; if they do not fit, a smaller font
+// is tried before falling back to showing every n-th label.
 export function getCategoryYAxisLabelLayout (count: number, axisLength: number): CategoryYAxisLabelLayout {
-  const defaultFontSize = categoryLabelFontSizes[0];
+  const defaultLevel = categoryYAxisLabelLevels[0];
   if (count === 0 || axisLength <= 0) {
-    return { interval: 0, fontSize: defaultFontSize };
+    return { interval: 0, fontSize: defaultLevel.fontSize };
   }
-  for (const fontSize of categoryLabelFontSizes) {
-    if (fontSize * count <= axisLength) {
-      return { interval: 0, fontSize };
+  for (const level of categoryYAxisLabelLevels) {
+    if (level.lineHeight * count <= axisLength) {
+      return { interval: 0, fontSize: level.fontSize };
     }
   }
-  const smallestFontSize = categoryLabelFontSizes[categoryLabelFontSizes.length - 1];
+  const smallest = categoryYAxisLabelLevels[categoryYAxisLabelLevels.length - 1];
   return {
-    interval: Math.max(0, Math.ceil((smallestFontSize * count) / axisLength) - 1),
-    fontSize: smallestFontSize,
+    interval: Math.max(0, Math.ceil((smallest.lineHeight * count) / axisLength) - 1),
+    fontSize: smallest.fontSize,
   };
 }
 
-// Measures the distance in pixels between two neighboring categories on a rendered category axis.
-export const measureCategorySlotSize = (chart: ECharts, axis: "x" | "y"): number | undefined => {
+// Measures the rendered length in pixels of a category axis with at least two categories.
+export const measureCategoryAxisLength = (
+  chart: ECharts,
+  axis: "x" | "y",
+  count: number,
+): number | undefined => {
+  if (count < 2) {
+    return undefined;
+  }
   try {
-    const finder = axis === "x" ? { xAxisIndex: 0 } : { yAxisIndex: 0 };
-    const first = chart.convertToPixel(finder, 0);
-    const second = chart.convertToPixel(finder, 1);
-    if (typeof first !== "number" || typeof second !== "number" || isNaN(first) || isNaN(second)) {
+    if (typeof chart.isDisposed === "function" && chart.isDisposed()) {
       return undefined;
     }
-    const slot = Math.abs(second - first);
-    return slot > 0 ? slot : undefined;
+    const finder = axis === "x" ? { xAxisIndex: 0 } : { yAxisIndex: 0 };
+    const first = chart.convertToPixel(finder, 0);
+    const last = chart.convertToPixel(finder, count - 1);
+    if (typeof first !== "number" || typeof last !== "number" || isNaN(first) || isNaN(last)) {
+      return undefined;
+    }
+    const slot = Math.abs(last - first) / (count - 1);
+    const length = slot * count;
+    return length > 0 ? length : undefined;
   } catch {
     return undefined;
   }

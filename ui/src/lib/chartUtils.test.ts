@@ -17,6 +17,7 @@ import {
   getCategoryXAxisLabelLayout,
   getCategoryYAxisLabelLayout,
   getCategoryXAxisNameGap,
+  measureCategoryAxisLength,
 } from "./chartUtils";
 
 describe("toSingleLine", () => {
@@ -770,14 +771,37 @@ describe("getCategoryXAxisLabelLayout", () => {
   it("shows every n-th rotated label when there is not enough space", () => {
     const layout = getCategoryXAxisLabelLayout({ labelWidths: Array(40).fill(100), axisLength: 400 });
     expect(layout.rotate).toBe(45);
-    // 10px slots, rotated labels need 16px => every 2nd label
+    // 10px slots, rotated labels need 20px => every 2nd label
     expect(layout.interval).toBe(1);
+  });
+
+  it("uses perpendicular line-height clearance for 45-degree rotated labels", () => {
+    // 25 labels in 400px => 16px slots (< 20px rotatedLabelStep) => every 2nd label
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: Array(25).fill(50), axisLength: 400 });
+    expect(layout.rotate).toBe(45);
+    expect(layout.interval).toBe(1);
+  });
+
+  it("sizes rotated labelHeight from visible labels only when interval > 0", () => {
+    // 40 labels in 400px => 10px slots => interval 1 (even indices shown, odd indices hidden).
+    // Even labels are 30px, odd (hidden) labels are 120px.
+    const labelWidths = Array.from({ length: 40 }, (_, i) => (i % 2 === 0 ? 30 : 120));
+    const layout = getCategoryXAxisLabelLayout({ labelWidths, axisLength: 400 });
+    expect(layout.rotate).toBe(45);
+    expect(layout.interval).toBe(1);
+    expect(layout.labelHeight).toBe(Math.ceil(Math.SQRT1_2 * (30 + 14)) + 8);
   });
 
   it("caps the height of long rotated labels", () => {
     const layout = getCategoryXAxisLabelLayout({ labelWidths: [400, 400], axisLength: 100 });
     expect(layout.width).toBe(120);
     expect(layout.labelHeight).toBe(Math.ceil(Math.SQRT1_2 * (120 + 14)) + 8);
+  });
+
+  it("handles large label arrays without exceeding call stack", () => {
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: Array(200000).fill(40), axisLength: 400 });
+    expect(layout.rotate).toBe(45);
+    expect(layout.interval).toBeGreaterThan(0);
   });
 
   it("handles empty input", () => {
@@ -803,16 +827,51 @@ describe("getCategoryYAxisLabelLayout", () => {
   });
 
   it("uses a smaller font before hiding labels", () => {
-    // 14 categories in 164px => 11.7px per row
-    expect(getCategoryYAxisLabelLayout(14, 164)).toEqual({ interval: 0, fontSize: 11 });
+    // 14 categories in 185px => 13.2px per row (fits 13px lineHeight for 11px font, not 14px for 12px font)
+    expect(getCategoryYAxisLabelLayout(14, 185)).toEqual({ interval: 0, fontSize: 11 });
   });
 
   it("shows every n-th label when there is not enough space", () => {
+    // 30 categories * 13px = 390px in 160px => ceil(390/160) - 1 = 2
     expect(getCategoryYAxisLabelLayout(30, 160)).toEqual({ interval: 2, fontSize: 11 });
   });
 
   it("handles empty input", () => {
     expect(getCategoryYAxisLabelLayout(0, 160)).toEqual({ interval: 0, fontSize: 12 });
     expect(getCategoryYAxisLabelLayout(10, 0)).toEqual({ interval: 0, fontSize: 12 });
+  });
+});
+
+describe("measureCategoryAxisLength", () => {
+  it("measures full axis length across category bands", () => {
+    // 4 categories on a 400px axis (boundaryGap: true): centers at 50, 150, 250, 350
+    const mockChart = {
+      isDisposed: () => false,
+      convertToPixel: (_finder: any, idx: number) => 50 + idx * 100,
+    } as unknown as echarts.ECharts;
+    expect(measureCategoryAxisLength(mockChart, "x", 4)).toBe(400);
+  });
+
+  it("handles inverted vertical axis pixel coordinates", () => {
+    const mockChart = {
+      isDisposed: () => false,
+      convertToPixel: (_finder: any, idx: number) => 300 - idx * 50,
+    } as unknown as echarts.ECharts;
+    expect(measureCategoryAxisLength(mockChart, "y", 5)).toBe(250);
+  });
+
+  it("returns undefined for fewer than two categories or disposed charts", () => {
+    const mockChart = {
+      isDisposed: () => false,
+      convertToPixel: () => 100,
+    } as unknown as echarts.ECharts;
+    expect(measureCategoryAxisLength(mockChart, "x", 0)).toBeUndefined();
+    expect(measureCategoryAxisLength(mockChart, "x", 1)).toBeUndefined();
+
+    const disposedChart = {
+      isDisposed: () => true,
+      convertToPixel: () => 100,
+    } as unknown as echarts.ECharts;
+    expect(measureCategoryAxisLength(disposedChart, "x", 5)).toBeUndefined();
   });
 });

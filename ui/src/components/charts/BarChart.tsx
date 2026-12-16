@@ -26,7 +26,7 @@ import { formatValue, echartsEncode } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { translate } from "../../lib/translate";
 import { EChart } from "./EChart";
-import { useCategorySlotSize } from "./useCategorySlotSize";
+import { useCategoryAxisLength } from "./useCategoryAxisLength";
 
 const chartPadding = 16;
 
@@ -79,7 +79,81 @@ const BarChart = (props: BarChartProps) => {
   const hoveredChartIdRef = useRef<string | null>(null);
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
-  const [categorySlotSize, measureCategorySlot] = useCategorySlotSize(chartRef, layout === "vertical" ? "y" : "x");
+
+  const isTimestampData = isDatableType(indexType);
+  const isNumericData = indexType === "number" || indexType === "percent";
+  const isContinuousData = isTimestampData || isNumericData;
+
+  const dataCopy = React.useMemo(() => {
+    // We treat vertical timestamp data as categories.
+    let result = data;
+    if (layout === "vertical" && isTimestampData) {
+      result = data.map((item) => {
+        return {
+          ...item,
+          // Since we treat index as category, it will be converted to text. Cannot keep date in the original number format.
+          [index]: new Date(item[index]).toISOString(),
+        };
+      });
+    }
+
+    if (markLines && markLines.length > 0) {
+      if (layout === "vertical") {
+        // In vertical layout, Y is the category/index axis
+        const existingY = new Set(result.map((item) => String(item[index])));
+        const missingYLines: Record<string, any>[] = [];
+        for (const m of markLines) {
+          if (m.isYAxis) {
+            let catVal: string;
+            if (isTimestampData) {
+              const d = new Date(m.value);
+              catVal = isNaN(d.getTime()) ? String(m.value) : d.toISOString();
+            } else {
+              catVal = String(m.value);
+            }
+            if (!existingY.has(catVal)) {
+              existingY.add(catVal);
+              missingYLines.push({ [index]: catVal });
+            }
+          }
+        }
+        if (missingYLines.length > 0) {
+          result = [...result, ...missingYLines];
+        }
+      } else if (!isContinuousData) {
+        // In horizontal layout, X is the category axis if !isContinuousData
+        const existingX = new Set(result.map((item) => String(item[index])));
+        const missingXLines: Record<string, any>[] = [];
+        for (const m of markLines) {
+          if (!m.isYAxis) {
+            const catVal = String(m.value);
+            if (!existingX.has(catVal)) {
+              existingX.add(catVal);
+              missingXLines.push({ [index]: catVal });
+            }
+          }
+        }
+        if (missingXLines.length > 0) {
+          result = [...result, ...missingXLines];
+        }
+      }
+    }
+
+    return result;
+  }, [data, layout, isTimestampData, isContinuousData, index, markLines]);
+
+  const hasMarkLines = Boolean(markLines && markLines.length > 0);
+  const isEmpty = dataCopy.length === 0;
+  const isCompletelyEmpty = isEmpty && !hasMarkLines;
+  const categoryAxis = layout === "vertical" ? "y" : "x";
+  const isCategoryAxis = (layout === "vertical" || !isContinuousData) && !isCompletelyEmpty;
+  const [categoryAxisLength, measureCategoryAxis] = useCategoryAxisLength(
+    chartRef,
+    categoryAxis,
+    isCategoryAxis,
+    isCategoryAxis ? dataCopy.length : 0,
+    categoryAxis === "y" ? chartHeight : chartWidth,
+  );
 
   const { hoveredIndex, hoveredChartId, hoveredIndexType, setHoverState } =
     React.useContext(ChartHoverContext);
@@ -109,65 +183,6 @@ const BarChart = (props: BarChartProps) => {
     const cleanYAxisLabel = toSingleLine(yAxisLabel);
     const cleanCategories = categories.map(toSingleLine);
     const categoryColors = constructCategoryColors(cleanCategories, colorsByCategory, isDarkMode, chartId);
-    const isTimestampData = isDatableType(indexType);
-    const isNumericData = indexType === "number" || indexType === "percent";
-    const isContinuousData = isTimestampData || isNumericData;
-
-    // We treat vertical timestamp data as categories.
-    let dataCopy = data;
-    if (layout === "vertical" && isDatableType(indexType)) {
-      dataCopy = data.map((item) => {
-        return {
-          ...item,
-          // Since we treat index as category, it will be converted to text. Cannot keep date in the original number format.
-          [index]: new Date(item[index]).toISOString(),
-        };
-      });
-    }
-
-    if (markLines && markLines.length > 0) {
-      if (layout === "vertical") {
-        // In vertical layout, Y is the category/index axis
-        const existingY = new Set(dataCopy.map((item) => String(item[index])));
-        const missingYLines: Record<string, any>[] = [];
-        for (const m of markLines) {
-          if (m.isYAxis) {
-            let catVal: string;
-            if (isDatableType(indexType)) {
-              const d = new Date(m.value);
-              catVal = isNaN(d.getTime()) ? String(m.value) : d.toISOString();
-            } else {
-              catVal = String(m.value);
-            }
-            if (!existingY.has(catVal)) {
-              existingY.add(catVal);
-              missingYLines.push({ [index]: catVal });
-            }
-          }
-        }
-        if (missingYLines.length > 0) {
-          dataCopy = [...dataCopy, ...missingYLines];
-        }
-      } else {
-        // In horizontal layout, X is the category axis if !isContinuousData
-        if (!isContinuousData) {
-          const existingX = new Set(dataCopy.map((item) => String(item[index])));
-          const missingXLines: Record<string, any>[] = [];
-          for (const m of markLines) {
-            if (!m.isYAxis) {
-              const catVal = String(m.value);
-              if (!existingX.has(catVal)) {
-                existingX.add(catVal);
-                missingXLines.push({ [index]: catVal });
-              }
-            }
-          }
-          if (missingXLines.length > 0) {
-            dataCopy = [...dataCopy, ...missingXLines];
-          }
-        }
-      }
-    }
 
     const yLineValues: number[] = [];
     const xLineValues: number[] = [];
@@ -387,9 +402,6 @@ const BarChart = (props: BarChartProps) => {
     const xSpace = (chartWidth - 2 * chartPadding + (cleanYAxisLabel ? 50 : 30));
     const shortenLabel = layout === "horizontal" ? xValues && xValues.length > 0 ? (xSpace / xValues.length) * (0.10 + (0.00004 * xSpace)) : true : false;
     const hasManyLabels = typeof shortenLabel === "number" && shortenLabel <= 12;
-    const hasMarkLines = Boolean(markLines && markLines.length > 0);
-    const isEmpty = dataCopy.length === 0;
-    const isCompletelyEmpty = isEmpty && !hasMarkLines;
     const customValues = hasManyLabels || isCompletelyEmpty ? undefined : rawCustomValues;
 
     const gridLeft = (cleanYAxisLabel ? 45 : 15) + chartPadding;
@@ -404,17 +416,13 @@ const BarChart = (props: BarChartProps) => {
     const xCategoryLabelLayout = layout === "horizontal" && xData && !isCompletelyEmpty
       ? getCategoryXAxisLabelLayout({
         labelWidths: xData.map((x) => measureTextWidth(toSingleLine(indexFormatter(indexType === "duration" || indexType === "time" ? new Date(x).getTime() : x, shortenLabel)), labelFont)),
-        axisLength: categorySlotSize !== undefined && xData.length > 1
-          ? categorySlotSize * xData.length
-          : chartWidth - gridLeft - gridRight - valueAxisLabelSpace,
+        axisLength: categoryAxisLength ?? (chartWidth - gridLeft - gridRight - valueAxisLabelSpace),
       })
       : undefined;
     const yCategoryLabelLayout = layout === "vertical" && !isCompletelyEmpty
       ? getCategoryYAxisLabelLayout(
         dataCopy.length,
-        categorySlotSize !== undefined && dataCopy.length > 1
-          ? categorySlotSize * dataCopy.length
-          : chartHeight - gridTop - gridBottom - 20,
+        categoryAxisLength ?? (chartHeight - gridTop - gridBottom - 20),
       )
       : undefined;
 
@@ -876,7 +884,13 @@ const BarChart = (props: BarChartProps) => {
     markLines,
     chartId,
     dateFormats,
-    categorySlotSize,
+    dataCopy,
+    isTimestampData,
+    isNumericData,
+    isContinuousData,
+    isEmpty,
+    isCompletelyEmpty,
+    categoryAxisLength,
   ]);
 
   useEffect(() => {
@@ -925,7 +939,7 @@ const BarChart = (props: BarChartProps) => {
   // Event handlers for the EChart component
   const chartEvents = React.useMemo(() => {
     return {
-      finished: measureCategorySlot,
+      rendered: measureCategoryAxis,
       // Add tooltip event handler
       showTip: (params: any) => {
         let dataIndex = -1;
@@ -971,7 +985,7 @@ const BarChart = (props: BarChartProps) => {
         }
       },
     };
-  }, [data, index, chartId, setHoverState, indexType, layout, measureCategorySlot]);
+  }, [data, index, chartId, setHoverState, indexType, layout, measureCategoryAxis]);
 
   // Handle chart instance reference
   const handleChartReady = useCallback((chart: ECharts) => {

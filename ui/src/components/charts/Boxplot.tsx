@@ -28,7 +28,7 @@ import { formatValue, echartsEncode } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { translate } from "../../lib/translate";
 import { EChart } from "./EChart";
-import { useCategorySlotSize } from "./useCategorySlotSize";
+import { useCategoryAxisLength } from "./useCategoryAxisLength";
 
 interface BoxplotProps extends React.HTMLAttributes<HTMLDivElement> {
   chartId: string;
@@ -78,9 +78,49 @@ const Boxplot = (props: BoxplotProps) => {
   } = props;
 
   const chartRef = useRef<ECharts | null>(null);
-  const [categorySlotSize, measureCategorySlot] = useCategorySlotSize(chartRef, "x");
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
+
+  const cleanXData = React.useMemo(() => {
+    let result = xData.map(toSingleLine);
+    if (markLines && markLines.length > 0) {
+      const existingX = new Set(result);
+      const missingX: string[] = [];
+      for (const m of markLines) {
+        if (!m.isYAxis) {
+          const v = isDatableType(indexType)
+            ? toSingleLine(new Date(m.value).toUTCString())
+            : toSingleLine(String(m.value));
+          if (!existingX.has(v)) {
+            existingX.add(v);
+            missingX.push(v);
+          }
+        }
+      }
+      if (missingX.length > 0) {
+        result = [...result, ...missingX];
+      }
+    }
+    return result;
+  }, [xData, markLines, indexType]);
+
+  const hasValidData = data.some(
+    (d) =>
+      Array.isArray(d) &&
+      d.length >= 5 &&
+      d.some((v) => typeof v === "number" && !isNaN(v)),
+  );
+  const isEmpty = !hasValidData;
+  const hasMarkLines = Boolean(markLines && markLines.length > 0);
+  const isCompletelyEmpty = isEmpty && !hasMarkLines;
+  const isCategoryAxis = cleanXData.length > 0 && !isCompletelyEmpty;
+  const [categoryAxisLength, measureCategoryAxis] = useCategoryAxisLength(
+    chartRef,
+    "x",
+    isCategoryAxis,
+    isCategoryAxis ? cleanXData.length : 0,
+    chartWidth,
+  );
   const hoveredChartIdRef = useRef<string | null>(null);
 
   const { hoveredIndex, hoveredChartId, hoveredIndexType, setHoverState } =
@@ -110,28 +150,14 @@ const Boxplot = (props: BoxplotProps) => {
     const displayFont = getDisplayFont(chartId);
     const cleanXAxisLabel = toSingleLine(xAxisLabel);
     const cleanYAxisLabel = toSingleLine(yAxisLabel);
-    let cleanXData = xData.map(toSingleLine);
 
     const yLineValues: number[] = [];
     if (markLines && markLines.length > 0) {
-      const existingX = new Set(cleanXData);
-      const missingX: string[] = [];
       for (const m of markLines) {
         if (m.isYAxis) {
           const num = extractMarkLineNumber(m.value, false);
           if (num !== undefined) yLineValues.push(num);
-        } else {
-          const v = isDatableType(indexType)
-            ? toSingleLine(new Date(m.value).toUTCString())
-            : toSingleLine(String(m.value));
-          if (!existingX.has(v)) {
-            existingX.add(v);
-            missingX.push(v);
-          }
         }
-      }
-      if (missingX.length > 0) {
-        cleanXData = [...cleanXData, ...missingX];
       }
     }
 
@@ -261,25 +287,18 @@ const Boxplot = (props: BoxplotProps) => {
     const spaceForXaxisLabel = 10 + (cleanXAxisLabel ? 25 : 0);
     const xSpace = (chartWidth - 2 * chartPadding + (cleanYAxisLabel ? 50 : 30));
     const shortenLabel = cleanXData.length > 0 ? (xSpace / cleanXData.length) * (0.10 + (0.00004 * xSpace)) : true;
-    const hasValidData = data.some(
-      (d) =>
-        Array.isArray(d) &&
-        d.length >= 5 &&
-        d.some((v) => typeof v === "number" && !isNaN(v)),
-    );
-    const isEmpty = !hasValidData;
-    const hasMarkLines = Boolean(markLines && markLines.length > 0);
-    const isCompletelyEmpty = isEmpty && !hasMarkLines;
 
+    const gridLeft = (cleanYAxisLabel ? 45 : 15) + chartPadding;
+    const gridRight = 16 + chartPadding + (cleanYAxisLabel ? 20 : 0);
+    const labelFont = `12px ${chartFont}`;
+    // Rough estimate of the width taken by the value axis labels.
+    const valueAxisLabelSpace = 30;
     // Category axis labels are laid out at a regular interval instead of relying on hideOverlap,
     // which would hide labels irregularly.
-    // 30px is a rough estimate of the space taken by the value axis labels.
     const xCategoryLabelLayout = cleanXData.length > 0 && !isCompletelyEmpty
       ? getCategoryXAxisLabelLayout({
-        labelWidths: cleanXData.map((x) => measureTextWidth(toSingleLine(indexFormatter(decodeIndexValue(x, indexType), shortenLabel)), `12px ${chartFont}`)),
-        axisLength: categorySlotSize !== undefined && cleanXData.length > 1
-          ? categorySlotSize * cleanXData.length
-          : chartWidth - ((cleanYAxisLabel ? 45 : 15) + chartPadding) - (16 + chartPadding + (cleanYAxisLabel ? 20 : 0)) - 30,
+        labelWidths: cleanXData.map((x) => measureTextWidth(toSingleLine(indexFormatter(decodeIndexValue(x, indexType), shortenLabel)), labelFont)),
+        axisLength: categoryAxisLength ?? (chartWidth - gridLeft - gridRight - valueAxisLabelSpace),
       })
       : undefined;
 
@@ -399,8 +418,8 @@ const Boxplot = (props: BoxplotProps) => {
         show: false,
       },
       grid: {
-        left: (cleanYAxisLabel ? 45 : 15) + chartPadding,
-        right: 16 + chartPadding + (cleanYAxisLabel ? 20 : 0),
+        left: gridLeft,
+        right: gridRight,
         top: 10 + labelTopOffset + chartPadding,
         bottom: (cleanXAxisLabel ? 32 : 8) + chartPadding,
         outerBoundsMode: "same",
@@ -535,7 +554,6 @@ const Boxplot = (props: BoxplotProps) => {
     };
   }, [
     data,
-    xData,
     outliers,
     colorByIndex,
     indexType,
@@ -552,7 +570,10 @@ const Boxplot = (props: BoxplotProps) => {
     markLines,
     chartId,
     dateFormats,
-    categorySlotSize,
+    cleanXData,
+    isEmpty,
+    isCompletelyEmpty,
+    categoryAxisLength,
   ]);
 
   useEffect(() => {
@@ -591,7 +612,7 @@ const Boxplot = (props: BoxplotProps) => {
   // Event handlers for the EChart component
   const chartEvents = React.useMemo(() => {
     return {
-      finished: measureCategorySlot,
+      rendered: measureCategoryAxis,
       // Add tooltip event handler
       showTip: (params: any) => {
         let indexValue: any;
@@ -615,7 +636,7 @@ const Boxplot = (props: BoxplotProps) => {
         }
       },
     };
-  }, [indexType, xData, chartId, outliers, setHoverState, measureCategorySlot]);
+  }, [indexType, xData, chartId, outliers, setHoverState, measureCategoryAxis]);
 
   const handleChartReady = useCallback((chart: ECharts) => {
     chartRef.current = chart;
