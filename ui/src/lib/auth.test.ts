@@ -4,7 +4,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   testLogin,
   refreshJwt,
+  getJwt,
   areVariablesLocked,
+  getJwtVariables,
+  getStoredVariables,
   getVariablesString,
   localStorageJwtKey,
   localStorageTokenKey,
@@ -232,7 +235,7 @@ describe("auth", () => {
     return `${header}.${body}.sig`;
   };
 
-  it("areVariablesLocked locks SSO user JWT variables unless variablesEditable is true", async () => {
+  it("areVariablesLocked locks SSO and stateless external user JWT variables unless shaperVariablesEditable is true", async () => {
     const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
     vi.stubGlobal(
       "fetch",
@@ -241,33 +244,87 @@ describe("auth", () => {
     const { fetchSystemConfig } = await import("./system");
     await fetchSystemConfig();
 
+    const exp = Math.floor(Date.now() / 1000) + 3600;
     const lockedJwt = makeJwt({
       userId: "u1",
       variables: { tenant: "acme", regions: ["eu", "us"] },
-      exp: Math.floor(Date.now() / 1000) + 3600,
+      exp,
+    });
+    const nonStringVarJwt = makeJwt({
+      userId: "u1",
+      variables: { tenant: "acme", orgId: 42 },
+      exp,
+    });
+    const emptyVarsJwt = makeJwt({
+      userId: "u1",
+      variables: {},
+      exp,
     });
     const editableJwt = makeJwt({
       userId: "admin",
       variables: { city: "Berlin" },
-      variablesEditable: true,
-      exp: Math.floor(Date.now() / 1000) + 3600,
+      shaperVariablesEditable: true,
+      exp,
     });
-    const emptyVarsJwt = makeJwt({
-      userId: "admin",
-      variables: {},
-      exp: Math.floor(Date.now() / 1000) + 3600,
+    const falseEditableJwt = makeJwt({
+      userId: "u1",
+      variables: { tenant: "acme" },
+      shaperVariablesEditable: false,
+      exp,
+    });
+    const stringEditableJwt = makeJwt({
+      userId: "u1",
+      variables: { tenant: "acme" },
+      shaperVariablesEditable: "true",
+      exp,
     });
     const noVarsJwt = makeJwt({
       userId: "admin",
-      exp: Math.floor(Date.now() / 1000) + 3600,
+      exp,
+    });
+    const apiKeyJwt = makeJwt({
+      apiKeyId: "k1",
+      variables: { tenant: "acme" },
+      exp,
+    });
+    const nonStringUserIdJwt = makeJwt({
+      userId: 123,
+      variables: { tenant: "acme" },
+      exp,
     });
 
     expect(areVariablesLocked(lockedJwt)).toBe(true);
+    expect(areVariablesLocked(nonStringVarJwt)).toBe(true);
+    expect(areVariablesLocked(emptyVarsJwt)).toBe(true);
+    expect(areVariablesLocked(falseEditableJwt)).toBe(true);
+    expect(areVariablesLocked(stringEditableJwt)).toBe(true);
     expect(areVariablesLocked(editableJwt)).toBe(false);
-    expect(areVariablesLocked(emptyVarsJwt)).toBe(false);
     expect(areVariablesLocked(noVarsJwt)).toBe(false);
+    expect(areVariablesLocked(apiKeyJwt)).toBe(false);
+    expect(areVariablesLocked(nonStringUserIdJwt)).toBe(false);
+    expect(areVariablesLocked("not-a-jwt")).toBe(false);
 
-    // Non-SSO mode never locks variables
+    // Default no-arg lookup reads localStorage
+    storage.set(localStorageJwtKey, lockedJwt);
+    expect(areVariablesLocked()).toBe(true);
+
+    // Stateless --jwt-secret mode without ssoLoginUrl locks external user JWT (no sessionId) but not built-in session JWT
+    const staticSecretConfig = { ...systemConfig, jwtSecretStatic: true };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(staticSecretConfig), { status: 200 })),
+    );
+    await fetchSystemConfig();
+    const builtInSessionJwt = makeJwt({
+      userId: "u1",
+      sessionId: "sess-1",
+      variables: { tenant: "acme" },
+      exp,
+    });
+    expect(areVariablesLocked(lockedJwt)).toBe(true);
+    expect(areVariablesLocked(builtInSessionJwt)).toBe(false);
+
+    // Non-SSO, non-static-secret mode never locks variables
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify(systemConfig), { status: 200 })),
@@ -276,7 +333,22 @@ describe("auth", () => {
     expect(areVariablesLocked(lockedJwt)).toBe(false);
   });
 
-  it("getVariablesString, testLogin, and refreshJwt respect locked SSO variables and ignore stale localStorage variables", async () => {
+  it("getJwtVariables and getStoredVariables safely handle invalid JWTs and corrupt localStorage", () => {
+    const validJwt = makeJwt({ userId: "u1", variables: { tenant: "acme" } });
+    const badVarsJwt = makeJwt({ userId: "u1", variables: { tenantId: 42 } });
+    const arrVarsJwt = makeJwt({ userId: "u1", variables: ["bad"] });
+
+    expect(getJwtVariables(validJwt)).toEqual({ tenant: "acme" });
+    expect(getJwtVariables(badVarsJwt)).toBeNull();
+    expect(getJwtVariables(arrVarsJwt)).toBeNull();
+    expect(getJwtVariables("malformed")).toBeNull();
+    expect(getJwtVariables(null)).toBeNull();
+
+    storage.set(localStorageVariablesKey, "{corrupt");
+    expect(getStoredVariables()).toEqual({});
+  });
+
+  it("getVariablesString, getJwt, testLogin, and refreshJwt respect locked SSO variables and ignore stale/corrupt localStorage", async () => {
     const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
     const lockedJwt = makeJwt({
       userId: "u1",
@@ -312,10 +384,59 @@ describe("auth", () => {
     expect(JSON.parse(testLoginCall!.init!.body as string)).toEqual({});
 
     fetchCalls.length = 0;
+    const forced = await getJwt(true);
+    expect(forced).toBe(lockedJwt);
+    const getJwtCall = fetchCalls.find((c) => c.url.endsWith("api/auth/token"));
+    expect(getJwtCall).toBeDefined();
+    expect(JSON.parse(getJwtCall!.init!.body as string)).toEqual({});
+
+    fetchCalls.length = 0;
     const refreshed = await refreshJwt("", { tenant: "tampered" });
     expect(refreshed).toBe(lockedJwt);
     const refreshCall = fetchCalls.find((c) => c.url.endsWith("api/auth/token"));
     expect(refreshCall).toBeDefined();
     expect(JSON.parse(refreshCall!.init!.body as string)).toEqual({});
+
+    // Malformed shaper-jwt and corrupt shaper-variables in unlocked mode do not crash getJwt
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(systemConfig), { status: 200 });
+        }
+        return new Response(JSON.stringify({ jwt: lockedJwt }), { status: 200 });
+      }),
+    );
+    await fetchSystemConfig();
+    storage.set(localStorageJwtKey, "not-a-valid-jwt");
+    storage.set(localStorageVariablesKey, "{corrupt-json");
+    const recovered = await getJwt();
+    expect(recovered).toBe(lockedJwt);
+  });
+
+  it("testLogin preserves shaper-jwt when 403 occurs on a request that included variables", async () => {
+    const editableJwt = makeJwt({
+      userId: "u1",
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(systemConfig), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403 });
+      }),
+    );
+
+    const { loadSystemConfig } = await import("./system");
+    await loadSystemConfig();
+
+    storage.set(localStorageJwtKey, editableJwt);
+    storage.set(localStorageTokenKey, "shapersession.valid.secret");
+
+    const ok = await testLogin();
+    expect(ok).toBe(false);
+    expect(storage.get(localStorageJwtKey)).toBe(editableJwt);
   });
 });

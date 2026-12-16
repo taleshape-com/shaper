@@ -21,10 +21,6 @@ function getFinalSSORedirectUrl (redirectTarget?: string): string {
   const origin = window.location.origin;
   const baseUrl = window.shaper.defaultBaseUrl || "/";
 
-  if (redirectTarget && (redirectTarget.startsWith("http://") || redirectTarget.startsWith("https://"))) {
-    return redirectTarget;
-  }
-
   let basePath = baseUrl;
   if (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
     basePath = new URL(baseUrl).pathname;
@@ -35,6 +31,20 @@ function getFinalSSORedirectUrl (redirectTarget?: string): string {
   }
 
   const cleanBase = basePath === "/" ? "" : (basePath.endsWith("/") ? basePath.slice(0, -1) : basePath);
+  const fallbackUrl = new URL(`${cleanBase}/`, origin).toString();
+
+  if (redirectTarget && (redirectTarget.startsWith("http://") || redirectTarget.startsWith("https://"))) {
+    try {
+      const parsed = new URL(redirectTarget);
+      if (parsed.origin === origin) {
+        return parsed.toString();
+      }
+    } catch {
+      // Fall back to default app URL on invalid redirect URL
+    }
+    return fallbackUrl;
+  }
+
   const pathAndQuery = redirectTarget || "/";
 
   if (cleanBase !== "") {
@@ -44,14 +54,23 @@ function getFinalSSORedirectUrl (redirectTarget?: string): string {
       pathAndQuery.startsWith(cleanBase + "?") ||
       pathAndQuery.startsWith(cleanBase + "#")
     ) {
-      return new URL(pathAndQuery, origin).toString();
+      try {
+        const resolved = new URL(pathAndQuery, origin);
+        return resolved.origin === origin ? resolved.toString() : fallbackUrl;
+      } catch {
+        return fallbackUrl;
+      }
     }
   }
 
   const cleanTarget = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
-
   const fullPath = `${cleanBase}${cleanTarget}`;
-  return new URL(fullPath, origin).toString();
+  try {
+    const resolved = new URL(fullPath, origin);
+    return resolved.origin === origin ? resolved.toString() : fallbackUrl;
+  } catch {
+    return fallbackUrl;
+  }
 }
 
 export const Route = createFileRoute("/login")({

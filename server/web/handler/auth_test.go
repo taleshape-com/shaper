@@ -830,14 +830,16 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		var res struct {
 			JWT string `json:"jwt"`
 		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
 		claims := parseJWT(res.JWT)
 		vars, ok := claims["variables"].(map[string]any)
 		if !ok || vars["tenant"] != "acme" {
 			t.Fatalf("expected original SSO variables preserved, got %v", claims["variables"])
 		}
-		if _, hasEditable := claims["variablesEditable"]; hasEditable {
-			t.Fatalf("expected variablesEditable not to be set on locked SSO JWT")
+		if _, hasEditable := claims[ssoVariablesEditableClaim]; hasEditable {
+			t.Fatalf("expected %s not to be set on locked SSO JWT", ssoVariablesEditableClaim)
 		}
 
 		// 2. Identical variables succeeds and still keeps variables locked on subsequent exchange
@@ -853,7 +855,9 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		var sameRes struct {
 			JWT string `json:"jwt"`
 		}
-		_ = json.Unmarshal(recSame.Body.Bytes(), &sameRes)
+		if err := json.Unmarshal(recSame.Body.Bytes(), &sameRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
 		recRetry := callTokenAuth(&ssoApp, sameRes.JWT, map[string]any{
 			"variables": map[string]any{"tenant": "other"},
 		})
@@ -861,7 +865,20 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 			t.Fatalf("expected 403 modifying variables on refreshed SSO JWT, got %d: %s", recRetry.Code, recRetry.Body.String())
 		}
 
-		// 3. Long-lived CLI token without variables field succeeds and preserves SSO variables
+		// 3. Empty-array variable identity check succeeds
+		emptyArrJWT := signJWT(jwt.MapClaims{
+			"userId":    "sso-user-1",
+			"variables": map[string]any{"regions": []any{}},
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		recEmptyArr := callTokenAuth(&ssoApp, emptyArrJWT, map[string]any{
+			"variables": map[string]any{"regions": []string{}},
+		})
+		if recEmptyArr.Code != http.StatusOK {
+			t.Fatalf("expected 200 for identical empty-array variable, got %d: %s", recEmptyArr.Code, recEmptyArr.Body.String())
+		}
+
+		// 4. Long-lived CLI token without variables field succeeds and preserves SSO variables
 		recLL := callTokenAuth(&ssoApp, ssoJWTWithVars, map[string]any{"longLived": true})
 		if recLL.Code != http.StatusOK {
 			t.Fatalf("expected 200 for longLived CLI token, got %d: %s", recLL.Code, recLL.Body.String())
@@ -869,14 +886,16 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		var llRes struct {
 			JWT string `json:"jwt"`
 		}
-		_ = json.Unmarshal(recLL.Body.Bytes(), &llRes)
+		if err := json.Unmarshal(recLL.Body.Bytes(), &llRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
 		llClaims := parseJWT(llRes.JWT)
 		llVars, ok := llClaims["variables"].(map[string]any)
 		if !ok || llVars["tenant"] != "acme" {
 			t.Fatalf("expected SSO variables preserved in long-lived token, got %v", llClaims["variables"])
 		}
 
-		// 4. Dashboard-scoped token without variables field succeeds and preserves SSO variables
+		// 5. Dashboard-scoped token without variables field succeeds and preserves SSO variables
 		recDash := callTokenAuth(&ssoApp, ssoJWTWithVars, map[string]any{"dashboardId": "dash-1"})
 		if recDash.Code != http.StatusOK {
 			t.Fatalf("expected 200 for dashboardId token, got %d: %s", recDash.Code, recDash.Body.String())
@@ -884,7 +903,9 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		var dashRes struct {
 			JWT string `json:"jwt"`
 		}
-		_ = json.Unmarshal(recDash.Body.Bytes(), &dashRes)
+		if err := json.Unmarshal(recDash.Body.Bytes(), &dashRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
 		dashClaims := parseJWT(dashRes.JWT)
 		dashVars, ok := dashClaims["variables"].(map[string]any)
 		if !ok || dashVars["tenant"] != "acme" {
@@ -892,7 +913,76 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		}
 	})
 
-	t.Run("SSO JWT without variables can still set, update, and clear simulated variables", func(t *testing.T) {
+	t.Run("SSO JWT with empty variables object {} is locked fail-closed", func(t *testing.T) {
+		ssoJWTEmptyVars := signJWT(jwt.MapClaims{
+			"userId":    "sso-restricted",
+			"variables": map[string]any{},
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+
+		recAdd := callTokenAuth(&ssoApp, ssoJWTEmptyVars, map[string]any{
+			"variables": map[string]any{"tenant": "victim"},
+		})
+		if recAdd.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 adding variable to SSO JWT with empty variables object, got %d: %s", recAdd.Code, recAdd.Body.String())
+		}
+
+		recNull := callTokenAuth(&ssoApp, ssoJWTEmptyVars, `{"variables": null}`)
+		if recNull.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 nulling variables on SSO JWT with empty variables object, got %d: %s", recNull.Code, recNull.Body.String())
+		}
+
+		recOmit := callTokenAuth(&ssoApp, ssoJWTEmptyVars, map[string]any{})
+		if recOmit.Code != http.StatusOK {
+			t.Fatalf("expected 200 refreshing SSO JWT with empty variables object, got %d: %s", recOmit.Code, recOmit.Body.String())
+		}
+		var omitRes struct {
+			JWT string `json:"jwt"`
+		}
+		if err := json.Unmarshal(recOmit.Body.Bytes(), &omitRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		if _, ok := parseJWT(omitRes.JWT)["variables"].(map[string]any); !ok {
+			t.Fatalf("expected empty variables object to be preserved on refresh")
+		}
+
+		recSame := callTokenAuth(&ssoApp, ssoJWTEmptyVars, map[string]any{"variables": map[string]any{}})
+		if recSame.Code != http.StatusOK {
+			t.Fatalf("expected 200 passing identical empty variables object, got %d: %s", recSame.Code, recSame.Body.String())
+		}
+	})
+
+	t.Run("non-boolean or false shaperVariablesEditable stays locked and is stripped on refresh", func(t *testing.T) {
+		for _, badVal := range []any{false, "true", 1} {
+			tok := signJWT(jwt.MapClaims{
+				"userId":                  "sso-user-1",
+				"variables":               map[string]any{"tenant": "acme"},
+				ssoVariablesEditableClaim: badVal,
+				"exp":                     time.Now().Add(time.Hour).Unix(),
+			})
+			recMod := callTokenAuth(&ssoApp, tok, map[string]any{
+				"variables": map[string]any{"tenant": "other"},
+			})
+			if recMod.Code != http.StatusForbidden {
+				t.Fatalf("expected 403 for %s=%v, got %d", ssoVariablesEditableClaim, badVal, recMod.Code)
+			}
+			recRef := callTokenAuth(&ssoApp, tok, map[string]any{})
+			if recRef.Code != http.StatusOK {
+				t.Fatalf("expected 200 refreshing token for %s=%v, got %d", ssoVariablesEditableClaim, badVal, recRef.Code)
+			}
+			var refRes struct {
+				JWT string `json:"jwt"`
+			}
+			if err := json.Unmarshal(recRef.Body.Bytes(), &refRes); err != nil {
+				t.Fatalf("failed to unmarshal response: %v", err)
+			}
+			if _, exists := parseJWT(refRes.JWT)[ssoVariablesEditableClaim]; exists {
+				t.Fatalf("expected %s to be stripped on locked refresh", ssoVariablesEditableClaim)
+			}
+		}
+	})
+
+	t.Run("SSO JWT without variables can still set, refresh, update, and clear simulated variables", func(t *testing.T) {
 		ssoJWTNoVars := signJWT(jwt.MapClaims{
 			"userId": "sso-admin",
 			"exp":    time.Now().Add(time.Hour).Unix(),
@@ -908,14 +998,47 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		var res1 struct {
 			JWT string `json:"jwt"`
 		}
-		_ = json.Unmarshal(rec1.Body.Bytes(), &res1)
+		if err := json.Unmarshal(rec1.Body.Bytes(), &res1); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
 		claims1 := parseJWT(res1.JWT)
-		if claims1["variablesEditable"] != true {
-			t.Fatalf("expected variablesEditable=true on JWT minted from variable-less SSO JWT")
+		if claims1[ssoVariablesEditableClaim] != true {
+			t.Fatalf("expected %s=true on JWT minted from variable-less SSO JWT", ssoVariablesEditableClaim)
 		}
 
-		// Update variables on the newly minted JWT
-		rec2 := callTokenAuth(&ssoApp, res1.JWT, map[string]any{
+		// Refresh with omitted variables preserves both variables and shaperVariablesEditable=true
+		recRef := callTokenAuth(&ssoApp, res1.JWT, map[string]any{})
+		if recRef.Code != http.StatusOK {
+			t.Fatalf("expected 200 refreshing editable SSO JWT, got %d: %s", recRef.Code, recRef.Body.String())
+		}
+		var refRes struct {
+			JWT string `json:"jwt"`
+		}
+		if err := json.Unmarshal(recRef.Body.Bytes(), &refRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		refClaims := parseJWT(refRes.JWT)
+		if refClaims[ssoVariablesEditableClaim] != true {
+			t.Fatalf("expected %s=true preserved on refresh", ssoVariablesEditableClaim)
+		}
+
+		// Long-lived and dashboard-scoped tokens omit shaperVariablesEditable
+		recLL := callTokenAuth(&ssoApp, res1.JWT, map[string]any{"longLived": true})
+		if recLL.Code != http.StatusOK {
+			t.Fatalf("expected 200 minting long-lived token, got %d: %s", recLL.Code, recLL.Body.String())
+		}
+		var llRes struct {
+			JWT string `json:"jwt"`
+		}
+		if err := json.Unmarshal(recLL.Body.Bytes(), &llRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		if _, exists := parseJWT(llRes.JWT)[ssoVariablesEditableClaim]; exists {
+			t.Fatalf("expected %s omitted from long-lived token", ssoVariablesEditableClaim)
+		}
+
+		// Update variables on the refreshed JWT
+		rec2 := callTokenAuth(&ssoApp, refRes.JWT, map[string]any{
 			"variables": map[string]any{"city": "Paris"},
 		})
 		if rec2.Code != http.StatusOK {
@@ -924,7 +1047,9 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		var res2 struct {
 			JWT string `json:"jwt"`
 		}
-		_ = json.Unmarshal(rec2.Body.Bytes(), &res2)
+		if err := json.Unmarshal(rec2.Body.Bytes(), &res2); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
 		claims2 := parseJWT(res2.JWT)
 		vars2, _ := claims2["variables"].(map[string]any)
 		if vars2["city"] != "Paris" {
@@ -941,13 +1066,89 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		var res3 struct {
 			JWT string `json:"jwt"`
 		}
-		_ = json.Unmarshal(rec3.Body.Bytes(), &res3)
+		if err := json.Unmarshal(rec3.Body.Bytes(), &res3); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
 		claims3 := parseJWT(res3.JWT)
 		if _, hasVars := claims3["variables"]; hasVars {
 			t.Fatalf("expected variables claim cleared, got %v", claims3["variables"])
 		}
-		if _, hasEditable := claims3["variablesEditable"]; hasEditable {
-			t.Fatalf("expected variablesEditable claim cleared")
+		if _, hasEditable := claims3[ssoVariablesEditableClaim]; hasEditable {
+			t.Fatalf("expected %s claim cleared", ssoVariablesEditableClaim)
+		}
+	})
+
+	t.Run("stateless external JWT with static jwt-secret (no sso-login-url) locks variables while built-in session JWT stays editable", func(t *testing.T) {
+		staticApp := *baseApp
+		staticApp.LoginRequired = true
+		staticApp.SSOLoginURL = ""
+		staticApp.JWTSecretStatic = true
+
+		// Stateless external user JWT with variables -> locked
+		extLocked := signJWT(jwt.MapClaims{
+			"userId":    "ext-user-1",
+			"variables": map[string]any{"tenant": "acme"},
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		recBlock := callTokenAuth(&staticApp, extLocked, map[string]any{
+			"variables": map[string]any{"tenant": "other"},
+		})
+		if recBlock.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 modifying variables on stateless external JWT, got %d: %s", recBlock.Code, recBlock.Body.String())
+		}
+
+		// Stateless external user JWT without variables -> editable and tagged
+		extUnlocked := signJWT(jwt.MapClaims{
+			"userId": "ext-admin",
+			"exp":    time.Now().Add(time.Hour).Unix(),
+		})
+		recSet := callTokenAuth(&staticApp, extUnlocked, map[string]any{
+			"variables": map[string]any{"city": "Berlin"},
+		})
+		if recSet.Code != http.StatusOK {
+			t.Fatalf("expected 200 setting variables on variable-less external JWT, got %d: %s", recSet.Code, recSet.Body.String())
+		}
+		var setRes struct {
+			JWT string `json:"jwt"`
+		}
+		if err := json.Unmarshal(recSet.Body.Bytes(), &setRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		if parseJWT(setRes.JWT)[ssoVariablesEditableClaim] != true {
+			t.Fatalf("expected %s=true on variable-less external JWT", ssoVariablesEditableClaim)
+		}
+
+		// Built-in SQLite session JWT (has sessionId + pwdRev) stays editable without shaperVariablesEditable
+		pwdRev := core.ComputePasswordRevision("pw-hash")
+		if _, err := staticApp.Sqlite.Exec(`
+			INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+			VALUES ('builtin-u1', 'b1@example.com', 'B1', 'pw-hash', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+			INSERT INTO sessions (id, user_id, hash, salt, created_at)
+			VALUES ('builtin-s1', 'builtin-u1', 'h1', 's1', CURRENT_TIMESTAMP);
+		`); err != nil {
+			t.Fatalf("failed to seed built-in user: %v", err)
+		}
+		builtInJWT := signJWT(jwt.MapClaims{
+			"userId":    "builtin-u1",
+			"sessionId": "builtin-s1",
+			"pwdRev":    pwdRev,
+			"variables": map[string]any{"tenant": "a"},
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		recBuiltIn := callTokenAuth(&staticApp, builtInJWT, map[string]any{
+			"variables": map[string]any{"tenant": "b"},
+		})
+		if recBuiltIn.Code != http.StatusOK {
+			t.Fatalf("expected 200 modifying variables on built-in session JWT, got %d: %s", recBuiltIn.Code, recBuiltIn.Body.String())
+		}
+		var biRes struct {
+			JWT string `json:"jwt"`
+		}
+		if err := json.Unmarshal(recBuiltIn.Body.Bytes(), &biRes); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
+		if _, exists := parseJWT(biRes.JWT)[ssoVariablesEditableClaim]; exists {
+			t.Fatalf("expected %s absent on built-in session JWT", ssoVariablesEditableClaim)
 		}
 	})
 
@@ -980,7 +1181,9 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 		var res struct {
 			JWT string `json:"jwt"`
 		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("failed to unmarshal response: %v", err)
+		}
 		claims := parseJWT(res.JWT)
 		vars, _ := claims["variables"].(map[string]any)
 		if vars["tenant"] != "beta" {

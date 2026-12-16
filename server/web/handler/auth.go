@@ -111,18 +111,34 @@ func validateVariables(mixedMap map[string]any) error {
 	return nil
 }
 
-// hasLockedSSOVariables reports whether an SSO user JWT carries variables provided by the IdP
-// that must remain read-only. Variables set later via Shaper's variable editor on an SSO JWT that
-// originally had no variables carry variablesEditable=true and remain editable.
+const ssoVariablesEditableClaim = "shaperVariablesEditable"
+
+// isExternalUserJWT reports whether a user JWT was issued externally (either via SSO
+// or signed directly with a static --jwt-secret without a built-in SQLite sessionId).
+func isExternalUserJWT(app *core.App, actor *core.Actor, claims jwt.MapClaims) bool {
+	if actor == nil || actor.Type != core.ActorUser {
+		return false
+	}
+	if app.SSOLoginURL != "" {
+		return true
+	}
+	_, hasSessionID := claims["sessionId"]
+	return app.JWTSecretStatic && !hasSessionID
+}
+
+// hasLockedSSOVariables reports whether an externally issued user JWT carries a variables claim
+// (including an empty object {}) that must remain read-only. Variables set later via Shaper's
+// variable editor on an external user JWT that originally omitted variables carry
+// shaperVariablesEditable=true and remain editable.
 func hasLockedSSOVariables(app *core.App, actor *core.Actor, claims jwt.MapClaims) (map[string]any, bool) {
-	if app.SSOLoginURL == "" || actor == nil || actor.Type != core.ActorUser {
+	if !isExternalUserJWT(app, actor, claims) {
 		return nil, false
 	}
-	if editable, ok := claims["variablesEditable"].(bool); ok && editable {
+	if editable, ok := claims[ssoVariablesEditableClaim].(bool); ok && editable {
 		return nil, false
 	}
 	existingVars, ok := claims["variables"].(map[string]any)
-	if !ok || len(existingVars) == 0 {
+	if !ok {
 		return nil, false
 	}
 	return existingVars, true
@@ -287,17 +303,20 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 						newClaims["dashboardId"] = loginRequest.DashboardID
 					}
 					if variablesLocked {
-						delete(newClaims, "variablesEditable")
+						delete(newClaims, ssoVariablesEditableClaim)
 					} else if hasVariablesField {
 						if len(varsMap) > 0 {
 							newClaims["variables"] = varsMap
-							if app.SSOLoginURL != "" && actor.Type == core.ActorUser {
-								newClaims["variablesEditable"] = true
+							if isExternalUserJWT(app, actor, claims) {
+								newClaims[ssoVariablesEditableClaim] = true
 							}
 						} else {
 							delete(newClaims, "variables")
-							delete(newClaims, "variablesEditable")
+							delete(newClaims, ssoVariablesEditableClaim)
 						}
+					}
+					if loginRequest.LongLived || loginRequest.DashboardID != "" {
+						delete(newClaims, ssoVariablesEditableClaim)
 					}
 					newToken := jwt.NewWithClaims(jwt.SigningMethodHS256, newClaims)
 					newTokenString, err := newToken.SignedString(app.JWTSecret)
