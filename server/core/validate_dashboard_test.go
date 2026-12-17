@@ -4,6 +4,8 @@ package core
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -232,6 +234,197 @@ func TestValidateDashboard_LeakPrevention(t *testing.T) {
 		)
 		assert.NotContains(t, leakingErr.Error(), secretVal)
 		assert.Contains(t, leakingErr.Error(), "invalid union value for dropdown value (value redacted)")
+	})
+
+	t.Run("variable-derived catalog and binder errors never leak secrets", func(t *testing.T) {
+		// Insert secrets containing quotes, newlines, and "does not exist" to test regex edge cases.
+		trickySecret := "TRICKY\"SECRET\ndoes not exist TAIL_SECRET_777"
+		_, err := app.DuckDB.Exec(`CREATE TABLE tricky_secrets (v VARCHAR); INSERT INTO tricky_secrets VALUES (?);`, trickySecret)
+		require.NoError(t, err)
+
+		leakPayloads := []struct {
+			name       string
+			staticOnly bool
+			sql        string
+		}{
+			{
+				name: "query_table with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM query_table(getvariable('x'));
+				`,
+			},
+			{
+				name:       "query_table with variable in StaticOnly mode",
+				staticOnly: true,
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM query_table(getvariable('x'));
+				`,
+			},
+			{
+				name: "current_setting with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT current_setting(getvariable('x'));
+				`,
+			},
+			{
+				name: "current_setting with embedded double quote",
+				sql: `
+					SET VARIABLE x = (SELECT v FROM tricky_secrets LIMIT 1);
+					SELECT current_setting(getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_table_info with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM pragma_table_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "query_table with quote triggering dynamic QualifiedName Parser Error",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM query_table('"' || getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_table_info with tricky secret containing does not exist and newline",
+				sql: `
+					SET VARIABLE x = (SELECT v FROM tricky_secrets LIMIT 1);
+					SELECT * FROM pragma_table_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_storage_info with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM pragma_storage_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_metadata_info with variable",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					SELECT * FROM pragma_metadata_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "pragma_metadata_info with embedded double quote",
+				sql: `
+					SET VARIABLE x = (SELECT v FROM tricky_secrets LIMIT 1);
+					SELECT * FROM pragma_metadata_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "non-preparable CALL Phase 2 error fails closed",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					CALL pragma_table_info(getvariable('x'));
+				`,
+			},
+			{
+				name: "non-preparable CREATE TEMP MACRO Phase 2 error fails closed",
+				sql: `
+					SET VARIABLE x = (SELECT secret FROM secrets LIMIT 1);
+					CREATE TEMP MACRO leak_macro() AS (SELECT current_setting(getvariable('x')));
+				`,
+			},
+			{
+				name: "PIVOT struct CAST unimplemented type error never leaks pivoted column names",
+				sql:  `SELECT CAST(r AS INT) FROM (PIVOT (SELECT secret AS k, 1 AS v FROM secrets) ON k USING sum(v)) AS r;`,
+			},
+			{
+				name: "PIVOT union_value unsupported type error never leaks pivoted column names",
+				sql:  `SELECT union_value(x := r) FROM (PIVOT (SELECT secret AS k, 1 AS v FROM secrets) ON k USING sum(v)) AS r;`,
+			},
+		}
+
+		for _, tc := range leakPayloads {
+			t.Run(tc.name, func(t *testing.T) {
+				err := ValidateDashboard(app, ctx, tc.sql, ValidateOptions{
+					RedactDataErrors: true,
+					StaticOnly:       tc.staticOnly,
+				})
+				require.Error(t, err)
+				lowerErr := strings.ToLower(err.Error())
+				assert.NotContains(t, lowerErr, strings.ToLower(secretVal), "leaked secret in %q", err.Error())
+				assert.NotContains(t, lowerErr, "tail_secret_777", "leaked tricky secret tail in %q", err.Error())
+				assert.NotContains(t, lowerErr, "tricky", "leaked tricky secret prefix in %q", err.Error())
+			})
+		}
+
+		t.Run("read_json_auto struct CAST error never leaks JSON keys", func(t *testing.T) {
+			jsonSecretKey := "TOPSECRET_JSON_KEY_42"
+			jsonPath := filepath.Join(t.TempDir(), "secret.json")
+			require.NoError(t, os.WriteFile(jsonPath, []byte(`{"`+jsonSecretKey+`": 1}`), 0o600))
+			err := ValidateDashboard(app, ctx, `SELECT CAST(r AS INT) FROM read_json_auto('`+jsonPath+`') AS r;`, redactedOpts)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), jsonSecretKey)
+		})
+
+		t.Run("SQL aliases cannot act as a character/dictionary oracle for dynamic lookups", func(t *testing.T) {
+			oracleCases := []struct {
+				name       string
+				staticOnly bool
+				sql        string
+			}{
+				{
+					name: "query_table alias oracle",
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						SELECT 1 AS a, 2 AS b, 3 AS t, 4 AS z, * FROM query_table(getvariable('c'));
+					`,
+				},
+				{
+					name:       "query_table alias oracle in StaticOnly mode",
+					staticOnly: true,
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						SELECT 1 AS a, 2 AS b, 3 AS t, 4 AS z, * FROM query_table(getvariable('c'));
+					`,
+				},
+				{
+					name: "query_table hidden behind temp macro alias oracle",
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						CREATE OR REPLACE TEMP MACRO m(x) AS TABLE FROM query_table(x);
+						SELECT 1 AS a, 2 AS b, 3 AS t, 4 AS z, * FROM m(getvariable('c'));
+					`,
+				},
+				{
+					name:       "query_table hidden behind temp macro alias oracle in StaticOnly mode",
+					staticOnly: true,
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						CREATE OR REPLACE TEMP MACRO m(x) AS TABLE FROM query_table(x);
+						SELECT 1 AS a, 2 AS b, 3 AS t, 4 AS z, * FROM m(getvariable('c'));
+					`,
+				},
+				{
+					name: "struct bracket lookup alias oracle",
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						SELECT 1 AS a, 2 AS t, ({'z': 1})[getvariable('c')];
+					`,
+				},
+			}
+			for _, tc := range oracleCases {
+				t.Run(tc.name, func(t *testing.T) {
+					err := ValidateDashboard(app, ctx, tc.sql, ValidateOptions{
+						RedactDataErrors: true,
+						StaticOnly:       tc.staticOnly,
+					})
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "<redacted>")
+					assert.NotContains(t, err.Error(), "Table with name T")
+					assert.NotContains(t, err.Error(), `key "T"`)
+					assert.NotContains(t, strings.ToLower(err.Error()), "did you mean")
+				})
+			}
+		})
 	})
 }
 

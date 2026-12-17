@@ -66,125 +66,169 @@ func EscapeSQLIdentifier(str string) string {
 	return escaped
 }
 
-// MatchDollarQuoteTag checks whether sql[pos:] starts with a PostgreSQL/DuckDB
-// dollar-quoted string delimiter ($tag$, including $$). Positional parameter
-// references like $1 are not matched because a non-empty tag cannot start with
-// a digit.
-func MatchDollarQuoteTag(sql string, pos int) (string, bool) {
-	if pos >= len(sql) || sql[pos] != '$' {
-		return "", false
+// SQLQuoteKind identifies the kind of quoted token found by SQLQuotedSpan.
+type SQLQuoteKind int
+
+const (
+	SQLQuoteNone SQLQuoteKind = iota
+	// SQLQuoteSingle is a '...' string literal, including E'...' escape strings.
+	SQLQuoteSingle
+	// SQLQuoteDouble is a "..." quoted identifier.
+	SQLQuoteDouble
+	// SQLQuoteDollar is a $$...$$ or $tag$...$tag$ string literal.
+	SQLQuoteDollar
+)
+
+func isSQLIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80
+}
+
+// isEscapeStringQuote reports whether the single quote at sql[i] opens a
+// DuckDB E'...' escape string, in which a backslash escapes the next byte.
+func isEscapeStringQuote(sql string, i int) bool {
+	if i < 1 || (sql[i-1] != 'E' && sql[i-1] != 'e') {
+		return false
 	}
-	if pos+1 < len(sql) && sql[pos+1] == '$' {
-		return "$$", true
+	return i == 1 || !(isSQLIdentChar(sql[i-2]) || sql[i-2] == '$')
+}
+
+// dollarQuoteTag returns the dollar-quote delimiter ($$ or $tag$) starting at
+// sql[i], or "" if none starts there. Tags follow DuckDB's lexer: they may not
+// start with a digit (so $1 stays a positional parameter) and are case-sensitive.
+// A '$' directly after an identifier character is part of the identifier
+// (e.g. x$$ is an identifier), not the start of a dollar-quoted string.
+func dollarQuoteTag(sql string, i int) string {
+	if sql[i] != '$' {
+		return ""
 	}
-	if pos+1 >= len(sql) {
-		return "", false
+	if i > 0 && (isSQLIdentChar(sql[i-1]) || sql[i-1] == '$') {
+		return ""
 	}
-	first := sql[pos+1]
-	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' || first >= 0x80) {
-		return "", false
+	j := i + 1
+	if j < len(sql) && sql[j] >= '0' && sql[j] <= '9' {
+		return ""
 	}
-	for i := pos + 2; i < len(sql); i++ {
-		c := sql[i]
-		if c == '$' {
-			return sql[pos : i+1], true
+	for j < len(sql) && isSQLIdentChar(sql[j]) {
+		j++
+	}
+	if j < len(sql) && sql[j] == '$' {
+		return sql[i : j+1]
+	}
+	return ""
+}
+
+// SQLQuotedSpan reports whether a quoted token starts at sql[i]: a string
+// literal ('...', E'...', $tag$...$tag$) or a quoted identifier ("...").
+// It returns the kind, the index just past the token and whether the token is
+// properly closed. Unclosed tokens extend to the end of the input.
+//
+// All hand-written SQL scanners must use this so that they agree with DuckDB
+// on where literals end. Otherwise a semicolon, comment marker or function
+// call inside a literal could be treated as code, or the other way around.
+func SQLQuotedSpan(sql string, i int) (kind SQLQuoteKind, end int, closed bool) {
+	if i < 0 || i >= len(sql) {
+		return SQLQuoteNone, i, false
+	}
+	switch sql[i] {
+	case '\'':
+		escape := isEscapeStringQuote(sql, i)
+		for j := i + 1; j < len(sql); j++ {
+			if escape && sql[j] == '\\' {
+				j++
+				continue
+			}
+			if sql[j] == '\'' {
+				if j+1 < len(sql) && sql[j+1] == '\'' {
+					j++
+					continue
+				}
+				return SQLQuoteSingle, j + 1, true
+			}
 		}
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80) {
-			return "", false
+		return SQLQuoteSingle, len(sql), false
+	case '"':
+		for j := i + 1; j < len(sql); j++ {
+			if sql[j] == '"' {
+				if j+1 < len(sql) && sql[j+1] == '"' {
+					j++
+					continue
+				}
+				return SQLQuoteDouble, j + 1, true
+			}
+		}
+		return SQLQuoteDouble, len(sql), false
+	case '$':
+		tag := dollarQuoteTag(sql, i)
+		if tag == "" {
+			return SQLQuoteNone, i, false
+		}
+		if rel := strings.Index(sql[i+len(tag):], tag); rel >= 0 {
+			return SQLQuoteDollar, i + len(tag) + rel + len(tag), true
+		}
+		return SQLQuoteDollar, len(sql), false
+	}
+	return SQLQuoteNone, i, false
+}
+
+// SQLBlockCommentEnd returns the index just past the (possibly nested) block
+// comment starting at sql[i], or i if no block comment starts there.
+func SQLBlockCommentEnd(sql string, i int) int {
+	if i < 0 || i+1 >= len(sql) || sql[i] != '/' || sql[i+1] != '*' {
+		return i
+	}
+	depth := 1
+	j := i + 2
+	for j < len(sql) && depth > 0 {
+		if sql[j] == '/' && j+1 < len(sql) && sql[j+1] == '*' {
+			depth++
+			j += 2
+		} else if sql[j] == '*' && j+1 < len(sql) && sql[j+1] == '/' {
+			depth--
+			j += 2
+		} else {
+			j++
 		}
 	}
-	return "", false
+	return j
+}
+
+// SQLLineCommentEnd returns the index just past the body of a -- line comment
+// starting at sql[i] (stopping before the terminating \n or \r, or at len(sql)),
+// or i if no line comment starts there.
+func SQLLineCommentEnd(sql string, i int) int {
+	if i < 0 || i+1 >= len(sql) || sql[i] != '-' || sql[i+1] != '-' {
+		return i
+	}
+	j := i + 2
+	for j < len(sql) && sql[j] != '\n' && sql[j] != '\r' {
+		j++
+	}
+	return j
 }
 
 func StripSQLComments(sql string) string {
 	var result strings.Builder
-	var inSingleQuote bool
-	var inDoubleQuote bool
+	result.Grow(len(sql))
 
 	for i := 0; i < len(sql); i++ {
 		c := sql[i]
 
-		// Handle dollar-quoted strings ($tag$...$tag$) when not inside quotes
-		if c == '$' && !inSingleQuote && !inDoubleQuote {
-			if tag, ok := MatchDollarQuoteTag(sql, i); ok {
-				result.WriteString(tag)
-				i += len(tag)
-				for i < len(sql) {
-					if strings.HasPrefix(sql[i:], tag) {
-						result.WriteString(tag)
-						i += len(tag) - 1
-						break
-					}
-					result.WriteByte(sql[i])
-					i++
-				}
-				continue
-			}
-		}
-
-		// Handle single quotes
-		if c == '\'' && !inDoubleQuote {
-			if i+1 < len(sql) && sql[i+1] == '\'' {
-				// Escaped single quote
-				result.WriteByte(c)
-				result.WriteByte(sql[i+1])
-				i++
-				continue
-			}
-			inSingleQuote = !inSingleQuote
-			result.WriteByte(c)
+		if kind, end, _ := SQLQuotedSpan(sql, i); kind != SQLQuoteNone {
+			result.WriteString(sql[i:end])
+			i = end - 1
 			continue
 		}
 
-		// Handle double quotes
-		if c == '"' && !inSingleQuote {
-			if i+1 < len(sql) && sql[i+1] == '"' {
-				// Escaped double quote
-				result.WriteByte(c)
-				result.WriteByte(sql[i+1])
-				i++
-				continue
-			}
-			inDoubleQuote = !inDoubleQuote
-			result.WriteByte(c)
+		if end := SQLBlockCommentEnd(sql, i); end != i {
+			result.WriteByte(' ')
+			i = end - 1
 			continue
 		}
 
-		// Check for block comment start (/*) only when not inside quotes
-		if c == '/' && !inSingleQuote && !inDoubleQuote {
-			if i+1 < len(sql) && sql[i+1] == '*' {
-				depth := 1
-				i += 2
-				for i < len(sql) && depth > 0 {
-					if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
-						depth++
-						i += 2
-					} else if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
-						depth--
-						i += 2
-					} else {
-						i++
-					}
-				}
-				result.WriteByte(' ')
-				i--
-				continue
-			}
-		}
-
-		// Check for line comment start (--) only when not inside quotes
-		if c == '-' && !inSingleQuote && !inDoubleQuote {
-			if i+1 < len(sql) && sql[i+1] == '-' {
-				// Found comment start, skip to end of line
-				for i < len(sql) && sql[i] != '\n' {
-					i++
-				}
-				// Write the newline if we found one
-				if i < len(sql) {
-					result.WriteByte(sql[i])
-				}
-				continue
-			}
+		// Line comment: skip to end of line (\n or \r), keeping the line break
+		if end := SQLLineCommentEnd(sql, i); end != i {
+			i = end - 1
+			continue
 		}
 
 		result.WriteByte(c)
@@ -193,122 +237,53 @@ func StripSQLComments(sql string) string {
 	return result.String()
 }
 
-// Split by ; and handle ; inside single and double quotes
+// Split by ; while ignoring ; inside string literals, quoted identifiers and
+// block comments. Expects line comments to be stripped already.
 func SplitSQLQueries(sql string) ([]string, error) {
 	var queries []string
 	var currentQuery strings.Builder
-	var inSingleQuote bool
-	var inDoubleQuote bool
 	var lineNum int = 1
-	var quoteStartLine int
 
 	for i := 0; i < len(sql); i++ {
 		c := sql[i]
-		currentQuery.WriteByte(c)
 
-		// Track line numbers
+		if kind, end, closed := SQLQuotedSpan(sql, i); kind != SQLQuoteNone {
+			if !closed {
+				switch kind {
+				case SQLQuoteDouble:
+					return nil, fmt.Errorf("unclosed double quote starting in line %d", lineNum)
+				case SQLQuoteDollar:
+					return nil, fmt.Errorf("unclosed dollar-quoted string starting in line %d", lineNum)
+				default:
+					return nil, fmt.Errorf("unclosed single quote starting in line %d", lineNum)
+				}
+			}
+			currentQuery.WriteString(sql[i:end])
+			lineNum += strings.Count(sql[i:end], "\n")
+			i = end - 1
+			continue
+		}
+
+		if end := SQLBlockCommentEnd(sql, i); end != i {
+			currentQuery.WriteString(sql[i:end])
+			lineNum += strings.Count(sql[i:end], "\n")
+			i = end - 1
+			continue
+		}
+
 		if c == '\n' {
 			lineNum++
 		}
 
-		// Handle dollar-quoted strings ($tag$...$tag$)
-		if c == '$' && !inSingleQuote && !inDoubleQuote {
-			if tag, ok := MatchDollarQuoteTag(sql, i); ok {
-				tagStartLine := lineNum
-				// c ('$') was already written to currentQuery; write the rest of the opening tag
-				currentQuery.WriteString(tag[1:])
-				i += len(tag)
-				closed := false
-				for i < len(sql) {
-					if strings.HasPrefix(sql[i:], tag) {
-						currentQuery.WriteString(tag)
-						i += len(tag) - 1
-						closed = true
-						break
-					}
-					if sql[i] == '\n' {
-						lineNum++
-					}
-					currentQuery.WriteByte(sql[i])
-					i++
-				}
-				if !closed {
-					return nil, fmt.Errorf("unclosed dollar-quoted string starting in line %d", tagStartLine)
-				}
-				continue
-			}
-		}
+		currentQuery.WriteByte(c)
 
-		// Handle block comments
-		if c == '/' && !inSingleQuote && !inDoubleQuote && i+1 < len(sql) && sql[i+1] == '*' {
-			depth := 1
-			i++
-			currentQuery.WriteByte(sql[i])
-			for depth > 0 {
-				i++
-				if i >= len(sql) {
-					break
-				}
-				currentQuery.WriteByte(sql[i])
-				if sql[i] == '\n' {
-					lineNum++
-				}
-				if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
-					i++
-					currentQuery.WriteByte(sql[i])
-					depth++
-				} else if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
-					i++
-					currentQuery.WriteByte(sql[i])
-					depth--
-				}
-			}
-			continue
-		}
-
-		// Handle single quotes
-		if c == '\'' && !inDoubleQuote {
-			if i+1 < len(sql) && sql[i+1] == '\'' {
-				currentQuery.WriteByte(sql[i+1])
-				i++
-				continue
-			}
-			if !inSingleQuote {
-				quoteStartLine = lineNum
-			}
-			inSingleQuote = !inSingleQuote
-			continue
-		}
-
-		// Handle double quotes
-		if c == '"' && !inSingleQuote {
-			if i+1 < len(sql) && sql[i+1] == '"' {
-				currentQuery.WriteByte(sql[i+1])
-				i++
-				continue
-			}
-			if !inDoubleQuote {
-				quoteStartLine = lineNum
-			}
-			inDoubleQuote = !inDoubleQuote
-			continue
-		}
-
-		// Handle semicolon
-		if c == ';' && !inSingleQuote && !inDoubleQuote {
+		if c == ';' {
 			query := strings.TrimSpace(currentQuery.String())
 			if len(query) > 0 {
 				queries = append(queries, query[:len(query)-1]) // Remove the semicolon
 			}
 			currentQuery.Reset()
 		}
-	}
-
-	if inSingleQuote {
-		return nil, fmt.Errorf("unclosed single quote starting in line %d", quoteStartLine+1)
-	}
-	if inDoubleQuote {
-		return nil, fmt.Errorf("unclosed double quote starting in line %d", quoteStartLine+1)
 	}
 
 	lastQuery := strings.TrimSpace(currentQuery.String())

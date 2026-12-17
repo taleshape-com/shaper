@@ -3,6 +3,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -192,8 +193,10 @@ func matchesPrefix(upperSql string, prefix []string) bool {
 // blocked in dashboards (unless explicitly re-enabled via the deprecated
 // --allowed-sql-functions flag): DML/attachment on remote databases, dynamic
 // SQL execution (which bypasses static SQL validation), session configuration
-// mutation (set_config), or intentional error raising (which could exfiltrate
-// data through error output).
+// mutation (set_config), mutating global/session DuckDB logging, profiling,
+// parser, encryption-key, or checkpoint state or writing files on the server
+// filesystem, or intentional error raising (which could exfiltrate data through
+// error output).
 var disallowedDashboardFunctions = []string{
 	"postgres_execute",
 	"postgres_attach",
@@ -205,6 +208,16 @@ var disallowedDashboardFunctions = []string{
 	"set_config",
 	"query",
 	"json_execute_serialized_sql",
+	"enable_logging",
+	"disable_logging",
+	"truncate_duckdb_logs",
+	"enable_profiling",
+	"disable_profiling",
+	"enable_peg_parser",
+	"disable_peg_parser",
+	"add_parquet_key",
+	"checkpoint",
+	"force_checkpoint",
 }
 
 // pgSessionVarsDisallowedFunctions lists PostgreSQL read/pushdown functions
@@ -219,150 +232,75 @@ var pgSessionVarsDisallowedFunctions = []string{
 }
 
 // stripStringsAndComments replaces the contents of SQL string literals
-// (single-quoted, E-strings, and dollar-quoted $tag$...$tag$) and SQL comments
-// (-- line comments and nested /* */ block comments) with spaces so
-// function-name checks do not false-positive on text inside strings or comments
-// and cannot be desynchronized by quotes inside dollar-quoted strings or
-// double-quoted identifiers.
+// ('...', E'...', $tag$...$tag$) and comments (-- line comments and /* */ block
+// comments) with spaces so function-name checks do not false-positive on text
+// inside strings or comments (e.g. WHERE msg LIKE '%error(%' or -- handle
+// error(s)). Quoted identifiers are kept so "error"(...) is still detected.
+// Newlines are preserved.
 func stripStringsAndComments(sql string) string {
 	var sb strings.Builder
 	sb.Grow(len(sql))
+	blank := func(s string) {
+		for k := 0; k < len(s); k++ {
+			if s[k] == '\n' || s[k] == '\r' {
+				sb.WriteByte(s[k])
+			} else {
+				sb.WriteByte(' ')
+			}
+		}
+	}
 	for i := 0; i < len(sql); i++ {
 		c := sql[i]
 
-		// Line comment: replace through end of line
-		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
-			sb.WriteString("  ")
-			i += 2
-			for i < len(sql) && sql[i] != '\n' {
-				sb.WriteByte(' ')
-				i++
+		if kind, end, _ := util.SQLQuotedSpan(sql, i); kind != util.SQLQuoteNone {
+			if kind == util.SQLQuoteDouble {
+				sb.WriteString(sql[i:end])
+			} else {
+				blank(sql[i:end])
 			}
-			if i < len(sql) {
-				sb.WriteByte('\n')
-			}
+			i = end - 1
 			continue
 		}
 
-		// Block comment: replace through closing */
-		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
-			sb.WriteString("  ")
-			i += 2
-			depth := 1
-			for i < len(sql) && depth > 0 {
-				if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
-					depth++
-					sb.WriteString("  ")
-					i += 2
-				} else if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
-					depth--
-					sb.WriteString("  ")
-					i += 2
-				} else {
-					sb.WriteByte(' ')
-					i++
-				}
-			}
-			i--
+		if end := util.SQLBlockCommentEnd(sql, i); end != i {
+			blank(sql[i:end])
+			i = end - 1
 			continue
 		}
 
-		// Double-quoted identifier: copy verbatim (preserving quoted function
-		// names like "postgres_execute"() for detection) while preventing any
-		// single quotes inside the identifier from starting a string literal.
-		if c == '"' {
-			sb.WriteByte('"')
-			i++
-			for i < len(sql) {
-				if sql[i] == '"' {
-					if i+1 < len(sql) && sql[i+1] == '"' {
-						sb.WriteString(`""`)
-						i += 2
-						continue
-					}
-					sb.WriteByte('"')
-					break
-				}
-				sb.WriteByte(sql[i])
-				i++
-			}
-			continue
-		}
-
-		// Dollar-quoted string ($tag$...$tag$, including $$...$$): blank interior
-		if c == '$' {
-			if tag, ok := util.MatchDollarQuoteTag(sql, i); ok {
-				sb.WriteString(tag)
-				i += len(tag)
-				for i < len(sql) {
-					if strings.HasPrefix(sql[i:], tag) {
-						sb.WriteString(tag)
-						i += len(tag) - 1
-						break
-					}
-					sb.WriteByte(' ')
-					i++
-				}
-				continue
-			}
-		}
-
-		// E-string with backslash escapes: E'...' (only when E is not part of a preceding identifier, e.g. CASE'...')
-		if (c == 'E' || c == 'e') && i+1 < len(sql) && sql[i+1] == '\'' {
-			prevIsIdent := false
-			if i > 0 {
-				prev := sql[i-1]
-				prevIsIdent = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_'
-			}
-			if !prevIsIdent {
-				sb.WriteByte(c)
-				sb.WriteByte('\'')
-				i += 2
-				for i < len(sql) {
-					if sql[i] == '\\' && i+1 < len(sql) {
-						sb.WriteString("  ")
-						i += 2
-						continue
-					}
-					if sql[i] == '\'' {
-						if i+1 < len(sql) && sql[i+1] == '\'' {
-							sb.WriteString("  ")
-							i += 2
-							continue
-						}
-						sb.WriteByte('\'')
-						break
-					}
-					sb.WriteByte(' ')
-					i++
-				}
-				continue
-			}
-		}
-
-		// Regular single-quoted string
-		if c == '\'' {
-			sb.WriteByte('\'')
-			i++
-			for i < len(sql) {
-				if sql[i] == '\'' {
-					if i+1 < len(sql) && sql[i+1] == '\'' {
-						sb.WriteString("  ")
-						i += 2
-						continue
-					}
-					sb.WriteByte('\'')
-					break
-				}
-				sb.WriteByte(' ')
-				i++
-			}
+		// Line comment: replace through end of line (\n or \r)
+		if end := util.SQLLineCommentEnd(sql, i); end != i {
+			blank(sql[i:end])
+			i = end - 1
 			continue
 		}
 
 		sb.WriteByte(c)
 	}
 	return sb.String()
+}
+
+var functionNameRegex = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+// ParseBlockedDuckDBFunctions parses the comma-separated list of additional
+// DuckDB function names that dashboards are not allowed to call.
+func ParseBlockedDuckDBFunctions(list string) ([]string, error) {
+	var result []string
+	seen := map[string]bool{}
+	for _, name := range strings.Split(list, ",") {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		if !functionNameRegex.MatchString(name) {
+			return nil, fmt.Errorf("invalid DuckDB function name %q", name)
+		}
+		if !seen[name] {
+			seen[name] = true
+			result = append(result, name)
+		}
+	}
+	return result, nil
 }
 
 func matchesFunctionCall(lower string, fn string) bool {
@@ -395,6 +333,15 @@ func matchesFunctionCall(lower string, fn string) bool {
 	return false
 }
 
+// containsDisallowedFunction reports whether sql calls one of the built-in
+// disallowed functions or a function blocked via --blocked-duckdb-functions.
+// This is a text check: function names inside string literals are not
+// detected, so dynamic SQL functions such as query() must be blocked as well
+// for a blocklist to be effective.
+func containsDisallowedFunction(app *App, sql string) bool {
+	return checkDisallowedFunctions(app, sql) != nil
+}
+
 func checkDisallowedFunctions(app *App, sql string) error {
 	lower := strings.ToLower(stripStringsAndComments(sql))
 	for _, fn := range disallowedDashboardFunctions {
@@ -418,18 +365,92 @@ func checkDisallowedFunctions(app *App, sql string) error {
 			}
 		}
 	}
+	if app != nil {
+		for _, fn := range app.BlockedDuckDBFunctions {
+			normalized := strings.ToLower(strings.TrimSpace(fn))
+			if normalized == "" {
+				continue
+			}
+			if matchesFunctionCall(lower, normalized) {
+				return fmt.Errorf("function %q is not allowed in dashboards", normalized)
+			}
+		}
+	}
 	return nil
 }
 
+// errDisallowedStatement is returned by CheckStatement and
+// ValidateDashboardStatement for statements that are not on the allow-list.
+var errDisallowedStatement = errors.New("disallowed SQL statement")
+
+type disallowedStatementError struct {
+	reason string
+}
+
+func (e *disallowedStatementError) Error() string {
+	if e.reason == "" {
+		return errDisallowedStatement.Error()
+	}
+	return fmt.Sprintf("%s: %s", errDisallowedStatement.Error(), e.reason)
+}
+
+func (e *disallowedStatementError) Unwrap() error {
+	return errDisallowedStatement
+}
+
+// checkDashboardStatement wraps ValidateDashboardStatement with a user-facing
+// error for query number queryIndex+1 of a dashboard. The returned errors only
+// contain the submitted SQL and are safe to show to callers without data access.
+func checkDashboardStatement(app *App, queryIndex int, sql string) error {
+	err := ValidateDashboardStatement(app, sql)
+	if err == nil {
+		return nil
+	}
+	var disallowed *disallowedStatementError
+	switch {
+	case errors.As(err, &disallowed):
+		return fmt.Errorf("Disallowed SQL statement in query %d: %s", queryIndex+1, disallowed.reason)
+	case errors.Is(err, errMultipleStatements):
+		return fmt.Errorf("Disallowed SQL statement in query %d: DuckDB parses it as more than one statement; check the string quoting", queryIndex+1)
+	case errors.Is(err, errNulByte):
+		return fmt.Errorf("Disallowed SQL statement in query %d: %s", queryIndex+1, err.Error())
+	default:
+		return &safeValidationError{msg: fmt.Sprintf("Error in query %d: %s", queryIndex+1, err.Error())}
+	}
+}
+
+// IsAllowedStatement reports whether sql is a single statement that dashboards
+// are allowed to run. See ValidateDashboardStatement.
+func IsAllowedStatement(app *App, sql string) bool {
+	return ValidateDashboardStatement(app, sql) == nil
+}
+
+// CheckStatement is an alias for ValidateDashboardStatement.
+func CheckStatement(app *App, sql string) error {
+	return ValidateDashboardStatement(app, sql)
+}
+
+// ValidateDashboardStatement returns nil if sql is a single statement that
+// dashboards are allowed to run. Otherwise it returns a DuckDB parser error,
+// errMultipleStatements, or an error wrapping errDisallowedStatement. None of
+// these errors contain data beyond the submitted SQL.
 func ValidateDashboardStatement(app *App, sql string) error {
 	sql = strings.TrimSpace(sql)
 	if sql == "" {
 		return nil
 	}
-	if err := checkDisallowedFunctions(app, sql); err != nil {
+	// DuckDB executes every statement it is given, while the checks below only
+	// inspect the leading statement. Never rely on Shaper's own splitting.
+	if err := checkSingleStatement(sql); err != nil {
 		return err
 	}
-	return validateAllowedStatementStructure(app, sql)
+	if err := checkDisallowedFunctions(app, sql); err != nil {
+		return &disallowedStatementError{reason: err.Error()}
+	}
+	if err := validateAllowedStatementStructure(app, sql); err != nil {
+		return &disallowedStatementError{reason: err.Error()}
+	}
+	return nil
 }
 
 func validateAllowedStatementStructure(app *App, sql string) error {
@@ -519,10 +540,6 @@ func validateAllowedStatementStructure(app *App, sql string) error {
 	}
 
 	return fmt.Errorf("statement is not allowed in dashboards")
-}
-
-func IsAllowedStatement(app *App, sql string) bool {
-	return ValidateDashboardStatement(app, sql) == nil
 }
 
 type extensionStatementInfo struct {
@@ -638,6 +655,19 @@ func ValidateTaskStatement(app *App, sql string) error {
 	if sql == "" {
 		return nil
 	}
+	// Ensure DuckDB parses this as a single statement so task restrictions
+	// cannot be bypassed by hiding a second statement behind string quoting.
+	if err := checkSingleStatement(sql); err != nil {
+		return err
+	}
+	return validateTaskStatement(app, sql)
+}
+
+func validateTaskStatement(app *App, sql string) error {
+	sql = strings.TrimSpace(sql)
+	if sql == "" {
+		return nil
+	}
 	upper := strings.ToUpper(sql)
 
 	// Handle WITH
@@ -647,11 +677,11 @@ func ValidateTaskStatement(app *App, sql string) error {
 			return fmt.Errorf("invalid WITH statement: %w", err)
 		}
 		for _, cte := range ctes {
-			if err := ValidateTaskStatement(app, cte); err != nil {
+			if err := validateTaskStatement(app, cte); err != nil {
 				return err
 			}
 		}
-		return ValidateTaskStatement(app, remaining)
+		return validateTaskStatement(app, remaining)
 	}
 
 	// Handle parenthesized queries like (SELECT 1)
@@ -660,7 +690,7 @@ func ValidateTaskStatement(app *App, sql string) error {
 		if err != nil {
 			return fmt.Errorf("invalid parenthesized statement: %w", err)
 		}
-		if err := ValidateTaskStatement(app, inner); err != nil {
+		if err := validateTaskStatement(app, inner); err != nil {
 			return err
 		}
 		remaining = strings.TrimSpace(remaining)
@@ -679,7 +709,7 @@ func ValidateTaskStatement(app *App, sql string) error {
 				} else if strings.HasPrefix(restUpper, "DISTINCT") {
 					rest = strings.TrimSpace(rest[len("DISTINCT"):])
 				}
-				return ValidateTaskStatement(app, rest)
+				return validateTaskStatement(app, rest)
 			}
 		}
 		// Also handle ORDER BY, LIMIT etc which can follow a parenthesized query
@@ -845,68 +875,19 @@ func splitParenthesized(sql string) (inner string, remaining string, err error) 
 }
 
 func findClosingParen(sql string, startPos int) (int, error) {
-	var inSingleQuote bool
-	var inDoubleQuote bool
 	depth := 0
 	for i := startPos; i < len(sql); i++ {
 		c := sql[i]
-		// Skip line comments
-		if c == '-' && !inSingleQuote && !inDoubleQuote && i+1 < len(sql) && sql[i+1] == '-' {
-			i += 2
-			for i < len(sql) && sql[i] != '\n' {
-				i++
-			}
+		if kind, end, _ := util.SQLQuotedSpan(sql, i); kind != util.SQLQuoteNone {
+			i = end - 1
 			continue
 		}
-		// Skip dollar-quoted strings
-		if c == '$' && !inSingleQuote && !inDoubleQuote {
-			if tag, ok := util.MatchDollarQuoteTag(sql, i); ok {
-				i += len(tag)
-				for i < len(sql) {
-					if strings.HasPrefix(sql[i:], tag) {
-						i += len(tag) - 1
-						break
-					}
-					i++
-				}
-				continue
-			}
-		}
-		// Skip block comments
-		if c == '/' && !inSingleQuote && !inDoubleQuote && i+1 < len(sql) && sql[i+1] == '*' {
-			commentDepth := 1
-			i += 2
-			for i < len(sql) && commentDepth > 0 {
-				if sql[i] == '/' && i+1 < len(sql) && sql[i+1] == '*' {
-					commentDepth++
-					i += 2
-				} else if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
-					commentDepth--
-					i += 2
-				} else {
-					i++
-				}
-			}
-			i--
+		if end := util.SQLBlockCommentEnd(sql, i); end != i {
+			i = end - 1
 			continue
 		}
-		if c == '\'' && !inDoubleQuote {
-			if i+1 < len(sql) && sql[i+1] == '\'' {
-				i++ // Escaped quote
-				continue
-			}
-			inSingleQuote = !inSingleQuote
-			continue
-		}
-		if c == '"' && !inSingleQuote {
-			if i+1 < len(sql) && sql[i+1] == '"' {
-				i++ // Escaped quote
-				continue
-			}
-			inDoubleQuote = !inDoubleQuote
-			continue
-		}
-		if inSingleQuote || inDoubleQuote {
+		if end := util.SQLLineCommentEnd(sql, i); end != i {
+			i = end - 1
 			continue
 		}
 		if c == '(' {

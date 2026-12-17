@@ -24,7 +24,7 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Explain", "EXPLAIN SELECT 1", true},
 		{"Explain Analyze", "EXPLAIN ANALYZE SELECT 1", true},
 		{"Pivot", "PIVOT sales ON region USING SUM(amount)", true},
-		{"Unpivot", "UNPIVOT sales ON region USING SUM(amount)", true},
+		{"Unpivot", "UNPIVOT sales ON jan, feb INTO NAME month VALUE amount", true},
 
 		// Basic Disallowed
 		{"Drop Table", "DROP TABLE users", false},
@@ -60,8 +60,10 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Disallowed in Parens", "(DROP TABLE x)", false},
 
 		// Explain cases
-		{"Explain only", "EXPLAIN", true},
-		{"Explain Analyze only", "EXPLAIN ANALYZE", true},
+		// Incomplete statements fail DuckDB's parser and are rejected before
+		// the allow-list is consulted.
+		{"Explain only", "EXPLAIN", false},
+		{"Explain Analyze only", "EXPLAIN ANALYZE", false},
 		{"Explain Disallowed", "EXPLAIN DROP TABLE x", false},
 		{"Explain Analyze Disallowed", "EXPLAIN ANALYZE DROP TABLE x", false},
 
@@ -112,6 +114,22 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"DuckDB Query Table Function Allowed", "SELECT * FROM query_table('users')", true},
 		{"Not Query Function", "SELECT my_query(1) FROM t", true},
 		{"JSON Execute Serialized SQL", "SELECT * FROM json_execute_serialized_sql('{}')", false},
+
+		// Global logging, profiling, parser, encryption-key, and checkpoint side-effect functions (blocked)
+		{"Enable Logging", "CALL enable_logging(storage='file', storage_config={'path': '/tmp/x'})", false},
+		{"Disable Logging", "CALL disable_logging()", false},
+		{"Truncate DuckDB Logs", "CALL truncate_duckdb_logs()", false},
+		{"Enable Profiling", "CALL enable_profiling(format='json', save_location='/tmp/p.json')", false},
+		{"Disable Profiling", "CALL disable_profiling()", false},
+		{"Enable PEG Parser", "CALL enable_peg_parser()", false},
+		{"Disable PEG Parser", "CALL disable_peg_parser()", false},
+		{"Add Parquet Key", "CALL add_parquet_key('k1', '0123456789112345')", false},
+		{"Checkpoint", "CALL checkpoint()", false},
+		{"Force Checkpoint", "CALL force_checkpoint()", false},
+
+		// Line comment inside WITH CTE must not bypass allow-list via findClosingParen
+		{"With CTE Line Comment Delete Bypass", "WITH t AS (\nSELECT 1 -- ) SELECT 1\n) DELETE FROM users", false},
+		{"With CTE CR Line Comment Insert Bypass", "WITH t AS (\rSELECT 1 -- ) SELECT 1\r) INSERT INTO users VALUES (1)", false},
 
 		// set_config blocked (prevents overriding PostgreSQL session variables)
 		{"Set Config Direct", "SELECT set_config('shaper.tenant_id', 'evil', true)", false},
@@ -201,13 +219,18 @@ func TestIsAllowedTaskStatement(t *testing.T) {
 
 		// WITH Statements
 		{"With Select", "WITH t AS (SELECT 1) SELECT * FROM t", true},
-		{"With Install", "WITH t AS (SELECT 1) INSTALL httpfs", true},
-		{"With Disallowed in CTE", "WITH t AS (INSTALL httpfs) SELECT 1", true},
+		// Syntactically invalid combinations fail DuckDB's parser before allow-list checks.
+		{"With Install", "WITH t AS (SELECT 1) INSTALL httpfs", false},
+		{"With Disallowed in CTE", "WITH t AS (INSTALL httpfs) SELECT 1", false},
 
 		// Nested Queries
 		{"Parenthesized Select", "(SELECT 1)", true},
 		{"Union", "(SELECT 1) UNION SELECT 2", true},
-		{"Union with Disallowed", "(SELECT 1) UNION (INSTALL httpfs)", true},
+		{"Union with Disallowed", "(SELECT 1) UNION (INSTALL httpfs)", false},
+
+		// Multi-statement bypass attempts in tasks
+		{"Multi-statement hidden SET", "SELECT 1; SET threads = 4", false},
+		{"Multi-statement hidden PRAGMA via E-string", `SELECT E'\'x'; PRAGMA threads=4; SELECT E'\'x'`, false},
 	}
 
 	for _, tt := range tests {
@@ -298,7 +321,7 @@ func TestIsAllowedStatementMemory(t *testing.T) {
 	// Dashboard-level PostgreSQL ATTACH is blocked in :memory: mode while PG session vars are enabled
 	pgAttaches := []string{
 		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES)",
-		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE = POSTGRES, READ_ONLY)",
+		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES, READ_ONLY)",
 		"ATTACH 'dbname=mydb' AS pgdb (TYPE 'postgres')",
 		"ATTACH 'dbname=mydb' AS pgdb (TYPE postgres_scanner)",
 		"ATTACH 'postgres://user:pass@localhost/mydb' AS pgdb",

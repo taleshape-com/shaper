@@ -86,6 +86,7 @@ func TestInitSQLConfigurationOption(t *testing.T) {
 		false,
 		"",
 		"",
+		"",
 	)
 	require.NoError(t, err)
 	require.NotNil(t, app)
@@ -162,6 +163,7 @@ func TestInitSQLConfigurationOptionMemoryMode(t *testing.T) {
 		"",
 		"",
 		false,
+		"",
 		"",
 		"",
 	)
@@ -250,6 +252,7 @@ func TestNewAdminEmailValidation(t *testing.T) {
 			false,
 			"",
 			"",
+			"",
 		)
 	}
 
@@ -309,7 +312,7 @@ func TestNewPgSessionVarsPrefixValidation(t *testing.T) {
 			"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 			"tasks-stream", "shaper.tasks.", "task-consumer",
 			"results-stream", "shaper.task-results.", 0, "broadcast",
-			"", "", "", "", false, prefix, "",
+			"", "", "", "", false, prefix, "", "",
 		)
 	}
 
@@ -349,7 +352,7 @@ func TestNewAllowedSQLFunctionsParsingAndWarning(t *testing.T) {
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
 		"results-stream", "shaper.task-results.", 0, "broadcast",
-		"", "", "", "", false, "", " Query , , postgres_query ",
+		"", "", "", "", false, "", " Query , , postgres_query ", "",
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"query", "postgres_query"}, app.AllowedSQLFunctions)
@@ -357,5 +360,51 @@ func TestNewAllowedSQLFunctionsParsingAndWarning(t *testing.T) {
 	assert.True(t, app.IsSQLFunctionAllowed("POSTGRES_QUERY"))
 	assert.False(t, app.IsSQLFunctionAllowed("postgres_execute"))
 	assert.Contains(t, logBuf.String(), "DEPRECATED: --allowed-sql-functions")
+}
+
+func TestNewBlockedDuckDBFunctionsParsing(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+
+	ddb, err := sqlx.Open("duckdb", ":memory:")
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	app, err := New(
+		"test", "node-1", "dev", sdb, ddb, ":memory:",
+		"", "", "", false, "", "_shaper", logger, "/",
+		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
+		false, false, true, false, false, false, true,
+		"shaper.ingest.", "shaper.state.", "state-stream", 0,
+		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
+		"tasks-stream", "shaper.tasks.", "task-consumer",
+		"results-stream", "shaper.task-results.", 0, "broadcast",
+		"", "", "", "", false, "", "", " Query_Table , read_text ",
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"query_table", "read_text"}, app.BlockedDuckDBFunctions)
+	assert.Contains(t, logBuf.String(), "Blocked DuckDB functions configured")
+
+	ddb2, err := sqlx.Open("duckdb", ":memory:")
+	require.NoError(t, err)
+	defer ddb2.Close()
+
+	_, err = New(
+		"test", "node-1", "dev", sdb, ddb2, ":memory:",
+		"", "", "", false, "", "_shaper", logger, "/",
+		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
+		false, false, true, false, false, false, true,
+		"shaper.ingest.", "shaper.state.", "state-stream", 0,
+		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
+		"tasks-stream", "shaper.tasks.", "task-consumer",
+		"results-stream", "shaper.task-results.", 0, "broadcast",
+		"", "", "", "", false, "", "", "bad-func!",
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid --blocked-duckdb-functions")
 }
 

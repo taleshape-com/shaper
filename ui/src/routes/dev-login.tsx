@@ -74,7 +74,7 @@ function DevLoginPage () {
 
       const permissions = [
         "schema:read",
-        "deploy:dry-run",
+        "deploy:validate",
         "dashboard:preview",
         ...(editEnabled && allowDeploy ? ["deploy"] : []),
       ];
@@ -161,7 +161,7 @@ function DevLoginPage () {
                     <p className="font-semibold">Token permissions</p>
                     <ul className="list-disc list-inside text-ctext2 dark:text-dtext2 space-y-1">
                       <li>Read database schema (<span className="font-mono text-xs">schema:read</span>)</li>
-                      <li>Validate &amp; pull dashboards (<span className="font-mono text-xs">deploy:dry-run</span>)</li>
+                      <li>Validate &amp; pull dashboards; validation runs your SQL with errors redacted (<span className="font-mono text-xs">deploy:validate</span>)</li>
                       <li>Create temporary previews (<span className="font-mono text-xs">dashboard:preview</span>)</li>
                     </ul>
                     {editEnabled && (
@@ -180,9 +180,9 @@ function DevLoginPage () {
                     <p className="text-xs text-ctext2 dark:text-dtext2">
                       {editEnabled && allowDeploy
                         ? tasksEnabled
-                          ? "With deploy enabled, this token can create, update, and delete dashboards and scheduled tasks (which can execute SQL queries). It cannot directly read data or manage users and API keys."
-                          : "With deploy enabled, this token can create, update, and delete dashboards. It cannot run SQL queries, directly read dashboard data, or manage users and API keys."
-                        : "This token cannot read dashboard data, run SQL queries, or manage users and API keys."}
+                          ? "With deploy enabled, this token can create, update, and delete dashboards and scheduled tasks (which can execute SQL queries). It cannot directly read query results or manage users and API keys."
+                          : "With deploy enabled, this token can create, update, and delete dashboards. It cannot directly read query results or manage users and API keys."
+                        : "This token cannot directly read query results or manage users and API keys."}
                     </p>
                   </div>
                 )

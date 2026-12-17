@@ -52,7 +52,8 @@ func permissionsContain(perms []string, permission string) bool {
 		if p == permission {
 			return true
 		}
-		if permission == PermissionDeployDryRun && p == PermissionDeploy {
+		// deploy implies deploy:validate; deploy:dry-run is its legacy name.
+		if permission == PermissionDeployValidate && (p == PermissionDeploy || p == PermissionDeployDryRunLegacy) {
 			return true
 		}
 	}

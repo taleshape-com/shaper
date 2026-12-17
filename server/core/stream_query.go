@@ -133,8 +133,8 @@ func prepareDownloadQuery(
 		return nil, nil, "", "", "", fmt.Errorf("dashboard '%s' has no query for query index: %d", dashboardID, queryID)
 	}
 	query := sqls[queryID]
-	if err := ValidateDashboardStatement(app, query); err != nil {
-		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d: %s", queryID+1, err.Error())
+	if err := checkDashboardStatement(app, queryID, query); err != nil {
+		return nil, nil, "", "", "", err
 	}
 
 	conn, inPgTx, cleanup, err := app.getDashboardConn(ctx, variables)
@@ -226,7 +226,7 @@ func StreamSQLToCSV(
 	writer io.Writer,
 ) error {
 	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
-		return fmt.Errorf("disallowed SQL statement: %s", err.Error())
+		return err
 	}
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
@@ -289,7 +289,7 @@ func StreamSQLToJSON(
 	writer io.Writer,
 ) error {
 	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
-		return fmt.Errorf("disallowed SQL statement: %s", err.Error())
+		return err
 	}
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
