@@ -387,6 +387,23 @@ func TestValidateDashboard_LeakPrevention(t *testing.T) {
 					`,
 				},
 				{
+					name: "query_table hidden behind temp macro alias oracle",
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						CREATE OR REPLACE TEMP MACRO m(x) AS TABLE FROM query_table(x);
+						SELECT 1 AS a, 2 AS b, 3 AS t, 4 AS z, * FROM m(getvariable('c'));
+					`,
+				},
+				{
+					name:       "query_table hidden behind temp macro alias oracle in StaticOnly mode",
+					staticOnly: true,
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						CREATE OR REPLACE TEMP MACRO m(x) AS TABLE FROM query_table(x);
+						SELECT 1 AS a, 2 AS b, 3 AS t, 4 AS z, * FROM m(getvariable('c'));
+					`,
+				},
+				{
 					name: "struct bracket lookup alias oracle",
 					sql: `
 						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);

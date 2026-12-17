@@ -93,6 +93,11 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 	}
 
 	taintedByPivot := false
+	// A dynamic catalog lookup can be wrapped in a temp macro or view and then
+	// called from a later query whose text no longer names the lookup
+	// function. Once any query in the document uses one, treat every later
+	// query as a dynamic lookup too.
+	taintedByDynamicLookup := false
 
 	makeRunner := func(conn *sqlx.Conn) func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
 		return func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
@@ -102,6 +107,10 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 				taintedByPivot = true
 			}
 			pivotSensitive := usesPivot || taintedByPivot
+			if usesDynamicCatalogLookup(sqlString) {
+				taintedByDynamicLookup = true
+			}
+			dynamicLookup := taintedByDynamicLookup
 
 			varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
 			if varPrefix != "" {
@@ -134,7 +143,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 						return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, prepErr)
 					}
 					return nil, nil, &safeValidationError{
-						msg: formatPhase1Error(queryNum, prepErr, sqlString, pivotSensitive),
+						msg: formatPhase1Error(queryNum, prepErr, sqlString, pivotSensitive, dynamicLookup),
 					}
 				}
 				_ = stmt.Close()
@@ -288,7 +297,7 @@ func isNonPreparableSideEffect(sqlString string) bool {
 	return false
 }
 
-func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive bool) string {
+func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive, dynamicLookup bool) string {
 	msg := strings.TrimSpace(err.Error())
 
 	// True SQL syntax errors are already caught before Phase 1 by
@@ -303,7 +312,7 @@ func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive
 
 	// Safe compile-time catalog/binder/unsupported-feature errors.
 	if hasDuckDBErrorPrefix(msg, "Catalog Error:", "Binder Error:", "Not implemented Error:") {
-		return sanitizeBindError(queryNum, msg, sqlString, pivotSensitive)
+		return sanitizeBindError(queryNum, msg, sqlString, pivotSensitive, dynamicLookup)
 	}
 
 	// Safe compile-time type-level conversion errors (e.g. casting an incompatible
@@ -352,8 +361,12 @@ func extractSQLTokens(sqlString string) map[string]bool {
 	return tokens
 }
 
-func sanitizeBindError(queryNum int, msg string, sqlString string, pivotSensitive bool) string {
-	dynamicLookup := usesDynamicCatalogLookup(sqlString) || strings.Contains(msg, "Could not find key")
+// sanitizeBindError redacts identifiers in a Binder/Catalog error. dynamicLookup
+// must be true when this query, or an earlier query in the same document (which
+// may have wrapped the lookup in a macro or view), calls a dynamic catalog
+// lookup function.
+func sanitizeBindError(queryNum int, msg string, sqlString string, pivotSensitive, dynamicLookup bool) string {
+	dynamicLookup = dynamicLookup || usesDynamicCatalogLookup(sqlString) || strings.Contains(msg, "Could not find key")
 
 	// Strip candidate lists and suggestions on PIVOT-tainted queries (which can
 	// enumerate data-derived column names) and on dynamic catalog/key lookups
