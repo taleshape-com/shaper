@@ -98,6 +98,11 @@ func readerConnStr(adminConnStr string) string {
 
 func newTestAppWithPgAttach(t *testing.T, pgConnStr string, attachOptions string, opts ...func(*App)) *App {
 	t.Helper()
+	return newTestAppWithPgInitSQL(t, pgConnStr, attachOptions, "", opts...)
+}
+
+func newTestAppWithPgInitSQL(t *testing.T, pgConnStr string, attachOptions string, extraInitSQL string, opts ...func(*App)) *App {
+	t.Helper()
 
 	sdb, err := sqlx.Open("sqlite", ":memory:")
 	require.NoError(t, err)
@@ -112,7 +117,7 @@ func newTestAppWithPgAttach(t *testing.T, pgConnStr string, attachOptions string
 	ddb.SetMaxIdleConns(0)
 	t.Cleanup(func() { ddb.Close() })
 
-	initSQL := fmt.Sprintf("INSTALL postgres; LOAD postgres; ATTACH '%s' AS pgdb (%s);", pgConnStr, attachOptions)
+	initSQL := fmt.Sprintf("INSTALL postgres; LOAD postgres; ATTACH '%s' AS pgdb (%s); %s", pgConnStr, attachOptions, extraInitSQL)
 	_, err = ddb.Exec(initSQL)
 	require.NoError(t, err)
 
@@ -309,6 +314,48 @@ func TestPgSessionVarsIntegration(t *testing.T) {
 		rowsB := resB.Sections[0].Queries[0].Rows
 		require.Len(t, rowsB, 1)
 		assert.Equal(t, "tenant-b", rowsB[0][0])
+	})
+
+	t.Run("works with enable_external_access disabled in init-sql", func(t *testing.T) {
+		app := newTestAppWithPgInitSQL(t, readerConn, "TYPE POSTGRES", "SET enable_external_access = false;")
+		ctx := context.Background()
+
+		var externalAccess, ctidScan string
+		require.NoError(t, app.DuckDB.QueryRowContext(ctx,
+			"SELECT value FROM duckdb_settings() WHERE name = 'enable_external_access'").Scan(&externalAccess))
+		require.Equal(t, "false", externalAccess)
+		require.NoError(t, app.DuckDB.QueryRowContext(ctx,
+			"SELECT value FROM duckdb_settings() WHERE name = 'pg_use_ctid_scan'").Scan(&ctidScan))
+		assert.Equal(t, "false", ctidScan)
+
+		conn, err := app.DuckDB.Connx(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "BEGIN READ ONLY;")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "SELECT * FROM postgres_query('pgdb', 'SELECT set_config(''shaper.tenant_id'', ''tenant-b'', true)')")
+		require.NoError(t, err)
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT count(*) FROM pgdb.public.tenants").Scan(&count))
+		assert.Equal(t, 1, count)
+		_, err = conn.ExecContext(ctx, "ROLLBACK;")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "BEGIN;")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "COMMIT;")
+		require.NoError(t, err)
+
+		dashSQL := "SELECT tenant_id, data FROM pgdb.public.tenants ORDER BY data;"
+		res, err := QueryDashboard(app, ctx, DashboardQuery{
+			ID: "noext-a", Content: dashSQL,
+		}, url.Values{}, map[string]any{"tenant_id": "tenant-a"})
+		require.NoError(t, err)
+		require.Len(t, res.Sections, 1)
+		rows := res.Sections[0].Queries[0].Rows
+		require.Len(t, rows, 2)
+		for _, row := range rows {
+			assert.Equal(t, "tenant-a", row[0])
+		}
 	})
 
 	t.Run("array variables prevent comma injection into PG text[] RLS", func(t *testing.T) {
