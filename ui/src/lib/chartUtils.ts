@@ -1035,8 +1035,9 @@ export function getContinuousAxisLabelValues ({
     }
     return [values[Math.floor(count / 2)]];
   }
+  // Round values (numbers, durations, time of day): labels on multiples of the step.
   const firstUnits = first / typicalDelta;
-  const alignedOffset = alignToValue && Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
+  const alignedOffset = Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
     ? (((-Math.round(firstUnits)) % step) + step) % step
     : undefined;
   const offset = alignedOffset !== undefined && alignedOffset <= lastGrid
@@ -1045,15 +1046,10 @@ export function getContinuousAxisLabelValues ({
   const result: number[] = [];
   let lastPx = -Infinity;
   for (let target = offset; target <= lastGrid; target += step) {
-    let value = hasGaps
-      ? findNearestGridValue(gridPositions, gridValues, target, 0)
+    // A grid position without data is labeled with its exact value (e.g. 18:00 without a bar).
+    const value = hasGaps
+      ? findNearestGridValue(gridPositions, gridValues, target, 0) ?? first + target * typicalDelta
       : values[target];
-    if (value === undefined && alignToValue) {
-      value = first + target * typicalDelta;
-    }
-    if (value === undefined) {
-      continue;
-    }
     const px = (value - first) * pxPerUnit;
     // Guard against irregular data where grid positions end up closer than a label width.
     if (px - lastPx < minDistancePx) {
