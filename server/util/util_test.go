@@ -234,3 +234,21 @@ func TestStripSQLCommentsStringLiterals(t *testing.T) {
 	assert.Equal(t, `SELECT "a--b" `, StripSQLComments(`SELECT "a--b" -- c`))
 	assert.Equal(t, "SELECT 1 \rSELECT 2", StripSQLComments("SELECT 1 -- c\rSELECT 2"))
 }
+
+func TestSQLLexerHelpersBoundsAndLineComments(t *testing.T) {
+	// Out-of-bounds indices must not panic.
+	for _, idx := range []int{-1, 0, 5} {
+		kind, end, closed := SQLQuotedSpan("", idx)
+		assert.Equal(t, SQLQuoteNone, kind)
+		assert.Equal(t, idx, end)
+		assert.False(t, closed)
+		assert.Equal(t, idx, SQLBlockCommentEnd("", idx))
+		assert.Equal(t, idx, SQLLineCommentEnd("", idx))
+	}
+
+	// SQLLineCommentEnd stops before \n or \r, or at EOF.
+	assert.Equal(t, 6, SQLLineCommentEnd("-- abc\nSELECT 1", 0))
+	assert.Equal(t, 6, SQLLineCommentEnd("-- abc\rSELECT 1", 0))
+	assert.Equal(t, 6, SQLLineCommentEnd("-- abc", 0))
+	assert.Equal(t, 0, SQLLineCommentEnd("- not a comment", 0))
+}

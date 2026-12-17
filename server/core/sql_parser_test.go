@@ -71,6 +71,7 @@ func TestCheckStatement(t *testing.T) {
 		{"disallowed statement", "CREATE TABLE t (a INT)", errDisallowedStatement},
 		{"comment-only input", "/* only a comment */", errDisallowedStatement},
 		{"semicolon-only input", ";", errDisallowedStatement},
+		{"nul byte truncation attempt", "SELECT 1\x00; DROP TABLE users", errNulByte},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -137,4 +138,15 @@ func TestBlockedDuckDBFunctions(t *testing.T) {
 	// Column names and strings matching a blocked function are fine.
 	assert.True(t, IsAllowedStatement(app, "SELECT read_text FROM (SELECT 1 AS read_text)"))
 	assert.True(t, IsAllowedStatement(app, "SELECT 'query_table(x)' AS s"))
+
+	// Unnormalized struct entries still match case-insensitively.
+	rawApp := &App{BlockedDuckDBFunctions: []string{" QUERY_TABLE "}}
+	assert.False(t, IsAllowedStatement(rawApp, "SELECT * FROM query_table('t')"))
+
+	// Explicit --blocked-duckdb-functions takes precedence over deprecated --allowed-sql-functions.
+	precedenceApp := &App{
+		AllowedSQLFunctions:    []string{"query"},
+		BlockedDuckDBFunctions: []string{"query"},
+	}
+	assert.False(t, IsAllowedStatement(precedenceApp, "SELECT * FROM query('SELECT 1')"))
 }

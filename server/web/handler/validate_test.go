@@ -308,6 +308,7 @@ func TestValidateScopedTokenBlocksBypassAndLeaks(t *testing.T) {
 		t.Fatalf("write secret file: %v", err)
 	}
 	logTarget := filepath.Join(tmpDir, "should_not_exist.log")
+	profTarget := filepath.Join(tmpDir, "should_not_exist.json")
 
 	scopedActor := &core.Actor{
 		Type:        core.ActorUser,
@@ -386,6 +387,10 @@ func TestValidateScopedTokenBlocksBypassAndLeaks(t *testing.T) {
 			name: "CALL enable_logging blocked",
 			sql:  `CALL enable_logging(storage='file', storage_config={'path': '` + logTarget + `'});`,
 		},
+		{
+			name: "CALL enable_profiling blocked",
+			sql:  `CALL enable_profiling(format='json', save_location='` + profTarget + `'); SELECT 1;`,
+		},
 	}
 
 	for _, tc := range payloads {
@@ -412,5 +417,8 @@ func TestValidateScopedTokenBlocksBypassAndLeaks(t *testing.T) {
 	}
 	if _, err := os.Stat(logTarget); !os.IsNotExist(err) {
 		t.Fatalf("enable_logging created path on filesystem: %v", err)
+	}
+	if _, err := os.Stat(profTarget); !os.IsNotExist(err) {
+		t.Fatalf("enable_profiling created path on filesystem: %v", err)
 	}
 }

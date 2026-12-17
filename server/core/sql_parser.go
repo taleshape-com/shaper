@@ -21,7 +21,10 @@ var sqlParser struct {
 	err  error
 }
 
-var errMultipleStatements = errors.New("SQL contains more than one statement")
+var (
+	errMultipleStatements = errors.New("SQL contains more than one statement")
+	errNulByte            = errors.New("SQL contains NUL byte")
+)
 
 // countSQLStatements returns how many statements DuckDB's parser finds in sql.
 //
@@ -83,6 +86,11 @@ func countSQLStatements(sql string) (int, error) {
 // checkSingleStatement returns an error unless DuckDB executes sql as a single
 // statement written by the user. Parse errors are returned as-is (fail closed).
 func checkSingleStatement(sql string) error {
+	// Reject NUL bytes because DuckDB's C API truncates strings at '\x00',
+	// whereas Go-side SQL scanners inspect the full string.
+	if strings.ContainsRune(sql, 0) {
+		return errNulByte
+	}
 	n, err := countSQLStatements(sql)
 	if err != nil {
 		return err

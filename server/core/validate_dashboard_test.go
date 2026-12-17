@@ -4,6 +4,8 @@ package core
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -330,6 +332,14 @@ func TestValidateDashboard_LeakPrevention(t *testing.T) {
 					CREATE TEMP MACRO leak_macro() AS (SELECT current_setting(getvariable('x')));
 				`,
 			},
+			{
+				name: "PIVOT struct CAST unimplemented type error never leaks pivoted column names",
+				sql:  `SELECT CAST(r AS INT) FROM (PIVOT (SELECT secret AS k, 1 AS v FROM secrets) ON k USING sum(v)) AS r;`,
+			},
+			{
+				name: "PIVOT union_value unsupported type error never leaks pivoted column names",
+				sql:  `SELECT union_value(x := r) FROM (PIVOT (SELECT secret AS k, 1 AS v FROM secrets) ON k USING sum(v)) AS r;`,
+			},
 		}
 
 		for _, tc := range leakPayloads {
@@ -345,6 +355,59 @@ func TestValidateDashboard_LeakPrevention(t *testing.T) {
 				assert.NotContains(t, lowerErr, "tricky", "leaked tricky secret prefix in %q", err.Error())
 			})
 		}
+
+		t.Run("read_json_auto struct CAST error never leaks JSON keys", func(t *testing.T) {
+			jsonSecretKey := "TOPSECRET_JSON_KEY_42"
+			jsonPath := filepath.Join(t.TempDir(), "secret.json")
+			require.NoError(t, os.WriteFile(jsonPath, []byte(`{"`+jsonSecretKey+`": 1}`), 0o600))
+			err := ValidateDashboard(app, ctx, `SELECT CAST(r AS INT) FROM read_json_auto('`+jsonPath+`') AS r;`, redactedOpts)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), jsonSecretKey)
+		})
+
+		t.Run("SQL aliases cannot act as a character/dictionary oracle for dynamic lookups", func(t *testing.T) {
+			oracleCases := []struct {
+				name       string
+				staticOnly bool
+				sql        string
+			}{
+				{
+					name: "query_table alias oracle",
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						SELECT 1 AS a, 2 AS b, 3 AS t, 4 AS z, * FROM query_table(getvariable('c'));
+					`,
+				},
+				{
+					name:       "query_table alias oracle in StaticOnly mode",
+					staticOnly: true,
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						SELECT 1 AS a, 2 AS b, 3 AS t, 4 AS z, * FROM query_table(getvariable('c'));
+					`,
+				},
+				{
+					name: "struct bracket lookup alias oracle",
+					sql: `
+						SET VARIABLE c = (SELECT SUBSTRING(secret, 1, 1) FROM secrets LIMIT 1);
+						SELECT 1 AS a, 2 AS t, ({'z': 1})[getvariable('c')];
+					`,
+				},
+			}
+			for _, tc := range oracleCases {
+				t.Run(tc.name, func(t *testing.T) {
+					err := ValidateDashboard(app, ctx, tc.sql, ValidateOptions{
+						RedactDataErrors: true,
+						StaticOnly:       tc.staticOnly,
+					})
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "<redacted>")
+					assert.NotContains(t, err.Error(), "Table with name T")
+					assert.NotContains(t, err.Error(), `key "T"`)
+					assert.NotContains(t, strings.ToLower(err.Error()), "did you mean")
+				})
+			}
+		})
 	})
 }
 

@@ -115,11 +115,21 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Not Query Function", "SELECT my_query(1) FROM t", true},
 		{"JSON Execute Serialized SQL", "SELECT * FROM json_execute_serialized_sql('{}')", false},
 
-		// Global logging and checkpoint side-effect functions (blocked)
+		// Global logging, profiling, parser, encryption-key, and checkpoint side-effect functions (blocked)
 		{"Enable Logging", "CALL enable_logging(storage='file', storage_config={'path': '/tmp/x'})", false},
 		{"Disable Logging", "CALL disable_logging()", false},
+		{"Truncate DuckDB Logs", "CALL truncate_duckdb_logs()", false},
+		{"Enable Profiling", "CALL enable_profiling(format='json', save_location='/tmp/p.json')", false},
+		{"Disable Profiling", "CALL disable_profiling()", false},
+		{"Enable PEG Parser", "CALL enable_peg_parser()", false},
+		{"Disable PEG Parser", "CALL disable_peg_parser()", false},
+		{"Add Parquet Key", "CALL add_parquet_key('k1', '0123456789112345')", false},
 		{"Checkpoint", "CALL checkpoint()", false},
 		{"Force Checkpoint", "CALL force_checkpoint()", false},
+
+		// Line comment inside WITH CTE must not bypass allow-list via findClosingParen
+		{"With CTE Line Comment Delete Bypass", "WITH t AS (\nSELECT 1 -- ) SELECT 1\n) DELETE FROM users", false},
+		{"With CTE CR Line Comment Insert Bypass", "WITH t AS (\rSELECT 1 -- ) SELECT 1\r) INSERT INTO users VALUES (1)", false},
 
 		// set_config blocked (prevents overriding PostgreSQL session variables)
 		{"Set Config Direct", "SELECT set_config('shaper.tenant_id', 'evil', true)", false},

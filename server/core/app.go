@@ -140,6 +140,7 @@ func New(
 	noPgSessionVars bool,
 	pgSessionVarsPrefix string,
 	allowedSQLFunctions string,
+	blockedDuckDBFunctions string,
 ) (*App, error) {
 	if adminEmail != "" && ssoLoginURL != "" {
 		return nil, fmt.Errorf("cannot set admin-email and sso-login-url at the same time")
@@ -276,6 +277,13 @@ func New(
 			logger.Warn("DEPRECATED: --allowed-sql-functions is set; allowing blocked SQL functions weakens dashboard SQL validation and will be removed in a future release", slog.Any("functions", allowedSQLFuncs))
 		}
 	}
+	blockedSQLFuncs, err := ParseBlockedDuckDBFunctions(blockedDuckDBFunctions)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --blocked-duckdb-functions: %w", err)
+	}
+	if len(blockedSQLFuncs) > 0 {
+		logger.Info("Blocked DuckDB functions configured", slog.Any("functions", blockedSQLFuncs))
+	}
 
 	app := &App{
 		Name:                        name,
@@ -288,6 +296,7 @@ func New(
 		DuckDBSecretDir:             duckDBSecretDir,
 		AllowedDuckDBExtensions:     allowedExts,
 		NoDuckDBCommunityExtensions: noDuckDBCommunityExtensions,
+		BlockedDuckDBFunctions:      blockedSQLFuncs,
 		InitSQL:                     initSQL,
 		Logger:                      logger,
 		LoginRequired:               loginRequired,

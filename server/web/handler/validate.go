@@ -14,8 +14,9 @@ import (
 type ValidateRequest struct {
 	Type string `json:"type"`
 	SQL  string `json:"sql"`
-	// StaticOnly only binds/plans queries without executing data-reading
-	// statements. Side-effect statements (e.g. SET VARIABLE) still run.
+	// StaticOnly only binds/plans data-reading queries without executing them.
+	// Side-effect statements (e.g. SET VARIABLE, CREATE TEMP TABLE/VIEW, CALL)
+	// still execute so later statements can bind against them.
 	StaticOnly bool `json:"staticOnly,omitempty"`
 	// DryRun is the deprecated name of StaticOnly.
 	DryRun bool `json:"dryRun,omitempty"`

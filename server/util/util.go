@@ -126,6 +126,9 @@ func dollarQuoteTag(sql string, i int) string {
 // on where literals end. Otherwise a semicolon, comment marker or function
 // call inside a literal could be treated as code, or the other way around.
 func SQLQuotedSpan(sql string, i int) (kind SQLQuoteKind, end int, closed bool) {
+	if i < 0 || i >= len(sql) {
+		return SQLQuoteNone, i, false
+	}
 	switch sql[i] {
 	case '\'':
 		escape := isEscapeStringQuote(sql, i)
@@ -170,7 +173,7 @@ func SQLQuotedSpan(sql string, i int) (kind SQLQuoteKind, end int, closed bool) 
 // SQLBlockCommentEnd returns the index just past the (possibly nested) block
 // comment starting at sql[i], or i if no block comment starts there.
 func SQLBlockCommentEnd(sql string, i int) int {
-	if sql[i] != '/' || i+1 >= len(sql) || sql[i+1] != '*' {
+	if i < 0 || i+1 >= len(sql) || sql[i] != '/' || sql[i+1] != '*' {
 		return i
 	}
 	depth := 1
@@ -185,6 +188,20 @@ func SQLBlockCommentEnd(sql string, i int) int {
 		} else {
 			j++
 		}
+	}
+	return j
+}
+
+// SQLLineCommentEnd returns the index just past the body of a -- line comment
+// starting at sql[i] (stopping before the terminating \n or \r, or at len(sql)),
+// or i if no line comment starts there.
+func SQLLineCommentEnd(sql string, i int) int {
+	if i < 0 || i+1 >= len(sql) || sql[i] != '-' || sql[i+1] != '-' {
+		return i
+	}
+	j := i + 2
+	for j < len(sql) && sql[j] != '\n' && sql[j] != '\r' {
+		j++
 	}
 	return j
 }
@@ -209,13 +226,8 @@ func StripSQLComments(sql string) string {
 		}
 
 		// Line comment: skip to end of line (\n or \r), keeping the line break
-		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
-			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
-				i++
-			}
-			if i < len(sql) {
-				result.WriteByte(sql[i])
-			}
+		if end := SQLLineCommentEnd(sql, i); end != i {
+			i = end - 1
 			continue
 		}
 

@@ -193,9 +193,10 @@ func matchesPrefix(upperSql string, prefix []string) bool {
 // blocked in dashboards (unless explicitly re-enabled via the deprecated
 // --allowed-sql-functions flag): DML/attachment on remote databases, dynamic
 // SQL execution (which bypasses static SQL validation), session configuration
-// mutation (set_config), mutating global DuckDB logging/checkpoint state or
-// writing log files on the server filesystem, or intentional error raising
-// (which could exfiltrate data through error output).
+// mutation (set_config), mutating global/session DuckDB logging, profiling,
+// parser, encryption-key, or checkpoint state or writing files on the server
+// filesystem, or intentional error raising (which could exfiltrate data through
+// error output).
 var disallowedDashboardFunctions = []string{
 	"postgres_execute",
 	"postgres_attach",
@@ -209,6 +210,12 @@ var disallowedDashboardFunctions = []string{
 	"json_execute_serialized_sql",
 	"enable_logging",
 	"disable_logging",
+	"truncate_duckdb_logs",
+	"enable_profiling",
+	"disable_profiling",
+	"enable_peg_parser",
+	"disable_peg_parser",
+	"add_parquet_key",
 	"checkpoint",
 	"force_checkpoint",
 }
@@ -262,13 +269,9 @@ func stripStringsAndComments(sql string) string {
 		}
 
 		// Line comment: replace through end of line (\n or \r)
-		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' {
-			end := strings.IndexAny(sql[i:], "\n\r")
-			if end < 0 {
-				end = len(sql) - i
-			}
-			blank(sql[i : i+end])
-			i += end - 1
+		if end := util.SQLLineCommentEnd(sql, i); end != i {
+			blank(sql[i:end])
+			i = end - 1
 			continue
 		}
 
@@ -364,8 +367,12 @@ func checkDisallowedFunctions(app *App, sql string) error {
 	}
 	if app != nil {
 		for _, fn := range app.BlockedDuckDBFunctions {
-			if matchesFunctionCall(lower, fn) {
-				return fmt.Errorf("function %q is not allowed in dashboards", fn)
+			normalized := strings.ToLower(strings.TrimSpace(fn))
+			if normalized == "" {
+				continue
+			}
+			if matchesFunctionCall(lower, normalized) {
+				return fmt.Errorf("function %q is not allowed in dashboards", normalized)
 			}
 		}
 	}
@@ -405,6 +412,8 @@ func checkDashboardStatement(app *App, queryIndex int, sql string) error {
 		return fmt.Errorf("Disallowed SQL statement in query %d: %s", queryIndex+1, disallowed.reason)
 	case errors.Is(err, errMultipleStatements):
 		return fmt.Errorf("Disallowed SQL statement in query %d: DuckDB parses it as more than one statement; check the string quoting", queryIndex+1)
+	case errors.Is(err, errNulByte):
+		return fmt.Errorf("Disallowed SQL statement in query %d: %s", queryIndex+1, err.Error())
 	default:
 		return &safeValidationError{msg: fmt.Sprintf("Error in query %d: %s", queryIndex+1, err.Error())}
 	}
@@ -874,6 +883,10 @@ func findClosingParen(sql string, startPos int) (int, error) {
 			continue
 		}
 		if end := util.SQLBlockCommentEnd(sql, i); end != i {
+			i = end - 1
+			continue
+		}
+		if end := util.SQLLineCommentEnd(sql, i); end != i {
 			i = end - 1
 			continue
 		}

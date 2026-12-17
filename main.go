@@ -1046,8 +1046,7 @@ func Run(cfg Config) func(context.Context) {
 
 	cssStore := web.NewCustomCSSStore(cfg.CustomCSSFile, inlineCSS, cfg.CustomCSS, initialModTime, logger)
 
-	blockedFunctions, err := core.ParseBlockedDuckDBFunctions(cfg.BlockedDuckDBFunctions)
-	if err != nil {
+	if _, err := core.ParseBlockedDuckDBFunctions(cfg.BlockedDuckDBFunctions); err != nil {
 		logger.Error("Invalid --blocked-duckdb-functions", slog.Any("error", err))
 		os.Exit(1)
 	}
@@ -1244,14 +1243,11 @@ func Run(cfg Config) func(context.Context) {
 		cfg.NoPgSessionVars,
 		cfg.PgSessionVarsPrefix,
 		cfg.AllowedSQLFunctions,
+		cfg.BlockedDuckDBFunctions,
 	)
 	if err != nil {
 		logger.Error("Failed to create application core", slog.Any("error", err))
 		os.Exit(1)
-	}
-	if len(blockedFunctions) > 0 {
-		app.BlockedDuckDBFunctions = blockedFunctions
-		logger.Info("Blocked DuckDB functions configured", slog.Any("functions", blockedFunctions))
 	}
 
 	// TODO: refactor - comms should be part of core
