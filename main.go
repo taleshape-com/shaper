@@ -128,6 +128,7 @@ type Config struct {
 	DuckDBSecretDir             string
 	AllowedDuckDBExtensions     string
 	NoDuckDBCommunityExtensions bool
+	BlockedDuckDBFunctions      string
 	InitSQL                     string
 	InitSQLFile                 string
 	SnapshotTime                string
@@ -146,6 +147,9 @@ type Config struct {
 	JWTSecret                   string
 	AdminEmail                  string
 	AdminPassword               string
+	NoPgSessionVars             bool
+	PgSessionVarsPrefix         string
+	AllowedSQLFunctions         string
 	Deploy                      string
 }
 
@@ -420,6 +424,9 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	noEdit := flags.BoolLong("no-edit", "Disable editing dashboards via the UI")
 	noAPIKeys := flags.BoolLong("no-api-keys", "Disable API keys")
 	noIngest := flags.BoolLong("no-ingest", "Disable data ingestion")
+	noPgSessionVars := flags.BoolLong("no-pg-session-vars", "Disable automatic PostgreSQL session variable propagation for RLS")
+	pgSessionVarsPrefix := flags.StringLong("pg-session-vars-prefix", "shaper", "Namespace prefix for PostgreSQL session variables (default: shaper)")
+	allowedSQLFunctions := flags.StringLong("allowed-sql-functions", "", "DEPRECATED: Comma-separated list of blocked SQL functions to allow in dashboards (e.g. 'query,postgres_query'). Unsafe escape hatch for migrating existing dashboards; will be removed in a future release.")
 	tlsDomain := flags.StringLong("tls-domain", "", "DEPRECATED: Domain name for TLS certificate")
 	tlsEmail := flags.StringLong("tls-email", "", "DEPRECATED: Email address for Let's Encrypt registration (optional, used for alerting about certificate expiration)")
 	tlsCache := flags.StringLong("tls-cache", "", "DEPRECATED: Path to Let's Encrypt cache directory (default: [--dir]/letsencrypt-cache)")
@@ -440,6 +447,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	duckdbSecretDir := flags.StringLong("duckdb-secret-dir", "", "Override DuckDB secret directory (default: ~/.duckdb/stored_secrets/)")
 	allowedDuckDBExtensions := flags.StringLong("allowed-duckdb-extensions", "", "Comma-separated list of allowed DuckDB extensions (e.g. 'httpfs,parquet,json')")
 	noDuckDBCommunityExtensions := flags.BoolLong("no-duckdb-community-extensions", "Disable installing DuckDB community extensions")
+	blockedDuckDBFunctions := flags.StringLong("blocked-duckdb-functions", "", "Comma-separated list of DuckDB functions that dashboard SQL may not call (e.g. 'query_table,read_text')")
 	deprecatedSchema := flags.StringLong("schema", "_shaper", "DEPRECATED: Was used for system state in DuckDB, not used in Sqlite after data is migrated")
 	jwtExp := flags.DurationLong("jwtexp", 15*time.Minute, "JWT expiration duration")
 	ssoLoginURL := flags.StringLong("sso-login-url", "", "SSO Login URL to redirect users when authentication is missing or expired")
@@ -652,6 +660,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			DuckDBSecretDir:             *duckdbSecretDir,
 			AllowedDuckDBExtensions:     *allowedDuckDBExtensions,
 			NoDuckDBCommunityExtensions: *noDuckDBCommunityExtensions,
+			BlockedDuckDBFunctions:      *blockedDuckDBFunctions,
 			InitSQL:                     *initSQL,
 			InitSQLFile:                 initSQLFilePath,
 			SnapshotTime:                *snapshotTime,
@@ -670,6 +679,9 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			JWTSecret:                   *jwtSecret,
 			AdminEmail:                  *adminEmail,
 			AdminPassword:               *adminPassword,
+			NoPgSessionVars:             *noPgSessionVars,
+			PgSessionVarsPrefix:         *pgSessionVarsPrefix,
+			AllowedSQLFunctions:         *allowedSQLFunctions,
 			Deploy:                      *deployDir,
 		}
 		signals.HandleInterrupt(Run(config))
@@ -1034,6 +1046,11 @@ func Run(cfg Config) func(context.Context) {
 
 	cssStore := web.NewCustomCSSStore(cfg.CustomCSSFile, inlineCSS, cfg.CustomCSS, initialModTime, logger)
 
+	if _, err := core.ParseBlockedDuckDBFunctions(cfg.BlockedDuckDBFunctions); err != nil {
+		logger.Error("Invalid --blocked-duckdb-functions", slog.Any("error", err))
+		os.Exit(1)
+	}
+
 	// Make sure data directory exists
 	if _, err := os.Stat(cfg.DataDir); os.IsNotExist(err) {
 		err := os.Mkdir(cfg.DataDir, 0755)
@@ -1223,6 +1240,10 @@ func Run(cfg Config) func(context.Context) {
 		cfg.JWTSecret,
 		cfg.AdminEmail,
 		cfg.AdminPassword,
+		cfg.NoPgSessionVars,
+		cfg.PgSessionVarsPrefix,
+		cfg.AllowedSQLFunctions,
+		cfg.BlockedDuckDBFunctions,
 	)
 	if err != nil {
 		logger.Error("Failed to create application core", slog.Any("error", err))

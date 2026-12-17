@@ -608,3 +608,498 @@ export function getMarkLineLabelAlignment (
 
   return { align: "center" };
 }
+
+let measureContext: CanvasRenderingContext2D | null | undefined;
+
+// Measures the rendered width of a text in pixels.
+// Falls back to a rough per-character estimate when no canvas is available.
+export const measureTextWidth = (text: string, font: string): number => {
+  if (measureContext === undefined) {
+    try {
+      measureContext = typeof document !== "undefined"
+        ? document.createElement("canvas").getContext("2d")
+        : null;
+    } catch {
+      measureContext = null;
+    }
+  }
+  if (!measureContext) {
+    return text.length * 7;
+  }
+  measureContext.font = font;
+  return measureContext.measureText(text).width;
+};
+
+export interface CategoryAxisLabelLayout {
+  // Show every (interval + 1)th label, starting at index offset. Use getCategoryLabelInterval for ECharts.
+  interval: number;
+  offset: number;
+  // Max label width in pixels. Longer labels are truncated with an ellipsis.
+  width?: number;
+  rotate: number;
+  // Approximate vertical space the labels take up below the axis, in pixels.
+  labelHeight: number;
+}
+
+const categoryLabelGap = 4;
+const categoryLabelLineHeight = 14;
+const categoryLabelPadding = 4;
+// Minimal horizontal distance between two labels rotated by 45 degrees so their
+// perpendicular distance (step / sqrt(2)) is at least one line height.
+const rotatedLabelStep = Math.ceil(categoryLabelLineHeight * Math.SQRT2);
+const maxRotatedLabelWidth = 120;
+
+// Computes a label layout for a horizontal category axis so labels never overlap.
+// Instead of relying on ECharts hideOverlap (which hides labels irregularly),
+// labels are shown horizontally if they fit, and otherwise rotated by 45 degrees.
+// If there is not enough space for all rotated labels, every n-th label is shown at a regular interval.
+export function getCategoryXAxisLabelLayout ({
+  labelWidths,
+  axisLength,
+}: {
+  labelWidths: number[];
+  axisLength: number;
+}): CategoryAxisLabelLayout {
+  const horizontalLabelHeight = categoryLabelLineHeight + 2 * categoryLabelPadding;
+  const count = labelWidths.length;
+  if (count === 0 || axisLength <= 0) {
+    return { interval: 0, offset: 0, rotate: 0, labelHeight: horizontalLabelHeight };
+  }
+  const slot = axisLength / count;
+  let maxWidth = 0;
+  for (let i = 0; i < count; i++) {
+    if (labelWidths[i] > maxWidth) {
+      maxWidth = labelWidths[i];
+    }
+  }
+  if (maxWidth + categoryLabelGap <= slot) {
+    return { interval: 0, offset: 0, rotate: 0, labelHeight: horizontalLabelHeight };
+  }
+  // Short labels (e.g. day numbers) often fit as many labels horizontally as rotated, and are easier to read.
+  const horizontalInterval = Math.ceil((maxWidth + categoryLabelGap) / slot) - 1;
+  const rotatedInterval = Math.max(0, Math.ceil(rotatedLabelStep / slot) - 1);
+  if (horizontalInterval <= rotatedInterval) {
+    const interval = getEndAlignedLabelStep(count - 1, horizontalInterval + 1) - 1;
+    return {
+      interval,
+      offset: getBalancedLabelOffset(count - 1, interval + 1),
+      rotate: 0,
+      labelHeight: horizontalLabelHeight,
+    };
+  }
+  const interval = getEndAlignedLabelStep(count - 1, rotatedInterval + 1) - 1;
+  // Size labelHeight (and thus axis nameGap) from visible labels only so hidden wide
+  // labels do not push the axis name past the bottom of the chart container.
+  const step = interval + 1;
+  const offset = getBalancedLabelOffset(count - 1, step);
+  let visibleMaxWidth = 0;
+  for (let i = offset; i < count; i += step) {
+    if (labelWidths[i] > visibleMaxWidth) {
+      visibleMaxWidth = labelWidths[i];
+    }
+  }
+  const rotatedWidth = Math.min(visibleMaxWidth, maxRotatedLabelWidth);
+  return {
+    interval,
+    offset,
+    width: maxRotatedLabelWidth,
+    rotate: 45,
+    labelHeight: Math.ceil(Math.SQRT1_2 * (rotatedWidth + categoryLabelLineHeight)) + 2 * categoryLabelPadding,
+  };
+}
+
+// Default ECharts distance between axis line and axis labels.
+const axisLabelMargin = 8;
+const defaultAxisNameGap = 36;
+
+// Returns the nameGap for an x axis so the axis name does not overlap rotated labels.
+export const getCategoryXAxisNameGap = (layout: CategoryAxisLabelLayout | undefined): number => {
+  if (!layout || layout.rotate === 0) {
+    return defaultAxisNameGap;
+  }
+  return Math.max(defaultAxisNameGap, axisLabelMargin + layout.labelHeight + categoryLabelLineHeight);
+};
+
+export interface CategoryYAxisLabelLayout {
+  // Show every (interval + 1)th label, starting at index offset. Use getCategoryLabelInterval for ECharts.
+  interval: number;
+  offset: number;
+  fontSize: number;
+}
+
+// lineHeight equals fontSize: ECharts label boxes are fontSize tall, so neighbors touch but never overlap.
+// Extra leading made dense axes (e.g. 14 categories in ~155px) fall back to every 2nd label.
+const categoryYAxisLabelLevels = [
+  { fontSize: 12, lineHeight: 12 },
+  { fontSize: 11, lineHeight: 11 },
+];
+
+// Computes the label layout for a vertical category axis so labels never overlap.
+// Reserves lineHeight per label; if they do not fit, a smaller font
+// is tried before falling back to showing every n-th label.
+export function getCategoryYAxisLabelLayout (count: number, axisLength: number): CategoryYAxisLabelLayout {
+  const defaultLevel = categoryYAxisLabelLevels[0];
+  if (count === 0 || axisLength <= 0) {
+    return { interval: 0, offset: 0, fontSize: defaultLevel.fontSize };
+  }
+  for (const level of categoryYAxisLabelLevels) {
+    if (level.lineHeight * count <= axisLength) {
+      return { interval: 0, offset: 0, fontSize: level.fontSize };
+    }
+  }
+  const smallest = categoryYAxisLabelLevels[categoryYAxisLabelLevels.length - 1];
+  const interval = getEndAlignedLabelStep(count - 1, Math.ceil((smallest.lineHeight * count) / axisLength)) - 1;
+  return {
+    interval,
+    offset: getBalancedLabelOffset(count - 1, interval + 1),
+    fontSize: smallest.fontSize,
+  };
+}
+
+// Measures the rendered length in pixels of a category axis with at least two categories.
+export const measureCategoryAxisLength = (
+  chart: ECharts,
+  axis: "x" | "y",
+  count: number,
+): number | undefined => {
+  if (count < 2) {
+    return undefined;
+  }
+  try {
+    if (typeof chart.isDisposed === "function" && chart.isDisposed()) {
+      return undefined;
+    }
+    const finder = axis === "x" ? { xAxisIndex: 0 } : { yAxisIndex: 0 };
+    const first = chart.convertToPixel(finder, 0);
+    const last = chart.convertToPixel(finder, count - 1);
+    if (typeof first !== "number" || typeof last !== "number" || isNaN(first) || isNaN(last)) {
+      return undefined;
+    }
+    const slot = Math.abs(last - first) / (count - 1);
+    const length = slot * count;
+    return length > 0 ? length : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+// Measures the rendered pixel distance between two values on a continuous (time or value) axis.
+export const measureContinuousAxisSpan = (
+  chart: ECharts,
+  axis: "x" | "y",
+  first: number,
+  last: number,
+): number | undefined => {
+  if (!(last > first)) {
+    return undefined;
+  }
+  try {
+    if (typeof chart.isDisposed === "function" && chart.isDisposed()) {
+      return undefined;
+    }
+    const finder = axis === "x" ? { xAxisIndex: 0 } : { yAxisIndex: 0 };
+    const a = chart.convertToPixel(finder, first);
+    const b = chart.convertToPixel(finder, last);
+    if (typeof a !== "number" || typeof b !== "number" || isNaN(a) || isNaN(b)) {
+      return undefined;
+    }
+    const span = Math.abs(b - a);
+    return span > 0 ? span : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+// Horizontal space between two neighboring labels on a continuous axis, in pixels.
+const continuousLabelGap = 8;
+const minuteMs = 60_000;
+const hourMs = 60 * minuteMs;
+const dayMs = 24 * hourMs;
+// Steps (in data points) that produce easy to read sequences for common time resolutions,
+// e.g. every 3rd hour, every 4th week or every quarter.
+const timeLabelSteps: { delta: number; tolerance: number; steps: number[] }[] = [
+  { delta: 1000, tolerance: 0.01, steps: [1, 2, 5, 10, 15, 30, 60, 120, 300, 600] },
+  { delta: minuteMs, tolerance: 0.01, steps: [1, 2, 5, 10, 15, 30, 60, 120, 240, 360, 720] },
+  { delta: hourMs, tolerance: 0.01, steps: [1, 2, 3, 4, 6, 12, 24, 48, 72, 168] },
+  { delta: dayMs, tolerance: 0.05, steps: [1, 2, 7, 14, 28, 56, 91, 122, 182, 364] },
+  { delta: 7 * dayMs, tolerance: 0.05, steps: [1, 2, 4, 13, 26, 52, 104] },
+  { delta: 30.44 * dayMs, tolerance: 0.1, steps: [1, 2, 3, 6, 12, 24, 36, 60] },
+  { delta: 91.3 * dayMs, tolerance: 0.05, steps: [1, 2, 4, 8] },
+  { delta: 365.25 * dayMs, tolerance: 0.01, steps: [1, 2, 5, 10, 20, 25, 50, 100] },
+];
+
+// Returns the smallest 1-2-5 step (1, 2, 5, 10, 20, 50, ...) that is at least minStep.
+const getOneTwoFiveStep = (minStep: number): number => {
+  if (!Number.isFinite(minStep) || minStep <= 1) {
+    return 1;
+  }
+  let magnitude = 1;
+  for (;;) {
+    for (const factor of [1, 2, 5]) {
+      if (factor * magnitude >= minStep) {
+        return factor * magnitude;
+      }
+    }
+    magnitude *= 10;
+  }
+};
+
+const getNiceLabelStep = (minStep: number, typicalDelta: number, isTime: boolean): number => {
+  if (isTime) {
+    for (const unit of timeLabelSteps) {
+      if (Math.abs(typicalDelta - unit.delta) <= unit.tolerance * unit.delta) {
+        const step = unit.steps.find((s) => s >= minStep);
+        if (step !== undefined) {
+          return step;
+        }
+        break;
+      }
+    }
+  }
+  return getOneTwoFiveStep(minStep);
+};
+
+// Returns a step >= minStep (at most 1.5x larger) that labels both the first and the last index,
+// e.g. every 5th of 31 days (1, 6, ..., 31) instead of every 4th (2, 6, ..., 30). Falls back to minStep.
+export function getEndAlignedLabelStep (lastIndex: number, minStep: number): number {
+  if (lastIndex <= 0) {
+    return minStep;
+  }
+  const maxStep = Math.min(Math.floor(minStep * 1.5), lastIndex);
+  for (let step = minStep; step <= maxStep; step++) {
+    if (step > 1 && lastIndex % step === 0) {
+      return step;
+    }
+  }
+  return minStep;
+}
+
+// Offset of the first labeled step so the space left over at the start and end of the axis is balanced.
+// Avoids labeling the first data point while the last few are left without a label.
+export function getBalancedLabelOffset (lastIndex: number, step: number): number {
+  return step <= 1 ? 0 : Math.floor((lastIndex % step) / 2);
+}
+
+// Returns the value in an ascending list closest to target (ties go to the larger value, like Math.round).
+const findNearestValue = (values: number[], target: number): number => {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (values[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (hi === 0) {
+    return values[0];
+  }
+  if (hi === values.length) {
+    return values[values.length - 1];
+  }
+  return target - values[hi - 1] < values[hi] - target ? values[hi - 1] : values[hi];
+};
+
+// Finds the value in a strictly ascending grid-position list closest to target within maxShift.
+// Ties break toward the larger grid position (+shift before -shift).
+const findNearestGridValue = (
+  gridPositions: number[],
+  gridValues: number[],
+  target: number,
+  maxShift: number,
+): number | undefined => {
+  let lo = 0;
+  let hi = gridPositions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (gridPositions[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const rightDist = hi < gridPositions.length ? gridPositions[hi] - target : Infinity;
+  const leftDist = hi > 0 ? target - gridPositions[hi - 1] : Infinity;
+  if (rightDist <= maxShift && rightDist <= leftDist) {
+    return gridValues[hi];
+  }
+  if (leftDist <= maxShift) {
+    return gridValues[hi - 1];
+  }
+  return undefined;
+};
+
+// Picks the data points to label on a continuous x axis (time or number) so labels never overlap
+// and appear at a regular step instead of the irregular gaps left by ECharts hideOverlap.
+// - values must be sorted ascending (numbers or timestamps in ms).
+// - labelWidths are the rendered label widths for each value.
+// - spanPx is the pixel distance between the first and last value on the axis.
+// - Steps are "nice": 1-2-5 for numbers, and for time data multiples that match the resolution
+//   (e.g. 1/2/3/4/6/12 hours, 1/2/4/13/26 weeks, 1/2/3/6/12 months).
+// - With alignToValue (numbers, durations, time of day) labels sit on round values such as
+//   5, 10, 15 or 06:00, 12:00, 18:00. Otherwise the leftover space is split evenly between both ends.
+// When the data has gaps (e.g. no weekends), labels are placed on a regular grid based on the typical
+// distance between points. A grid position without data is labeled with its exact value when alignToValue
+// is set (e.g. 18:00 without a bar), otherwise with the closest data point nearby (e.g. Friday for a Saturday).
+// Returns the values to label.
+export function getContinuousAxisLabelValues ({
+  values,
+  labelWidths,
+  spanPx,
+  isTime = false,
+  alignToValue = false,
+  labelEnds = false,
+}: {
+  values: number[];
+  labelWidths: number[];
+  spanPx: number;
+  // Values are in ms; enables time-aware steps (hours, weeks, months, ...).
+  isTime?: boolean;
+  // Values have a meaningful zero (numbers, durations, time of day) and labels should land on multiples of the step.
+  alignToValue?: boolean;
+  // With alignToValue, also label the first and last value (e.g. 04:00, 06:00, 12:00, 18:00, 21:00).
+  // Round labels too close to either end are dropped.
+  labelEnds?: boolean;
+}): number[] {
+  const count = values.length;
+  if (count <= 1 || spanPx <= 0) {
+    return values;
+  }
+  const first = values[0];
+  const range = values[count - 1] - first;
+  if (!(range > 0)) {
+    return [first];
+  }
+  const pxPerUnit = spanPx / range;
+  const deltas: number[] = [];
+  for (let i = 1; i < count; i++) {
+    deltas.push(values[i] - values[i - 1]);
+  }
+  deltas.sort((a, b) => a - b);
+  const typicalDelta = deltas[Math.floor(deltas.length / 2)];
+  if (!(typicalDelta > 0)) {
+    return [first];
+  }
+  let maxWidth = 0;
+  for (const w of labelWidths) {
+    if (w > maxWidth) {
+      maxWidth = w;
+    }
+  }
+  const minDistancePx = maxWidth + continuousLabelGap;
+  const rawMinStep = Math.ceil(minDistancePx / (typicalDelta * pxPerUnit));
+  if (!Number.isFinite(rawMinStep)) {
+    return [first];
+  }
+  // Data without gaps (e.g. months with 28-31 days) is stepped by index; data with gaps by grid position.
+  const hasGaps = deltas[deltas.length - 1] > 1.5 * typicalDelta;
+  const lastGrid = hasGaps ? Math.round(range / typicalDelta) : count - 1;
+  const step = getNiceLabelStep(rawMinStep, typicalDelta, isTime);
+  const gridPositions: number[] = [];
+  const gridValues: number[] = [];
+  if (hasGaps) {
+    for (let i = 0; i < count; i++) {
+      const gridIndex = Math.round((values[i] - first) / typicalDelta);
+      if (gridPositions.length === 0 || gridPositions[gridPositions.length - 1] !== gridIndex) {
+        gridPositions.push(gridIndex);
+        gridValues.push(values[i]);
+      }
+    }
+  }
+  if (!alignToValue) {
+    // Dates have no round values to align to: label the first and last point and spread as many labels
+    // in between as fit. Each label goes to the data point closest to an evenly spaced position on the
+    // axis, so uneven data (quarters followed by months, missing weekends) still gets evenly spread labels.
+    const maxSegments = Math.min(count - 1, Math.floor(spanPx / minDistancePx));
+    for (let segments = maxSegments; segments >= 1; segments--) {
+      const picked: number[] = [];
+      let lastPx = -Infinity;
+      let fits = true;
+      for (let i = 0; i <= segments; i++) {
+        const value = findNearestValue(values, first + (i * range) / segments);
+        if (picked.length > 0 && value === picked[picked.length - 1]) {
+          continue;
+        }
+        const px = (value - first) * pxPerUnit;
+        if (px - lastPx < minDistancePx) {
+          fits = false;
+          break;
+        }
+        picked.push(value);
+        lastPx = px;
+      }
+      if (fits) {
+        return picked;
+      }
+    }
+    return [values[Math.floor(count / 2)]];
+  }
+  // Round values (numbers, durations, time of day): labels on multiples of the step.
+  const firstUnits = first / typicalDelta;
+  const alignedOffset = Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
+    ? (((-Math.round(firstUnits)) % step) + step) % step
+    : undefined;
+  const offset = alignedOffset !== undefined && alignedOffset <= lastGrid
+    ? alignedOffset
+    : getBalancedLabelOffset(lastGrid, step);
+  const result: number[] = [];
+  let lastPx = -Infinity;
+  for (let target = offset; target <= lastGrid; target += step) {
+    // A grid position without data is labeled with its exact value (e.g. 18:00 without a bar).
+    const value = hasGaps
+      ? findNearestGridValue(gridPositions, gridValues, target, 0) ?? first + target * typicalDelta
+      : values[target];
+    const px = (value - first) * pxPerUnit;
+    // Guard against irregular data where grid positions end up closer than a label width.
+    if (px - lastPx < minDistancePx) {
+      continue;
+    }
+    result.push(value);
+    lastPx = px;
+  }
+  if (labelEnds) {
+    const last = values[count - 1];
+    if (spanPx < minDistancePx) {
+      return [first];
+    }
+    const inner = result.filter((value) =>
+      (value - first) * pxPerUnit >= minDistancePx && (last - value) * pxPerUnit >= minDistancePx);
+    return [first, ...inner, last];
+  }
+  if (result.length === 0) {
+    return [values[Math.floor(count / 2)]];
+  }
+  return result;
+}
+
+// Converts a continuous axis value (number, timestamp string or Date) to a number.
+export const toContinuousNumber = (value: unknown): number =>
+  typeof value === "number" ? value : new Date(value as string | number | Date).getTime();
+
+// Returns the unique valid non-null values of a continuous index column sorted ascending.
+export const getSortedContinuousValues = (rows: Record<string, any>[], index: string): any[] =>
+  Array.from(new Set(rows.map((item) => item[index]).filter((val) => val != null && !Number.isNaN(toContinuousNumber(val)))))
+    .sort((a, b) => toContinuousNumber(a) - toContinuousNumber(b));
+
+// Converts a category label layout to an ECharts axisLabel.interval (number or callback for an offset).
+export const getCategoryLabelInterval = (
+  layout: { interval: number; offset: number } | undefined,
+): number | ((index: number) => boolean) | undefined => {
+  if (!layout) {
+    return undefined;
+  }
+  const { interval, offset } = layout;
+  if (interval === 0 || offset === 0) {
+    return interval;
+  }
+  const step = interval + 1;
+  return (index: number) => index >= offset && (index - offset) % step === 0;
+};
+
+// Whether a category label layout shows the label at index. Use for ECharts showMinLabel/showMaxLabel,
+// which otherwise force (or hide) the first and last label regardless of the interval.
+export const isCategoryLabelShown = (
+  layout: { interval: number; offset: number },
+  index: number,
+): boolean => index >= layout.offset && (index - layout.offset) % (layout.interval + 1) === 0;

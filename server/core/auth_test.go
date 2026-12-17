@@ -61,11 +61,11 @@ func TestActorHasPermission(t *testing.T) {
 	if keyActor.HasPermission(ctx, db, PermissionDeploy) {
 		t.Errorf("API Key should NOT have PermissionDeploy")
 	}
-	if keyActor.HasPermission(ctx, db, PermissionDeployDryRun) {
-		t.Errorf("API Key should NOT have PermissionDeployDryRun")
+	if keyActor.HasPermission(ctx, db, PermissionDeployValidate) {
+		t.Errorf("API Key should NOT have PermissionDeployValidate")
 	}
 
-	// 2a. Test API Key with PermissionDeploy (can deploy AND dry-run deploy)
+	// 2a. Test API Key with PermissionDeploy (can deploy AND validate)
 	deployKeyID := "key-deploy"
 	deployPermsJSON, _ := json.Marshal([]string{PermissionDeploy})
 	_, err = db.Exec(`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -78,25 +78,41 @@ func TestActorHasPermission(t *testing.T) {
 	if !deployKeyActor.HasPermission(ctx, db, PermissionDeploy) {
 		t.Errorf("Deploy API Key should have PermissionDeploy")
 	}
-	if !deployKeyActor.HasPermission(ctx, db, PermissionDeployDryRun) {
-		t.Errorf("Deploy API Key should have PermissionDeployDryRun (deploy permission allows dry-run)")
+	if !deployKeyActor.HasPermission(ctx, db, PermissionDeployValidate) {
+		t.Errorf("Deploy API Key should have PermissionDeployValidate (deploy permission allows validation)")
 	}
 
-	// 2b. Test API Key with PermissionDeployDryRun (can dry-run deploy, but NOT actual deploy)
-	dryRunKeyID := "key-dry-run"
-	dryRunPermsJSON, _ := json.Marshal([]string{PermissionDeployDryRun})
+	// 2b. Test API Key with PermissionDeployValidate (can validate, but NOT actual deploy)
+	validateKeyID := "key-validate"
+	validatePermsJSON, _ := json.Marshal([]string{PermissionDeployValidate})
 	_, err = db.Exec(`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		dryRunKeyID, "hash", "salt", "Dry Run Key", string(dryRunPermsJSON), now, now)
+		validateKeyID, "hash", "salt", "Validate Key", string(validatePermsJSON), now, now)
 	if err != nil {
-		t.Fatalf("failed to insert dry run api key: %v", err)
+		t.Fatalf("failed to insert validate api key: %v", err)
 	}
 
-	dryRunKeyActor := Actor{Type: ActorAPIKey, ID: dryRunKeyID}
-	if !dryRunKeyActor.HasPermission(ctx, db, PermissionDeployDryRun) {
-		t.Errorf("Dry-run API Key should have PermissionDeployDryRun")
+	validateKeyActor := Actor{Type: ActorAPIKey, ID: validateKeyID}
+	if !validateKeyActor.HasPermission(ctx, db, PermissionDeployValidate) {
+		t.Errorf("Validate API Key should have PermissionDeployValidate")
 	}
-	if dryRunKeyActor.HasPermission(ctx, db, PermissionDeploy) {
-		t.Errorf("Dry-run API Key should NOT have PermissionDeploy")
+	if validateKeyActor.HasPermission(ctx, db, PermissionDeploy) {
+		t.Errorf("Validate API Key should NOT have PermissionDeploy")
+	}
+
+	// 2c. Existing API keys with the legacy deploy:dry-run name keep working
+	dryRunLegacyKeyID := "key-legacy-dry-run"
+	dryRunLegacyPermsJSON, _ := json.Marshal([]string{PermissionDeployDryRunLegacy})
+	_, err = db.Exec(`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		dryRunLegacyKeyID, "hash", "salt", "Legacy Dry Run Key", string(dryRunLegacyPermsJSON), now, now)
+	if err != nil {
+		t.Fatalf("failed to insert legacy api key: %v", err)
+	}
+	dryRunLegacyKeyActor := Actor{Type: ActorAPIKey, ID: dryRunLegacyKeyID}
+	if !dryRunLegacyKeyActor.HasPermission(ctx, db, PermissionDeployValidate) {
+		t.Errorf("Legacy deploy:dry-run API Key should have PermissionDeployValidate")
+	}
+	if dryRunLegacyKeyActor.HasPermission(ctx, db, PermissionDeploy) {
+		t.Errorf("Legacy deploy:dry-run API Key should NOT have PermissionDeploy")
 	}
 
 	// 3. Test API Key with NO permissions (empty array)
@@ -462,7 +478,7 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		assert.True(t, scopedUser.IsScoped())
 		assert.True(t, scopedUser.HasPermission(t.Context(), sdb, PermissionReadSchema))
 		assert.True(t, scopedUser.HasPermission(t.Context(), sdb, PermissionDeploy))
-		assert.True(t, scopedUser.HasPermission(t.Context(), sdb, PermissionDeployDryRun), "deploy implies deploy:dry-run")
+		assert.True(t, scopedUser.HasPermission(t.Context(), sdb, PermissionDeployValidate), "deploy implies deploy:validate")
 		assert.False(t, scopedUser.HasPermission(t.Context(), sdb, PermissionReadDashboard))
 		assert.False(t, scopedUser.HasPermission(t.Context(), sdb, PermissionQueryData))
 
@@ -499,4 +515,13 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{123}}))
 		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{""}}))
 	})
+}
+
+func TestNormalizePermissions(t *testing.T) {
+	assert.Nil(t, NormalizePermissions(nil))
+	assert.Equal(t,
+		[]string{PermissionReadSchema, PermissionDeployValidate, PermissionDashboardPreview},
+		NormalizePermissions([]string{PermissionReadSchema, PermissionDeployDryRunLegacy, PermissionDashboardPreview, PermissionDeployValidate}),
+	)
+	assert.True(t, IsAllowedCLIPermission(PermissionDeployDryRunLegacy))
 }

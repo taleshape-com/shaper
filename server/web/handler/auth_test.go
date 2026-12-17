@@ -595,7 +595,7 @@ func TestTokenAuth_DashboardIDRestriction(t *testing.T) {
 		// 3. Explicit subset without deploy succeeds
 		subsetBody, _ := json.Marshal(map[string]any{
 			"longLived":   true,
-			"permissions": []string{core.PermissionReadSchema, core.PermissionDeployDryRun, core.PermissionDashboardPreview},
+			"permissions": []string{core.PermissionReadSchema, core.PermissionDeployValidate, core.PermissionDashboardPreview},
 		})
 		reqSub := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(subsetBody))
 		reqSub.Header.Set("Authorization", "Bearer "+userJWT)

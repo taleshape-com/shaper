@@ -12,8 +12,10 @@ import (
 	"net/url"
 	"regexp"
 	"shaper/server/util"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -85,7 +87,7 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 		return result, err
 	}
 
-	conn, cleanup, err := app.getDashboardConn(ctx)
+	conn, inPgTx, cleanup, err := app.getDashboardConn(ctx, variables)
 	if err != nil {
 		return result, err
 	}
@@ -431,16 +433,13 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 		hooks.runQuery = makeRunner(conn)
 	}
 
-	exec, err = newSQLExecRunner(app, ctx, conn, dashboardQuery.ID, sqls, queryParams, variables, hooks)
+	exec, err = newSQLExecRunner(app, ctx, conn, dashboardQuery.ID, sqls, queryParams, variables, hooks, inPgTx)
 	if err != nil {
 		return result, err
 	}
 
 	if err := exec.runRange(0, len(sqls), 0); err != nil {
 		return result, err
-	}
-	if err := conn.Close(); err != nil {
-		return result, fmt.Errorf("Error closing conn: %v", err)
 	}
 
 	markTopLevelTabs(result.Sections)
@@ -485,7 +484,7 @@ func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId 
 		return false, err
 	}
 
-	conn, cleanup, err := app.getDashboardConn(ctx)
+	conn, inPgTx, cleanup, err := app.getDashboardConn(ctx, variables)
 	if err != nil {
 		return false, err
 	}
@@ -515,7 +514,7 @@ func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId 
 		},
 	}
 
-	exec, err = newSQLExecRunner(app, ctx, conn, sourceDashboardId, sqls, queryParams, variables, hooks)
+	exec, err = newSQLExecRunner(app, ctx, conn, sourceDashboardId, sqls, queryParams, variables, hooks, inPgTx)
 	if err != nil {
 		return false, err
 	}
@@ -2429,11 +2428,22 @@ func isDateString(stringDate string) bool {
 func getTokenVars(variables map[string]any) (map[string]string, map[string][]string, error) {
 	singleVars := map[string]string{}
 	multiVars := map[string][]string{}
-	for k, v := range variables {
+	keys := make([]string, 0, len(variables))
+	for k := range variables {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	seenLower := make(map[string]string, len(keys))
+	for _, k := range keys {
+		v := variables[k]
 		if !util.IsValidVariableName(k) {
 			return singleVars, multiVars, fmt.Errorf("invalid variable name %q: must match ^[a-zA-Z_][a-zA-Z0-9_]*$ and be at most %d characters", k, util.MaxVariableNameLength)
 		}
 		lowerK := strings.ToLower(k)
+		if prev, exists := seenLower[lowerK]; exists {
+			return singleVars, multiVars, fmt.Errorf("duplicate variable name differing only in case: %q and %q", prev, k)
+		}
+		seenLower[lowerK] = k
 		switch v := v.(type) {
 		case string:
 			if len(v) > util.MaxInputVariableLength {
@@ -2599,31 +2609,49 @@ func getSingleValue(rows Rows) string {
 	return getUnionStringValue(rows, 0)
 }
 
-func (app *App) getDashboardConn(ctx context.Context) (*sqlx.Conn, func(), error) {
-	db, cleanup, err := app.GetDuckDB(ctx)
+func (app *App) getDashboardConn(ctx context.Context, variables map[string]any) (*sqlx.Conn, bool, func(), error) {
+	db, dbCleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("Error getting DB: %v", err)
+		return nil, false, nil, fmt.Errorf("Error getting DB: %v", err)
 	}
 
 	conn, err := db.Connx(ctx)
 	if err != nil {
-		cleanup()
-		return nil, nil, fmt.Errorf("Error getting conn: %v", err)
+		dbCleanup()
+		return nil, false, nil, fmt.Errorf("Error getting conn: %v", err)
 	}
 
 	if app.InternalDBName != "" {
 		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
 		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
 			conn.Close()
-			cleanup()
-			return nil, nil, fmt.Errorf("Error setting search path: %v", err)
+			dbCleanup()
+			return nil, false, nil, fmt.Errorf("Error setting search path: %v", err)
 		}
 	}
 
-	return conn, func() {
-		conn.Close()
-		cleanup()
-	}, nil
+	inTransaction := false
+	if !app.NoPgSessionVars && variables != nil {
+		inTransaction, err = setupPgSessionVars(ctx, conn, app, variables)
+		if err != nil {
+			conn.Close()
+			dbCleanup()
+			return nil, false, nil, fmt.Errorf("Error setting up PostgreSQL session variables: %v", err)
+		}
+	}
+
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			if inTransaction {
+				rollbackPgTransaction(app, conn)
+			}
+			conn.Close()
+			dbCleanup()
+		})
+	}
+
+	return conn, inTransaction, cleanup, nil
 }
 
 func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlString string, queryIndex int, dashboardID string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
@@ -2641,6 +2669,9 @@ func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlStrin
 		if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
 			if rows != nil {
 				_ = rows.Close()
+			}
+			if err != nil {
+				return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, err)
 			}
 			return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %v", queryIndex, cleanupErr)
 		}

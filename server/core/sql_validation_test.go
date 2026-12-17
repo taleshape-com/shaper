@@ -24,7 +24,7 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Explain", "EXPLAIN SELECT 1", true},
 		{"Explain Analyze", "EXPLAIN ANALYZE SELECT 1", true},
 		{"Pivot", "PIVOT sales ON region USING SUM(amount)", true},
-		{"Unpivot", "UNPIVOT sales ON region USING SUM(amount)", true},
+		{"Unpivot", "UNPIVOT sales ON jan, feb INTO NAME month VALUE amount", true},
 
 		// Basic Disallowed
 		{"Drop Table", "DROP TABLE users", false},
@@ -60,8 +60,10 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Disallowed in Parens", "(DROP TABLE x)", false},
 
 		// Explain cases
-		{"Explain only", "EXPLAIN", true},
-		{"Explain Analyze only", "EXPLAIN ANALYZE", true},
+		// Incomplete statements fail DuckDB's parser and are rejected before
+		// the allow-list is consulted.
+		{"Explain only", "EXPLAIN", false},
+		{"Explain Analyze only", "EXPLAIN ANALYZE", false},
 		{"Explain Disallowed", "EXPLAIN DROP TABLE x", false},
 		{"Explain Analyze Disallowed", "EXPLAIN ANALYZE DROP TABLE x", false},
 
@@ -93,14 +95,61 @@ func TestIsAllowedStatement(t *testing.T) {
 		{"Error In E-string", `SELECT E'can\'t call error(handler)' AS msg`, true},
 		{"Error After E-string", `SELECT E'safe\'' || error('x')`, false},
 
-		// Remote database functions: read/pushdown (allowed for legitimate use)
-		{"Postgres Query", "SELECT * FROM postgres_query('catalog', 'SELECT 1')", true},
-		{"Postgres Scan", "SELECT * FROM postgres_scan('catalog', 'schema', 'table')", true},
-		{"Postgres Scan Pushdown", "SELECT * FROM postgres_scan_pushdown('catalog', 'schema', 'table')", true},
+		// Remote database functions: arbitrary SQL & unattached connections (blocked)
+		{"Postgres Query", "SELECT * FROM postgres_query('catalog', 'SELECT 1')", false},
+		{"Postgres Scan", "SELECT * FROM postgres_scan('connstr', 'schema', 'table')", false},
+		{"Postgres Scan Pushdown", "SELECT * FROM postgres_scan_pushdown('connstr', 'schema', 'table')", false},
 		{"MySQL Query", "SELECT * FROM mysql_query('catalog', 'SELECT 1')", true},
+
+		// Remote database functions: non-postgres scan/pushdown
 		{"MySQL Scan", "SELECT * FROM mysql_scan('catalog', 'schema', 'table')", true},
 		{"MySQL Scan Pushdown", "SELECT * FROM mysql_scan_pushdown('catalog', 'schema', 'table')", true},
 		{"SQLite Scan", "SELECT * FROM sqlite_scan('file.db', 'table')", true},
+
+		// Dynamic SQL execution functions (blocked — could invoke any disallowed function)
+		{"DuckDB Query Function", "SELECT * FROM query('SELECT 1')", false},
+		{"DuckDB Query Function Quoted", `SELECT * FROM "query"('SELECT 1')`, false},
+		{"DuckDB Query Function Case Insensitive", "SELECT * FROM QUERY('SELECT 1')", false},
+		{"DuckDB Query Function In String", "SELECT 'query(1)' AS label", true},
+		{"DuckDB Query Table Function Allowed", "SELECT * FROM query_table('users')", true},
+		{"Not Query Function", "SELECT my_query(1) FROM t", true},
+		{"JSON Execute Serialized SQL", "SELECT * FROM json_execute_serialized_sql('{}')", false},
+
+		// Global logging, profiling, parser, encryption-key, and checkpoint side-effect functions (blocked)
+		{"Enable Logging", "CALL enable_logging(storage='file', storage_config={'path': '/tmp/x'})", false},
+		{"Disable Logging", "CALL disable_logging()", false},
+		{"Truncate DuckDB Logs", "CALL truncate_duckdb_logs()", false},
+		{"Enable Profiling", "CALL enable_profiling(format='json', save_location='/tmp/p.json')", false},
+		{"Disable Profiling", "CALL disable_profiling()", false},
+		{"Enable PEG Parser", "CALL enable_peg_parser()", false},
+		{"Disable PEG Parser", "CALL disable_peg_parser()", false},
+		{"Add Parquet Key", "CALL add_parquet_key('k1', '0123456789112345')", false},
+		{"Checkpoint", "CALL checkpoint()", false},
+		{"Force Checkpoint", "CALL force_checkpoint()", false},
+
+		// Line comment inside WITH CTE must not bypass allow-list via findClosingParen
+		{"With CTE Line Comment Delete Bypass", "WITH t AS (\nSELECT 1 -- ) SELECT 1\n) DELETE FROM users", false},
+		{"With CTE CR Line Comment Insert Bypass", "WITH t AS (\rSELECT 1 -- ) SELECT 1\r) INSERT INTO users VALUES (1)", false},
+
+		// set_config blocked (prevents overriding PostgreSQL session variables)
+		{"Set Config Direct", "SELECT set_config('shaper.tenant_id', 'evil', true)", false},
+		{"Set Config In Subquery", "SELECT * FROM (SELECT set_config('x', 'y', true))", false},
+		{"Set Config Case Insensitive", "SELECT SET_CONFIG('x', 'y', true)", false},
+		{"Set Config In String", "SELECT 'set_config is a function' AS label", true},
+		{"Set Config In Comment", "SELECT 1 -- set_config('x', 'y', true)", true},
+
+		// Parser desync bypass regression tests
+		{"Dollar-Quote Desync Postgres Execute", `SELECT $$'$$ AS a, postgres_execute($$pgdb$$, $$SET LOCAL shaper.tenant_id = 'evil'$$) AS b, $$'$$ AS c`, false},
+		{"Dollar-Quote Desync Tagged", `SELECT $tag$'$tag$ AS a, set_config($$shaper.tenant_id$$, $$evil$$, true) AS b, $tag$'$tag$ AS c`, false},
+		{"Dollar-Quote Desync Error", `SELECT $$'$$ AS a, error($$leaked$$) AS b, $$'$$ AS c`, false},
+		{"Function Name Inside Dollar-Quote Allowed", `SELECT $$postgres_execute('pgdb', 'x')$$ AS label`, true},
+		{"Double-Quote Identifier Single-Quote Desync", `SELECT 1 AS "'", error(chr(80)), 1 AS "'"`, false},
+		{"Double-Quote Identifier Postgres Execute Desync", `SELECT 1 AS "'", * FROM postgres_execute($$pgdb$$, $$x$$), (SELECT 1 AS "'")`, false},
+		{"Adjacent Block Comment Before Disallowed Function", `SELECT /* */postgres_execute('catalog', 'x')`, false},
+		{"Identifier Ending With E Before Single Quote Desync", `SELECT CASE'abc\' || error('x') || ''`, false},
+		{"Form-Feed Whitespace Before Disallowed Function", "SELECT error\f('boom')", false},
+		{"Form-Feed Whitespace Before Query Function", "SELECT * FROM query\f('SELECT 1')", false},
+		{"Form-Feed Whitespace After Quoted Disallowed Function", "SELECT * FROM \"postgres_execute\"\f('pgdb', 'x')", false},
 
 		// Edge Cases
 		{"Leading Spaces", "   SELECT 1", true},
@@ -117,6 +166,26 @@ func TestIsAllowedStatement(t *testing.T) {
 			assert.Equal(t, tt.expected, IsAllowedStatement(nil, tt.sql), "SQL: %s", tt.sql)
 		})
 	}
+}
+
+func TestIsTransactionControlStatement(t *testing.T) {
+	assert.True(t, isTransactionControlStatement("BEGIN"))
+	assert.True(t, isTransactionControlStatement("  begin transaction;"))
+	assert.True(t, isTransactionControlStatement("BEGIN READ ONLY"))
+	assert.True(t, isTransactionControlStatement("COMMIT"))
+	assert.True(t, isTransactionControlStatement("ROLLBACK;"))
+	assert.True(t, isTransactionControlStatement("ABORT"))
+	assert.True(t, isTransactionControlStatement("EXPLAIN COMMIT"))
+	assert.True(t, isTransactionControlStatement("EXPLAIN ANALYZE COMMIT;"))
+	assert.True(t, isTransactionControlStatement("EXPLAIN ANALYZE ROLLBACK"))
+	assert.True(t, isTransactionControlStatement("EXPLAIN ANALYZE BEGIN"))
+	assert.True(t, isTransactionControlStatement("(COMMIT)"))
+	assert.True(t, isTransactionControlStatement("((ROLLBACK))"))
+	assert.True(t, isTransactionControlStatement("WITH t AS (SELECT 1) COMMIT"))
+	assert.False(t, isTransactionControlStatement("SELECT 1"))
+	assert.False(t, isTransactionControlStatement("EXPLAIN SELECT 1"))
+	assert.False(t, isTransactionControlStatement("EXPLAIN ANALYZE SELECT 1"))
+	assert.False(t, isTransactionControlStatement("SET VARIABLE x = 'commit'"))
 }
 
 func TestIsAllowedTaskStatement(t *testing.T) {
@@ -150,13 +219,18 @@ func TestIsAllowedTaskStatement(t *testing.T) {
 
 		// WITH Statements
 		{"With Select", "WITH t AS (SELECT 1) SELECT * FROM t", true},
-		{"With Install", "WITH t AS (SELECT 1) INSTALL httpfs", true},
-		{"With Disallowed in CTE", "WITH t AS (INSTALL httpfs) SELECT 1", true},
+		// Syntactically invalid combinations fail DuckDB's parser before allow-list checks.
+		{"With Install", "WITH t AS (SELECT 1) INSTALL httpfs", false},
+		{"With Disallowed in CTE", "WITH t AS (INSTALL httpfs) SELECT 1", false},
 
 		// Nested Queries
 		{"Parenthesized Select", "(SELECT 1)", true},
 		{"Union", "(SELECT 1) UNION SELECT 2", true},
-		{"Union with Disallowed", "(SELECT 1) UNION (INSTALL httpfs)", true},
+		{"Union with Disallowed", "(SELECT 1) UNION (INSTALL httpfs)", false},
+
+		// Multi-statement bypass attempts in tasks
+		{"Multi-statement hidden SET", "SELECT 1; SET threads = 4", false},
+		{"Multi-statement hidden PRAGMA via E-string", `SELECT E'\'x'; PRAGMA threads=4; SELECT E'\'x'`, false},
 	}
 
 	for _, tt := range tests {
@@ -236,11 +310,95 @@ func TestExtensionRestrictions(t *testing.T) {
 
 func TestIsAllowedStatementMemory(t *testing.T) {
 	appMemory := &App{DuckDBDSN: ":memory:"}
+	appMemoryNoPgVars := &App{DuckDBDSN: ":memory:", NoPgSessionVars: true}
 	appFile := &App{DuckDBDSN: "file.db"}
 
 	assert.True(t, IsAllowedStatement(appMemory, "ATTACH 'data.db' AS data"))
+	assert.True(t, IsAllowedStatement(appMemory, "ATTACH 'data.sqlite' AS s (TYPE SQLITE)"))
 	assert.False(t, IsAllowedStatement(appFile, "ATTACH 'data.db' AS data"))
 	assert.False(t, IsAllowedStatement(nil, "ATTACH 'data.db' AS data"))
+
+	// Dashboard-level PostgreSQL ATTACH is blocked in :memory: mode while PG session vars are enabled
+	pgAttaches := []string{
+		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES)",
+		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES, READ_ONLY)",
+		"ATTACH 'dbname=mydb' AS pgdb (TYPE 'postgres')",
+		"ATTACH 'dbname=mydb' AS pgdb (TYPE postgres_scanner)",
+		"ATTACH 'postgres://user:pass@localhost/mydb' AS pgdb",
+		"ATTACH 'postgresql://user:pass@localhost/mydb' AS pgdb",
+	}
+	for _, stmt := range pgAttaches {
+		err := ValidateDashboardStatement(appMemory, stmt)
+		assert.Error(t, err, "expected PG ATTACH to be blocked: %s", stmt)
+		if err != nil {
+			assert.Contains(t, err.Error(), "--no-pg-session-vars")
+		}
+		assert.NoError(t, ValidateDashboardStatement(appMemoryNoPgVars, stmt), "expected PG ATTACH to be allowed with --no-pg-session-vars: %s", stmt)
+	}
+}
+
+func TestValidateDashboardStatement_PgSessionVarsAndAllowlist(t *testing.T) {
+	t.Run("PG read functions blocked when PG session vars enabled", func(t *testing.T) {
+		app := &App{NoPgSessionVars: false}
+		for _, tc := range []struct {
+			fn  string
+			sql string
+		}{
+			{"postgres_query", "SELECT * FROM postgres_query('pgdb', 'SELECT 1')"},
+			{"postgres_scan", "SELECT * FROM postgres_scan('dbname=test', 'public', 'users')"},
+			{"postgres_scan_pushdown", "SELECT * FROM postgres_scan_pushdown('dbname=test', 'public', 'users')"},
+		} {
+			err := ValidateDashboardStatement(app, tc.sql)
+			assert.Error(t, err, tc.fn)
+			assert.Contains(t, err.Error(), tc.fn)
+			assert.Contains(t, err.Error(), "--no-pg-session-vars")
+		}
+	})
+
+	t.Run("PG read functions allowed when --no-pg-session-vars is set, but set_config and query stay blocked", func(t *testing.T) {
+		app := &App{NoPgSessionVars: true}
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_query('pgdb', 'SELECT 1')"))
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_scan('dbname=test', 'public', 'users')"))
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_scan_pushdown('dbname=test', 'public', 'users')"))
+
+		err := ValidateDashboardStatement(app, "SELECT set_config('shaper.tenant_id', 'evil', true)")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), `"set_config"`)
+
+		err = ValidateDashboardStatement(app, "SELECT * FROM query('SELECT 1')")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), `"query"`)
+		assert.Contains(t, err.Error(), "query_table()")
+
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM json_execute_serialized_sql('{}')"))
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_execute('pgdb', 'DELETE FROM t')"))
+	})
+
+	t.Run("deprecated --allowed-sql-functions selectively allows listed functions", func(t *testing.T) {
+		app := &App{
+			NoPgSessionVars:     false,
+			AllowedSQLFunctions: []string{"query", " POSTGRES_QUERY ", "set_config"},
+		}
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM query('SELECT 1')"))
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_query('pgdb', 'SELECT 1')"))
+		assert.NoError(t, ValidateDashboardStatement(app, "SELECT set_config('shaper.tenant_id', 'ok', true)"))
+
+		// Unlisted disallowed functions remain blocked
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_scan('dbname=test', 'public', 'users')"))
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM postgres_execute('pgdb', 'DELETE FROM t')"))
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT error('boom')"))
+		assert.Error(t, ValidateDashboardStatement(app, "SELECT * FROM json_execute_serialized_sql('{}')"))
+	})
+
+	t.Run("query_table remains allowed by default", func(t *testing.T) {
+		assert.NoError(t, ValidateDashboardStatement(&App{}, "SELECT * FROM query_table('users')"))
+	})
+
+	t.Run("disallowed statement returns error", func(t *testing.T) {
+		err := ValidateDashboardStatement(&App{}, "DROP TABLE users")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "not allowed")
+	})
 }
 
 func TestSplitWithStatement(t *testing.T) {

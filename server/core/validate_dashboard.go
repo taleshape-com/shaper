@@ -41,9 +41,40 @@ var (
 	conversionGeneralRegex  = regexp.MustCompile(`(?i)Conversion Error:\s*Failed to cast value(?:[^:]*?)\s+to\s+type\s+([A-Za-z0-9_()\[\], ]+)`)
 	doubleQuotedIdentRegex  = regexp.MustCompile(`"([^"]+)"`)
 	sqlWordTokenRegex       = regexp.MustCompile(`[A-Za-z0-9_]+`)
-	candidateBindingsRegex  = regexp.MustCompile(`(?is)\n?\s*Candidate bindings:.*$`)
-	didYouMeanRegex         = regexp.MustCompile(`(?is)\n?\s*Did you mean:.*$`)
+	candidateBindingsRegex  = regexp.MustCompile(`(?is)\n?\s*Candidate (?:bindings|Entries|tables):.*$`)
+	didYouMeanRegex         = regexp.MustCompile(`(?is)\n?\s*Did you mean:?.*$`)
+	catalogNameRegex        = regexp.MustCompile(`(?is)(\bwith name\s+)(.+)(\s+(?:does not exist|already exists|not found|is not|cannot be)(?:[!.]|\s|$))`)
+	quotedCatalogObjRegex   = regexp.MustCompile(`(?is)(\b(?:Catalog|Schema|Table|Column|View|Function|Macro|Type|Sequence)\s+")(.+)("\s+(?:does not exist|already exists|not found|is not|cannot be))`)
+	configParamRegex        = regexp.MustCompile(`(?is)(\bunrecognized configuration parameter\s+")(.+)("(?:\s|$))`)
+	structTypeRegex         = regexp.MustCompile(`(?i)\bSTRUCT\s*\(`)
 )
+
+// dynamicCatalogLookupFunctions lists DuckDB functions that resolve a runtime
+// string argument as a catalog, configuration, or struct-key identifier. Errors
+// from queries calling these must redact identifiers unconditionally so callers
+// cannot use SQL aliases as a dictionary/character oracle.
+var dynamicCatalogLookupFunctions = []string{
+	"query_table",
+	"current_setting",
+	"pragma_table_info",
+	"pragma_storage_info",
+	"pragma_metadata_info",
+	"struct_extract",
+}
+
+func hasStructTypeName(s string) bool {
+	return structTypeRegex.MatchString(s)
+}
+
+func usesDynamicCatalogLookup(sqlString string) bool {
+	lower := strings.ToLower(stripStringsAndComments(sqlString))
+	for _, fn := range dynamicCatalogLookupFunctions {
+		if matchesFunctionCall(lower, fn) {
+			return true
+		}
+	}
+	return false
+}
 
 // ValidateDashboard validates a Shaper dashboard SQL document. When
 // opts.RedactDataErrors is true, each query is validated in two phases:
@@ -62,6 +93,11 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 	}
 
 	taintedByPivot := false
+	// A dynamic catalog lookup can be wrapped in a temp macro or view and then
+	// called from a later query whose text no longer names the lookup
+	// function. Once any query in the document uses one, treat every later
+	// query as a dynamic lookup too.
+	taintedByDynamicLookup := false
 
 	makeRunner := func(conn *sqlx.Conn) func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
 		return func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
@@ -71,6 +107,10 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 				taintedByPivot = true
 			}
 			pivotSensitive := usesPivot || taintedByPivot
+			if usesDynamicCatalogLookup(sqlString) {
+				taintedByDynamicLookup = true
+			}
+			dynamicLookup := taintedByDynamicLookup
 
 			varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
 			if varPrefix != "" {
@@ -95,9 +135,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			// Phase 1: Bind/plan via PrepareContext before scanning rows.
 			// Note: DuckDB cannot duckdb_prepare certain DDL/session statements
 			// (e.g. USE, CREATE TEMP MACRO) or CTAS containing dynamic PIVOT.
-			ranPhase1 := false
 			if !isNonPreparableSideEffect(sqlString) && !(isCreateTempRelation(sqlString) && usesPivot) {
-				ranPhase1 = true
 				stmt, prepErr := conn.PrepareContext(ctx, sqlString+";")
 				if prepErr != nil {
 					_ = cleanupVars()
@@ -105,7 +143,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 						return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, prepErr)
 					}
 					return nil, nil, &safeValidationError{
-						msg: formatPhase1Error(queryNum, prepErr, sqlString, pivotSensitive),
+						msg: formatPhase1Error(queryNum, prepErr, sqlString, pivotSensitive, dynamicLookup),
 					}
 				}
 				_ = stmt.Close()
@@ -140,14 +178,10 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 				if !opts.RedactDataErrors {
 					return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, execErr)
 				}
-				// If Phase 1 was skipped (non-preparable DDL/side-effect), still
-				// allow safe compile-time errors (with PIVOT sanitization) while
-				// routing all runtime errors through the fail-closed sanitizer.
-				msg := sanitizeRuntimeError(queryNum, execErr)
-				if !ranPhase1 {
-					msg = formatPhase1Error(queryNum, execErr, sqlString, pivotSensitive)
-				}
-				return nil, nil, &safeValidationError{msg: msg}
+				// A failure during execution may embed data-derived identifiers or
+				// values even when the statement could not be prepared in Phase 1,
+				// so route all execution errors through the fail-closed sanitizer.
+				return nil, nil, &safeValidationError{msg: sanitizeRuntimeError(queryNum, execErr)}
 			}
 			defer rows.Close()
 
@@ -263,30 +297,34 @@ func isNonPreparableSideEffect(sqlString string) bool {
 	return false
 }
 
-func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive bool) string {
+func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive, dynamicLookup bool) string {
 	msg := strings.TrimSpace(err.Error())
 
-	// Parser / syntax errors occur strictly before any table or data access,
-	// even on PIVOT statements.
+	// True SQL syntax errors are already caught before Phase 1 by
+	// checkDashboardStatement using the isolated, data-free DuckDB parser.
+	// A Parser/Syntax Error during Phase 1 PrepareContext comes from DuckDB
+	// parsing a dynamically evaluated argument (e.g. QualifiedName::Parse on a
+	// variable in query_table or pragma_table_info) and can echo raw values, so
+	// fail closed.
 	if hasDuckDBErrorPrefix(msg, "Parser Error:", "Syntax Error:") {
-		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
+		return fmt.Sprintf("Error in query %d: Parser Error: failed to parse dynamic input (details redacted)", queryNum)
 	}
 
 	// Safe compile-time catalog/binder/unsupported-feature errors.
 	if hasDuckDBErrorPrefix(msg, "Catalog Error:", "Binder Error:", "Not implemented Error:") {
-		if pivotSensitive {
-			return sanitizePivotBindError(queryNum, msg, sqlString)
-		}
-		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
+		return sanitizeBindError(queryNum, msg, sqlString, pivotSensitive, dynamicLookup)
 	}
 
 	// Safe compile-time type-level conversion errors (e.g. casting an incompatible
 	// type to a Shaper UNION type like RELOAD, DATEPICKER, or LINECHART). These
-	// contain only SQL type names and no row values, except on PIVOT-tainted
-	// queries where a STRUCT type could embed data-derived column names.
+	// contain only SQL type names and no row values, except when a STRUCT type
+	// could embed data-derived field names (from PIVOT, read_json_auto, etc.).
 	if hasDuckDBErrorPrefix(msg, "Conversion Error:") && conversionTypeCastRegex.MatchString(msg) {
 		if pivotSensitive {
 			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (details redacted for PIVOT query)", queryNum)
+		}
+		if hasStructTypeName(msg) {
+			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (STRUCT type details redacted)", queryNum)
 		}
 		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
 	}
@@ -323,16 +361,36 @@ func extractSQLTokens(sqlString string) map[string]bool {
 	return tokens
 }
 
-func sanitizePivotBindError(queryNum int, msg string, sqlString string) string {
-	// Strip candidate column lists and suggestions, which can enumerate
-	// data-derived column names generated by dynamic PIVOT.
-	cleaned := candidateBindingsRegex.ReplaceAllString(msg, "")
-	cleaned = didYouMeanRegex.ReplaceAllString(cleaned, "")
-	cleaned = strings.TrimSpace(cleaned)
+// sanitizeBindError redacts identifiers in a Binder/Catalog error. dynamicLookup
+// must be true when this query, or an earlier query in the same document (which
+// may have wrapped the lookup in a macro or view), calls a dynamic catalog
+// lookup function.
+func sanitizeBindError(queryNum int, msg string, sqlString string, pivotSensitive, dynamicLookup bool) string {
+	dynamicLookup = dynamicLookup || usesDynamicCatalogLookup(sqlString) || strings.Contains(msg, "Could not find key")
 
-	// Redact any double-quoted identifier that does not appear as a token in the
-	// user's SQL (e.g. "Duplicate column name \"<secret>\"").
-	sqlTokens := extractSQLTokens(sqlString)
+	// Strip candidate lists and suggestions on PIVOT-tainted queries (which can
+	// enumerate data-derived column names) and on dynamic catalog/key lookups
+	// (where suggestions or candidate lists act as an existence/edit-distance oracle).
+	cleaned := msg
+	if pivotSensitive || dynamicLookup {
+		cleaned = candidateBindingsRegex.ReplaceAllString(cleaned, "")
+		cleaned = didYouMeanRegex.ReplaceAllString(cleaned, "")
+		cleaned = strings.TrimSpace(cleaned)
+	}
+
+	// Redact identifiers in Binder/Catalog errors that are not tokens from the
+	// submitted SQL: those names can be built from SQL variables or files
+	// (e.g. query_table, current_setting, pragma_table_info, pragma_metadata_info).
+	// For dynamic catalog/key lookups, redact unconditionally (nil sqlTokens) so
+	// callers cannot smuggle candidate words/characters as SQL aliases to build
+	// a character-by-character exfiltration oracle.
+	var sqlTokens map[string]bool
+	if !dynamicLookup {
+		sqlTokens = extractSQLTokens(sqlString)
+	}
+	cleaned = redactDynamicNameMatches(cleaned, catalogNameRegex, sqlTokens, false)
+	cleaned = redactDynamicNameMatches(cleaned, quotedCatalogObjRegex, sqlTokens, true)
+	cleaned = redactDynamicNameMatches(cleaned, configParamRegex, sqlTokens, true)
 	cleaned = doubleQuotedIdentRegex.ReplaceAllStringFunc(cleaned, func(match string) string {
 		inner := match[1 : len(match)-1]
 		if inner != "" && sqlTokens[strings.ToLower(inner)] {
@@ -341,7 +399,35 @@ func sanitizePivotBindError(queryNum int, msg string, sqlString string) string {
 		return `"<redacted>"`
 	})
 
-	return fmt.Sprintf("Error in query %d: %s (candidate bindings redacted for PIVOT query)", queryNum, cleaned)
+	if pivotSensitive {
+		return fmt.Sprintf("Error in query %d: %s (candidate bindings redacted for PIVOT query)", queryNum, cleaned)
+	}
+	return fmt.Sprintf("Error in query %d: %s", queryNum, cleaned)
+}
+
+func redactDynamicNameMatches(msg string, re *regexp.Regexp, sqlTokens map[string]bool, innerQuoted bool) string {
+	matches := re.FindAllStringSubmatchIndex(msg, -1)
+	if len(matches) == 0 {
+		return msg
+	}
+	var sb strings.Builder
+	last := 0
+	for _, m := range matches {
+		sb.WriteString(msg[last:m[4]])
+		raw := msg[m[4]:m[5]]
+		name := strings.TrimSpace(raw)
+		if !innerQuoted && len(name) >= 2 && strings.HasPrefix(name, `"`) && strings.HasSuffix(name, `"`) {
+			name = name[1 : len(name)-1]
+		}
+		if name != "" && sqlTokens[strings.ToLower(name)] {
+			sb.WriteString(raw)
+		} else {
+			sb.WriteString("<redacted>")
+		}
+		last = m[5]
+	}
+	sb.WriteString(msg[last:])
+	return sb.String()
 }
 
 // sanitizeRuntimeError is strictly allowlist-based and fail-closed: it preserves
@@ -353,12 +439,23 @@ func sanitizeRuntimeError(queryNum int, err error) string {
 	switch {
 	case hasDuckDBErrorPrefix(msg, "Conversion Error:"):
 		if m := conversionStringRegex.FindStringSubmatch(msg); len(m) > 1 {
-			return fmt.Sprintf("Error in query %d: Conversion Error: could not convert string <redacted> to %s (consider using TRY_CAST)", queryNum, strings.TrimSpace(m[1]))
+			target := strings.TrimSpace(m[1])
+			if hasStructTypeName(target) {
+				target = "<redacted type>"
+			}
+			return fmt.Sprintf("Error in query %d: Conversion Error: could not convert string <redacted> to %s (consider using TRY_CAST)", queryNum, target)
 		}
 		if m := conversionGeneralRegex.FindStringSubmatch(msg); len(m) > 1 {
-			return fmt.Sprintf("Error in query %d: Conversion Error: failed to cast value <redacted> to %s (consider using TRY_CAST)", queryNum, strings.TrimSpace(m[1]))
+			target := strings.TrimSpace(m[1])
+			if hasStructTypeName(target) {
+				target = "<redacted type>"
+			}
+			return fmt.Sprintf("Error in query %d: Conversion Error: failed to cast value <redacted> to %s (consider using TRY_CAST)", queryNum, target)
 		}
 		if m := conversionTypeRegex.FindStringSubmatch(msg); len(m) > 1 {
+			if hasStructTypeName(m[1]) {
+				return fmt.Sprintf("Error in query %d: Conversion Error: unimplemented type for cast (type details redacted)", queryNum)
+			}
 			return fmt.Sprintf("Error in query %d: Conversion Error: unimplemented type for cast (%s)", queryNum, strings.TrimSpace(m[1]))
 		}
 		return fmt.Sprintf("Error in query %d: Conversion Error: runtime type conversion failed (value redacted; consider using TRY_CAST)", queryNum)
@@ -405,7 +502,6 @@ func sanitizePostQueryError(err error) error {
 		"missing DATEPICKER_TO column",
 		"missing hint column",
 		"invalid variable name ",
-		"unsupported type: ",
 		"unclosed ",
 		"unterminated ",
 	}
@@ -413,6 +509,13 @@ func sanitizePostQueryError(err error) error {
 		if strings.HasPrefix(msg, p) {
 			return err
 		}
+	}
+
+	if strings.HasPrefix(msg, "unsupported type: ") {
+		if hasStructTypeName(msg) {
+			return errors.New("unsupported column type (details redacted)")
+		}
+		return err
 	}
 
 	// Shaper result-processing errors that include row values via "got: %v" or ": %v".

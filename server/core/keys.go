@@ -20,21 +20,29 @@ import (
 const API_KEY_PREFIX = "shaperkey."
 
 const (
-	PermissionGenerateJWT      = "jwt"
-	PermissionDeploy           = "deploy"
-	PermissionDeployDryRun     = "deploy:dry-run"
-	PermissionQueryData        = "data:query"
-	PermissionIngestData       = "data:ingest"
-	PermissionReadMetrics      = "metrics"
-	PermissionReadDashboard    = "dashboard:read"
-	PermissionDashboardPreview = "dashboard:preview"
-	PermissionReadSchema       = "schema:read"
+	PermissionGenerateJWT = "jwt"
+	PermissionDeploy      = "deploy"
+	// PermissionDeployValidate allows validating dashboards before deploying
+	// them and listing deployed apps (e.g. for "shaper pull"). Validation runs
+	// the dashboard SQL against the database and only redacts errors; it is not
+	// a strict read-only boundary.
+	PermissionDeployValidate = "deploy:validate"
+	// PermissionDeployDryRunLegacy is the former name of
+	// PermissionDeployValidate. Existing API keys and CLI tokens may still
+	// carry it, so it grants the same access. New keys use the new name.
+	PermissionDeployDryRunLegacy = "deploy:dry-run"
+	PermissionQueryData          = "data:query"
+	PermissionIngestData         = "data:ingest"
+	PermissionReadMetrics        = "metrics"
+	PermissionReadDashboard      = "dashboard:read"
+	PermissionDashboardPreview   = "dashboard:preview"
+	PermissionReadSchema         = "schema:read"
 )
 
 var AllPermissions = []string{
 	PermissionGenerateJWT,
 	PermissionDeploy,
-	PermissionDeployDryRun,
+	PermissionDeployValidate,
 	PermissionQueryData,
 	PermissionIngestData,
 	PermissionReadMetrics,
@@ -43,11 +51,12 @@ var AllPermissions = []string{
 	PermissionReadSchema,
 }
 
-// CLIDevPermissions are the safe non-deploy permissions granted to CLI tokens
-// (schema inspection, validation, and temporary previews — never data reads).
+// CLIDevPermissions are the non-deploy permissions granted to CLI tokens:
+// schema inspection, validation and temporary previews. These cannot read
+// query results, but validation does run the dashboard SQL.
 var CLIDevPermissions = []string{
 	PermissionReadSchema,
-	PermissionDeployDryRun,
+	PermissionDeployValidate,
 	PermissionDashboardPreview,
 }
 
@@ -55,7 +64,7 @@ var CLIDevPermissions = []string{
 // CLI sessions when editing is enabled on the server.
 var CLIFullPermissions = []string{
 	PermissionReadSchema,
-	PermissionDeployDryRun,
+	PermissionDeployValidate,
 	PermissionDashboardPreview,
 	PermissionDeploy,
 }
@@ -63,11 +72,31 @@ var CLIFullPermissions = []string{
 // IsAllowedCLIPermission reports whether p is permitted on a long-lived CLI token.
 func IsAllowedCLIPermission(p string) bool {
 	switch p {
-	case PermissionReadSchema, PermissionDeployDryRun, PermissionDashboardPreview, PermissionDeploy:
+	case PermissionReadSchema, PermissionDeployValidate, PermissionDeployDryRunLegacy, PermissionDashboardPreview, PermissionDeploy:
 		return true
 	default:
 		return false
 	}
+}
+
+// NormalizePermissions replaces legacy permission names with their current
+// names and removes duplicates.
+func NormalizePermissions(perms []string) []string {
+	if perms == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(perms))
+	result := make([]string, 0, len(perms))
+	for _, p := range perms {
+		if p == PermissionDeployDryRunLegacy {
+			p = PermissionDeployValidate
+		}
+		if !seen[p] {
+			seen[p] = true
+			result = append(result, p)
+		}
+	}
+	return result
 }
 
 type APIKey struct {
@@ -118,6 +147,7 @@ func ListAPIKeys(app *App, ctx context.Context) (APIKeyListResult, error) {
 			result[i].PermissionsList = []string{}
 		} else {
 			_ = json.Unmarshal([]byte(*keys[i].Permissions), &result[i].PermissionsList)
+			result[i].PermissionsList = NormalizePermissions(result[i].PermissionsList)
 		}
 	}
 
@@ -148,7 +178,7 @@ func CreateAPIKey(app *App, ctx context.Context, name string, permissions []stri
 		Name:        name,
 		Hash:        hash,
 		Salt:        salt,
-		Permissions: permissions,
+		Permissions: NormalizePermissions(permissions),
 		CreatedBy:   actor.String(),
 	}
 	err := app.SubmitState(ctx, "create_api_key", payload)
@@ -251,7 +281,7 @@ func UpdateAPIKeyPermissions(app *App, ctx context.Context, id string, permissio
 
 	payload := UpdateAPIKeyPermissionsPayload{
 		ID:          id,
-		Permissions: permissions,
+		Permissions: NormalizePermissions(permissions),
 		Timestamp:   time.Now(),
 		UpdatedBy:   actor.String(),
 	}

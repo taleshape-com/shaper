@@ -14,6 +14,12 @@ import {
   extractMarkLineNumber,
   getMarkLineAxisBounds,
   getMarkLineLabelAlignment,
+  getCategoryXAxisLabelLayout,
+  getCategoryYAxisLabelLayout,
+  getCategoryXAxisNameGap,
+  measureCategoryAxisLength,
+  getContinuousAxisLabelValues,
+  getSortedContinuousValues,
 } from "./chartUtils";
 
 describe("toSingleLine", () => {
@@ -747,5 +753,339 @@ describe("getMarkLineLabelAlignment", () => {
       expect(svg).toContain(">100%</text>");
       expect(svg).not.toContain(">120%</text>");
     });
+  });
+});
+
+describe("getCategoryXAxisLabelLayout", () => {
+  it("shows all labels horizontally when they fit", () => {
+    expect(getCategoryXAxisLabelLayout({ labelWidths: [40, 50, 45], axisLength: 300 }))
+      .toEqual({ interval: 0, offset: 0, rotate: 0, labelHeight: 22 });
+  });
+
+  it("rotates all labels when they do not fit horizontally", () => {
+    // 5 labels in 210px => 42px slots, "Stage IIIA" style labels of 62px do not fit.
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: [50, 55, 62, 62, 52], axisLength: 210 });
+    expect(layout.rotate).toBe(45);
+    expect(layout.interval).toBe(0);
+    expect(layout.labelHeight).toBe(Math.ceil(Math.SQRT1_2 * (62 + 14)) + 8);
+  });
+
+  it("shows every n-th rotated label when there is not enough space", () => {
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: Array(41).fill(100), axisLength: 410 });
+    expect(layout.rotate).toBe(45);
+    // 10px slots, rotated labels need 20px => every 2nd label (index 40 is labeled too)
+    expect(layout.interval).toBe(1);
+    expect(layout.offset).toBe(0);
+    // With 40 labels every 2nd would miss the last one; every 3rd labels both ends (0, 3, ..., 39)
+    const forty = getCategoryXAxisLabelLayout({ labelWidths: Array(40).fill(100), axisLength: 400 });
+    expect(forty.interval).toBe(2);
+    expect(forty.offset).toBe(0);
+  });
+
+  it("uses perpendicular line-height clearance for 45-degree rotated labels", () => {
+    // 25 labels in 400px => 16px slots (< 20px rotatedLabelStep) => every 2nd label
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: Array(25).fill(50), axisLength: 400 });
+    expect(layout.rotate).toBe(45);
+    expect(layout.interval).toBe(1);
+  });
+
+  it("sizes rotated labelHeight from visible labels only when interval > 0", () => {
+    // 41 labels in 410px => 10px slots => interval 1 (even indices shown, odd indices hidden).
+    // Even labels are 30px, odd (hidden) labels are 120px.
+    const labelWidths = Array.from({ length: 41 }, (_, i) => (i % 2 === 0 ? 30 : 120));
+    const layout = getCategoryXAxisLabelLayout({ labelWidths, axisLength: 410 });
+    expect(layout.rotate).toBe(45);
+    expect(layout.interval).toBe(1);
+    expect(layout.labelHeight).toBe(Math.ceil(Math.SQRT1_2 * (30 + 14)) + 8);
+  });
+
+  it("caps the height of long rotated labels", () => {
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: [400, 400], axisLength: 100 });
+    expect(layout.width).toBe(120);
+    expect(layout.labelHeight).toBe(Math.ceil(Math.SQRT1_2 * (120 + 14)) + 8);
+  });
+
+  it("handles large label arrays without exceeding call stack", () => {
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: Array(200000).fill(40), axisLength: 400 });
+    expect(layout.rotate).toBe(45);
+    expect(layout.interval).toBeGreaterThan(0);
+  });
+
+  it("keeps short labels horizontal and balances the leftover space at both ends", () => {
+    // 31 day-of-month labels of 14px in 186px => 6px slots; 18px needed horizontally (< 20px rotated) => every 3rd
+    const layout = getCategoryXAxisLabelLayout({ labelWidths: Array(31).fill(14), axisLength: 186 });
+    expect(layout.rotate).toBe(0);
+    expect(layout.interval).toBe(2);
+    // 30 % 3 = 0 => no leftover, starts at the first label and ends at the last
+    expect(layout.offset).toBe(0);
+    // Every 4th label would leave the first and last day unlabeled => every 5th labels 1, 6, ..., 31
+    const five = getCategoryXAxisLabelLayout({ labelWidths: Array(31).fill(14), axisLength: 140 });
+    expect(five.interval).toBe(4);
+    expect(five.offset).toBe(0);
+    // 32 labels: no step up to 1.5x the minimum (4) divides 31 => keep every 4th, balanced: 31 % 4 = 3 => offset 1
+    const balanced = getCategoryXAxisLabelLayout({ labelWidths: Array(32).fill(14), axisLength: 144 });
+    expect(balanced.interval).toBe(3);
+    expect(balanced.offset).toBe(1);
+  });
+
+  it("handles empty input", () => {
+    expect(getCategoryXAxisLabelLayout({ labelWidths: [], axisLength: 400 }))
+      .toEqual({ interval: 0, offset: 0, rotate: 0, labelHeight: 22 });
+  });
+});
+
+describe("getCategoryXAxisNameGap", () => {
+  it("uses the default gap for horizontal labels", () => {
+    expect(getCategoryXAxisNameGap(undefined)).toBe(36);
+    expect(getCategoryXAxisNameGap({ interval: 0, offset: 0, rotate: 0, labelHeight: 22 })).toBe(36);
+  });
+
+  it("moves the axis name below rotated labels", () => {
+    expect(getCategoryXAxisNameGap({ interval: 0, offset: 0, rotate: 45, width: 120, labelHeight: 62 })).toBe(84);
+  });
+});
+
+describe("getCategoryYAxisLabelLayout", () => {
+  it("shows all labels when they fit", () => {
+    expect(getCategoryYAxisLabelLayout(10, 200)).toEqual({ interval: 0, offset: 0, fontSize: 12 });
+  });
+
+  it("uses a smaller font before hiding labels", () => {
+    // 14 categories in 156px => 11.1px per row (fits 11px font, not 12px)
+    expect(getCategoryYAxisLabelLayout(14, 156)).toEqual({ interval: 0, offset: 0, fontSize: 11 });
+  });
+
+  it("shows every n-th label when there is not enough space", () => {
+    // 30 categories * 11px = 330px in 160px => ceil(330/160) - 1 = 2
+    // 29 % 3 = 2 => offset 1
+    expect(getCategoryYAxisLabelLayout(30, 160)).toEqual({ interval: 2, offset: 1, fontSize: 11 });
+  });
+
+  it("handles empty input", () => {
+    expect(getCategoryYAxisLabelLayout(0, 160)).toEqual({ interval: 0, offset: 0, fontSize: 12 });
+    expect(getCategoryYAxisLabelLayout(10, 0)).toEqual({ interval: 0, offset: 0, fontSize: 12 });
+  });
+});
+
+describe("measureCategoryAxisLength", () => {
+  it("measures full axis length across category bands", () => {
+    // 4 categories on a 400px axis (boundaryGap: true): centers at 50, 150, 250, 350
+    const mockChart = {
+      isDisposed: () => false,
+      convertToPixel: (_finder: any, idx: number) => 50 + idx * 100,
+    } as unknown as echarts.ECharts;
+    expect(measureCategoryAxisLength(mockChart, "x", 4)).toBe(400);
+  });
+
+  it("handles inverted vertical axis pixel coordinates", () => {
+    const mockChart = {
+      isDisposed: () => false,
+      convertToPixel: (_finder: any, idx: number) => 300 - idx * 50,
+    } as unknown as echarts.ECharts;
+    expect(measureCategoryAxisLength(mockChart, "y", 5)).toBe(250);
+  });
+
+  it("returns undefined for fewer than two categories or disposed charts", () => {
+    const mockChart = {
+      isDisposed: () => false,
+      convertToPixel: () => 100,
+    } as unknown as echarts.ECharts;
+    expect(measureCategoryAxisLength(mockChart, "x", 0)).toBeUndefined();
+    expect(measureCategoryAxisLength(mockChart, "x", 1)).toBeUndefined();
+
+    const disposedChart = {
+      isDisposed: () => true,
+      convertToPixel: () => 100,
+    } as unknown as echarts.ECharts;
+    expect(measureCategoryAxisLength(disposedChart, "x", 5)).toBeUndefined();
+  });
+});
+
+describe("getContinuousAxisLabelValues", () => {
+  const hour = 3600_000;
+  const day = 24 * hour;
+  const range = (n: number, f: (i: number) => number = (i) => i) => Array.from({ length: n }, (_, i) => f(i));
+
+  it("labels every point when there is enough space", () => {
+    expect(getContinuousAxisLabelValues({ values: [0, 1, 2, 3], labelWidths: Array(4).fill(20), spanPx: 300 })).toEqual([0, 1, 2, 3]);
+  });
+
+  it("uses hour-friendly steps and aligns to round hours", () => {
+    // 24 hours over 230px => 10px per hour; 38px labels + 8px gap need 5 points => step 6
+    const values = range(24, (i) => i * hour);
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(38), spanPx: 230, isTime: true, alignToValue: true });
+    expect(labels).toEqual([0, 6, 12, 18].map((h) => h * hour));
+  });
+
+  it("aligns time of day labels to round hours even without data at that hour", () => {
+    // 04:00 - 21:00 without 18:00 => labels at 06:00, 12:00, 18:00 instead of 04:00, 10:00, 16:00 or 17:00
+    const hours = range(18, (i) => i + 4).filter((h) => h !== 18);
+    const labels = getContinuousAxisLabelValues({ values: hours.map((h) => h * hour), labelWidths: Array(hours.length).fill(38), spanPx: 170, isTime: true, alignToValue: true });
+    expect(labels.map((v) => v / hour)).toEqual([6, 12, 18]);
+  });
+
+  it("labels first and last value with round values in between (time of day, durations)", () => {
+    // 04:00 - 21:00 on 170px => 10px per hour, 46px labels => step 6: 06:00, 12:00, 18:00
+    const hours = range(18, (i) => i + 4);
+    const opts = { values: hours.map((h) => h * hour), labelWidths: Array(18).fill(38), spanPx: 170, isTime: true, alignToValue: true };
+    // 06:00 is only 2 hours (20px) from 04:00 and 18:00 only 3 hours from 21:00 => both dropped
+    expect(getContinuousAxisLabelValues({ ...opts, labelEnds: true }).map((v) => v / hour)).toEqual([4, 12, 21]);
+    // Durations 1 - 293 minutes on 162px with 45px labels => 2h step: 1m, 2h, 4h53m (4h is too close to the end)
+    const minute = 60_000;
+    const minutes = [...range(60, (i) => i + 1), 120, 180, 240, 293];
+    const durations = getContinuousAxisLabelValues({ values: minutes.map((m) => m * minute), labelWidths: Array(minutes.length).fill(45), spanPx: 162, isTime: true, alignToValue: true, labelEnds: true });
+    expect(durations.map((v) => v / minute)).toEqual([1, 120, 293]);
+    // Too narrow for two labels => only the first
+    expect(getContinuousAxisLabelValues({ ...opts, spanPx: 30, labelEnds: true })).toEqual([4 * hour]);
+  });
+
+  it("uses 1-2-5 steps for numbers", () => {
+    const values = range(24);
+    expect(getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(38), spanPx: 230, alignToValue: true })).toEqual([0, 5, 10, 15, 20]);
+    // Without alignment the first and last value are labeled and the rest spread in between
+    expect(getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(38), spanPx: 230 })).toEqual([0, 6, 12, 17, 23]);
+  });
+
+  it("labels the first and last date and spreads labels in between", () => {
+    // 30px per point, 50px labels + 8px gap need 58px => 4 segments over 9 steps
+    expect(getContinuousAxisLabelValues({ values: range(10), labelWidths: Array(10).fill(50), spanPx: 270 })).toEqual([0, 2, 5, 7, 9]);
+    expect(getContinuousAxisLabelValues({ values: range(11), labelWidths: Array(11).fill(50), spanPx: 300 })).toEqual([0, 2, 4, 6, 8, 10]);
+  });
+
+  it("labels first, middle and last month on a narrow axis", () => {
+    // 10 months (Dec - Sep) on 172px with 55px labels => 3 labels
+    const values = range(10, (i) => Date.UTC(2024, 11 + i, 1));
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(10).fill(55), spanPx: 172, isTime: true });
+    expect(labels).toEqual([0, 5, 9].map((i) => values[i]));
+    // On 134px a middle label does not fit => first and last
+    const narrow = getContinuousAxisLabelValues({ values, labelWidths: Array(10).fill(55), spanPx: 134, isTime: true });
+    expect(narrow).toEqual([values[0], values[9]]);
+  });
+
+  it("labels the closest weekday when a date position falls on a weekend", () => {
+    const days = range(140).filter((d) => d % 7 < 5);
+    const spanPx = 600;
+    const labels = getContinuousAxisLabelValues({ values: days.map((d) => d * day), labelWidths: Array(days.length).fill(60), spanPx, isTime: true });
+    const labeledDays = labels.map((v) => v / day);
+    expect(labeledDays[0]).toBe(0);
+    expect(labeledDays[labeledDays.length - 1]).toBe(137);
+    expect(labeledDays.length).toBeGreaterThanOrEqual(7);
+    for (const d of labeledDays) {
+      expect(d % 7).toBeLessThan(5);
+    }
+    for (let i = 1; i < labeledDays.length; i++) {
+      expect((labeledDays[i] - labeledDays[i - 1]) * (spanPx / 137)).toBeGreaterThanOrEqual(68);
+    }
+  });
+
+  it("keeps even on-screen spacing when dates have gaps", () => {
+    // Weekly data with weeks 3-5 missing
+    const weeks = [0, 1, 2, 6, 7, 8, 9, 10, 11, 12];
+    const labels = getContinuousAxisLabelValues({ values: weeks.map((w) => w * 7 * day), labelWidths: Array(weeks.length).fill(60), spanPx: 240, isTime: true });
+    // 240px with 68px labels => 2 segments: first, middle (week 6) and last
+    expect(labels.map((v) => v / (7 * day))).toEqual([0, 6, 12]);
+  });
+
+  it("prefers a date step that labels both ends over a rounder step", () => {
+    // 41 weeks over 169px => 4.1px per week; 71px labels need 17 weeks. The nice step (26) gives 2 labels,
+    // every 20th week labels the first, middle and last week.
+    const values = range(41, (i) => i * 7 * day);
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(41).fill(63), spanPx: 169, isTime: true });
+    expect(labels.map((v) => v / (7 * day))).toEqual([0, 20, 40]);
+  });
+
+  it("spreads labels by axis position for uneven data (quarters followed by months)", () => {
+    // Quarterly Jan 2023 - Jan 2025, then monthly Feb - May 2025 (13 points over 28 months)
+    const months = [0, 3, 6, 9, 12, 15, 18, 21, 24, 25, 26, 27, 28];
+    const values = months.map((m) => Date.UTC(2023, m, 1));
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(13).fill(55), spanPx: 375, isTime: true });
+    const labeledMonths = labels.map((v) => months[values.indexOf(v)]);
+    expect(labeledMonths[0]).toBe(0);
+    expect(labeledMonths[labeledMonths.length - 1]).toBe(28);
+    // Spreading by index would bunch labels in the dense monthly tail and only fit 3
+    expect(labeledMonths.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it("spreads month labels by index for data without gaps", () => {
+    const values = range(24, (i) => Date.UTC(2024, i, 1));
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(24).fill(60), spanPx: 460, isTime: true });
+    // 20px per month, 68px needed => 5 segments over 23 months
+    expect(labels).toEqual([0, 5, 9, 14, 18, 23].map((i) => values[i]));
+  });
+
+  it("never places labels closer than their width", () => {
+    const values = range(13, (i) => i * 10);
+    const spanPx = 300;
+    const labels = getContinuousAxisLabelValues({ values, labelWidths: Array(values.length).fill(40), spanPx });
+    for (let i = 1; i < labels.length; i++) {
+      expect((labels[i] - labels[i - 1]) * (spanPx / 120)).toBeGreaterThanOrEqual(48);
+    }
+  });
+
+  it("handles degenerate input", () => {
+    expect(getContinuousAxisLabelValues({ values: [], labelWidths: [], spanPx: 100 })).toEqual([]);
+    expect(getContinuousAxisLabelValues({ values: [5], labelWidths: [10], spanPx: 100 })).toEqual([5]);
+    expect(getContinuousAxisLabelValues({ values: [5, 5], labelWidths: [10, 10], spanPx: 100 })).toEqual([5]);
+  });
+
+  it("handles bursty millisecond timestamps over a wide range without slow scanning", () => {
+    // 1ms bursts spanning 1 year => huge step and maxShift; binary search keeps it instant.
+    const year = 365 * day;
+    const values = [0, 1, 2, 3, year];
+    const labels = getContinuousAxisLabelValues({
+      values,
+      labelWidths: Array(values.length).fill(80),
+      spanPx: 500,
+      isTime: true,
+    });
+    expect(labels.length).toBeGreaterThan(0);
+  });
+
+  it("always returns at least one label on narrow aligned or heavily gapped axes", () => {
+    // alignToValue: step 5 on [10, 20, 30] would put aligned offset at 4 > lastGrid (2).
+    expect(getContinuousAxisLabelValues({
+      values: [10, 20, 30],
+      labelWidths: [60, 60, 60],
+      spanPx: 50,
+      alignToValue: true,
+    })).toEqual([20]);
+
+    // Heavily gapped data: a step of 150 (within 1.5x the minimum of 102) labels both ends.
+    expect(getContinuousAxisLabelValues({
+      values: [0, 1, 2, 150],
+      labelWidths: [60, 60, 60, 60],
+      spanPx: 100,
+    })).toEqual([0, 150]);
+    // Without an end-aligned step the balanced offset lands far from every point; still one label.
+    expect(getContinuousAxisLabelValues({
+      values: [0, 1, 2, 151],
+      labelWidths: [60, 60, 60, 60],
+      spanPx: 100,
+    }).length).toBeGreaterThan(0);
+  });
+
+  it("handles non-finite step calculations safely", () => {
+    expect(getContinuousAxisLabelValues({
+      values: [0, 1e-300, 2e-300, 1e20],
+      labelWidths: [50, 50, 50, 50],
+      spanPx: 200,
+      alignToValue: true,
+    })).toEqual([0]);
+  });
+});
+
+describe("getSortedContinuousValues", () => {
+  it("deduplicates, filters null and invalid dates, and sorts ascending", () => {
+    const rows = [
+      { x: "2024-03-01T00:00:00Z" },
+      { x: null },
+      { x: "not-a-date" },
+      { x: "2024-01-01T00:00:00Z" },
+      { x: "2024-01-01T00:00:00Z" },
+    ];
+    expect(getSortedContinuousValues(rows, "x")).toEqual([
+      "2024-01-01T00:00:00Z",
+      "2024-03-01T00:00:00Z",
+    ]);
   });
 });
