@@ -146,6 +146,9 @@ type Config struct {
 	JWTSecret                   string
 	AdminEmail                  string
 	AdminPassword               string
+	NoPgSessionVars             bool
+	PgSessionVarsPrefix         string
+	AllowedSQLFunctions         string
 	Deploy                      string
 }
 
@@ -420,6 +423,9 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	noEdit := flags.BoolLong("no-edit", "Disable editing dashboards via the UI")
 	noAPIKeys := flags.BoolLong("no-api-keys", "Disable API keys")
 	noIngest := flags.BoolLong("no-ingest", "Disable data ingestion")
+	noPgSessionVars := flags.BoolLong("no-pg-session-vars", "Disable automatic PostgreSQL session variable propagation for RLS")
+	pgSessionVarsPrefix := flags.StringLong("pg-session-vars-prefix", "shaper", "Namespace prefix for PostgreSQL session variables (default: shaper)")
+	allowedSQLFunctions := flags.StringLong("allowed-sql-functions", "", "DEPRECATED: Comma-separated list of blocked SQL functions to allow in dashboards (e.g. 'query,postgres_query'). Unsafe escape hatch for migrating existing dashboards; will be removed in a future release.")
 	tlsDomain := flags.StringLong("tls-domain", "", "DEPRECATED: Domain name for TLS certificate")
 	tlsEmail := flags.StringLong("tls-email", "", "DEPRECATED: Email address for Let's Encrypt registration (optional, used for alerting about certificate expiration)")
 	tlsCache := flags.StringLong("tls-cache", "", "DEPRECATED: Path to Let's Encrypt cache directory (default: [--dir]/letsencrypt-cache)")
@@ -670,6 +676,9 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			JWTSecret:                   *jwtSecret,
 			AdminEmail:                  *adminEmail,
 			AdminPassword:               *adminPassword,
+			NoPgSessionVars:             *noPgSessionVars,
+			PgSessionVarsPrefix:         *pgSessionVarsPrefix,
+			AllowedSQLFunctions:         *allowedSQLFunctions,
 			Deploy:                      *deployDir,
 		}
 		signals.HandleInterrupt(Run(config))
@@ -1223,6 +1232,9 @@ func Run(cfg Config) func(context.Context) {
 		cfg.JWTSecret,
 		cfg.AdminEmail,
 		cfg.AdminPassword,
+		cfg.NoPgSessionVars,
+		cfg.PgSessionVarsPrefix,
+		cfg.AllowedSQLFunctions,
 	)
 	if err != nil {
 		logger.Error("Failed to create application core", slog.Any("error", err))

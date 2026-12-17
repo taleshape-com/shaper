@@ -66,6 +66,36 @@ func EscapeSQLIdentifier(str string) string {
 	return escaped
 }
 
+// MatchDollarQuoteTag checks whether sql[pos:] starts with a PostgreSQL/DuckDB
+// dollar-quoted string delimiter ($tag$, including $$). Positional parameter
+// references like $1 are not matched because a non-empty tag cannot start with
+// a digit.
+func MatchDollarQuoteTag(sql string, pos int) (string, bool) {
+	if pos >= len(sql) || sql[pos] != '$' {
+		return "", false
+	}
+	if pos+1 < len(sql) && sql[pos+1] == '$' {
+		return "$$", true
+	}
+	if pos+1 >= len(sql) {
+		return "", false
+	}
+	first := sql[pos+1]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' || first >= 0x80) {
+		return "", false
+	}
+	for i := pos + 2; i < len(sql); i++ {
+		c := sql[i]
+		if c == '$' {
+			return sql[pos : i+1], true
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80) {
+			return "", false
+		}
+	}
+	return "", false
+}
+
 func StripSQLComments(sql string) string {
 	var result strings.Builder
 	var inSingleQuote bool
@@ -73,6 +103,24 @@ func StripSQLComments(sql string) string {
 
 	for i := 0; i < len(sql); i++ {
 		c := sql[i]
+
+		// Handle dollar-quoted strings ($tag$...$tag$) when not inside quotes
+		if c == '$' && !inSingleQuote && !inDoubleQuote {
+			if tag, ok := MatchDollarQuoteTag(sql, i); ok {
+				result.WriteString(tag)
+				i += len(tag)
+				for i < len(sql) {
+					if strings.HasPrefix(sql[i:], tag) {
+						result.WriteString(tag)
+						i += len(tag) - 1
+						break
+					}
+					result.WriteByte(sql[i])
+					i++
+				}
+				continue
+			}
+		}
 
 		// Handle single quotes
 		if c == '\'' && !inDoubleQuote {
@@ -161,6 +209,34 @@ func SplitSQLQueries(sql string) ([]string, error) {
 		// Track line numbers
 		if c == '\n' {
 			lineNum++
+		}
+
+		// Handle dollar-quoted strings ($tag$...$tag$)
+		if c == '$' && !inSingleQuote && !inDoubleQuote {
+			if tag, ok := MatchDollarQuoteTag(sql, i); ok {
+				tagStartLine := lineNum
+				// c ('$') was already written to currentQuery; write the rest of the opening tag
+				currentQuery.WriteString(tag[1:])
+				i += len(tag)
+				closed := false
+				for i < len(sql) {
+					if strings.HasPrefix(sql[i:], tag) {
+						currentQuery.WriteString(tag)
+						i += len(tag) - 1
+						closed = true
+						break
+					}
+					if sql[i] == '\n' {
+						lineNum++
+					}
+					currentQuery.WriteByte(sql[i])
+					i++
+				}
+				if !closed {
+					return nil, fmt.Errorf("unclosed dollar-quoted string starting in line %d", tagStartLine)
+				}
+				continue
+			}
 		}
 
 		// Handle block comments

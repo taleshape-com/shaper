@@ -186,6 +186,25 @@ func TestTLSFlagsDeprecated(t *testing.T) {
 	}
 }
 
+func TestAllowedSQLFunctionsFlagDeprecated(t *testing.T) {
+	ctx := context.Background()
+	rootCmd := buildRootCommand(ctx)
+
+	flag, ok := rootCmd.Flags.GetFlag("allowed-sql-functions")
+	if !ok {
+		t.Fatal("expected --allowed-sql-functions flag to be registered on root command")
+	}
+	if !strings.HasPrefix(flag.GetUsage(), "DEPRECATED:") {
+		t.Errorf("expected --allowed-sql-functions usage to start with 'DEPRECATED:', got %q", flag.GetUsage())
+	}
+	if flag.GetDefault() != "" {
+		t.Errorf("expected default empty string, got %q", flag.GetDefault())
+	}
+	if err := rootCmd.Flags.Parse([]string{"--allowed-sql-functions", "query,postgres_query"}); err != nil {
+		t.Fatalf("unexpected error parsing --allowed-sql-functions flag: %v", err)
+	}
+}
+
 func TestAdminEmailFlagsValidation(t *testing.T) {
 	ctx := context.Background()
 

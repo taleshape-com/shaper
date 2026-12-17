@@ -73,6 +73,8 @@ func TestStripSQLComments(t *testing.T) {
 		{"Unterminated block comment", "SELECT /* unterminated", "SELECT  "},
 		{"Block comment with semicolon", "SELECT /* ; */ 1", "SELECT   1"},
 		{"Block and line comments mixed", "SELECT /* block */ 1 -- line\nFROM t", "SELECT   1 \nFROM t"},
+		{"Dollar-quoted string with comments", "SELECT $$-- not a comment /* also not */$$ FROM t", "SELECT $$-- not a comment /* also not */$$ FROM t"},
+		{"Tagged dollar-quoted string with quote", "SELECT $tag$' -- keep $tag$ -- strip", "SELECT $tag$' -- keep $tag$ "},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -107,6 +109,11 @@ func TestSplitSQLQueriesBlockComments(t *testing.T) {
 			"SELECT /* ' */ ; DROP TABLE foo; SELECT /* ' */ 1",
 			[]string{"SELECT /* ' */ ", "DROP TABLE foo", "SELECT /* ' */ 1"},
 		},
+		{
+			"Dollar-quoted string with semicolon and single quote",
+			"SELECT $$a; 'b'$$; SELECT $tag$c;d$tag$",
+			[]string{"SELECT $$a; 'b'$$", "SELECT $tag$c;d$tag$"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -115,6 +122,31 @@ func TestSplitSQLQueriesBlockComments(t *testing.T) {
 			assert.Equal(t, tt.expected, got)
 		})
 	}
+
+	_, err := SplitSQLQueries("SELECT $$unterminated")
+	assert.Error(t, err)
+}
+
+func TestMatchDollarQuoteTag(t *testing.T) {
+	tag, ok := MatchDollarQuoteTag("$$hello$$", 0)
+	assert.True(t, ok)
+	assert.Equal(t, "$$", tag)
+
+	tag, ok = MatchDollarQuoteTag("$tag_1$hello$tag_1$", 0)
+	assert.True(t, ok)
+	assert.Equal(t, "$tag_1$", tag)
+
+	_, ok = MatchDollarQuoteTag("$1", 0)
+	assert.False(t, ok)
+
+	_, ok = MatchDollarQuoteTag("$1$", 0)
+	assert.False(t, ok)
+
+	_, ok = MatchDollarQuoteTag("$bad-tag$", 0)
+	assert.False(t, ok)
+
+	_, ok = MatchDollarQuoteTag("$unclosed", 0)
+	assert.False(t, ok)
 }
 
 func TestEscapeSQLString(t *testing.T) {
