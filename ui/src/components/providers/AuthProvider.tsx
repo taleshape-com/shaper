@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { isEqual } from "lodash";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   localStorageTokenKey,
   localStorageVariablesKey,
@@ -97,6 +97,25 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
     syncAuthStateFromJwt(localStorage.getItem(localStorageJwtKey));
   }, [syncAuthStateFromJwt]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const handleStorage = (event: StorageEvent) => {
+      if (
+        event.key === null ||
+        event.key === localStorageJwtKey ||
+        event.key === localStorageVariablesKey
+      ) {
+        syncFromStorage();
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [syncFromStorage]);
+
   const updateJwtWithVars = useCallback(async (token: string, vars: Variables) => {
     const jwt = await refreshJwt(token, vars);
     if (!jwt) {
@@ -153,6 +172,7 @@ export function AuthProvider ({ children }: { children: React.ReactNode }) {
         if (localStorage.getItem(localStorageVariablesKey) != null) {
           localStorage.setItem(localStorageVariablesKey, JSON.stringify(vars));
         }
+        syncAuthStateFromJwt(currentJwt);
         return true;
       }
       const token = getSystemConfig().loginRequired

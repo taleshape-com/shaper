@@ -10,6 +10,7 @@ import {
   getStoredVariables,
   getVariablesString,
   getFinalSSORedirectUrl,
+  getSafeRedirectPath,
   localStorageJwtKey,
   localStorageTokenKey,
   localStorageVariablesKey,
@@ -179,6 +180,44 @@ describe("auth", () => {
     const slashRes = extractAndClearTokenFromUrl("", "#token=eyJ.abc.def", "//dashboards");
     expect(slashRes.token).toBe("eyJ.abc.def");
     expect(slashRes.cleanUrl).toBe("/dashboards");
+
+    const dupSearch = extractAndClearTokenFromUrl("?token=&token=eyJ.a.b&foo=1", "", "/dashboards");
+    expect(dupSearch.token).toBe("eyJ.a.b");
+    expect(dupSearch.cleanUrl).toBe("/dashboards?foo=1");
+
+    const emptyHash = extractAndClearTokenFromUrl("", "#token=&bar=2", "/dashboards");
+    expect(emptyHash.token).toBeNull();
+    expect(emptyHash.cleanUrl).toBe("/dashboards#bar=2");
+  });
+
+  it("getFinalSSORedirectUrl and getSafeRedirectPath strip smuggled token parameters and hashes", () => {
+    const origin = "https://app.example.com";
+    const compactJwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJhdHRhY2tlciJ9.sig";
+
+    expect(
+      getFinalSSORedirectUrl(`/dashboards/1?foo=1#token=${compactJwt}&tab=2`, origin, "/"),
+    ).toBe("https://app.example.com/dashboards/1?foo=1#tab=2");
+    expect(
+      getFinalSSORedirectUrl(`/dashboards/1?token=${compactJwt}&foo=1#top`, origin, "/"),
+    ).toBe("https://app.example.com/dashboards/1?foo=1#top");
+    expect(
+      getFinalSSORedirectUrl(`/dashboards/1#${compactJwt}`, origin, "/"),
+    ).toBe("https://app.example.com/dashboards/1");
+    expect(
+      getFinalSSORedirectUrl(`/dashboards/1#?token=${compactJwt}&view=1`, origin, "/shaper/"),
+    ).toBe("https://app.example.com/shaper/dashboards/1#?view=1");
+    expect(
+      getFinalSSORedirectUrl(`https://app.example.com/shaper/dashboards/1?token=&token=${compactJwt}#token=${compactJwt}`, origin, "/shaper/"),
+    ).toBe("https://app.example.com/shaper/dashboards/1");
+
+    expect(getSafeRedirectPath("https://app.example.com/dashboards/1?x=1#top", origin, "/")).toBe(
+      "/dashboards/1?x=1#top",
+    );
+    expect(getSafeRedirectPath("https://evil.example.com/steal", origin, "/")).toBe("/");
+    expect(getSafeRedirectPath("/shaper/../other", origin, "/shaper/")).toBe("/shaper/");
+    expect(getSafeRedirectPath(`/dashboards/1#token=${compactJwt}`, origin, "/shaper/")).toBe(
+      "/shaper/dashboards/1",
+    );
   });
 
   it("getFinalSSORedirectUrl enforces same-origin and basepath boundaries", () => {
@@ -743,5 +782,36 @@ describe("auth", () => {
 
     await getJwt();
     expect(bodies).toEqual([{ variables: { tenant: "acme" } }]);
+  });
+
+  it("testLogin clears corrupt shaper-jwt values with invalid header characters", async () => {
+    const tokenCalls: Array<{ headers?: HeadersInit; body?: BodyInit | null }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(systemConfig), { status: 200 });
+        }
+        tokenCalls.push({ headers: init?.headers, body: init?.body });
+        return new Response(JSON.stringify({ jwt: "fresh-jwt" }), { status: 200 });
+      }),
+    );
+
+    const { loadSystemConfig } = await import("./system");
+    await loadSystemConfig();
+
+    // Without a session token, clears corrupt JWT and returns false without calling /api/auth/token
+    storage.set(localStorageJwtKey, "corrupt\nheader");
+    expect(await testLogin()).toBe(false);
+    expect(storage.has(localStorageJwtKey)).toBe(false);
+    expect(tokenCalls).toEqual([]);
+
+    // With a valid session token, strips corrupt JWT and exchanges the session token cleanly
+    storage.set(localStorageJwtKey, "bad\u00e9jwt");
+    storage.set(localStorageTokenKey, "shapersession.valid.secret");
+    expect(await testLogin()).toBe(true);
+    expect(tokenCalls).toHaveLength(1);
+    expect((tokenCalls[0].headers as Record<string, string>).Authorization).toBeUndefined();
+    expect(storage.get(localStorageJwtKey)).toBe("fresh-jwt");
   });
 });

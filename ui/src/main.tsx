@@ -59,7 +59,11 @@ declare module "@tanstack/react-router" {
         try {
           window.history.replaceState({}, "", cleanUrl);
         } catch {
-          // Ignore replaceState SecurityError on unexpected paths
+          try {
+            window.history.replaceState({}, "", window.shaper.defaultBaseUrl || "/");
+          } catch {
+            window.location.hash = "";
+          }
         }
       }
     }

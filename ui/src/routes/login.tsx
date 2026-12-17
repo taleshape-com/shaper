@@ -12,7 +12,12 @@ import { ErrorComponentProps } from "@tanstack/react-router";
 import { Input } from "../components/tremor/Input";
 import { Helmet } from "react-helmet";
 import { RiCheckLine, RiFileCopyLine } from "@remixicon/react";
-import { useAuth, testLogin, getFinalSSORedirectUrl } from "../lib/auth";
+import {
+  useAuth,
+  testLogin,
+  getFinalSSORedirectUrl,
+  getSafeRedirectPath,
+} from "../lib/auth";
 import { getSystemConfig } from "../lib/system";
 import { Button } from "../components/tremor/Button";
 import { copyToClipboard } from "../lib/utils";
@@ -42,7 +47,7 @@ export const Route = createFileRoute("/login")({
     if (await testLogin()) {
       context.auth.syncFromStorage();
       throw redirect({
-        to: redirectUrl || "/",
+        href: getSafeRedirectPath(redirectUrl),
       });
     }
     const config = getSystemConfig();
@@ -81,13 +86,16 @@ function LoginComponent () {
     e.preventDefault();
     setIsLoggingIn(true);
     setError("");
-    const ok = await auth.login(email, password);
-    if (ok) {
-      router.history.push(search.redirect || window.shaper.defaultBaseUrl);
-    } else {
-      setError("Invalid email or password");
+    try {
+      const ok = await auth.login(email, password);
+      if (ok) {
+        router.history.push(getSafeRedirectPath(search.redirect));
+      } else {
+        setError("Invalid email or password");
+      }
+    } finally {
+      setIsLoggingIn(false);
     }
-    setIsLoggingIn(false);
   };
 
   const config = getSystemConfig();

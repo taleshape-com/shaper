@@ -43,10 +43,12 @@ export const isCompactJwt = (token: string) =>
   token.startsWith("ey") && token.split(".").length === 3;
 
 const httpSchemeRegex = /^https?:\/\//i;
+const validHeaderValueRegex = /^[\x21-\x7e ]+$/;
 
 /**
  * Resolves a redirect target to an allowed same-origin URL within Shaper's configured base path,
- * preventing cross-origin open redirects and subpath escapes (e.g. `/shaper/../other-app`).
+ * preventing cross-origin open redirects, subpath escapes (e.g. `/shaper/../other-app`), and
+ * token smuggling via `?token=` / `#token=` / `#ey...` in the redirect URL.
  */
 export function getFinalSSORedirectUrl (
   redirectTarget?: string,
@@ -78,12 +80,22 @@ export function getFinalSSORedirectUrl (
       url.pathname === cleanBase ||
       url.pathname.startsWith(cleanBase + "/"));
 
+  const finalizeAllowedUrl = (url: URL) => {
+    if (!isAllowedUrl(url)) {
+      return fallbackUrl;
+    }
+    const { cleanUrl } = extractAndClearTokenFromUrl(url.search, url.hash, url.pathname);
+    try {
+      const sanitized = new URL(cleanUrl, origin);
+      return isAllowedUrl(sanitized) ? sanitized.toString() : fallbackUrl;
+    } catch {
+      return fallbackUrl;
+    }
+  };
+
   if (redirectTarget && httpSchemeRegex.test(redirectTarget)) {
     try {
-      const parsed = new URL(redirectTarget);
-      if (isAllowedUrl(parsed)) {
-        return parsed.toString();
-      }
+      return finalizeAllowedUrl(new URL(redirectTarget));
     } catch {
       // Fall back to default app URL on invalid redirect URL
     }
@@ -100,8 +112,7 @@ export function getFinalSSORedirectUrl (
       pathAndQuery.startsWith(cleanBase + "#")
     ) {
       try {
-        const resolved = new URL(pathAndQuery, origin);
-        return isAllowedUrl(resolved) ? resolved.toString() : fallbackUrl;
+        return finalizeAllowedUrl(new URL(pathAndQuery, origin));
       } catch {
         return fallbackUrl;
       }
@@ -111,11 +122,23 @@ export function getFinalSSORedirectUrl (
   const cleanTarget = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
   const fullPath = `${cleanBase}${cleanTarget}`;
   try {
-    const resolved = new URL(fullPath, origin);
-    return isAllowedUrl(resolved) ? resolved.toString() : fallbackUrl;
+    return finalizeAllowedUrl(new URL(fullPath, origin));
   } catch {
     return fallbackUrl;
   }
+}
+
+/**
+ * Resolves a redirect target to a safe same-origin path (pathname + search + hash)
+ * within Shaper's configured base path, with any smuggled token parameters stripped.
+ */
+export function getSafeRedirectPath (
+  redirectTarget?: string,
+  origin = typeof window !== "undefined" ? window.location.origin : "",
+  baseUrl = typeof window !== "undefined" ? (window.shaper.defaultBaseUrl || "/") : "/",
+): string {
+  const safeUrl = new URL(getFinalSSORedirectUrl(redirectTarget, origin, baseUrl));
+  return safeUrl.pathname + safeUrl.search + safeUrl.hash;
 }
 
 /**
@@ -147,14 +170,14 @@ export function extractAndClearTokenFromUrl (
   const isDirectJwt = isCompactJwt(rawHash);
   const hashParams = new URLSearchParams(rawHash);
 
-  const tokenFromHash = isDirectJwt ? rawHash : hashParams.get("token");
-  const tokenFromSearch = urlParams.get("token");
+  const tokenFromHash = isDirectJwt ? rawHash : (hashParams.getAll("token").find(Boolean) ?? null);
+  const tokenFromSearch = urlParams.getAll("token").find(Boolean) ?? null;
 
   // Prefer hash token (secure) over search query param (legacy)
   const token = tokenFromHash || tokenFromSearch || null;
 
   let newHash = hash;
-  if (tokenFromHash) {
+  if (isDirectJwt || hashParams.has("token")) {
     if (isDirectJwt) {
       newHash = "";
     } else {
@@ -166,12 +189,12 @@ export function extractAndClearTokenFromUrl (
     }
   }
 
-  if (tokenFromSearch) {
+  let cleanSearch = search;
+  if (urlParams.has("token")) {
     urlParams.delete("token");
+    const newSearch = urlParams.toString();
+    cleanSearch = newSearch ? "?" + newSearch : "";
   }
-
-  const newSearch = urlParams.toString();
-  const cleanSearch = newSearch ? "?" + newSearch : "";
   const normalizedPathname = pathname.replace(/^\/+/, "/");
   const cleanUrl = normalizedPathname + cleanSearch + newHash;
 
@@ -418,10 +441,18 @@ export const testLogin = async () => {
   if (!jwt && !token) {
     return false;
   }
-  const locked = areClaimsVariablesLocked(claimsForExchange(token, jwt));
+  let usableJwt = jwt;
+  if (usableJwt && !validHeaderValueRegex.test(usableJwt)) {
+    localStorage.removeItem(localStorageJwtKey);
+    usableJwt = null;
+    if (!token) {
+      return false;
+    }
+  }
+  const locked = areClaimsVariablesLocked(claimsForExchange(token, usableJwt));
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (jwt) {
-    headers["Authorization"] = jwt.startsWith("Bearer ") ? jwt : `Bearer ${jwt}`;
+  if (usableJwt) {
+    headers["Authorization"] = usableJwt.startsWith("Bearer ") ? usableJwt : `Bearer ${usableJwt}`;
   }
   const exchange = (vars: Variables | undefined) =>
     fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
