@@ -1886,6 +1886,48 @@ func TestRoutes_SSOModeStatelessJWTAndSessionRejection(t *testing.T) {
 	recHS384 := httptest.NewRecorder()
 	e.ServeHTTP(recHS384, reqHS384)
 	assert.Equal(t, http.StatusUnauthorized, recHS384.Code)
+
+	// End-to-end: SSO JWT with variables cannot tamper via /api/auth/token, can refresh, and runs dashboard SQL with SSO variables
+	ddb, err := sqlx.Open("duckdb", "")
+	require.NoError(t, err)
+	defer ddb.Close()
+	app.DuckDB = ddb
+	_, err = sdb.Exec(`INSERT INTO apps (id, name, content, type, created_at, updated_at, created_by, updated_by) VALUES ('sso-dash', 'SSO Dash', 'SELECT getvariable(''tenant'') AS tenant', 'dashboard', ?, ?, 'user:sso-user-1', 'user:sso-user-1')`, now, now)
+	require.NoError(t, err)
+
+	ssoVarsTok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"userId":    "sso-user-1",
+		"variables": map[string]any{"tenant": "acme"},
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	ssoVarsJWT, err := ssoVarsTok.SignedString(secret)
+	require.NoError(t, err)
+
+	reqTamper := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"variables":{"tenant":"other"}}`))
+	reqTamper.Header.Set("Authorization", "Bearer "+ssoVarsJWT)
+	reqTamper.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recTamper := httptest.NewRecorder()
+	e.ServeHTTP(recTamper, reqTamper)
+	assert.Equal(t, http.StatusForbidden, recTamper.Code)
+
+	reqRef := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{}`))
+	reqRef.Header.Set("Authorization", "Bearer "+ssoVarsJWT)
+	reqRef.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	recRef := httptest.NewRecorder()
+	e.ServeHTTP(recRef, reqRef)
+	require.Equal(t, http.StatusOK, recRef.Code)
+	var refRes struct {
+		JWT string `json:"jwt"`
+	}
+	require.NoError(t, json.Unmarshal(recRef.Body.Bytes(), &refRes))
+
+	reqDash := httptest.NewRequest(http.MethodGet, "/api/dashboards/sso-dash?tenant=spoofed", nil)
+	reqDash.Header.Set("Authorization", "Bearer "+refRes.JWT)
+	recDash := httptest.NewRecorder()
+	e.ServeHTTP(recDash, reqDash)
+	require.Equal(t, http.StatusOK, recDash.Code)
+	assert.Contains(t, recDash.Body.String(), `"acme"`)
+	assert.NotContains(t, recDash.Body.String(), `"spoofed"`)
 }
 
 func TestRoutes_ScopedCLITokenAndPreviewAPIKey(t *testing.T) {

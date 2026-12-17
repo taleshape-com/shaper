@@ -12,46 +12,20 @@ import { ErrorComponentProps } from "@tanstack/react-router";
 import { Input } from "../components/tremor/Input";
 import { Helmet } from "react-helmet";
 import { RiCheckLine, RiFileCopyLine } from "@remixicon/react";
-import { useAuth, testLogin } from "../lib/auth";
+import {
+  useAuth,
+  testLogin,
+  getFinalSSORedirectUrl,
+  getSafeRedirectPath,
+} from "../lib/auth";
 import { getSystemConfig } from "../lib/system";
 import { Button } from "../components/tremor/Button";
 import { copyToClipboard } from "../lib/utils";
 
-function getFinalSSORedirectUrl (redirectTarget?: string): string {
-  const origin = window.location.origin;
-  const baseUrl = window.shaper.defaultBaseUrl || "/";
-
-  if (redirectTarget && (redirectTarget.startsWith("http://") || redirectTarget.startsWith("https://"))) {
-    return redirectTarget;
-  }
-
-  let basePath = baseUrl;
-  if (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
-    basePath = new URL(baseUrl).pathname;
-  }
-
-  if (!basePath.startsWith("/")) {
-    basePath = "/" + basePath;
-  }
-
-  const cleanBase = basePath === "/" ? "" : (basePath.endsWith("/") ? basePath.slice(0, -1) : basePath);
-  const pathAndQuery = redirectTarget || "/";
-
-  if (cleanBase !== "") {
-    if (
-      pathAndQuery === cleanBase ||
-      pathAndQuery.startsWith(cleanBase + "/") ||
-      pathAndQuery.startsWith(cleanBase + "?") ||
-      pathAndQuery.startsWith(cleanBase + "#")
-    ) {
-      return new URL(pathAndQuery, origin).toString();
-    }
-  }
-
-  const cleanTarget = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
-
-  const fullPath = `${cleanBase}${cleanTarget}`;
-  return new URL(fullPath, origin).toString();
+function buildSSOLoginUrl (ssoLoginUrl: string, redirectTarget?: string): string {
+  const ssoUrl = new URL(ssoLoginUrl, window.location.href);
+  ssoUrl.searchParams.set("redirect", getFinalSSORedirectUrl(redirectTarget));
+  return ssoUrl.toString();
 }
 
 export const Route = createFileRoute("/login")({
@@ -64,22 +38,21 @@ export const Route = createFileRoute("/login")({
     logout: !!logout,
   }),
   loader: async ({
+    context,
     deps: { redirectUrl, logout },
   }) => {
     if (logout) {
       return;
     }
     if (await testLogin()) {
+      context.auth.syncFromStorage();
       throw redirect({
-        to: redirectUrl || "/",
+        href: getSafeRedirectPath(redirectUrl),
       });
     }
     const config = getSystemConfig();
     if (config.ssoLoginUrl) {
-      const ssoUrl = new URL(config.ssoLoginUrl, window.location.href);
-      const finalRedirect = getFinalSSORedirectUrl(redirectUrl);
-      ssoUrl.searchParams.set("redirect", finalRedirect);
-      window.location.href = ssoUrl.toString();
+      window.location.href = buildSSOLoginUrl(config.ssoLoginUrl, redirectUrl);
     }
   },
   component: LoginComponent,
@@ -113,23 +86,23 @@ function LoginComponent () {
     e.preventDefault();
     setIsLoggingIn(true);
     setError("");
-    const ok = await auth.login(email, password);
-    if (ok) {
-      router.history.push(search.redirect || window.shaper.defaultBaseUrl);
-    } else {
-      setError("Invalid email or password");
+    try {
+      const ok = await auth.login(email, password);
+      if (ok) {
+        router.history.push(getSafeRedirectPath(search.redirect));
+      } else {
+        setError("Invalid email or password");
+      }
+    } finally {
+      setIsLoggingIn(false);
     }
-    setIsLoggingIn(false);
   };
 
   const config = getSystemConfig();
 
   if (config.ssoLoginUrl) {
     const handleSSOLogin = () => {
-      const ssoUrl = new URL(config.ssoLoginUrl!, window.location.href);
-      const finalRedirect = getFinalSSORedirectUrl(search.redirect);
-      ssoUrl.searchParams.set("redirect", finalRedirect);
-      window.location.href = ssoUrl.toString();
+      window.location.href = buildSSOLoginUrl(config.ssoLoginUrl!, search.redirect);
     };
 
     return (

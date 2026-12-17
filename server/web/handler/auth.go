@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"shaper/server/core"
 	"shaper/server/web/webutil"
 	"strings"
@@ -108,6 +109,42 @@ func validateVariables(mixedMap map[string]any) error {
 		}
 	}
 	return nil
+}
+
+const ssoVariablesEditableClaim = "shaperVariablesEditable"
+
+// errSSOVariablesLocked is matched by the frontend (ui/src/lib/auth.ts) to recover from stale localStorage variables.
+const errSSOVariablesLocked = "Variables set by SSO cannot be modified"
+
+// isExternalUserJWT reports whether a user JWT was issued externally (either via SSO
+// or signed directly with a static --jwt-secret without a built-in SQLite sessionId).
+func isExternalUserJWT(app *core.App, actor *core.Actor, claims jwt.MapClaims) bool {
+	if actor == nil || actor.Type != core.ActorUser {
+		return false
+	}
+	if app.SSOLoginURL != "" {
+		return true
+	}
+	_, hasSessionID := claims["sessionId"]
+	return app.JWTSecretStatic && !hasSessionID
+}
+
+// hasLockedSSOVariables reports whether an externally issued user JWT carries a variables claim
+// (including empty {} or null, fail-closed) that must remain read-only. Variables set later via
+// Shaper's variable editor on an external user JWT that originally omitted variables carry
+// shaperVariablesEditable=true and remain editable.
+func hasLockedSSOVariables(app *core.App, actor *core.Actor, claims jwt.MapClaims) (any, bool) {
+	if !isExternalUserJWT(app, actor, claims) {
+		return nil, false
+	}
+	if editable, ok := claims[ssoVariablesEditableClaim].(bool); ok && editable {
+		return nil, false
+	}
+	rawVars, exists := claims["variables"]
+	if !exists {
+		return nil, false
+	}
+	return rawVars, true
 }
 
 func resolveCLILongLivedPermissions(app *core.App, requested *[]string) ([]string, error) {
@@ -227,6 +264,15 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 						return c.JSON(http.StatusForbidden, map[string]string{"error": "Missing required permission: " + core.PermissionGenerateJWT})
 					}
 
+					existingSSOVars, variablesLocked := hasLockedSSOVariables(app, actor, claims)
+					if variablesLocked && hasVariablesField {
+						existingMap, isMap := existingSSOVars.(map[string]any)
+						sameAsNull := existingSSOVars == nil && varsMap == nil
+						if !sameAsNull && (!isMap || !reflect.DeepEqual(existingMap, varsMap)) {
+							return c.JSON(http.StatusForbidden, map[string]string{"error": errSSOVariablesLocked})
+						}
+					}
+
 					var cliPermissions []string
 					if loginRequest.LongLived {
 						if (actor.Type != core.ActorUser && (app.LoginRequired || actor.Type != core.ActorNoAuth)) || loginRequest.DashboardID != "" {
@@ -260,12 +306,21 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 					if loginRequest.DashboardID != "" {
 						newClaims["dashboardId"] = loginRequest.DashboardID
 					}
-					if hasVariablesField {
+					if variablesLocked {
+						delete(newClaims, ssoVariablesEditableClaim)
+					} else if hasVariablesField {
 						if len(varsMap) > 0 {
 							newClaims["variables"] = varsMap
+							if isExternalUserJWT(app, actor, claims) {
+								newClaims[ssoVariablesEditableClaim] = true
+							}
 						} else {
 							delete(newClaims, "variables")
+							delete(newClaims, ssoVariablesEditableClaim)
 						}
+					}
+					if loginRequest.LongLived || loginRequest.DashboardID != "" {
+						delete(newClaims, ssoVariablesEditableClaim)
 					}
 					newToken := jwt.NewWithClaims(jwt.SigningMethodHS256, newClaims)
 					newTokenString, err := newToken.SignedString(app.JWTSecret)

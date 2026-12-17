@@ -19,7 +19,7 @@ export const Route = createFileRoute("/dev-login")({
     status: z.enum(["success"]).optional(),
   }),
   loaderDeps: ({ search: { port, state } }) => ({ port, state }),
-  loader: async ({ deps: { port, state } }) => {
+  loader: async ({ context, deps: { port, state } }) => {
     if (!(await testLogin())) {
       const params = new URLSearchParams();
       if (port != null) params.set("port", String(port));
@@ -33,6 +33,7 @@ export const Route = createFileRoute("/dev-login")({
         },
       });
     }
+    context.auth.syncFromStorage();
   },
   component: DevLoginPage,
 });
