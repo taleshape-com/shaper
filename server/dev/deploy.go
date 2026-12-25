@@ -152,7 +152,7 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, credentialsF
 		}
 	}
 
-	if !systemCfg.NoEdit() {
+	if !systemCfg.NoEdit() && !systemCfg.NoCustomSQL() {
 		if err := ensureRemoteFreshness(remoteApps, localApps, client.Actor()); err != nil {
 			return err
 		}

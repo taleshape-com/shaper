@@ -164,3 +164,66 @@ func TestDeploy_DashboardIDRestriction(t *testing.T) {
 		}
 	})
 }
+
+func TestDeploy_NoEditAndNoCustomSQLActorRestriction(t *testing.T) {
+	e := echo.New()
+	body := `{"apps":[{"operation":"create","type":"dashboard","data":{"name":"Blocked","path":"/","content":"SELECT 1;"}}]}`
+
+	for _, mode := range []struct {
+		name        string
+		noEdit      bool
+		noCustomSQL bool
+	}{
+		{"NoEdit", true, false},
+		{"NoCustomSQL", false, true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			app := setupTestApp(t)
+			app.NoEdit = mode.noEdit
+			app.NoCustomSQL = mode.noCustomSQL
+
+			for _, actorCase := range []struct {
+				name  string
+				actor *core.Actor
+			}{
+				{"user actor rejected", &core.Actor{Type: core.ActorUser, ID: "user-1"}},
+				{"no-auth actor rejected", &core.Actor{Type: core.ActorNoAuth}},
+				{"nil actor rejected", nil},
+			} {
+				t.Run(actorCase.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/api/deploy", bytes.NewReader([]byte(body)))
+					req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+					if actorCase.actor != nil {
+						req = req.WithContext(core.ContextWithActor(req.Context(), actorCase.actor))
+					}
+					rec := httptest.NewRecorder()
+					c := e.NewContext(req, rec)
+
+					if err := Deploy(app)(c); err != nil {
+						t.Fatalf("handler failed: %v", err)
+					}
+					if rec.Code != http.StatusForbidden {
+						t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+					}
+				})
+			}
+
+			t.Run("API key actor allowed", func(t *testing.T) {
+				// Use empty name so ProcessDeployOperation returns 400 after passing the actor gate (no NATS needed)
+				apiKeyBody := `{"apps":[{"operation":"create","type":"dashboard","data":{"name":"","path":"/","content":"SELECT 1;"}}]}`
+				req := httptest.NewRequest(http.MethodPost, "/api/deploy", bytes.NewReader([]byte(apiKeyBody)))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				req = req.WithContext(core.ContextWithActor(req.Context(), &core.Actor{Type: core.ActorAPIKey, ID: "key-1"}))
+				rec := httptest.NewRecorder()
+				c := e.NewContext(req, rec)
+
+				if err := Deploy(app)(c); err != nil {
+					t.Fatalf("handler failed: %v", err)
+				}
+				if rec.Code != http.StatusBadRequest {
+					t.Errorf("expected API key deploy to pass 403 gate and reach 400 validation, got %d: %s", rec.Code, rec.Body.String())
+				}
+			})
+		})
+	}
+}

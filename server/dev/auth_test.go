@@ -496,5 +496,55 @@ func TestCLI_NoCustomSQL(t *testing.T) {
 			t.Errorf("expected error mentioning custom SQL is disabled, got: %v", err)
 		}
 	})
+
+	t.Run("schema still succeeds when custom SQL is disabled", func(t *testing.T) {
+		schemaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/system/config":
+				_, _ = w.Write([]byte(`{"loginRequired":false,"editEnabled":false,"customSqlEnabled":false}`))
+			case "/api/schema":
+				_, _ = w.Write([]byte(`{"databases":[],"extensions":[],"secrets":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer schemaSrv.Close()
+
+		if err := RunSchemaCommand(context.Background(), cfgFile, schemaSrv.URL, credsFile); err != nil {
+			t.Fatalf("expected schema to succeed under --no-custom-sql, got: %v", err)
+		}
+	})
+
+	t.Run("validate and preview still work when server omits customSqlEnabled or only sets --no-edit", func(t *testing.T) {
+		for _, configJSON := range []string{
+			`{"loginRequired":false,"editEnabled":false}`,
+			`{"loginRequired":false,"editEnabled":false,"customSqlEnabled":true}`,
+		} {
+			compatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/system/config":
+					_, _ = w.Write([]byte(configJSON))
+				case "/api/validate":
+					_, _ = w.Write([]byte(`{"valid":true}`))
+				case "/api/dashboards":
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"id":"shaper-tmp.compat"}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			if err := RunValidateCommand(context.Background(), cfgFile, compatSrv.URL, credsFile, []string{dashFile}); err != nil {
+				compatSrv.Close()
+				t.Fatalf("validate failed for config %s: %v", configJSON, err)
+			}
+			if err := RunPreviewCommand(context.Background(), cfgFile, compatSrv.URL, credsFile, true, dashFile); err != nil {
+				compatSrv.Close()
+				t.Fatalf("preview failed for config %s: %v", configJSON, err)
+			}
+			compatSrv.Close()
+		}
+	})
 }
 

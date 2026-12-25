@@ -59,12 +59,16 @@ export const Route = createFileRoute("/tasks/$id")({
 
 function TaskEdit () {
   const systemConfig = getSystemConfig();
+  const canRunTask = systemConfig.editEnabled && systemConfig.customSqlEnabled;
   const { id } = Route.useParams();
   const task = Route.useLoaderData();
   const queryApi = useQueryApi();
   const navigate = useNavigate();
   const router = useRouter();
   const [editorQuery, setEditorQuery] = useState(() => {
+    if (!systemConfig.editEnabled) {
+      return task.content;
+    }
     const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges(id, "task") : null;
     return (unsavedContent && unsavedContent !== task.content) ? unsavedContent : task.content;
   });
@@ -75,9 +79,13 @@ function TaskEdit () {
   if (id !== prevId || task.content !== prevTaskContent) {
     setPrevId(id);
     setPrevTaskContent(task.content);
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges(id, "task") : null;
-    const initialContent = (unsavedContent && unsavedContent !== task.content) ? unsavedContent : task.content;
-    setEditorQuery(initialContent);
+    if (!systemConfig.editEnabled) {
+      setEditorQuery(task.content);
+    } else {
+      const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges(id, "task") : null;
+      const initialContent = (unsavedContent && unsavedContent !== task.content) ? unsavedContent : task.content;
+      setEditorQuery(initialContent);
+    }
   }
   const [saving, setSaving] = useState(false);
   const [taskData, setTaskData] = useState<TaskResult | undefined>(undefined);
@@ -96,7 +104,7 @@ function TaskEdit () {
   }, [id, task.name, task.path, addRecentApp]);
 
   const handleRun = useCallback(async () => {
-    if (!systemConfig.customSqlEnabled) {
+    if (!canRunTask) {
       return;
     }
     setPreviewError(null);
@@ -117,7 +125,7 @@ function TaskEdit () {
     } finally {
       setIsPreviewLoading(false);
     }
-  }, [queryApi, editorQuery, navigate, systemConfig.customSqlEnabled]);
+  }, [queryApi, editorQuery, navigate, canRunTask]);
 
   const handleQueryChange = useCallback((value: string | undefined) => {
     const newQuery = value || "";
@@ -231,7 +239,14 @@ function TaskEdit () {
       </Helmet>
 
       <div className="h-dvh flex flex-col">
-        <div className="h-[42dvh] flex flex-col overflow-y-hidden max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none">
+        <div
+          className={cx(
+            "flex flex-col overflow-y-hidden",
+            canRunTask
+              ? "h-[42dvh] max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none"
+              : "flex-grow",
+          )}
+        >
           <div className="flex items-center p-2 border-b border-cb dark:border-none">
             <MenuTrigger className="pr-2">
               <div className="px-4">
@@ -378,7 +393,7 @@ function TaskEdit () {
                   </Tooltip>
                 </>
               )}
-              {systemConfig.customSqlEnabled && (
+              {canRunTask && (
                 <Tooltip
                   showArrow={false}
                   asChild
@@ -406,15 +421,17 @@ function TaskEdit () {
           </div>
         </div>
 
-        <div className="flex-grow overflow-y-auto relative">
-          {previewError && (
-            <PreviewError>{previewError}</PreviewError>
-          )}
-          <TaskResults
-            data={taskData}
-            loading={isPreviewLoading}
-          />
-        </div>
+        {canRunTask && (
+          <div className="flex-grow overflow-y-auto relative">
+            {previewError && (
+              <PreviewError>{previewError}</PreviewError>
+            )}
+            <TaskResults
+              data={taskData}
+              loading={isPreviewLoading}
+            />
+          </div>
+        )}
       </div>
 
       <Dialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog}>

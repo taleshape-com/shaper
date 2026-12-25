@@ -862,5 +862,149 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
 		}
 	})
+
+	t.Run("GetDashboardStatus returns 404 for temporary dashboard", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/public/shaper-tmp.abc/status", nil)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+		c.SetParamNames("id")
+		c.SetParamValues("shaper-tmp.abc")
+
+		if err := GetDashboardStatus(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("expected 404, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("dashboard-scoped JWT for different dashboard gets 401 before 403", func(t *testing.T) {
+		scopedTok := createDashboardScopedToken("dash-other")
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/shaper-tmp.abc", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, scopedTok)
+		c.SetParamNames("id")
+		c.SetParamValues("shaper-tmp.abc")
+
+		if err := GetDashboard(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("expected 401, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("DownloadFileByKey rejects pre-existing tmp intent after JWT validation", func(t *testing.T) {
+		app.DownloadsKv = &MockKV{data: make(map[string][]byte)}
+		validTok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"dashboardId": "shaper-tmp.abc",
+			"exp":         time.Now().Add(time.Hour).Unix(),
+		})
+		signedValid, _ := validTok.SignedString(app.JWTSecret)
+
+		intentBytes, _ := json.Marshal(DownloadIntent{
+			Type:        "csv",
+			DashboardID: "shaper-tmp.abc",
+			QueryID:     -1,
+			JWTToken:    signedValid,
+		})
+		_, _ = app.DownloadsKv.Put(context.Background(), "valid-tmp-key", intentBytes)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/download/valid-tmp-key/out.csv", nil)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+		c.SetParamNames("key", "filename")
+		c.SetParamValues("valid-tmp-key", "out.csv")
+
+		if err := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403 for valid tmp download intent, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		// Expired JWT on tmp intent must return 401 (auth check runs before NoCustomSQL check)
+		expiredTok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"dashboardId": "shaper-tmp.abc",
+			"exp":         time.Now().Add(-time.Hour).Unix(),
+		})
+		signedExpired, _ := expiredTok.SignedString(app.JWTSecret)
+		expiredIntentBytes, _ := json.Marshal(DownloadIntent{
+			Type:        "csv",
+			DashboardID: "shaper-tmp.abc",
+			QueryID:     -1,
+			JWTToken:    signedExpired,
+		})
+		_, _ = app.DownloadsKv.Put(context.Background(), "expired-tmp-key", expiredIntentBytes)
+
+		reqExp := httptest.NewRequest(http.MethodGet, "/api/download/expired-tmp-key/out.csv", nil)
+		recExp := httptest.NewRecorder()
+		cExp := e.NewContext(reqExp, recExp)
+		cExp.SetParamNames("key", "filename")
+		cExp.SetParamValues("expired-tmp-key", "out.csv")
+
+		if err := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")(cExp); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recExp.Code != http.StatusUnauthorized {
+			t.Errorf("expected 401 for expired tmp download intent, got %d: %s", recExp.Code, recExp.Body.String())
+		}
+	})
+}
+
+func TestDashboard_NoEditAllowsTemporaryDashboards(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+	app.NoEdit = true
+	app.NoCustomSQL = false
+	app.TmpDashboardsKv = &MockKV{data: make(map[string][]byte)}
+
+	token := createUserToken()
+
+	t.Run("temporary dashboard create and update succeed under NoEdit", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/dashboards", bytes.NewReader([]byte(`{"content":"SELECT 1","temporary":true}`)))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+
+		if err := CreateDashboard(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var created struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+		reqUpd := httptest.NewRequest(http.MethodPost, "/api/dashboards/"+created.ID+"/query", bytes.NewReader([]byte(`{"content":"SELECT 2"}`)))
+		reqUpd.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recUpd := httptest.NewRecorder()
+		cUpd := newContextWithUser(e, reqUpd, recUpd, token)
+		cUpd.SetParamNames("id")
+		cUpd.SetParamValues(created.ID)
+
+		if err := SaveDashboardQuery(app)(cUpd); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recUpd.Code != http.StatusOK {
+			t.Fatalf("expected 200 updating temporary dashboard under NoEdit, got %d: %s", recUpd.Code, recUpd.Body.String())
+		}
+	})
+
+	t.Run("permanent dashboard create is still blocked under NoEdit", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/dashboards", bytes.NewReader([]byte(`{"name":"Perm","content":"SELECT 1","path":"/"}`)))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+
+		if err := CreateDashboard(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
 }
 

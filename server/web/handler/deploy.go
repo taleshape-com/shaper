@@ -52,10 +52,10 @@ func Deploy(app *core.App) echo.HandlerFunc {
 
 		ctx := c.Request().Context()
 		actor := core.ActorFromContext(ctx)
-		if (app.NoEdit || app.NoCustomSQL) && actor != nil && actor.Type == core.ActorUser {
+		if (app.NoEdit || app.NoCustomSQL) && (actor == nil || actor.Type != core.ActorAPIKey) {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
-			}{Error: "User deployment is disabled on this server because editing is disabled"}, "  ")
+			}{Error: "Deployment without an API key is disabled on this server because editing is disabled"}, "  ")
 		}
 
 		results := make([]DeployResult, 0, len(req.Apps))

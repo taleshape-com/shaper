@@ -91,15 +91,17 @@ export const Route = createFileRoute("/admin/keys")({
 
 function Admin () {
   const config = getSystemConfig();
-  const availablePermissions = PERMISSIONS.filter((p) => {
-    if (p.value === "data:ingest" && !config.ingestEnabled) return false;
-    if ((p.value === "data:query" || p.value === "dashboard:preview") && !config.customSqlEnabled) return false;
+  const isPermissionEnabled = (value: string) => {
+    if (value === "data:ingest" && !config.ingestEnabled) return false;
+    if ((value === "data:query" || value === "dashboard:preview") && !config.customSqlEnabled) return false;
     return true;
-  }).map((p) =>
+  };
+  const allPermissions = PERMISSIONS.map((p) =>
     p.value === "deploy:validate" && !config.customSqlEnabled
       ? { ...p, label: "Pull Dashboards" }
       : p,
   );
+  const availablePermissions = allPermissions.filter((p) => isPermissionEnabled(p.value));
   const data = Route.useLoaderData();
   const [showNewKeyDialog, setShowNewKeyDialog] = useState(false);
   const [newKey, setNewKey] = useState<NewAPIKeyResponse | null>(null);
@@ -250,20 +252,36 @@ function Admin () {
                       <DropdownMenuContent align="start">
                         <DropdownMenuLabel>Manage Permissions</DropdownMenuLabel>
                         <DropdownMenuSeparator />
-                        {availablePermissions.map((perm) => (
-                          <DropdownMenuCheckboxItem
-                            key={perm.value}
-                            checked={key.permissions?.includes(perm.value) ?? false}
-                            onCheckedChange={() =>
-                              handleUpdatePermissions(key, perm.value)
-                            }
-                          >
-                            <div className="flex gap-6 w-full justify-between items-end">
-                              <span>{perm.label}</span>
-                              <span className="font-mono text-xs text-ctext2">{perm.value}</span>
-                            </div>
-                          </DropdownMenuCheckboxItem>
-                        ))}
+                        {allPermissions
+                          .filter(
+                            (perm) =>
+                              isPermissionEnabled(perm.value) ||
+                              (key.permissions?.includes(perm.value) ?? false),
+                          )
+                          .map((perm) => {
+                            const disabled = !isPermissionEnabled(perm.value);
+                            return (
+                              <DropdownMenuCheckboxItem
+                                key={perm.value}
+                                checked={key.permissions?.includes(perm.value) ?? false}
+                                onCheckedChange={() =>
+                                  handleUpdatePermissions(key, perm.value)
+                                }
+                              >
+                                <div className="flex gap-6 w-full justify-between items-end">
+                                  <span>
+                                    {perm.label}
+                                    {disabled && (
+                                      <span className="ml-1.5 text-xs text-ctext2 dark:text-dtext2">
+                                        (disabled)
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="font-mono text-xs text-ctext2">{perm.value}</span>
+                                </div>
+                              </DropdownMenuCheckboxItem>
+                            );
+                          })}
                       </DropdownMenuContent>
                     </DropdownMenu>
                   </TableCell>

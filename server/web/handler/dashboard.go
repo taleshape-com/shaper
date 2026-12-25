@@ -392,11 +392,6 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		idParam := c.Param("id")
-		if app.NoCustomSQL && strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Custom SQL is disabled"}, "  ")
-		}
 		renderMode, _ := claims["renderMode"].(string)
 		variables := extractDashboardVariables(claims, renderMode)
 		idClaim, hasId := claims["dashboardId"]
@@ -404,6 +399,11 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 			return c.JSONPretty(http.StatusUnauthorized, struct {
 				Error string `json:"error"`
 			}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoCustomSQL && strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Custom SQL is disabled"}, "  ")
 		}
 		result, err := core.GetDashboard(app, c.Request().Context(), idParam, c.QueryParams(), variables)
 		if err != nil {
@@ -481,11 +481,6 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 			claims["apiKeyId"] = actor.ID
 		}
 		idParam := c.Param("id")
-		if app.NoCustomSQL && strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Custom SQL is disabled"}, "  ")
-		}
 		filename := c.Param("filename")
 		queryVarsParam := c.QueryParam("vars")
 		queryId := c.QueryParam("query_id")
@@ -542,6 +537,12 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
 			}
+		}
+
+		if app.NoCustomSQL && strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Custom SQL is disabled"}, "  ")
 		}
 
 		queryIdInt := -1
@@ -670,18 +671,18 @@ func DownloadFileByKey(app *core.App, internalUrl string, pdfDateFormat string) 
 
 func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden,
-				struct {
-					Error string `json:"error"`
-				}{Error: "Custom SQL is disabled"}, "  ")
-		}
 		actor := core.ActorFromContext(c.Request().Context())
 		if actor == nil {
 			return c.JSONPretty(http.StatusUnauthorized,
 				struct {
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden,
+				struct {
+					Error string `json:"error"`
+				}{Error: "Custom SQL is disabled"}, "  ")
 		}
 
 		var request struct {
@@ -797,11 +798,6 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 }
 
 func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat string, intent DownloadIntent, filename string) error {
-	if app.NoCustomSQL && strings.HasPrefix(intent.DashboardID, core.TMP_DASHBOARD_PREFIX) {
-		return c.JSONPretty(http.StatusForbidden, struct {
-			Error string `json:"error"`
-		}{Error: "Custom SQL is disabled"}, "  ")
-	}
 	token, err := jwt.Parse(
 		intent.JWTToken,
 		func(token *jwt.Token) (any, error) {
@@ -838,6 +834,11 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 		return c.JSONPretty(http.StatusUnauthorized, struct {
 			Error string `json:"error"`
 		}{Error: "Unauthorized"}, "  ")
+	}
+	if app.NoCustomSQL && strings.HasPrefix(intent.DashboardID, core.TMP_DASHBOARD_PREFIX) {
+		return c.JSONPretty(http.StatusForbidden, struct {
+			Error string `json:"error"`
+		}{Error: "Custom SQL is disabled"}, "  ")
 	}
 	fileType, ok := normalizeDownloadFileType(intent.Type)
 	if !ok {
@@ -962,10 +963,10 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 func GetDashboardStatus(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		idParam := c.Param("id")
-		if app.NoCustomSQL && strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
-			return c.JSONPretty(http.StatusForbidden, struct {
+		if strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
+			return c.JSONPretty(http.StatusNotFound, struct {
 				Error string `json:"error"`
-			}{Error: "Custom SQL is disabled"}, "  ")
+			}{Error: "Dashboard Not Found"}, "  ")
 		}
 
 		dashboard, err := core.GetDashboardInfo(app, c.Request().Context(), idParam)

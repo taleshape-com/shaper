@@ -130,11 +130,11 @@ function NewDashboard () {
     systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard",
   );
   const [editorQuery, setEditorQuery] = useState(() => {
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new") : null;
+    const defaultAppType = systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard";
+    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new", defaultAppType) : null;
     if (unsavedContent) {
       return unsavedContent;
     }
-    const defaultAppType = systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard";
     return defaultAppType === "task" ? defaultTaskQuery : defaultDashboardQuery;
   });
   const [runningQuery, setRunningQuery] = useState(editorQuery);
@@ -143,7 +143,7 @@ function NewDashboard () {
   // Sync state with editorStorage/appType when appType changes in render phase
   if (appType !== prevAppType) {
     setPrevAppType(appType);
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new") : null;
+    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new", appType) : null;
     if (unsavedContent) {
       setEditorQuery(unsavedContent);
       setRunningQuery(unsavedContent);
@@ -271,9 +271,9 @@ function NewDashboard () {
 
     // Save to localStorage
     if (newQuery !== currentDefaultQuery && newQuery.trim() !== "") {
-      editorStorage.saveChanges("new", newQuery);
+      editorStorage.saveChanges("new", newQuery, appType);
     } else {
-      editorStorage.clearChanges("new");
+      editorStorage.clearChanges("new", appType);
     }
     setEditorQuery(newQuery);
   };
@@ -295,7 +295,7 @@ function NewDashboard () {
           },
         });
         // Clear localStorage after successful save
-        editorStorage.clearChanges("new");
+        editorStorage.clearChanges("new", appType);
         clearStoredAppType(); // Reset the app type preference
 
         // Navigate to the task edit page
@@ -314,7 +314,7 @@ function NewDashboard () {
           },
         });
         // Clear localStorage after successful save
-        editorStorage.clearChanges("new");
+        editorStorage.clearChanges("new", appType);
         clearStoredAppType(); // Reset the app type preference
 
         // Navigate to the dashboard edit page
@@ -356,7 +356,7 @@ function NewDashboard () {
   const handleDiscardChanges = useCallback(() => {
     const defaultContent =
       appType === "task" ? defaultTaskQuery : defaultDashboardQuery;
-    editorStorage.clearChanges("new");
+    editorStorage.clearChanges("new", appType);
     setEditorQuery(defaultContent);
     setRunningQuery(defaultContent);
     setShowDiscardDialog(false);
@@ -521,7 +521,7 @@ function NewDashboard () {
             <Tooltip showArrow={false} asChild content="Discard Changes">
               <Button
                 onClick={() => setShowDiscardDialog(true)}
-                className={cx("ml-4", { hidden: !hasUnsavedChanges() })}
+                className={cx("my-2 ml-4", { hidden: !hasUnsavedChanges() })}
                 disabled={!hasUnsavedChanges()}
                 variant="destructive"
               >

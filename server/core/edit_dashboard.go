@@ -62,6 +62,9 @@ func ComputeShareRevision(visibility string, passwordHash *string, shareUpdatedA
 
 func GetDashboardInfo(app *App, ctx context.Context, id string) (Dashboard, error) {
 	if strings.HasPrefix(id, TMP_DASHBOARD_PREFIX) {
+		if app.NoCustomSQL {
+			return Dashboard{}, fmt.Errorf("custom SQL is disabled")
+		}
 		entry, err := app.TmpDashboardsKv.Get(ctx, id)
 		if err != nil {
 			if errors.Is(err, jetstream.ErrKeyNotFound) {
@@ -234,6 +237,9 @@ func SaveDashboardQuery(app *App, ctx context.Context, id string, content string
 	}
 
 	if strings.HasPrefix(id, TMP_DASHBOARD_PREFIX) {
+		if app.NoCustomSQL {
+			return fmt.Errorf("custom SQL is disabled")
+		}
 		entry, err := app.TmpDashboardsKv.Get(ctx, id)
 		if err != nil {
 			if errors.Is(err, jetstream.ErrKeyNotFound) {

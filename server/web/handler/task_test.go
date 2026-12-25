@@ -256,5 +256,41 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 				t.Errorf("expected status 403, got %d: %s", rec.Code, rec.Body.String())
 			}
 		})
+
+		t.Run("NoEdit rejects RunTask with 403", func(t *testing.T) {
+			noEditApp := *app
+			noEditApp.NoEdit = true
+
+			token := createUserToken()
+			req := httptest.NewRequest(http.MethodPost, "/api/run/task", bytes.NewReader([]byte(`{"content":"SELECT 1"}`)))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			c := newContextWithUser(e, req, rec, token)
+
+			if err := RunTask(&noEditApp)(c); err != nil {
+				t.Fatalf("handler failed: %v", err)
+			}
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("expected status 403, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("dashboard-scoped JWT still gets 401 before 403 when NoEdit or NoCustomSQL", func(t *testing.T) {
+			noSQLApp := *app
+			noSQLApp.NoCustomSQL = true
+
+			token := createDashboardScopedToken("dash-456")
+			req := httptest.NewRequest(http.MethodPost, "/api/run/task", bytes.NewReader([]byte(`{"content":"SELECT 1"}`)))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			c := newContextWithUser(e, req, rec, token)
+
+			if err := RunTask(&noSQLApp)(c); err != nil {
+				t.Fatalf("handler failed: %v", err)
+			}
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("expected status 401, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
 	})
 }

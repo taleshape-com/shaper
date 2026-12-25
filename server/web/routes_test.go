@@ -1144,6 +1144,23 @@ func TestRoutes_NoCustomSQL(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("POST /api/deploy without API key returns 403 in no-auth mode", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/deploy", strings.NewReader(`{"apps":[{"operation":"create","type":"dashboard","data":{"name":"D","path":"/","content":"SELECT 1;"}}]}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	})
+
+	t.Run("GET /api/public/shaper-tmp.*/status returns 404", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/public/shaper-tmp.test/status", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	})
 }
 
 func TestRoutes_SetupRejectedWhenAdminEmailSet(t *testing.T) {

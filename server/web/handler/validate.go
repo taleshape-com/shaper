@@ -30,12 +30,6 @@ type ValidateResponse struct {
 
 func Validate(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Custom SQL is disabled"}, "  ")
-		}
-
 		ctxUser := c.Get("user")
 		if ctxUser != nil {
 			claims := ctxUser.(*jwt.Token).Claims.(jwt.MapClaims)
@@ -45,6 +39,12 @@ func Validate(app *core.App) echo.HandlerFunc {
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
 			}
+		}
+
+		if app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Custom SQL is disabled"}, "  ")
 		}
 
 		var req ValidateRequest

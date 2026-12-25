@@ -19,15 +19,33 @@ export const localStorageSystemConfigKey = "shaper-system-config";
 
 let systemConfig: ISystemConfig | null = null;
 
+const isValidSystemConfig = (data: unknown): data is ISystemConfig => {
+  if (typeof data !== "object" || data === null) {
+    return false;
+  }
+  const c = data as Record<string, unknown>;
+  return (
+    typeof c.loginRequired === "boolean" &&
+    typeof c.tasksEnabled === "boolean" &&
+    typeof c.editEnabled === "boolean" &&
+    typeof c.customSqlEnabled === "boolean" &&
+    typeof c.apiKeysEnabled === "boolean" &&
+    typeof c.ingestEnabled === "boolean" &&
+    typeof c.publicSharingEnabled === "boolean" &&
+    typeof c.passwordProtectedSharingEnabled === "boolean"
+  );
+};
+
 const configFromLocalStorage = () => {
   const storedVal = localStorage.getItem(localStorageSystemConfigKey);
   if (storedVal) {
     try {
-      systemConfig = JSON.parse(storedVal) as ISystemConfig;
-      if (typeof systemConfig !== "object" || systemConfig === null) {
-        console.warn("Invalid system config format");
+      const parsed: unknown = JSON.parse(storedVal);
+      if (!isValidSystemConfig(parsed)) {
+        console.warn("Invalid or outdated system config format in localStorage");
         return false;
       }
+      systemConfig = parsed;
       return true;
     } catch (e) {
       console.warn("Invalid JSON in localStorage for system config", e);

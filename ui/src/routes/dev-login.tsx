@@ -152,7 +152,9 @@ function DevLoginPage () {
         <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow flex items-center justify-center">
           <Card className="max-w-lg w-full m-6 p-6 space-y-4">
             <div className="space-y-6">
-              <p className="text-xl font-semibold">Authorize Shaper Dev Mode</p>
+              <p className="text-xl font-semibold">
+                {customSqlEnabled ? "Authorize Shaper Dev Mode" : "Authorize Shaper CLI"}
+              </p>
               <p className="text-ctext2 dark:text-dtext2">
                 Confirm to grant the Shaper CLI a scoped token for your account.
               </p>

@@ -14,18 +14,17 @@ import (
 
 func CreateFolder(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit || app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Editing is disabled"}, "  ")
-		}
-
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
 			return c.JSONPretty(http.StatusUnauthorized, struct {
 				Error string `json:"error"`
 			}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoEdit || app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 
 		var req core.CreateFolderRequest
@@ -70,18 +69,17 @@ func CreateFolder(app *core.App) echo.HandlerFunc {
 
 func DeleteFolder(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit || app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Editing is disabled"}, "  ")
-		}
-
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
 			return c.JSONPretty(http.StatusUnauthorized, struct {
 				Error string `json:"error"`
 			}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoEdit || app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 
 		id := c.Param("id")
@@ -107,18 +105,17 @@ func DeleteFolder(app *core.App) echo.HandlerFunc {
 
 func MoveItems(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit || app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Editing is disabled"}, "  ")
-		}
-
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
 			return c.JSONPretty(http.StatusUnauthorized, struct {
 				Error string `json:"error"`
 			}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoEdit || app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 
 		var req core.MoveItemsRequest
@@ -158,18 +155,17 @@ func MoveItems(app *core.App) echo.HandlerFunc {
 
 func RenameFolder(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit || app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Editing is disabled"}, "  ")
-		}
-
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
 			return c.JSONPretty(http.StatusUnauthorized, struct {
 				Error string `json:"error"`
 			}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoEdit || app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 
 		id := c.Param("id")

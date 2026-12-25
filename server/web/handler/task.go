@@ -13,10 +13,22 @@ import (
 
 func RunTask(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
+		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
+		if _, hasId := claims["dashboardId"]; hasId {
+			return c.JSONPretty(http.StatusUnauthorized, struct {
+				Error string `json:"error"`
+			}{Error: "Unauthorized"}, "  ")
+		}
 		if app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Custom SQL is disabled"}, "  ")
+		}
+		if app.NoEdit {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 
 		var request struct {
@@ -24,14 +36,6 @@ func RunTask(app *core.App) echo.HandlerFunc {
 		}
 		if err := c.Bind(&request); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request body"})
-		}
-
-		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
-		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
-		if _, hasId := claims["dashboardId"]; hasId {
-			return c.JSONPretty(http.StatusUnauthorized, struct {
-				Error string `json:"error"`
-			}{Error: "Unauthorized"}, "  ")
 		}
 
 		ctx := c.Request().Context()
@@ -70,12 +74,6 @@ func GetTask(app *core.App) echo.HandlerFunc {
 
 func CreateTask(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit || app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Editing is disabled"}, "  ")
-		}
-
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -83,6 +81,11 @@ func CreateTask(app *core.App) echo.HandlerFunc {
 				struct {
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoEdit || app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 
 		var request struct {
@@ -132,18 +135,17 @@ func CreateTask(app *core.App) echo.HandlerFunc {
 
 func SaveTaskContent(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit || app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Editing is disabled"}, "  ")
-		}
-
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
 			return c.JSONPretty(http.StatusUnauthorized, struct {
 				Error string `json:"error"`
 			}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoEdit || app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 		var request struct {
 			Content string `json:"content"`
@@ -166,18 +168,17 @@ func SaveTaskContent(app *core.App) echo.HandlerFunc {
 
 func SaveTaskName(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit || app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Editing is disabled"}, "  ")
-		}
-
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
 			return c.JSONPretty(http.StatusUnauthorized, struct {
 				Error string `json:"error"`
 			}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoEdit || app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 		var request struct {
 			Name string `json:"name"`
@@ -205,12 +206,6 @@ func SaveTaskName(app *core.App) echo.HandlerFunc {
 
 func DeleteTask(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit || app.NoCustomSQL {
-			return c.JSONPretty(http.StatusForbidden, struct {
-				Error string `json:"error"`
-			}{Error: "Editing is disabled"}, "  ")
-		}
-
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -218,6 +213,11 @@ func DeleteTask(app *core.App) echo.HandlerFunc {
 				struct {
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
+		}
+		if app.NoEdit || app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Editing is disabled"}, "  ")
 		}
 		err := core.DeleteTask(app, c.Request().Context(), c.Param("id"))
 		if err != nil {
