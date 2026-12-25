@@ -18,6 +18,14 @@ const EXCEL_MIN_DATE_MS = Date.UTC(1900, 0, 1);
 const EXCEL_MAX_DATE_MS = Date.UTC(10000, 0, 1);
 const EXCEL_LEAP_BUG_THRESHOLD_MS = Date.UTC(1900, 2, 1);
 const EXCEL_MAX_CELL_CHARS = 32_767;
+const EXCEL_MAX_ROWS = 1_048_576; // Including header row
+const EXCEL_MAX_COLS = 16_384; // Column XFD
+const MAX_ZIP32_SIZE = 0xffffffff;
+const MAX_FILENAME_LENGTH = 120;
+
+const FORMULA_TRIGGER_REGEX = /^[\t\r]|^[ \t]*[=+\-@]/;
+const WINDOWS_RESERVED_NAME_REGEX = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+const OOXML_XSTRING_ESCAPE_REGEX = /_x([0-9A-Fa-f]{4})_/g;
 
 function pad2 (n: number): string {
   return String(n).padStart(2, "0");
@@ -32,6 +40,40 @@ function formatYear (year: number): string {
     return `-${String(-year).padStart(4, "0")}`;
   }
   return String(year).padStart(4, "0");
+}
+
+export function sanitizeFilename (label?: string): string {
+  if (!label) {
+    return "table";
+  }
+  let cleaned = "";
+  for (const ch of label) {
+    const code = ch.charCodeAt(0);
+    // Strip ASCII and C1 control characters
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      continue;
+    }
+    cleaned += ch;
+  }
+  // Strip Unicode format/bidi override characters (e.g., U+202E RTLO)
+  cleaned = cleaned.replace(/\p{Cf}/gu, "");
+  // Replace filesystem-unsafe characters
+  cleaned = cleaned.replace(/[<>:"/\\|?*]+/g, "_");
+  // Trim whitespace and leading/trailing dots
+  cleaned = cleaned.trim().replace(/^\.+|\.+$/g, "").trim();
+  if (!cleaned) {
+    return "table";
+  }
+  if (cleaned.length > MAX_FILENAME_LENGTH) {
+    cleaned = cleaned.slice(0, MAX_FILENAME_LENGTH).replace(/\.+$/g, "").trim();
+    if (!cleaned) {
+      return "table";
+    }
+  }
+  if (WINDOWS_RESERVED_NAME_REGEX.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+  return cleaned;
 }
 
 export function formatTimeOfDay (ms: number): string {
@@ -105,17 +147,17 @@ function formatDateValue (
   return millis > 0 ? `${base}.${pad3(millis)}Z` : `${base}Z`;
 }
 
-function serializeValueForText (value: TableCellValue, column?: Column): string {
+function serializeValueForCSV (value: TableCellValue, column?: Column): { text: string; isNumericLiteral: boolean } {
   if (value === null || value === undefined) {
-    return "";
+    return { text: "", isNumericLiteral: false };
   }
   if (typeof value === "object") {
-    return JSON.stringify(value);
+    return { text: JSON.stringify(value), isNumericLiteral: false };
   }
   const colType = column?.type;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      return "";
+      return { text: "", isNumericLiteral: false };
     }
     if (
       colType === "year" ||
@@ -124,16 +166,17 @@ function serializeValueForText (value: TableCellValue, column?: Column): string 
       colType === "hour" ||
       colType === "timestamp"
     ) {
-      return formatDateValue(value, colType);
+      return { text: formatDateValue(value, colType), isNumericLiteral: false };
     }
     if (colType === "time") {
-      return formatTimeOfDay(value);
+      return { text: formatTimeOfDay(value), isNumericLiteral: false };
     }
     if (colType === "duration") {
-      return formatDuration(value);
+      return { text: formatDuration(value), isNumericLiteral: false };
     }
+    return { text: String(value), isNumericLiteral: true };
   }
-  return String(value);
+  return { text: String(value), isNumericLiteral: false };
 }
 
 function serializeValueForJSON (value: TableCellValue, column?: Column): unknown {
@@ -167,16 +210,19 @@ function serializeValueForJSON (value: TableCellValue, column?: Column): unknown
   return value;
 }
 
-function escapeCSV (value: string): string {
+// Neutralize spreadsheet formula injection (CWE-1236) on non-numeric cells/headers
+// and apply RFC 4180 quoting.
+function escapeCSV (value: string, isNumericLiteral = false): string {
+  const safe = !isNumericLiteral && FORMULA_TRIGGER_REGEX.test(value) ? `'${value}` : value;
   if (
-    value.includes(",") ||
-    value.includes("\"") ||
-    value.includes("\n") ||
-    value.includes("\r")
+    safe.includes(",") ||
+    safe.includes("\"") ||
+    safe.includes("\n") ||
+    safe.includes("\r")
   ) {
-    return `"${value.replace(/"/g, "\"\"")}"`;
+    return `"${safe.replace(/"/g, "\"\"")}"`;
   }
-  return value;
+  return safe;
 }
 
 export function generateTableCSV (
@@ -186,7 +232,10 @@ export function generateTableCSV (
   const rows = [
     headers.map((h) => escapeCSV(h.name)),
     ...data.map((row) =>
-      headers.map((h, i) => escapeCSV(serializeValueForText(row[i], h))),
+      headers.map((h, i) => {
+        const { text, isNumericLiteral } = serializeValueForCSV(row[i], h);
+        return escapeCSV(text, isNumericLiteral);
+      }),
     ),
   ];
   return rows.map((row) => row.join(",")).join("\n");
@@ -194,14 +243,16 @@ export function generateTableCSV (
 
 function buildUniqueColumnKeys (headers: Column[]): string[] {
   const used = new Set<string>();
+  const nextSuffix = new Map<string, number>();
   return headers.map((h) => {
     let key = h.name;
     if (used.has(key)) {
-      let suffix = 2;
+      let suffix = nextSuffix.get(h.name) ?? 2;
       while (used.has(`${h.name}_${suffix}`)) {
         suffix++;
       }
       key = `${h.name}_${suffix}`;
+      nextSuffix.set(h.name, suffix + 1);
     }
     used.add(key);
     return key;
@@ -236,39 +287,60 @@ export function columnIndexToName (index: number): string {
   return name;
 }
 
-// Strip XML 1.0 illegal control characters and escape XML entities.
+// Strip XML 1.0 illegal control characters & unpaired UTF-16 surrogates, and escape XML entities.
 function escapeXML (str: string): string {
-  let out = "";
+  const chunks: string[] = [];
+  let lastClean = 0;
+
   for (let i = 0; i < str.length; i++) {
     const code = str.charCodeAt(i);
+    let replacement: string | null = null;
+
     if (
       (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
       code === 0xfffe ||
       code === 0xffff
     ) {
-      continue;
+      replacement = "";
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++; // Valid surrogate pair
+        continue;
+      }
+      replacement = "";
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      replacement = ""; // Lone low surrogate
+    } else if (code === 38) {
+      replacement = "&amp;";
+    } else if (code === 60) {
+      replacement = "&lt;";
+    } else if (code === 62) {
+      replacement = "&gt;";
+    } else if (code === 34) {
+      replacement = "&quot;";
+    } else if (code === 39) {
+      replacement = "&apos;";
     }
-    switch (code) {
-    case 38: // &
-      out += "&amp;";
-      break;
-    case 60: // <
-      out += "&lt;";
-      break;
-    case 62: // >
-      out += "&gt;";
-      break;
-    case 34: // "
-      out += "&quot;";
-      break;
-    case 39: // '
-      out += "&apos;";
-      break;
-    default:
-      out += str[i];
+
+    if (replacement !== null) {
+      if (i > lastClean) {
+        chunks.push(str.slice(lastClean, i));
+      }
+      if (replacement) {
+        chunks.push(replacement);
+      }
+      lastClean = i + 1;
     }
   }
-  return out;
+
+  if (lastClean === 0) {
+    return str;
+  }
+  if (lastClean < str.length) {
+    chunks.push(str.slice(lastClean));
+  }
+  return chunks.join("");
 }
 
 function toExcelDateSerial (ms: number): number | null {
@@ -291,9 +363,25 @@ const STYLE_TIME = 7;
 const STYLE_DURATION = 8;
 const STYLE_TEXT = 9;
 
+function sliceWithoutSplittingSurrogate (text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) {
+    return text;
+  }
+  let end = maxUnits;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 function inlineStringCell (ref: string, text: string, styleIndex: number): string {
+  // Escape OOXML ST_Xstring `_xHHHH_` sequences so Excel doesn't decode them into control/bidi chars.
+  const xstringSafe = text.includes("_x")
+    ? text.replace(OOXML_XSTRING_ESCAPE_REGEX, "_x005F_x$1_")
+    : text;
   // Excel enforces a 32,767-character maximum per cell and treats longer strings as corrupt.
-  const bounded = text.length > EXCEL_MAX_CELL_CHARS ? text.slice(0, EXCEL_MAX_CELL_CHARS) : text;
+  const bounded = sliceWithoutSplittingSurrogate(xstringSafe, EXCEL_MAX_CELL_CHARS);
   const escaped = escapeXML(bounded);
   const preserve =
     escaped.length > 0 &&
@@ -413,6 +501,13 @@ function renderXLSXCell (
 
 function buildSheetXML (headers: Column[], data: TableCellValue[][]): string {
   const numCols = headers.length;
+  if (numCols > EXCEL_MAX_COLS) {
+    throw new Error(`XLSX export supports at most ${EXCEL_MAX_COLS} columns (got ${numCols})`);
+  }
+  if (data.length + (numCols > 0 ? 1 : 0) > EXCEL_MAX_ROWS) {
+    throw new Error(`XLSX export supports at most ${EXCEL_MAX_ROWS} rows including headers`);
+  }
+
   const maxWidths = headers.map((h) => h.name.length + 2);
   const colNames = headers.map((_, i) => columnIndexToName(i));
 
@@ -523,7 +618,7 @@ const STYLES_XML =
   "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>" +
   "<cellXfs count=\"10\">" +
   "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>" +
-  "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>" +
+  "<xf numFmtId=\"49\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>" +
   "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>" +
   "<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>" +
   "<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
@@ -531,7 +626,7 @@ const STYLES_XML =
   "<xf numFmtId=\"166\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
   "<xf numFmtId=\"21\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
   "<xf numFmtId=\"46\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
-  "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"left\" wrapText=\"1\"/></xf>" +
+  "<xf numFmtId=\"49\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" wrapText=\"1\"/></xf>" +
   "</cellXfs>" +
   "</styleSheet>";
 
@@ -602,12 +697,16 @@ async function createZip (files: { name: string; content: string }[]): Promise<U
     files.map(async ({ name, content }) => {
       const nameBytes = encoder.encode(name) as Uint8Array<ArrayBuffer>;
       const rawBytes = encoder.encode(content) as Uint8Array<ArrayBuffer>;
+      const rawLength = rawBytes.byteLength;
+      if (rawLength > MAX_ZIP32_SIZE) {
+        throw new Error("XLSX entry exceeds 32-bit ZIP size limit");
+      }
       const checksum = crc32(rawBytes);
       const deflated = await tryDeflateRaw(rawBytes);
-      const useDeflate = deflated !== null && deflated.byteLength < rawBytes.byteLength;
+      const useDeflate = deflated !== null && deflated.byteLength < rawLength;
       return {
         nameBytes,
-        rawBytes,
+        rawLength,
         storedBytes: useDeflate ? deflated : rawBytes,
         method: useDeflate ? 8 : 0,
         checksum,
@@ -620,6 +719,9 @@ async function createZip (files: { name: string; content: string }[]): Promise<U
   for (const e of entries) {
     localTotal += 30 + e.nameBytes.byteLength + e.storedBytes.byteLength;
     centralTotal += 46 + e.nameBytes.byteLength;
+  }
+  if (localTotal > MAX_ZIP32_SIZE || centralTotal > MAX_ZIP32_SIZE) {
+    throw new Error("XLSX archive exceeds 32-bit ZIP size limit");
   }
 
   const out = new Uint8Array(new ArrayBuffer(localTotal + centralTotal + 22));
@@ -638,7 +740,7 @@ async function createZip (files: { name: string; content: string }[]): Promise<U
     view.setUint16(pos + 12, 0x0021, true); // mod date (1980-01-01)
     view.setUint32(pos + 14, e.checksum, true);
     view.setUint32(pos + 18, e.storedBytes.byteLength, true);
-    view.setUint32(pos + 22, e.rawBytes.byteLength, true);
+    view.setUint32(pos + 22, e.rawLength, true);
     view.setUint16(pos + 26, e.nameBytes.byteLength, true);
     view.setUint16(pos + 28, 0, true); // extra length
     pos += 30;
@@ -661,7 +763,7 @@ async function createZip (files: { name: string; content: string }[]): Promise<U
     view.setUint16(pos + 14, 0x0021, true); // mod date
     view.setUint32(pos + 16, e.checksum, true);
     view.setUint32(pos + 20, e.storedBytes.byteLength, true);
-    view.setUint32(pos + 24, e.rawBytes.byteLength, true);
+    view.setUint32(pos + 24, e.rawLength, true);
     view.setUint16(pos + 28, e.nameBytes.byteLength, true);
     view.setUint16(pos + 30, 0, true); // extra length
     view.setUint16(pos + 32, 0, true); // comment length
@@ -722,7 +824,7 @@ export async function downloadTable (
   format: TableExportFormat,
   label?: string,
 ): Promise<void> {
-  const baseName = label?.trim() || "table";
+  const baseName = sanitizeFilename(label);
   if (format === "csv") {
     const csv = generateTableCSV(headers, data);
     triggerBlobDownload(

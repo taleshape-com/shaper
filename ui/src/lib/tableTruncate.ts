@@ -54,11 +54,38 @@ export function measureVisibleText (text: string): { totalLength: number; maxLin
   return { totalLength, maxLineLength };
 }
 
-function sliceCodePoints (str: string, maxLen: number): string {
-  if (maxLen <= 0) return "";
-  const chars = Array.from(str);
-  if (chars.length <= maxLen) return str;
-  return chars.slice(0, maxLen).join("");
+// O(maxLen) code-point slicing without allocating an Array for the entire input string.
+function sliceCodePoints (str: string, maxLen: number): { sliced: string; exceeded: boolean; count: number } {
+  if (maxLen <= 0) {
+    return { sliced: "", exceeded: str.length > 0, count: 0 };
+  }
+  let count = 0;
+  let endUnit = 0;
+  for (const ch of str) {
+    if (count === maxLen) {
+      return { sliced: str.slice(0, endUnit), exceeded: true, count };
+    }
+    endUnit += ch.length;
+    count += 1;
+  }
+  return { sliced: str, exceeded: false, count };
+}
+
+// O(limit) check for whether `str` has strictly more than `limit` Unicode code points.
+function exceedsCodePoints (str: string, limit: number): boolean {
+  // Fast path: UTF-16 code units >= code points, so if length <= limit it cannot exceed.
+  if (str.length <= limit) {
+    return false;
+  }
+  let count = 0;
+  for (const _ of str) {
+    void _;
+    count += 1;
+    if (count > limit) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface TruncatedTextResult {
@@ -70,29 +97,29 @@ export interface TruncatedTextResult {
 }
 
 function appendEllipsisToParts (resultParts: TextPart[]): TextPart[] {
-  // Strip trailing linebreaks before attaching ellipsis so "..." doesn't sit on an empty line.
-  while (resultParts.length > 0 && resultParts[resultParts.length - 1].type === "linebreak") {
-    resultParts.pop();
-  }
-  if (resultParts.length === 0) {
-    return [{ type: "text", content: ELLIPSIS }];
-  }
-  const last = resultParts[resultParts.length - 1];
-  if (last.type === "text") {
-    const trimmed = last.content.trimEnd();
-    if (trimmed.length === 0 && resultParts.length > 1) {
+  while (resultParts.length > 0) {
+    const last = resultParts[resultParts.length - 1];
+    if (last.type === "linebreak") {
       resultParts.pop();
-      return appendEllipsisToParts(resultParts);
+      continue;
     }
-    resultParts[resultParts.length - 1] = {
-      ...last,
-      content: (trimmed.length > 0 ? trimmed : last.content) + ELLIPSIS,
-    };
-  } else {
+    if (last.type === "text") {
+      const trimmed = last.content.trimEnd();
+      if (trimmed.length === 0 && resultParts.length > 1) {
+        resultParts.pop();
+        continue;
+      }
+      resultParts[resultParts.length - 1] = {
+        ...last,
+        content: (trimmed.length > 0 ? trimmed : last.content) + ELLIPSIS,
+      };
+      return resultParts;
+    }
     // Keep complete link text unmodified and append ellipsis as trailing plain text.
     resultParts.push({ type: "text", content: ELLIPSIS });
+    return resultParts;
   }
-  return resultParts;
+  return [{ type: "text", content: ELLIPSIS }];
 }
 
 export function truncateVisibleText (text: string, maxChars: number): TruncatedTextResult {
@@ -101,14 +128,13 @@ export function truncateVisibleText (text: string, maxChars: number): TruncatedT
   }
 
   if (!FAST_CHECK_REGEX.test(text)) {
-    const chars = Array.from(text);
-    if (chars.length <= maxChars) {
+    if (!exceedsCodePoints(text, maxChars)) {
       return { truncated: false, plainText: text };
     }
     if (maxChars <= ELLIPSIS.length) {
       return { truncated: true, plainText: ELLIPSIS.slice(0, maxChars) };
     }
-    const sliced = chars.slice(0, maxChars - ELLIPSIS.length).join("");
+    const { sliced } = sliceCodePoints(text, maxChars - ELLIPSIS.length);
     const trimmed = sliced.trimEnd();
     return {
       truncated: true,
@@ -118,10 +144,25 @@ export function truncateVisibleText (text: string, maxChars: number): TruncatedT
 
   const parts = splitTextAndUrls(text);
   let totalCodePoints = 0;
+  let exceeds = false;
   for (const part of parts) {
-    totalCodePoints += part.type === "linebreak" ? 1 : Array.from(part.content).length;
+    if (part.type === "linebreak") {
+      totalCodePoints += 1;
+      if (totalCodePoints > maxChars) {
+        exceeds = true;
+        break;
+      }
+    } else {
+      const remainingToCheck = maxChars - totalCodePoints;
+      if (exceedsCodePoints(part.content, remainingToCheck)) {
+        exceeds = true;
+        break;
+      }
+      const { count } = sliceCodePoints(part.content, remainingToCheck);
+      totalCodePoints += count;
+    }
   }
-  if (totalCodePoints <= maxChars) {
+  if (!exceeds) {
     return { truncated: false, parts };
   }
   if (maxChars <= ELLIPSIS.length) {
@@ -140,12 +181,11 @@ export function truncateVisibleText (text: string, maxChars: number): TruncatedT
       remaining -= 1;
       continue;
     }
-    const partLen = Array.from(part.content).length;
-    if (partLen <= remaining) {
+    const { sliced, exceeded, count } = sliceCodePoints(part.content, remaining);
+    if (!exceeded) {
       resultParts.push(part);
-      remaining -= partLen;
+      remaining -= count;
     } else {
-      const sliced = sliceCodePoints(part.content, remaining);
       const trimmed = sliced.trimEnd();
       if (trimmed.length === 0 && part.type === "text" && resultParts.length > 0) {
         return { truncated: true, parts: appendEllipsisToParts(resultParts) };

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React from "react";
-import { splitTextAndUrls, FAST_CHECK_REGEX, isRelativeOrQueryUrl, type TextPart } from "../lib/linkUtils";
+import { splitTextAndUrls, FAST_CHECK_REGEX, isRelativeOrQueryUrl, isSafeUrl, type TextPart } from "../lib/linkUtils";
 import { getRenderMode } from "../lib/utils";
 
 export const TextParts: React.FC<{ parts: TextPart[]; className?: string }> = ({ parts, className }) => {
@@ -10,7 +10,7 @@ export const TextParts: React.FC<{ parts: TextPart[]; className?: string }> = ({
   return (
     <span className={className}>
       {parts.map((part, index) => {
-        if (part.type === "url" && part.href) {
+        if (part.type === "url" && part.href && isSafeUrl(part.href)) {
           if (isPdf && isRelativeOrQueryUrl(part.href)) {
             return <span key={index}>{part.content}</span>;
           }

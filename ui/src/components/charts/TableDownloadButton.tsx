@@ -48,6 +48,7 @@ export const TableDownloadButton: React.FC<TableDownloadButtonProps> = ({
   id,
 }) => {
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const isExportingRef = useRef(false);
   const [portalContainer, setPortalContainer] = useState<HTMLElement | null | undefined>(undefined);
 
   useEffect(() => {
@@ -62,10 +63,16 @@ export const TableDownloadButton: React.FC<TableDownloadButtonProps> = ({
 
   const handleDownload = React.useCallback(
     async (format: TableExportFormat) => {
+      if (isExportingRef.current) {
+        return;
+      }
+      isExportingRef.current = true;
       try {
         await downloadTable(headers, data, format, label);
       } catch (err) {
         console.error(`Failed to export table as ${format}:`, err);
+      } finally {
+        isExportingRef.current = false;
       }
     },
     [headers, data, label],

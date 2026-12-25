@@ -9,6 +9,7 @@ import {
   calculateColumnMaxChars,
   measureVisibleText,
   truncateVisibleText,
+  type TruncatedTextResult,
 } from "../../lib/tableTruncate";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { translate } from "../../lib/translate";
@@ -144,6 +145,7 @@ function DashboardTable ({ headers, data }: TableProps) {
   const tableRootRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(0);
   const [portalContainer, setPortalContainer] = useState<HTMLElement | undefined>(undefined);
+  const [isPrinting, setIsPrinting] = useState(false);
   const isPdf = getRenderMode() === "pdf";
 
   useEffect(() => {
@@ -156,19 +158,49 @@ function DashboardTable ({ headers, data }: TableProps) {
     }
     setPortalContainer(scope);
 
-    const updateWidth = () => {
+    let rafId: number | null = null;
+    const applyWidth = () => {
+      rafId = null;
       const next = node.clientWidth;
       setContainerWidth((prev) => (prev === next ? prev : next));
     };
-    updateWidth();
+    applyWidth();
 
     if (typeof window.ResizeObserver === "undefined") {
       return;
     }
-    const ro = new window.ResizeObserver(updateWidth);
+    const ro = new window.ResizeObserver(() => {
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(applyWidth);
+      }
+    });
     ro.observe(node);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
   }, []);
+
+  useEffect(() => {
+    if (isPdf || typeof window === "undefined") {
+      return;
+    }
+    const handleBeforePrint = () => setIsPrinting(true);
+    const handleAfterPrint = () => setIsPrinting(false);
+    const mql = window.matchMedia?.("print");
+    const handleMediaChange = (e: MediaQueryListEvent) => setIsPrinting(e.matches);
+
+    window.addEventListener("beforeprint", handleBeforePrint);
+    window.addEventListener("afterprint", handleAfterPrint);
+    mql?.addEventListener?.("change", handleMediaChange);
+    return () => {
+      window.removeEventListener("beforeprint", handleBeforePrint);
+      window.removeEventListener("afterprint", handleAfterPrint);
+      mql?.removeEventListener?.("change", handleMediaChange);
+    };
+  }, [isPdf]);
 
   const { isSmall, columnNaturalLengths, formattedRows } = useMemo(() => {
     const naturalLengths = headers.map((h) => h.name.length);
@@ -210,9 +242,29 @@ function DashboardTable ({ headers, data }: TableProps) {
   }, [data, headers, dateFormats]);
 
   const columnMaxChars = useMemo(
-    () => (isPdf ? headers.map(() => null) : calculateColumnMaxChars(headers, columnNaturalLengths, containerWidth, isSmall)),
-    [isPdf, headers, columnNaturalLengths, containerWidth, isSmall],
+    () =>
+      isPdf || isPrinting
+        ? headers.map(() => null)
+        : calculateColumnMaxChars(headers, columnNaturalLengths, containerWidth, isSmall),
+    [isPdf, isPrinting, headers, columnNaturalLengths, containerWidth, isSmall],
   );
+
+  const truncatedRows = useMemo(() => {
+    const hasTruncatedCol = columnMaxChars.some((limit) => limit !== null && limit > 0);
+    if (!hasTruncatedCol) {
+      return null;
+    }
+    return formattedRows.map((row) =>
+      row.map((val, colIndex) => {
+        const limit = columnMaxChars[colIndex];
+        if (!val || limit === null || limit <= 0) {
+          return null;
+        }
+        const res = truncateVisibleText(val, limit);
+        return res.truncated ? res : null;
+      }),
+    );
+  }, [formattedRows, columnMaxChars]);
 
   return (
     <TooltipPrimitives.Provider delayDuration={200} skipDelayDuration={300}>
@@ -252,7 +304,7 @@ function DashboardTable ({ headers, data }: TableProps) {
                             false,
                             isSmall,
                             dateFormats,
-                            columnMaxChars[colIndex],
+                            truncatedRows?.[rowIndex]?.[colIndex] ?? null,
                             portalContainer,
                             formattedRows[rowIndex]?.[colIndex],
                           )}
@@ -302,7 +354,7 @@ const renderCellContent = (
   isPivoted?: boolean,
   isSmall?: boolean,
   dateFormats?: DateFormatOptions,
-  maxChars?: number | null,
+  truncation?: TruncatedTextResult | null,
   portalContainer?: HTMLElement,
   preformattedValue?: string,
 ) => {
@@ -366,30 +418,22 @@ const renderCellContent = (
     "text-xs": isSmall,
   });
 
-  if (maxChars !== null && maxChars !== undefined && maxChars > 0) {
-    const truncation = truncateVisibleText(formattedValue, maxChars);
-    if (truncation.truncated) {
-      return (
-        <>
-          <TruncatedCellTooltip
-            fullText={formattedValue}
-            isMono={isJSONType(header.type)}
-            portalContainer={portalContainer}
-          >
-            <span className={cx(textClassName, "print:hidden")}>
-              {truncation.parts ? (
-                <TextParts parts={truncation.parts} />
-              ) : (
-                truncation.plainText
-              )}
-            </span>
-          </TruncatedCellTooltip>
-          <span className={cx(textClassName, "hidden print:inline")}>
-            <TextWithLinks text={formattedValue} />
-          </span>
-        </>
-      );
-    }
+  if (truncation?.truncated) {
+    return (
+      <TruncatedCellTooltip
+        fullText={formattedValue}
+        isMono={isJSONType(header.type)}
+        portalContainer={portalContainer}
+      >
+        <span className={textClassName}>
+          {truncation.parts ? (
+            <TextParts parts={truncation.parts} />
+          ) : (
+            truncation.plainText
+          )}
+        </span>
+      </TruncatedCellTooltip>
+    );
   }
 
   return (

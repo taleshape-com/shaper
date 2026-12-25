@@ -11,6 +11,7 @@ import {
   generateTableCSV,
   generateTableJSON,
   generateTableXLSX,
+  sanitizeFilename,
 } from "./tableExport";
 
 function col (name: string, type: Column["type"]): Column {
@@ -148,8 +149,44 @@ describe("tableExport", () => {
       bce.setUTCFullYear(-5, 0, 1);
       const data = [[Date.UTC(2025, 0, 1), Date.UTC(2025, 5, 1), Date.UTC(2025, 5, 15, 8, 0, 0), bce.getTime()]];
       expect(generateTableCSV(headers, data)).toBe(
-        "Year,Month,Hour,BCE\n2025,2025-06,2025-06-15T08:00:00Z,-0005-01-01",
+        "Year,Month,Hour,BCE\n2025,2025-06,2025-06-15T08:00:00Z,'-0005-01-01",
       );
+    });
+
+    it("neutralizes CSV formula injection in headers and string cells while preserving negative numbers", () => {
+      const headers: Column[] = [
+        col("=HEADER()", "string"),
+        col("Amount", "number"),
+        col("Note", "string"),
+      ];
+      const data = [
+        ["=HYPERLINK(\"http://evil.example\")", -42.5, "+1+1"],
+        ["-cmd|' /C calc'!A0", -0.25, "@SUM(A1:A2)"],
+        ["\t=1+1", 100, "  =2+2"],
+        ["\r=3+3", 0, "normal text"],
+      ];
+      const csv = generateTableCSV(headers, data);
+      expect(csv).toBe([
+        "'=HEADER(),Amount,Note",
+        "\"'=HYPERLINK(\"\"http://evil.example\"\")\",-42.5,'+1+1",
+        "'-cmd|' /C calc'!A0,-0.25,'@SUM(A1:A2)",
+        "'\t=1+1,100,'  =2+2",
+        "\"'\r=3+3\",0,normal text",
+      ].join("\n"));
+    });
+  });
+
+  describe("sanitizeFilename", () => {
+    it("sanitizes bidi overrides, path traversal, control chars, dots, and Windows reserved names", () => {
+      expect(sanitizeFilename(undefined)).toBe("table");
+      expect(sanitizeFilename("   ")).toBe("table");
+      expect(sanitizeFilename("Sales Q4 2025")).toBe("Sales Q4 2025");
+      expect(sanitizeFilename("report\u202Egpj")).toBe("reportgpj");
+      expect(sanitizeFilename("../../etc/passwd")).toBe("_.._etc_passwd");
+      expect(sanitizeFilename("...hidden...\x00\x1f")).toBe("hidden");
+      expect(sanitizeFilename("CON")).toBe("_CON");
+      expect(sanitizeFilename("nul.txt")).toBe("_nul.txt");
+      expect(sanitizeFilename("a".repeat(200)).length).toBe(120);
     });
   });
 
@@ -292,6 +329,27 @@ describe("tableExport", () => {
       expect(sheet).toContain("<c r=\"F3\" t=\"n\" s=\"5\"><v>15</v></c>");
       expect(sheet).toContain("<c r=\"G3\" t=\"inlineStr\" s=\"9\"><is><t>10000-01</t></is></c>");
       expect(sheet).toContain("<c r=\"J3\" t=\"inlineStr\" s=\"9\"><is><t>-1h</t></is></c>");
+    });
+
+    it("escapes OOXML _xHHHH_ sequences, strips lone surrogates, and uses explicit Text format", async () => {
+      const emojiBoundary = "a".repeat(32_766) + "🎉"; // high surrogate at 32,766, low at 32,767
+      const bytes = await generateTableXLSX(
+        [col("Payload", "string")],
+        [
+          ["_x0000_ and _x202E_"],
+          ["ok\uD800lone"],
+          [emojiBoundary],
+        ],
+      );
+      const files = unzipEntries(bytes);
+      const sheet = files["xl/worksheets/sheet1.xml"];
+      const styles = files["xl/styles.xml"];
+
+      expect(styles).toContain("numFmtId=\"49\"");
+      expect(sheet).toContain("<t>_x005F_x0000_ and _x005F_x202E_</t>");
+      expect(sheet).toContain("<t>oklone</t>");
+      // Surrogate pair at boundary is dropped cleanly instead of emitting a lone high surrogate
+      expect(sheet).toContain(`<c r="A4" t="inlineStr" s="9"><is><t>${"a".repeat(32_766)}</t></is></c>`);
     });
 
     it("handles empty tables and empty headers cleanly", async () => {

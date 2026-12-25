@@ -115,6 +115,23 @@ describe("tableTruncate", () => {
       expect(res.parts![res.parts!.length - 1].type).not.toBe("linebreak");
       expect(res.parts![res.parts!.length - 1].content.endsWith("...")).toBe(true);
     });
+
+    it("handles adversarial malformed markdown input without quadratic ReDoS and deep whitespace without stack overflow", () => {
+      const adversarial = "[a](b".repeat(10_000);
+      const start = performance.now();
+      const m = measureVisibleText(adversarial);
+      const t = truncateVisibleText(adversarial, 30);
+      const elapsed = performance.now() - start;
+
+      expect(m.totalLength).toBe(50_000);
+      expect(t.truncated).toBe(true);
+      expect(elapsed).toBeLessThan(250);
+
+      // Alternating spaces & newlines should trim iteratively without stack overflow
+      const deepSpaces = " \n".repeat(4_000) + "tail";
+      const deepRes = truncateVisibleText(deepSpaces, 8_000);
+      expect(deepRes.truncated).toBe(true);
+    });
   });
 
   describe("calculateColumnMaxChars", () => {
