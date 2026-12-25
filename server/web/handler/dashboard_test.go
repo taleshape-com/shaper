@@ -751,3 +751,116 @@ func TestDashboard_RenderModeVariable(t *testing.T) {
 	})
 }
 
+func TestDashboard_NoCustomSQL(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+	app.NoCustomSQL = true
+
+	token := createUserToken()
+
+	t.Run("CreateDashboard blocks temporary dashboard", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/dashboards", bytes.NewReader([]byte(`{"content":"SELECT 1","temporary":true}`)))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+
+		if err := CreateDashboard(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("CreateDashboard blocks permanent dashboard", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/dashboards", bytes.NewReader([]byte(`{"name":"Test","content":"SELECT 1","path":"/"}`)))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+
+		if err := CreateDashboard(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("SaveDashboardQuery blocks temporary dashboard", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/dashboards/shaper-tmp.abc/query", bytes.NewReader([]byte(`{"content":"SELECT 2"}`)))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+		c.SetParamNames("id")
+		c.SetParamValues("shaper-tmp.abc")
+
+		if err := SaveDashboardQuery(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("GetDashboard blocks temporary dashboard", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/shaper-tmp.abc", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+		c.SetParamNames("id")
+		c.SetParamValues("shaper-tmp.abc")
+
+		if err := GetDashboard(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("GetDashboardInfo blocks temporary dashboard", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/shaper-tmp.abc/info", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+		c.SetParamNames("id")
+		c.SetParamValues("shaper-tmp.abc")
+
+		if err := GetDashboardInfo(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("RequestDashboardDownload blocks temporary dashboard", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/shaper-tmp.abc/download/report.csv", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+		c.SetParamNames("id", "filename")
+		c.SetParamValues("shaper-tmp.abc", "report.csv")
+
+		if err := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("DownloadSQL blocks custom SQL download", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/download/report.csv", bytes.NewReader([]byte(`{"sql":"SELECT 1"}`)))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, token)
+		c.SetParamNames("filename")
+		c.SetParamValues("report.csv")
+
+		if err := DownloadSQL(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+

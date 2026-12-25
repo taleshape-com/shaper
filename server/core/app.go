@@ -56,6 +56,7 @@ type App struct {
 	NoPasswordProtectedSharing bool
 	NoTasks                    bool
 	NoEdit                     bool
+	NoCustomSQL                bool
 	NoAPIKeys                  bool
 	NoIngest                   bool
 	NoChromeSandbox            bool
@@ -114,6 +115,7 @@ func New(
 	noPasswordProtectedSharing bool,
 	noTasks bool,
 	noEdit bool,
+	noCustomSQL bool,
 	noAPIKeys bool,
 	noIngest bool,
 	noChromeSandbox bool,
@@ -237,7 +239,10 @@ func New(
 	if noTasks {
 		logger.Info("Tasks functionality disabled.")
 	}
-	if noEdit {
+	if noCustomSQL {
+		noEdit = true
+		logger.Info("Running custom SQL disabled (editing also disabled).")
+	} else if noEdit {
 		logger.Info("Dashboard editing via UI disabled.")
 	}
 	if noAPIKeys {
@@ -313,6 +318,7 @@ func New(
 		NoPasswordProtectedSharing:  noPasswordProtectedSharing,
 		NoTasks:                     noTasks,
 		NoEdit:                      noEdit,
+		NoCustomSQL:                 noCustomSQL,
 		NoAPIKeys:                   noAPIKeys,
 		NoIngest:                    noIngest,
 		NoChromeSandbox:             noChromeSandbox,

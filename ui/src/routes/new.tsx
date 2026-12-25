@@ -113,7 +113,7 @@ export const Route = createFileRoute("/new")({
   }),
   beforeLoad: () => {
     const systemConfig = getSystemConfig();
-    if (!systemConfig.editEnabled) {
+    if (!systemConfig.editEnabled && !systemConfig.customSqlEnabled) {
       throw redirect({ to: "/" });
     }
   },
@@ -127,14 +127,14 @@ function NewDashboard () {
   const navigate = useNavigate({ from: "/new" });
   const systemConfig = getSystemConfig();
   const [appType, setAppType] = useState<"dashboard" | "task">(() =>
-    systemConfig.tasksEnabled ? getStoredAppType() : "dashboard",
+    systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard",
   );
   const [editorQuery, setEditorQuery] = useState(() => {
     const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new") : null;
     if (unsavedContent) {
       return unsavedContent;
     }
-    const defaultAppType = systemConfig.tasksEnabled ? getStoredAppType() : "dashboard";
+    const defaultAppType = systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard";
     return defaultAppType === "task" ? defaultTaskQuery : defaultDashboardQuery;
   });
   const [runningQuery, setRunningQuery] = useState(editorQuery);
@@ -337,7 +337,7 @@ function NewDashboard () {
       setCreating(false);
       setShowCreateDialog(false);
     }
-  }, [queryApi, editorQuery, navigate, vars, toast, dashboardName, appType, path]);
+  }, [queryApi, editorQuery, navigate, vars, toast, dashboardName, appType, path, setCreating, setShowCreateDialog]);
 
   const handleVarsChanged = useCallback(
     (newVars: any) => {
@@ -365,7 +365,7 @@ function NewDashboard () {
     setTaskData(undefined);
     setPreviewError(null);
     setUnsetVariables([]);
-  }, [appType]);
+  }, [appType, setEditorQuery, setRunningQuery, setShowDiscardDialog, setPreviewId, setTaskData, setPreviewError, setUnsetVariables]);
 
   // Helper to check if content has been modified
   const hasUnsavedChanges = () => {
@@ -418,7 +418,13 @@ function NewDashboard () {
   return (
     <MenuProvider isNewPage currentPath={path || "/"} appType={appType}>
       <Helmet>
-        <title>{appType === "task" ? "New Task" : "New Dashboard"}</title>
+        <title>
+          {!systemConfig.editEnabled
+            ? "Test SQL"
+            : appType === "task"
+              ? "New Task"
+              : "New Dashboard"}
+        </title>
       </Helmet>
 
       <div className="h-dvh flex flex-col">
@@ -476,33 +482,37 @@ function NewDashboard () {
                   className="size-4 text-ctext2 dark:text-dtext2 mr-0.5"
                   aria-hidden={true}
                 />
-                New
-                {systemConfig.tasksEnabled && systemConfig.editEnabled ? (
-                  <Select value={appType} onValueChange={handleTypeChange}>
-                    <SelectTrigger className="w-36">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="dashboard">
-                        <RiBarChart2Line
-                          className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 mr-1.5"
-                          aria-hidden={true}
-                        />
-                        Dashboard
-                      </SelectItem>
-                      <SelectItem value="task">
-                        <RiCodeSSlashFill
-                          className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 mr-2"
-                          aria-hidden={true}
-                        />
-                        Task
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                ) : systemConfig.tasksEnabled ? (
-                  " Task"
+                {systemConfig.editEnabled ? (
+                  <>
+                    New
+                    {systemConfig.tasksEnabled ? (
+                      <Select value={appType} onValueChange={handleTypeChange}>
+                        <SelectTrigger className="w-36">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="dashboard">
+                            <RiBarChart2Line
+                              className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 mr-1.5"
+                              aria-hidden={true}
+                            />
+                            Dashboard
+                          </SelectItem>
+                          <SelectItem value="task">
+                            <RiCodeSSlashFill
+                              className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 mr-2"
+                              aria-hidden={true}
+                            />
+                            Task
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      " Dashboard"
+                    )}
+                  </>
                 ) : (
-                  " Dashboard"
+                  "Test SQL"
                 )}
               </h1>
 
@@ -518,20 +528,22 @@ function NewDashboard () {
                 Discard
               </Button>
             </Tooltip>
-            <Tooltip
-              showArrow={false}
-              asChild
-              content={`Create ${appType === "task" ? "Task" : "Dashboard"}`}
-            >
-              <Button
-                onClick={() => setShowCreateDialog(true)}
-                disabled={creating}
-                variant="secondary"
-                className={cx("my-2", { "ml-2": hasUnsavedChanges(), "ml-4": !hasUnsavedChanges() })}
+            {systemConfig.editEnabled && (
+              <Tooltip
+                showArrow={false}
+                asChild
+                content={`Create ${appType === "task" ? "Task" : "Dashboard"}`}
               >
-                Create
-              </Button>
-            </Tooltip>
+                <Button
+                  onClick={() => setShowCreateDialog(true)}
+                  disabled={creating}
+                  variant="secondary"
+                  className={cx("my-2", { "ml-2": hasUnsavedChanges(), "ml-4": !hasUnsavedChanges() })}
+                >
+                  Create
+                </Button>
+              </Tooltip>
+            )}
             <Tooltip
               showArrow={false}
               asChild
@@ -541,7 +553,10 @@ function NewDashboard () {
                 onClick={handleRun}
                 disabled={isPreviewLoading}
                 isLoading={isPreviewLoading}
-                className="ml-2"
+                className={cx("my-2", {
+                  "ml-2": systemConfig.editEnabled || hasUnsavedChanges(),
+                  "ml-4": !systemConfig.editEnabled && !hasUnsavedChanges(),
+                })}
               >
                 Run
               </Button>

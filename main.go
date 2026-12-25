@@ -87,6 +87,7 @@ type Config struct {
 	NoPasswordProtectedSharing  bool
 	NoTasks                     bool
 	NoEdit                      bool
+	NoCustomSQL                 bool
 	NoAPIKeys                   bool
 	NoIngest                    bool
 	NodeIDFile                  string
@@ -421,7 +422,8 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	noPublicSharing := flags.BoolLong("no-public-sharing", "Disable public sharing of dashboards")
 	noPasswordProtectedSharing := flags.BoolLong("no-password-protected-sharing", "Disable sharing dashboards protected with a password")
 	noTasks := flags.BoolLong("no-tasks", "Disable task functionality")
-	noEdit := flags.BoolLong("no-edit", "Disable editing dashboards via the UI")
+	noEdit := flags.BoolLong("no-edit", "Disable saving and editing dashboards, tasks, and folders via the UI")
+	noCustomSQL := flags.BoolLong("no-custom-sql", "Disable running custom SQL (also disables editing)")
 	noAPIKeys := flags.BoolLong("no-api-keys", "Disable API keys")
 	noIngest := flags.BoolLong("no-ingest", "Disable data ingestion")
 	noPgSessionVars := flags.BoolLong("no-pg-session-vars", "Disable automatic PostgreSQL session variable propagation for RLS")
@@ -619,6 +621,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			NoPasswordProtectedSharing:  *noPasswordProtectedSharing,
 			NoTasks:                     *noTasks,
 			NoEdit:                      *noEdit,
+			NoCustomSQL:                 *noCustomSQL,
 			NoAPIKeys:                   *noAPIKeys,
 			NoIngest:                    *noIngest,
 			NodeIDFile:                  *nodeIDFile,
@@ -1217,6 +1220,7 @@ func Run(cfg Config) func(context.Context) {
 		cfg.NoPasswordProtectedSharing,
 		cfg.NoTasks,
 		cfg.NoEdit,
+		cfg.NoCustomSQL,
 		cfg.NoAPIKeys,
 		cfg.NoIngest,
 		cfg.NoChromeSandbox,

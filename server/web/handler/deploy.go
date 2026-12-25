@@ -52,7 +52,7 @@ func Deploy(app *core.App) echo.HandlerFunc {
 
 		ctx := c.Request().Context()
 		actor := core.ActorFromContext(ctx)
-		if app.NoEdit && actor != nil && actor.Type == core.ActorUser {
+		if (app.NoEdit || app.NoCustomSQL) && actor != nil && actor.Type == core.ActorUser {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "User deployment is disabled on this server because editing is disabled"}, "  ")

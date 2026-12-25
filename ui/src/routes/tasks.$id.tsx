@@ -96,6 +96,9 @@ function TaskEdit () {
   }, [id, task.name, task.path, addRecentApp]);
 
   const handleRun = useCallback(async () => {
+    if (!systemConfig.customSqlEnabled) {
+      return;
+    }
     setPreviewError(null);
     setIsPreviewLoading(true);
     try {
@@ -114,7 +117,7 @@ function TaskEdit () {
     } finally {
       setIsPreviewLoading(false);
     }
-  }, [queryApi, editorQuery, navigate]);
+  }, [queryApi, editorQuery, navigate, systemConfig.customSqlEnabled]);
 
   const handleQueryChange = useCallback((value: string | undefined) => {
     const newQuery = value || "";
@@ -375,19 +378,21 @@ function TaskEdit () {
                   </Tooltip>
                 </>
               )}
-              <Tooltip
-                showArrow={false}
-                asChild
-                content={`Press ${isMac() ? "⌘" : "Ctrl"} + Enter to run`}
-              >
-                <Button
-                  onClick={handleRun}
-                  disabled={isPreviewLoading}
-                  isLoading={isPreviewLoading}
+              {systemConfig.customSqlEnabled && (
+                <Tooltip
+                  showArrow={false}
+                  asChild
+                  content={`Press ${isMac() ? "⌘" : "Ctrl"} + Enter to run`}
                 >
-                  Run
-                </Button>
-              </Tooltip>
+                  <Button
+                    onClick={handleRun}
+                    disabled={isPreviewLoading}
+                    isLoading={isPreviewLoading}
+                  >
+                    Run
+                  </Button>
+                </Tooltip>
+              )}
             </div>
           </div>
 

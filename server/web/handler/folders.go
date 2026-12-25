@@ -14,7 +14,7 @@ import (
 
 func CreateFolder(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit {
+		if app.NoEdit || app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
@@ -70,7 +70,7 @@ func CreateFolder(app *core.App) echo.HandlerFunc {
 
 func DeleteFolder(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit {
+		if app.NoEdit || app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
@@ -107,7 +107,7 @@ func DeleteFolder(app *core.App) echo.HandlerFunc {
 
 func MoveItems(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit {
+		if app.NoEdit || app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
@@ -158,7 +158,7 @@ func MoveItems(app *core.App) echo.HandlerFunc {
 
 func RenameFolder(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit {
+		if app.NoEdit || app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")

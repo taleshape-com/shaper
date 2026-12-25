@@ -443,3 +443,58 @@ func TestResolveAPIKeyAndCLIClient(t *testing.T) {
 	}
 }
 
+func TestCLI_NoCustomSQL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/system/config" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"loginRequired":false,"editEnabled":false,"customSqlEnabled":false}`))
+			return
+		}
+		t.Errorf("unexpected request to %s %s when custom SQL is disabled", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	dashFile := filepath.Join(tmpDir, "test.dashboard.sql")
+	if err := os.WriteFile(dashFile, []byte("-- shaperid:abc123\nSELECT 1;\n"), 0o600); err != nil {
+		t.Fatalf("failed to write dashboard file: %v", err)
+	}
+	cfgFile := filepath.Join(tmpDir, "shaper.json")
+	cfgContent := `{"url":"` + srv.URL + `","directory":"` + tmpDir + `"}`
+	if err := os.WriteFile(cfgFile, []byte(cfgContent), 0o600); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+	credsFile := filepath.Join(tmpDir, "credentials.json")
+
+	t.Run("validate fails clearly when custom SQL is disabled", func(t *testing.T) {
+		err := RunValidateCommand(context.Background(), cfgFile, "", credsFile, []string{dashFile})
+		if err == nil {
+			t.Fatal("expected error when custom SQL is disabled, got nil")
+		}
+		if !strings.Contains(err.Error(), "custom SQL is disabled") {
+			t.Errorf("expected error mentioning custom SQL is disabled, got: %v", err)
+		}
+	})
+
+	t.Run("preview fails clearly when custom SQL is disabled", func(t *testing.T) {
+		err := RunPreviewCommand(context.Background(), cfgFile, "", credsFile, true, dashFile)
+		if err == nil {
+			t.Fatal("expected error when custom SQL is disabled, got nil")
+		}
+		if !strings.Contains(err.Error(), "custom SQL is disabled") {
+			t.Errorf("expected error mentioning custom SQL is disabled, got: %v", err)
+		}
+	})
+
+	t.Run("dev fails clearly when custom SQL is disabled", func(t *testing.T) {
+		err := RunDevCommand(context.Background(), cfgFile, "", credsFile, true)
+		if err == nil {
+			t.Fatal("expected error when custom SQL is disabled, got nil")
+		}
+		if !strings.Contains(err.Error(), "custom SQL is disabled") {
+			t.Errorf("expected error mentioning custom SQL is disabled, got: %v", err)
+		}
+	})
+}
+

@@ -13,6 +13,12 @@ import (
 
 func RunTask(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		if app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Custom SQL is disabled"}, "  ")
+		}
+
 		var request struct {
 			Content string `json:"content"`
 		}
@@ -64,7 +70,7 @@ func GetTask(app *core.App) echo.HandlerFunc {
 
 func CreateTask(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit {
+		if app.NoEdit || app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
@@ -126,7 +132,7 @@ func CreateTask(app *core.App) echo.HandlerFunc {
 
 func SaveTaskContent(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit {
+		if app.NoEdit || app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
@@ -160,7 +166,7 @@ func SaveTaskContent(app *core.App) echo.HandlerFunc {
 
 func SaveTaskName(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit {
+		if app.NoEdit || app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
@@ -199,7 +205,7 @@ func SaveTaskName(app *core.App) echo.HandlerFunc {
 
 func DeleteTask(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if app.NoEdit {
+		if app.NoEdit || app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")

@@ -1086,6 +1086,66 @@ func TestRoutes_NoIngest(t *testing.T) {
 	})
 }
 
+func TestRoutes_NoCustomSQL(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	app := &core.App{
+		LoginRequired: false,
+		NoTasks:       false,
+		NoCustomSQL:   true,
+		JWTSecret:     []byte("test-secret-key-32-bytes-long!"),
+		JWTExp:        time.Hour,
+		Sqlite:        sdb,
+	}
+
+	e := echo.New()
+	mockFS := fstest.MapFS{
+		"dist/index.html": &fstest.MapFile{Data: []byte("<html></html>")},
+	}
+	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+	t.Run("system config reports customSqlEnabled false and editEnabled false", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/system/config", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var res map[string]any
+		err := json.Unmarshal(rec.Body.Bytes(), &res)
+		require.NoError(t, err)
+		assert.Equal(t, false, res["customSqlEnabled"])
+		assert.Equal(t, false, res["editEnabled"])
+	})
+
+	t.Run("custom SQL routes return 403", func(t *testing.T) {
+		cases := []struct {
+			name string
+			path string
+			body string
+		}{
+			{"validate", "/api/validate", `{"type":"dashboard","sql":"SELECT 1"}`},
+			{"sql", "/api/sql", `{"sql":"SELECT 1"}`},
+			{"download sql", "/api/download/out.csv", `{"sql":"SELECT 1"}`},
+			{"temporary dashboard", "/api/dashboards", `{"content":"SELECT 1","temporary":true}`},
+			{"temporary dashboard query", "/api/dashboards/shaper-tmp.test/query", `{"content":"SELECT 2"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+
+				assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+				assert.Contains(t, rec.Body.String(), "Custom SQL is disabled")
+			})
+		}
+	})
+}
+
 func TestRoutes_SetupRejectedWhenAdminEmailSet(t *testing.T) {
 	sdb, err := sqlx.Open("sqlite", ":memory:")
 	require.NoError(t, err)

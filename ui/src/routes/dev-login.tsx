@@ -42,7 +42,7 @@ type Status = "idle" | "sending" | "success" | "error";
 
 function DevLoginPage () {
   const { port, state, status: initialStatus } = Route.useSearch();
-  const { editEnabled, tasksEnabled } = getSystemConfig();
+  const { editEnabled, tasksEnabled, customSqlEnabled } = getSystemConfig();
   const [allowDeploy, setAllowDeploy] = useState<boolean>(false);
   const [status, setStatus] = useState<Status>(
     initialStatus === "success" ? "success" : "idle",
@@ -76,7 +76,7 @@ function DevLoginPage () {
       const permissions = [
         "schema:read",
         "deploy:validate",
-        "dashboard:preview",
+        ...(customSqlEnabled ? ["dashboard:preview"] : []),
         ...(editEnabled && allowDeploy ? ["deploy"] : []),
       ];
 
@@ -162,8 +162,14 @@ function DevLoginPage () {
                     <p className="font-semibold">Token permissions</p>
                     <ul className="list-disc list-inside text-ctext2 dark:text-dtext2 space-y-1">
                       <li>Read database schema (<span className="font-mono text-xs">schema:read</span>)</li>
-                      <li>Validate &amp; pull dashboards; validation runs your SQL with errors redacted (<span className="font-mono text-xs">deploy:validate</span>)</li>
-                      <li>Create temporary previews (<span className="font-mono text-xs">dashboard:preview</span>)</li>
+                      {customSqlEnabled ? (
+                        <>
+                          <li>Validate &amp; pull dashboards; validation runs your SQL with errors redacted (<span className="font-mono text-xs">deploy:validate</span>)</li>
+                          <li>Create temporary previews (<span className="font-mono text-xs">dashboard:preview</span>)</li>
+                        </>
+                      ) : (
+                        <li>Pull dashboards (<span className="font-mono text-xs">deploy:validate</span>)</li>
+                      )}
                     </ul>
                     {editEnabled && (
                       <label className="flex items-center gap-2 pt-2 border-t border-cb dark:border-db cursor-pointer">

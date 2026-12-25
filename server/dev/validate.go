@@ -34,6 +34,9 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 	if err != nil {
 		return err
 	}
+	if systemCfg.NoCustomSQL() {
+		return fmt.Errorf("dashboard validation is disabled on this server because custom SQL is disabled")
+	}
 
 	client, err := newCLIClient(ctx, cfg.URL, store, systemCfg.LoginRequired)
 	if err != nil {
@@ -165,8 +168,9 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			fmt.Printf("ERROR from server for %s: status %d\n", displayPath, resp.StatusCode)
+			err := decodeAPIError(resp)
 			resp.Body.Close()
+			fmt.Printf("ERROR from server for %s: %v\n", displayPath, err)
 			errorsCount++
 			hasErrors = true
 			continue

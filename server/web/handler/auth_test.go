@@ -685,6 +685,53 @@ func TestTokenAuth_DashboardIDRestriction(t *testing.T) {
 		if recNoEditDep.Code != http.StatusBadRequest {
 			t.Errorf("expected 400 requesting deploy when NoEdit=true, got %d: %s", recNoEditDep.Code, recNoEditDep.Body.String())
 		}
+
+		// 7. When NoCustomSQL=true, default omits deploy and dashboard:preview, and explicit dashboard:preview or deploy is rejected with 400
+		noSQLApp := *app
+		noSQLApp.NoCustomSQL = true
+
+		reqNoSQLDef := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		reqNoSQLDef.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoSQLDef.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoSQLDef := httptest.NewRecorder()
+		if err := TokenAuth(&noSQLApp)(e.NewContext(reqNoSQLDef, recNoSQLDef)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoSQLDef.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", recNoSQLDef.Code, recNoSQLDef.Body.String())
+		}
+		var noSQLRes struct {
+			JWT string `json:"jwt"`
+		}
+		_ = json.Unmarshal(recNoSQLDef.Body.Bytes(), &noSQLRes)
+		for _, p := range parseJWT(noSQLRes.JWT)["permissions"].([]any) {
+			if p == core.PermissionDeploy || p == core.PermissionDashboardPreview {
+				t.Errorf("expected deploy and dashboard:preview to be omitted when NoCustomSQL=true, got %v", parseJWT(noSQLRes.JWT)["permissions"])
+			}
+		}
+
+		previewBody, _ := json.Marshal(map[string]any{"longLived": true, "permissions": []string{core.PermissionDashboardPreview}})
+		reqNoSQLPrev := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(previewBody))
+		reqNoSQLPrev.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoSQLPrev.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoSQLPrev := httptest.NewRecorder()
+		if err := TokenAuth(&noSQLApp)(e.NewContext(reqNoSQLPrev, recNoSQLPrev)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoSQLPrev.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 requesting dashboard:preview when NoCustomSQL=true, got %d: %s", recNoSQLPrev.Code, recNoSQLPrev.Body.String())
+		}
+
+		reqNoSQLDep := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(deployBody))
+		reqNoSQLDep.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoSQLDep.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoSQLDep := httptest.NewRecorder()
+		if err := TokenAuth(&noSQLApp)(e.NewContext(reqNoSQLDep, recNoSQLDep)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoSQLDep.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 requesting deploy when NoCustomSQL=true, got %d: %s", recNoSQLDep.Code, recNoSQLDep.Body.String())
+		}
 	})
 }
 

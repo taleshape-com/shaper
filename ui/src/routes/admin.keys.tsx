@@ -91,8 +91,14 @@ export const Route = createFileRoute("/admin/keys")({
 
 function Admin () {
   const config = getSystemConfig();
-  const availablePermissions = PERMISSIONS.filter(
-    (p) => p.value !== "data:ingest" || config.ingestEnabled,
+  const availablePermissions = PERMISSIONS.filter((p) => {
+    if (p.value === "data:ingest" && !config.ingestEnabled) return false;
+    if ((p.value === "data:query" || p.value === "dashboard:preview") && !config.customSqlEnabled) return false;
+    return true;
+  }).map((p) =>
+    p.value === "deploy:validate" && !config.customSqlEnabled
+      ? { ...p, label: "Pull Dashboards" }
+      : p,
   );
   const data = Route.useLoaderData();
   const [showNewKeyDialog, setShowNewKeyDialog] = useState(false);

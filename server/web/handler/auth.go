@@ -148,14 +148,19 @@ func hasLockedSSOVariables(app *core.App, actor *core.Actor, claims jwt.MapClaim
 }
 
 func resolveCLILongLivedPermissions(app *core.App, requested *[]string) ([]string, error) {
+	editDisabled := app.NoEdit || app.NoCustomSQL
 	if requested == nil {
-		if app.NoEdit {
-			perms := make([]string, len(core.CLIDevPermissions))
-			copy(perms, core.CLIDevPermissions)
-			return perms, nil
+		base := core.CLIFullPermissions
+		if editDisabled {
+			base = core.CLIDevPermissions
 		}
-		perms := make([]string, len(core.CLIFullPermissions))
-		copy(perms, core.CLIFullPermissions)
+		perms := make([]string, 0, len(base))
+		for _, p := range base {
+			if p == core.PermissionDashboardPreview && app.NoCustomSQL {
+				continue
+			}
+			perms = append(perms, p)
+		}
 		return perms, nil
 	}
 	if len(*requested) == 0 {
@@ -167,8 +172,11 @@ func resolveCLILongLivedPermissions(app *core.App, requested *[]string) ([]strin
 		if !core.IsAllowedCLIPermission(p) {
 			return nil, fmt.Errorf("Permission %q is not allowed on long-lived CLI tokens", p)
 		}
-		if p == core.PermissionDeploy && app.NoEdit {
+		if p == core.PermissionDeploy && editDisabled {
 			return nil, fmt.Errorf("Deploy permission is not allowed when editing is disabled")
+		}
+		if p == core.PermissionDashboardPreview && app.NoCustomSQL {
+			return nil, fmt.Errorf("Preview permission is not allowed when custom SQL is disabled")
 		}
 		perms = append(perms, p)
 	}

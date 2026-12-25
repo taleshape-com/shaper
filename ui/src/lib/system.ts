@@ -6,6 +6,7 @@ export interface ISystemConfig {
   loginRequired: boolean;
   tasksEnabled: boolean;
   editEnabled: boolean;
+  customSqlEnabled: boolean;
   apiKeysEnabled: boolean;
   ingestEnabled: boolean;
   publicSharingEnabled: boolean;
@@ -56,6 +57,7 @@ const configChanged = (existingSystemConfig: ISystemConfig) => {
   return existingSystemConfig.loginRequired !== refreshedSystemConfig.loginRequired ||
     existingSystemConfig.tasksEnabled !== refreshedSystemConfig.tasksEnabled ||
     existingSystemConfig.editEnabled !== refreshedSystemConfig.editEnabled ||
+    existingSystemConfig.customSqlEnabled !== refreshedSystemConfig.customSqlEnabled ||
     existingSystemConfig.apiKeysEnabled !== refreshedSystemConfig.apiKeysEnabled ||
     existingSystemConfig.ingestEnabled !== refreshedSystemConfig.ingestEnabled ||
     existingSystemConfig.publicSharingEnabled !== refreshedSystemConfig.publicSharingEnabled ||
