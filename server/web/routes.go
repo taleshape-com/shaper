@@ -5,10 +5,12 @@ package web
 import (
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"shaper/server/core"
 	"shaper/server/web/handler"
 	"shaper/server/web/webutil"
+	"strconv"
 	"strings"
 	"time"
 
@@ -175,8 +177,15 @@ func RequirePermission(app *core.App, permissions ...string) echo.MiddlewareFunc
 
 // createRateLimiterWithIdentifier creates an Echo rate limiter middleware with a custom identifier extractor.
 func createRateLimiterWithIdentifier(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, extractor func(ctx echo.Context) (string, error)) echo.MiddlewareFunc {
+	return createRateLimiterWithRetryAfter(r, burst, expiresIn, errorMessage, "60", nil, extractor)
+}
+
+func createRateLimiterWithRetryAfter(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, retryAfter string, skipper middleware.Skipper, extractor func(ctx echo.Context) (string, error)) echo.MiddlewareFunc {
+	if skipper == nil {
+		skipper = middleware.DefaultSkipper
+	}
 	return middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
-		Skipper: middleware.DefaultSkipper,
+		Skipper: skipper,
 		Store: middleware.NewRateLimiterMemoryStoreWithConfig(
 			middleware.RateLimiterMemoryStoreConfig{
 				Rate:      r,
@@ -191,12 +200,23 @@ func createRateLimiterWithIdentifier(r rate.Limit, burst int, expiresIn time.Dur
 			}{Error: "Failed to determine client IP"}, "  ")
 		},
 		DenyHandler: func(c echo.Context, identifier string, err error) error {
-			c.Response().Header().Set("Retry-After", "60")
+			c.Response().Header().Set("Retry-After", retryAfter)
 			return c.JSONPretty(http.StatusTooManyRequests, struct {
 				Error string `json:"error"`
 			}{Error: errorMessage}, "  ")
 		},
 	})
+}
+
+func retryAfterForRate(r rate.Limit) string {
+	if r <= 0 {
+		return "60"
+	}
+	secs := int(math.Ceil(1.0 / float64(r)))
+	if secs < 1 {
+		secs = 1
+	}
+	return strconv.Itoa(secs)
 }
 
 // createRateLimiter creates an Echo rate limiter middleware with common client IP extraction and JSON error formatting.
@@ -298,20 +318,39 @@ func DownloadRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Durat
 
 // ValidateRateLimiter returns an Echo middleware that rate limits /api/validate requests
 // per authenticated actor (or client IP) to mitigate side-channel probing.
-// By default, it allows 30 requests per minute with a burst of 60 requests.
+// By default, it allows 300 requests per minute (5 req/s) with a burst of 500 requests
+// so bulk validation of large dashboard repositories completes without hitting 429s.
 func ValidateRateLimiter() echo.MiddlewareFunc {
-	return ValidateRateLimiterWithConfig(30.0/60.0, 60, 3*time.Minute)
+	return ValidateRateLimiterWithConfig(5.0, 500, 3*time.Minute)
 }
 
 // ValidateRateLimiterWithConfig returns a validate rate limiting middleware with custom settings.
 func ValidateRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
-	return createRateLimiterWithIdentifier(r, burst, expiresIn, "Too many validation requests, please try again later", func(ctx echo.Context) (string, error) {
+	return createRateLimiterWithRetryAfter(r, burst, expiresIn, "Too many validation requests, please try again later", retryAfterForRate(r), nil, func(ctx echo.Context) (string, error) {
 		actor := core.ActorFromContext(ctx.Request().Context())
 		if actor != nil && actor.ID != "" {
 			return "actor:" + actor.ID, nil
 		}
 		return "ip:" + webutil.ExtractClientIP(ctx), nil
 	})
+}
+
+// skipRateLimitForDataReaders skips the wrapped rate limiter for actors that already
+// have direct data-reading permissions (unscoped users, no-auth, or API keys with
+// data:query / dashboard:read), since side-channel probing mitigation only applies
+// to redacted/scoped callers.
+func skipRateLimitForDataReaders(app *core.App, limiter echo.MiddlewareFunc) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		limited := limiter(next)
+		return func(c echo.Context) error {
+			ctx := c.Request().Context()
+			actor := core.ActorFromContext(ctx)
+			if actor != nil && app != nil && actor.CanReadData(ctx, app.Sqlite) {
+				return next(c)
+			}
+			return limited(c)
+		}
+	}
 }
 
 func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, customCSS any, favicon string, internalUrl string, pdfDateFormat string) {
@@ -399,7 +438,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		e.POST("/api/data/:table_name", handler.PostEvent(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionIngestData))
 	}
 	e.POST("/api/deploy", handler.Deploy(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy))
-	e.POST("/api/validate", handler.Validate(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployValidate), validateLimiter)
+	e.POST("/api/validate", handler.Validate(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployValidate), skipRateLimitForDataReaders(app, validateLimiter))
 	if !app.NoAPIKeys {
 		e.POST("/api/sql", handler.ExecuteSQL(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionQueryData))
 	}

@@ -2090,4 +2090,123 @@ func TestValidateRateLimiter(t *testing.T) {
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	assert.Equal(t, "60", rec.Header().Get("Retry-After"))
+}
+
+func TestValidateRateLimiter_DefaultAllowsManyDashboards(t *testing.T) {
+	e := echo.New()
+	limiter := ValidateRateLimiter()
+	e.POST("/api/validate", func(c echo.Context) error {
+		return c.NoContent(http.StatusOK)
+	}, func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			ctx := core.ContextWithActor(c.Request().Context(), &core.Actor{
+				Type:        core.ActorUser,
+				ID:          "cli-user",
+				Permissions: core.CLIDevPermissions,
+			})
+			c.SetRequest(c.Request().WithContext(ctx))
+			return next(c)
+		}
+	}, limiter)
+
+	// Default burst must handle validating hundreds of dashboards without 429s
+	for i := 0; i < 500; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/validate", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, "request %d should succeed within burst", i+1)
+	}
+
+	// Eventually exceeding the burst triggers 429 with a short Retry-After matching the refill rate
+	got429 := false
+	for i := 0; i < 50; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/validate", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+			got429 = true
+			break
+		}
+	}
+	assert.True(t, got429, "expected requests beyond burst to be rate limited")
+}
+
+func TestSkipRateLimitForDataReaders(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	_, err = sdb.Exec(`CREATE TABLE api_keys (id TEXT PRIMARY KEY, permissions TEXT)`)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO api_keys (id, permissions) VALUES ('validate-only', '["deploy:validate"]'), ('data-reader', '["deploy:validate","data:query"]')`)
+	require.NoError(t, err)
+
+	app := &core.App{Sqlite: sdb}
+
+	makeEcho := func(actor *core.Actor) *echo.Echo {
+		e := echo.New()
+		limiter := skipRateLimitForDataReaders(app, ValidateRateLimiterWithConfig(1.0/60.0, 2, time.Minute))
+		e.POST("/api/validate", func(c echo.Context) error {
+			return c.NoContent(http.StatusOK)
+		}, func(next echo.HandlerFunc) echo.HandlerFunc {
+			return func(c echo.Context) error {
+				ctx := core.ContextWithActor(c.Request().Context(), actor)
+				c.SetRequest(c.Request().WithContext(ctx))
+				return next(c)
+			}
+		}, limiter)
+		return e
+	}
+
+	t.Run("scoped CLI user is rate limited", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorUser, ID: "u-scoped", Permissions: core.CLIDevPermissions})
+		for i := 0; i < 2; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	})
+
+	t.Run("validate-only API key is rate limited", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorAPIKey, ID: "validate-only"})
+		for i := 0; i < 2; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	})
+
+	t.Run("data-reading API key bypasses rate limiter", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorAPIKey, ID: "data-reader"})
+		for i := 0; i < 5; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	})
+
+	t.Run("unscoped user bypasses rate limiter", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorUser, ID: "u-full"})
+		for i := 0; i < 5; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	})
+
+	t.Run("no-auth actor bypasses rate limiter", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorNoAuth})
+		for i := 0; i < 5; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	})
 }
