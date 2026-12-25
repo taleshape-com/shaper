@@ -340,6 +340,9 @@ const DataView = ({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) {
+        return;
+      }
       if (e.key === "Escape" && fullscreenId) {
         handleToggleFullscreen(null);
       }
@@ -867,7 +870,7 @@ const DataView = ({
                           {query.render.type === "table" && (
                             <TableDownloadButton
                               headers={query.columns}
-                              data={query.rows as (string | number | boolean)[][]}
+                              data={query.rows}
                               label={query.render.label}
                               className={cx({ "top-8 right-16": isFullscreen, "right-10": totalContentQueries > 1 && !isFullscreen })}
                               id={toCssId(`${keyPrefix}content${sectionIndex}-${cardCssId}-download-button`)}

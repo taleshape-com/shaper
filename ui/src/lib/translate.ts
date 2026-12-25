@@ -74,6 +74,11 @@ const translations = {
     pt: "TOTAL",
     fr: "TOTAL",
   },
+  "Download": {
+    de: "Herunterladen",
+    pt: "Baixar",
+    fr: "Télécharger",
+  },
   "Save as image": {
     de: "Als Bild speichern",
     pt: "Salvar como imagem",
@@ -83,6 +88,16 @@ const translations = {
     de: "Als CSV speichern",
     pt: "Salvar como CSV",
     fr: "Enregistrer comme CSV",
+  },
+  "Save as XLSX": {
+    de: "Als XLSX speichern",
+    pt: "Salvar como XLSX",
+    fr: "Enregistrer comme XLSX",
+  },
+  "Save as JSON": {
+    de: "Als JSON speichern",
+    pt: "Salvar como JSON",
+    fr: "Enregistrer comme JSON",
   },
   "Fullscreen": {
     de: "Vollbild",

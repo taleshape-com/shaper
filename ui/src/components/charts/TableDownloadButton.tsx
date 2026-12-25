@@ -1,26 +1,44 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React from "react";
-import { RiDownload2Line } from "@remixicon/react";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  RiCodeSSlashLine,
+  RiDownload2Line,
+  RiFileExcel2Line,
+  RiFileTextLine,
+} from "@remixicon/react";
 import { cx } from "../../lib/utils";
 import { translate } from "../../lib/translate";
 import { Column } from "../../lib/types";
+import {
+  downloadTable,
+  type TableCellValue,
+  type TableExportFormat,
+} from "../../lib/tableExport";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "../tremor/DropdownMenu";
 
 interface TableDownloadButtonProps {
   headers: Column[];
-  data: (string | number | boolean)[][];
+  data: TableCellValue[][];
   label?: string;
   className?: string;
   id?: string;
 }
 
-function escapeCSV (value: string | number | boolean): string {
-  const str = String(value);
-  if (str.includes(",") || str.includes("\"") || str.includes("\n")) {
-    return `"${str.replace(/"/g, "\"\"")}"`;
-  }
-  return str;
-}
+const FORMAT_OPTIONS: {
+  format: TableExportFormat;
+  labelKey: "Save as CSV" | "Save as XLSX" | "Save as JSON";
+  Icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { format: "csv", labelKey: "Save as CSV", Icon: RiFileTextLine },
+  { format: "xlsx", labelKey: "Save as XLSX", Icon: RiFileExcel2Line },
+  { format: "json", labelKey: "Save as JSON", Icon: RiCodeSSlashLine },
+];
 
 export const TableDownloadButton: React.FC<TableDownloadButtonProps> = ({
   headers,
@@ -29,47 +47,83 @@ export const TableDownloadButton: React.FC<TableDownloadButtonProps> = ({
   className,
   id,
 }) => {
-  const handleDownload = React.useCallback(() => {
-    const rows = [
-      headers.map((h) => escapeCSV(h.name)),
-      ...data.map((row) => row.map(escapeCSV)),
-    ];
-    const csv = rows.map((row) => row.join(",")).join("\n");
-    const blob = new Blob([csv], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${label ?? "table"}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }, [headers, data, label]);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | null | undefined>(undefined);
+
+  useEffect(() => {
+    const node = wrapperRef.current;
+    if (!node) return;
+    let scope = node.closest(".shaper-scope") as HTMLElement | null;
+    if (!scope || scope === document.documentElement) {
+      scope = document.body;
+    }
+    setPortalContainer(scope);
+  }, []);
+
+  const handleDownload = React.useCallback(
+    async (format: TableExportFormat) => {
+      try {
+        await downloadTable(headers, data, format, label);
+      } catch (err) {
+        console.error(`Failed to export table as ${format}:`, err);
+      }
+    },
+    [headers, data, label],
+  );
 
   return (
-    <div className="absolute inset-0 pointer-events-none print:hidden">
-      <button
-        className={cx(
-          "absolute top-2 right-2 z-50",
-          "p-1.5 rounded-md",
-          "bg-cbg dark:bg-dbg",
-          "border border-cb dark:border-db",
-          "text-ctext dark:text-dtext",
-          "hover:bg-cbgs dark:hover:bg-dbgs",
-          "transition-all duration-100",
-          "opacity-0 group-hover:opacity-100",
-          "focus:outline-none focus:ring-2 focus:ring-cprimary dark:focus:ring-dprimary",
-          "pointer-events-auto",
-          className,
-        )}
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          handleDownload();
-        }}
-        title={translate("Save as CSV")}
-        id={id}
-      >
-        <RiDownload2Line className="size-4" />
-      </button>
+    <div ref={wrapperRef} className="absolute inset-0 pointer-events-none print:hidden">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            className={cx(
+              "shaper-table-download-button",
+              "absolute top-2 right-2 z-50",
+              "p-1.5 rounded-md",
+              "bg-cbg dark:bg-dbg",
+              "border border-cb dark:border-db",
+              "text-ctext dark:text-dtext",
+              "hover:bg-cbgs dark:hover:bg-dbgs",
+              "transition-all duration-100",
+              "opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100 focus-visible:opacity-100",
+              "focus:outline-none focus:ring-2 focus:ring-cprimary dark:focus:ring-dprimary",
+              "pointer-events-auto",
+              className,
+            )}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            title={translate("Download")}
+            aria-label={translate("Download")}
+            id={id}
+          >
+            <RiDownload2Line className="size-4" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          container={portalContainer}
+          align="end"
+          sideOffset={4}
+          className="visible z-[110] min-w-40"
+          onClick={(e) => e.stopPropagation()}
+          onEscapeKeyDown={(e) => e.stopPropagation()}
+        >
+          {FORMAT_OPTIONS.map(({ format, labelKey, Icon }) => (
+            <DropdownMenuItem
+              key={format}
+              className="gap-2 hover:bg-cbgs dark:hover:bg-dbgs focus:bg-cbgs dark:focus:bg-dbgs data-[highlighted]:bg-cbgs dark:data-[highlighted]:bg-dbgs"
+              onSelect={() => {
+                void handleDownload(format);
+              }}
+            >
+              <Icon className="size-4 shrink-0 text-ctext2 dark:text-dtext2" />
+              {translate(labelKey)}
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
     </div>
   );
 };

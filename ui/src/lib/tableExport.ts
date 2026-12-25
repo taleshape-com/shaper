@@ -1,0 +1,749 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import type { Column } from "./types";
+
+export type TableExportFormat = "csv" | "xlsx" | "json";
+
+export type TableCellValue =
+  | string
+  | number
+  | boolean
+  | null
+  | undefined
+  | Record<string, any>;
+
+const MS_PER_DAY = 86_400_000;
+const EXCEL_EPOCH_OFFSET = 25_569; // Days between 1899-12-30 and 1970-01-01
+const EXCEL_MIN_DATE_MS = Date.UTC(1900, 0, 1);
+const EXCEL_MAX_DATE_MS = Date.UTC(10000, 0, 1);
+const EXCEL_LEAP_BUG_THRESHOLD_MS = Date.UTC(1900, 2, 1);
+const EXCEL_MAX_CELL_CHARS = 32_767;
+
+function pad2 (n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function pad3 (n: number): string {
+  return String(n).padStart(3, "0");
+}
+
+function formatYear (year: number): string {
+  if (year < 0) {
+    return `-${String(-year).padStart(4, "0")}`;
+  }
+  return String(year).padStart(4, "0");
+}
+
+export function formatTimeOfDay (ms: number): string {
+  if (!Number.isFinite(ms)) {
+    return "";
+  }
+  const isNegative = ms < 0;
+  const abs = Math.abs(ms);
+  const hours = Math.floor(abs / 3_600_000);
+  const minutes = Math.floor((abs % 3_600_000) / 60_000);
+  const seconds = Math.floor((abs % 60_000) / 1_000);
+  const millis = Math.floor(abs % 1_000);
+  const prefix = isNegative ? "-" : "";
+  const base = `${prefix}${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
+  return millis > 0 ? `${base}.${pad3(millis)}` : base;
+}
+
+export function formatDuration (ms: number): string {
+  if (!Number.isFinite(ms)) {
+    return "";
+  }
+  if (ms === 0) {
+    return "0s";
+  }
+  const isNegative = ms < 0;
+  const abs = Math.abs(ms);
+  const days = Math.floor(abs / MS_PER_DAY);
+  const hours = Math.floor((abs % MS_PER_DAY) / 3_600_000);
+  const minutes = Math.floor((abs % 3_600_000) / 60_000);
+  const seconds = Math.floor((abs % 60_000) / 1_000);
+  const millis = Math.floor(abs % 1_000);
+
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0) parts.push(`${minutes}m`);
+  if (millis > 0) {
+    parts.push(`${seconds}.${pad3(millis)}s`);
+  } else if (seconds > 0 || parts.length === 0) {
+    parts.push(`${seconds}s`);
+  }
+
+  return `${isNegative ? "-" : ""}${parts.join(" ")}`;
+}
+
+function formatDateValue (
+  ms: number,
+  columnType: "year" | "month" | "date" | "hour" | "timestamp",
+): string {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) {
+    return "";
+  }
+  const year = formatYear(d.getUTCFullYear());
+  if (columnType === "year") {
+    return year;
+  }
+  const month = pad2(d.getUTCMonth() + 1);
+  if (columnType === "month") {
+    return `${year}-${month}`;
+  }
+  const day = pad2(d.getUTCDate());
+  if (columnType === "date") {
+    return `${year}-${month}-${day}`;
+  }
+  const hours = pad2(d.getUTCHours());
+  const minutes = pad2(d.getUTCMinutes());
+  const seconds = pad2(d.getUTCSeconds());
+  const millis = d.getUTCMilliseconds();
+  const base = `${year}-${month}-${day}T${hours}:${minutes}:${seconds}`;
+  return millis > 0 ? `${base}.${pad3(millis)}Z` : `${base}Z`;
+}
+
+function serializeValueForText (value: TableCellValue, column?: Column): string {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (typeof value === "object") {
+    return JSON.stringify(value);
+  }
+  const colType = column?.type;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return "";
+    }
+    if (
+      colType === "year" ||
+      colType === "month" ||
+      colType === "date" ||
+      colType === "hour" ||
+      colType === "timestamp"
+    ) {
+      return formatDateValue(value, colType);
+    }
+    if (colType === "time") {
+      return formatTimeOfDay(value);
+    }
+    if (colType === "duration") {
+      return formatDuration(value);
+    }
+  }
+  return String(value);
+}
+
+function serializeValueForJSON (value: TableCellValue, column?: Column): unknown {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === "object") {
+    return value;
+  }
+  const colType = column?.type;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return null;
+    }
+    if (
+      colType === "year" ||
+      colType === "month" ||
+      colType === "date" ||
+      colType === "hour" ||
+      colType === "timestamp"
+    ) {
+      return formatDateValue(value, colType);
+    }
+    if (colType === "time") {
+      return formatTimeOfDay(value);
+    }
+    if (colType === "duration") {
+      return formatDuration(value);
+    }
+  }
+  return value;
+}
+
+function escapeCSV (value: string): string {
+  if (
+    value.includes(",") ||
+    value.includes("\"") ||
+    value.includes("\n") ||
+    value.includes("\r")
+  ) {
+    return `"${value.replace(/"/g, "\"\"")}"`;
+  }
+  return value;
+}
+
+export function generateTableCSV (
+  headers: Column[],
+  data: TableCellValue[][],
+): string {
+  const rows = [
+    headers.map((h) => escapeCSV(h.name)),
+    ...data.map((row) =>
+      headers.map((h, i) => escapeCSV(serializeValueForText(row[i], h))),
+    ),
+  ];
+  return rows.map((row) => row.join(",")).join("\n");
+}
+
+function buildUniqueColumnKeys (headers: Column[]): string[] {
+  const used = new Set<string>();
+  return headers.map((h) => {
+    let key = h.name;
+    if (used.has(key)) {
+      let suffix = 2;
+      while (used.has(`${h.name}_${suffix}`)) {
+        suffix++;
+      }
+      key = `${h.name}_${suffix}`;
+    }
+    used.add(key);
+    return key;
+  });
+}
+
+export function generateTableJSON (
+  headers: Column[],
+  data: TableCellValue[][],
+): string {
+  const keys = buildUniqueColumnKeys(headers);
+  const records = data.map((row) => {
+    const obj: Record<string, unknown> = Object.create(null);
+    for (let i = 0; i < headers.length; i++) {
+      obj[keys[i]] = serializeValueForJSON(row[i], headers[i]);
+    }
+    return obj;
+  });
+  return JSON.stringify(records, null, 2);
+}
+
+// --- XLSX (OOXML SpreadsheetML) generator ---
+
+export function columnIndexToName (index: number): string {
+  let name = "";
+  let n = index + 1;
+  while (n > 0) {
+    const remainder = (n - 1) % 26;
+    name = String.fromCharCode(65 + remainder) + name;
+    n = Math.floor((n - 1) / 26);
+  }
+  return name;
+}
+
+// Strip XML 1.0 illegal control characters and escape XML entities.
+function escapeXML (str: string): string {
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0xfffe ||
+      code === 0xffff
+    ) {
+      continue;
+    }
+    switch (code) {
+    case 38: // &
+      out += "&amp;";
+      break;
+    case 60: // <
+      out += "&lt;";
+      break;
+    case 62: // >
+      out += "&gt;";
+      break;
+    case 34: // "
+      out += "&quot;";
+      break;
+    case 39: // '
+      out += "&apos;";
+      break;
+    default:
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+function toExcelDateSerial (ms: number): number | null {
+  if (!Number.isFinite(ms) || ms < EXCEL_MIN_DATE_MS || ms >= EXCEL_MAX_DATE_MS) {
+    return null;
+  }
+  // Account for Excel's 1900 leap-year bug (serial 60 is the non-existent 1900-02-29).
+  const offset = ms < EXCEL_LEAP_BUG_THRESHOLD_MS ? EXCEL_EPOCH_OFFSET - 1 : EXCEL_EPOCH_OFFSET;
+  return ms / MS_PER_DAY + offset;
+}
+
+// Style indices matching xl/styles.xml cellXfs below.
+const STYLE_HEADER = 1;
+const STYLE_NUMBER = 2;
+const STYLE_PERCENT = 3;
+const STYLE_DATE = 4;
+const STYLE_DATETIME = 5;
+const STYLE_MONTH = 6;
+const STYLE_TIME = 7;
+const STYLE_DURATION = 8;
+const STYLE_TEXT = 9;
+
+function inlineStringCell (ref: string, text: string, styleIndex: number): string {
+  // Excel enforces a 32,767-character maximum per cell and treats longer strings as corrupt.
+  const bounded = text.length > EXCEL_MAX_CELL_CHARS ? text.slice(0, EXCEL_MAX_CELL_CHARS) : text;
+  const escaped = escapeXML(bounded);
+  const preserve =
+    escaped.length > 0 &&
+    (escaped[0] === " " ||
+      escaped[escaped.length - 1] === " " ||
+      escaped.includes("\n") ||
+      escaped.includes("\r") ||
+      escaped.includes("\t"));
+  const tAttr = preserve ? " xml:space=\"preserve\"" : "";
+  return `<c r="${ref}" t="inlineStr" s="${styleIndex}"><is><t${tAttr}>${escaped}</t></is></c>`;
+}
+
+function renderXLSXCell (
+  ref: string,
+  value: TableCellValue,
+  column: Column | undefined,
+): { xml: string; displayWidth: number } {
+  if (value === null || value === undefined) {
+    return { xml: "", displayWidth: 4 };
+  }
+
+  if (typeof value === "boolean") {
+    return {
+      xml: `<c r="${ref}" t="b"><v>${value ? 1 : 0}</v></c>`,
+      displayWidth: value ? 4 : 5,
+    };
+  }
+
+  if (typeof value === "object") {
+    const str = JSON.stringify(value);
+    return {
+      xml: inlineStringCell(ref, str, STYLE_TEXT),
+      displayWidth: str.length,
+    };
+  }
+
+  const colType = column?.type;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return { xml: "", displayWidth: 4 };
+    }
+    if (colType === "year") {
+      const d = new Date(value);
+      if (!Number.isNaN(d.getTime())) {
+        const year = d.getUTCFullYear();
+        return {
+          xml: `<c r="${ref}" t="n" s="${STYLE_NUMBER}"><v>${year}</v></c>`,
+          displayWidth: 6,
+        };
+      }
+    }
+    if (colType === "month" || colType === "date" || colType === "hour" || colType === "timestamp") {
+      const serial = toExcelDateSerial(value);
+      if (serial !== null) {
+        const style =
+          colType === "month"
+            ? STYLE_MONTH
+            : colType === "date"
+              ? STYLE_DATE
+              : STYLE_DATETIME;
+        const width = colType === "month" ? 8 : colType === "date" ? 11 : 20;
+        return {
+          xml: `<c r="${ref}" t="n" s="${style}"><v>${serial}</v></c>`,
+          displayWidth: width,
+        };
+      }
+      const fallback = formatDateValue(value, colType);
+      return {
+        xml: inlineStringCell(ref, fallback, STYLE_TEXT),
+        displayWidth: fallback.length,
+      };
+    }
+    if (colType === "time") {
+      if (value >= 0) {
+        return {
+          xml: `<c r="${ref}" t="n" s="${STYLE_TIME}"><v>${value / MS_PER_DAY}</v></c>`,
+          displayWidth: 10,
+        };
+      }
+      const fallback = formatTimeOfDay(value);
+      return {
+        xml: inlineStringCell(ref, fallback, STYLE_TEXT),
+        displayWidth: fallback.length,
+      };
+    }
+    if (colType === "duration") {
+      if (value >= 0) {
+        return {
+          xml: `<c r="${ref}" t="n" s="${STYLE_DURATION}"><v>${value / MS_PER_DAY}</v></c>`,
+          displayWidth: Math.max(10, formatDuration(value).length),
+        };
+      }
+      const fallback = formatDuration(value);
+      return {
+        xml: inlineStringCell(ref, fallback, STYLE_TEXT),
+        displayWidth: fallback.length,
+      };
+    }
+    if (colType === "percent") {
+      return {
+        xml: `<c r="${ref}" t="n" s="${STYLE_PERCENT}"><v>${value}</v></c>`,
+        displayWidth: Math.max(8, `${Math.round(value * 10000) / 100}%`.length),
+      };
+    }
+    return {
+      xml: `<c r="${ref}" t="n" s="${STYLE_NUMBER}"><v>${value}</v></c>`,
+      displayWidth: String(value).length,
+    };
+  }
+
+  const str = String(value);
+  return {
+    xml: inlineStringCell(ref, str, STYLE_TEXT),
+    displayWidth: str.length,
+  };
+}
+
+function buildSheetXML (headers: Column[], data: TableCellValue[][]): string {
+  const numCols = headers.length;
+  const maxWidths = headers.map((h) => h.name.length + 2);
+  const colNames = headers.map((_, i) => columnIndexToName(i));
+
+  const rowChunks: string[] = [];
+
+  if (numCols > 0) {
+    const headerCells: string[] = [];
+    for (let c = 0; c < numCols; c++) {
+      headerCells.push(inlineStringCell(`${colNames[c]}1`, headers[c].name, STYLE_HEADER));
+    }
+    rowChunks.push(`<row r="1">${headerCells.join("")}</row>`);
+
+    for (let r = 0; r < data.length; r++) {
+      const row = data[r];
+      const rowNum = r + 2;
+      const cells: string[] = [];
+      for (let c = 0; c < numCols; c++) {
+        const { xml, displayWidth } = renderXLSXCell(`${colNames[c]}${rowNum}`, row[c], headers[c]);
+        if (xml) {
+          cells.push(xml);
+        }
+        const paddedWidth = displayWidth + 2;
+        if (paddedWidth > maxWidths[c]) {
+          maxWidths[c] = paddedWidth;
+        }
+      }
+      rowChunks.push(`<row r="${rowNum}">${cells.join("")}</row>`);
+    }
+  }
+
+  const sheetViews =
+    numCols > 0
+      ? "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>"
+      : "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"/></sheetViews>";
+
+  const colsXML =
+    numCols > 0
+      ? `<cols>${maxWidths
+        .map((w, idx) => {
+          const clamped = Math.max(6, Math.min(100, w));
+          return `<col min="${idx + 1}" max="${idx + 1}" width="${clamped}" customWidth="1"/>`;
+        })
+        .join("")}</cols>`
+      : "";
+
+  const autoFilterXML =
+    numCols > 0
+      ? `<autoFilter ref="A1:${colNames[numCols - 1]}${data.length + 1}"/>`
+      : "";
+
+  return [
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+    "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+    sheetViews,
+    colsXML,
+    `<sheetData>${rowChunks.join("")}</sheetData>`,
+    autoFilterXML,
+    "</worksheet>",
+  ].join("");
+}
+
+const CONTENT_TYPES_XML =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+  "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
+  "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>" +
+  "<Default Extension=\"xml\" ContentType=\"application/xml\"/>" +
+  "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>" +
+  "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" +
+  "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>" +
+  "</Types>";
+
+const ROOT_RELS_XML =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+  "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+  "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>" +
+  "</Relationships>";
+
+const WORKBOOK_XML =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+  "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">" +
+  "<sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>" +
+  "</workbook>";
+
+const WORKBOOK_RELS_XML =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+  "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+  "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>" +
+  "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>" +
+  "</Relationships>";
+
+const STYLES_XML =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+  "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">" +
+  "<numFmts count=\"3\">" +
+  "<numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/>" +
+  "<numFmt numFmtId=\"165\" formatCode=\"yyyy-mm-dd hh:mm:ss\"/>" +
+  "<numFmt numFmtId=\"166\" formatCode=\"yyyy-mm\"/>" +
+  "</numFmts>" +
+  "<fonts count=\"2\">" +
+  "<font><sz val=\"11\"/><name val=\"Calibri\"/></font>" +
+  "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font>" +
+  "</fonts>" +
+  "<fills count=\"2\">" +
+  "<fill><patternFill patternType=\"none\"/></fill>" +
+  "<fill><patternFill patternType=\"gray125\"/></fill>" +
+  "</fills>" +
+  "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>" +
+  "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>" +
+  "<cellXfs count=\"10\">" +
+  "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>" +
+  "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>" +
+  "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>" +
+  "<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>" +
+  "<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
+  "<xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
+  "<xf numFmtId=\"166\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
+  "<xf numFmtId=\"21\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
+  "<xf numFmtId=\"46\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
+  "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"left\" wrapText=\"1\"/></xf>" +
+  "</cellXfs>" +
+  "</styleSheet>";
+
+// --- Minimal ZIP archive builder (RFC 1951 deflate-raw with STORE fallback) ---
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+export function crc32 (data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+async function readAllChunks (
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const chunks: Uint8Array[] = [];
+  let totalLength = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    totalLength += value.byteLength;
+  }
+  const result = new Uint8Array(new ArrayBuffer(totalLength));
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
+
+async function tryDeflateRaw (data: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (typeof CompressionStream === "undefined") {
+    return null;
+  }
+  try {
+    const cs = new CompressionStream("deflate-raw");
+    const writer = cs.writable.getWriter();
+    const reader = cs.readable.getReader();
+    const [, compressed] = await Promise.all([
+      writer.write(data).then(() => writer.close()),
+      readAllChunks(reader),
+    ]);
+    return compressed;
+  } catch {
+    return null;
+  }
+}
+
+async function createZip (files: { name: string; content: string }[]): Promise<Uint8Array<ArrayBuffer>> {
+  const encoder = new TextEncoder();
+
+  const entries = await Promise.all(
+    files.map(async ({ name, content }) => {
+      const nameBytes = encoder.encode(name) as Uint8Array<ArrayBuffer>;
+      const rawBytes = encoder.encode(content) as Uint8Array<ArrayBuffer>;
+      const checksum = crc32(rawBytes);
+      const deflated = await tryDeflateRaw(rawBytes);
+      const useDeflate = deflated !== null && deflated.byteLength < rawBytes.byteLength;
+      return {
+        nameBytes,
+        rawBytes,
+        storedBytes: useDeflate ? deflated : rawBytes,
+        method: useDeflate ? 8 : 0,
+        checksum,
+      };
+    }),
+  );
+
+  let localTotal = 0;
+  let centralTotal = 0;
+  for (const e of entries) {
+    localTotal += 30 + e.nameBytes.byteLength + e.storedBytes.byteLength;
+    centralTotal += 46 + e.nameBytes.byteLength;
+  }
+
+  const out = new Uint8Array(new ArrayBuffer(localTotal + centralTotal + 22));
+  const view = new DataView(out.buffer);
+  const offsets: number[] = [];
+
+  let pos = 0;
+  for (const e of entries) {
+    offsets.push(pos);
+    // Local file header
+    view.setUint32(pos, 0x04034b50, true);
+    view.setUint16(pos + 4, 20, true); // version needed
+    view.setUint16(pos + 6, 0x0800, true); // UTF-8 filename flag
+    view.setUint16(pos + 8, e.method, true);
+    view.setUint16(pos + 10, 0, true); // mod time
+    view.setUint16(pos + 12, 0x0021, true); // mod date (1980-01-01)
+    view.setUint32(pos + 14, e.checksum, true);
+    view.setUint32(pos + 18, e.storedBytes.byteLength, true);
+    view.setUint32(pos + 22, e.rawBytes.byteLength, true);
+    view.setUint16(pos + 26, e.nameBytes.byteLength, true);
+    view.setUint16(pos + 28, 0, true); // extra length
+    pos += 30;
+    out.set(e.nameBytes, pos);
+    pos += e.nameBytes.byteLength;
+    out.set(e.storedBytes, pos);
+    pos += e.storedBytes.byteLength;
+  }
+
+  const centralStart = pos;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    // Central directory header
+    view.setUint32(pos, 0x02014b50, true);
+    view.setUint16(pos + 4, 20, true); // version made by
+    view.setUint16(pos + 6, 20, true); // version needed
+    view.setUint16(pos + 8, 0x0800, true); // UTF-8 filename flag
+    view.setUint16(pos + 10, e.method, true);
+    view.setUint16(pos + 12, 0, true); // mod time
+    view.setUint16(pos + 14, 0x0021, true); // mod date
+    view.setUint32(pos + 16, e.checksum, true);
+    view.setUint32(pos + 20, e.storedBytes.byteLength, true);
+    view.setUint32(pos + 24, e.rawBytes.byteLength, true);
+    view.setUint16(pos + 28, e.nameBytes.byteLength, true);
+    view.setUint16(pos + 30, 0, true); // extra length
+    view.setUint16(pos + 32, 0, true); // comment length
+    view.setUint16(pos + 34, 0, true); // disk number start
+    view.setUint16(pos + 36, 0, true); // internal file attributes
+    view.setUint32(pos + 38, 0, true); // external file attributes
+    view.setUint32(pos + 42, offsets[i], true);
+    pos += 46;
+    out.set(e.nameBytes, pos);
+    pos += e.nameBytes.byteLength;
+  }
+
+  // End of central directory record
+  view.setUint32(pos, 0x06054b50, true);
+  view.setUint16(pos + 4, 0, true); // disk number
+  view.setUint16(pos + 6, 0, true); // start disk
+  view.setUint16(pos + 8, entries.length, true);
+  view.setUint16(pos + 10, entries.length, true);
+  view.setUint32(pos + 12, centralTotal, true);
+  view.setUint32(pos + 16, centralStart, true);
+  view.setUint16(pos + 20, 0, true); // comment length
+
+  return out;
+}
+
+export async function generateTableXLSX (
+  headers: Column[],
+  data: TableCellValue[][],
+): Promise<Uint8Array<ArrayBuffer>> {
+  const sheetXML = buildSheetXML(headers, data);
+  return createZip([
+    { name: "[Content_Types].xml", content: CONTENT_TYPES_XML },
+    { name: "_rels/.rels", content: ROOT_RELS_XML },
+    { name: "xl/workbook.xml", content: WORKBOOK_XML },
+    { name: "xl/_rels/workbook.xml.rels", content: WORKBOOK_RELS_XML },
+    { name: "xl/styles.xml", content: STYLES_XML },
+    { name: "xl/worksheets/sheet1.xml", content: sheetXML },
+  ]);
+}
+
+function triggerBlobDownload (blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // Defer revocation so browsers like Safari finish reading the blob URL.
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 1000);
+}
+
+export async function downloadTable (
+  headers: Column[],
+  data: TableCellValue[][],
+  format: TableExportFormat,
+  label?: string,
+): Promise<void> {
+  const baseName = label?.trim() || "table";
+  if (format === "csv") {
+    const csv = generateTableCSV(headers, data);
+    triggerBlobDownload(
+      new Blob([csv], { type: "text/csv;charset=utf-8" }),
+      `${baseName}.csv`,
+    );
+    return;
+  }
+  if (format === "json") {
+    const json = generateTableJSON(headers, data);
+    triggerBlobDownload(
+      new Blob([json], { type: "application/json;charset=utf-8" }),
+      `${baseName}.json`,
+    );
+    return;
+  }
+  const xlsxBytes = await generateTableXLSX(headers, data);
+  triggerBlobDownload(
+    new Blob([xlsxBytes], {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    }),
+    `${baseName}.xlsx`,
+  );
+}
