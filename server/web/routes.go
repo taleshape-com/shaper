@@ -177,15 +177,13 @@ func RequirePermission(app *core.App, permissions ...string) echo.MiddlewareFunc
 
 // createRateLimiterWithIdentifier creates an Echo rate limiter middleware with a custom identifier extractor.
 func createRateLimiterWithIdentifier(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, extractor func(ctx echo.Context) (string, error)) echo.MiddlewareFunc {
-	return createRateLimiterWithRetryAfter(r, burst, expiresIn, errorMessage, "60", nil, extractor)
+	return createRateLimiterWithRetryAfter(r, burst, expiresIn, errorMessage, "60", extractor)
 }
 
-func createRateLimiterWithRetryAfter(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, retryAfter string, skipper middleware.Skipper, extractor func(ctx echo.Context) (string, error)) echo.MiddlewareFunc {
-	if skipper == nil {
-		skipper = middleware.DefaultSkipper
-	}
+// createRateLimiterWithRetryAfter creates an Echo rate limiter middleware with a custom identifier extractor and Retry-After header value.
+func createRateLimiterWithRetryAfter(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, retryAfter string, extractor func(ctx echo.Context) (string, error)) echo.MiddlewareFunc {
 	return middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
-		Skipper: skipper,
+		Skipper: middleware.DefaultSkipper,
 		Store: middleware.NewRateLimiterMemoryStoreWithConfig(
 			middleware.RateLimiterMemoryStoreConfig{
 				Rate:      r,
@@ -208,11 +206,21 @@ func createRateLimiterWithRetryAfter(r rate.Limit, burst int, expiresIn time.Dur
 	})
 }
 
+// retryAfterForRate computes the Retry-After delta-seconds header value matching a token bucket refill rate.
 func retryAfterForRate(r rate.Limit) string {
-	if r <= 0 {
+	f := float64(r)
+	if math.IsNaN(f) || f <= 0 {
 		return "60"
 	}
-	secs := int(math.Ceil(1.0 / float64(r)))
+	if math.IsInf(f, 1) || r == rate.Inf {
+		return "1"
+	}
+	raw := math.Ceil(1.0 / f)
+	const maxRetryAfterSecs = 86400
+	if math.IsInf(raw, 0) || raw >= maxRetryAfterSecs {
+		return strconv.Itoa(maxRetryAfterSecs)
+	}
+	secs := int(raw)
 	if secs < 1 {
 		secs = 1
 	}
@@ -326,10 +334,10 @@ func ValidateRateLimiter() echo.MiddlewareFunc {
 
 // ValidateRateLimiterWithConfig returns a validate rate limiting middleware with custom settings.
 func ValidateRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
-	return createRateLimiterWithRetryAfter(r, burst, expiresIn, "Too many validation requests, please try again later", retryAfterForRate(r), nil, func(ctx echo.Context) (string, error) {
+	return createRateLimiterWithRetryAfter(r, burst, expiresIn, "Too many validation requests, please try again later", retryAfterForRate(r), func(ctx echo.Context) (string, error) {
 		actor := core.ActorFromContext(ctx.Request().Context())
 		if actor != nil && actor.ID != "" {
-			return "actor:" + actor.ID, nil
+			return "actor:" + actor.String(), nil
 		}
 		return "ip:" + webutil.ExtractClientIP(ctx), nil
 	})

@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	maxValidateRateLimitRetries = 5
+	maxValidateRateLimitRetries = 6
 	maxValidateRetryAfter       = 60 * time.Second
 )
 
@@ -166,6 +166,9 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 
 		resp, err := doValidateRequest(ctx, client, reqBody, displayPath, sleepWithContext)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			fmt.Printf("ERROR communicating with server for %s: %v\n", displayPath, err)
 			errorsCount++
 			hasErrors = true
@@ -239,14 +242,14 @@ func doValidateRequest(ctx context.Context, client appsRequester, reqBody []byte
 }
 
 func parseRetryAfter(header string, attempt int) time.Duration {
+	const maxRetryAfterSecs = int(maxValidateRetryAfter / time.Second)
 	header = strings.TrimSpace(header)
 	if header != "" {
 		if secs, err := strconv.Atoi(header); err == nil && secs > 0 {
-			wait := time.Duration(secs) * time.Second
-			if wait > maxValidateRetryAfter {
+			if secs >= maxRetryAfterSecs {
 				return maxValidateRetryAfter
 			}
-			return wait
+			return time.Duration(secs) * time.Second
 		}
 		if retryTime, err := http.ParseTime(header); err == nil {
 			wait := time.Until(retryTime)
@@ -258,6 +261,14 @@ func parseRetryAfter(header string, attempt int) time.Duration {
 			}
 		}
 	}
+	// Missing, invalid, zero, or past Retry-After falls back to bounded exponential backoff
+	// rather than retrying immediately in a tight loop.
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= 6 {
+		return maxValidateRetryAfter
+	}
 	wait := time.Second << attempt
 	if wait > maxValidateRetryAfter {
 		return maxValidateRetryAfter
@@ -266,6 +277,12 @@ func parseRetryAfter(header string, attempt int) time.Duration {
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {

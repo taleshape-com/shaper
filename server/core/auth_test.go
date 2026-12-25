@@ -525,3 +525,49 @@ func TestNormalizePermissions(t *testing.T) {
 	)
 	assert.True(t, IsAllowedCLIPermission(PermissionDeployDryRunLegacy))
 }
+
+func TestActorCanReadDataAndFailClosed(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	_, err = sdb.Exec(`CREATE TABLE api_keys (id TEXT PRIMARY KEY, permissions TEXT)`)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO api_keys (id, permissions) VALUES
+		('k-validate', '["deploy:validate"]'),
+		('k-query', '["data:query"]'),
+		('k-dash', '["dashboard:read"]')`)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+
+	// Unscoped privileged actors can read data
+	assert.True(t, (Actor{Type: ActorUser, ID: "u1"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorNoAuth}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorTask}).CanReadData(ctx, sdb))
+
+	// Scoped CLI user cannot read data
+	assert.False(t, (Actor{Type: ActorUser, ID: "u1", Permissions: CLIDevPermissions}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorUser, ID: "u1", Permissions: CLIFullPermissions}).CanReadData(ctx, sdb))
+
+	// Public actor can only read its dashboard, never arbitrary data or other permissions
+	pub := Actor{Type: ActorPublic}
+	assert.True(t, pub.HasPermission(ctx, sdb, PermissionReadDashboard))
+	assert.False(t, pub.HasPermission(ctx, sdb, PermissionQueryData))
+	assert.False(t, pub.HasPermission(ctx, sdb, PermissionDeployValidate))
+	assert.False(t, pub.CanReadData(ctx, sdb))
+
+	// Zero-value and unknown actor types fail closed
+	for _, unknown := range []Actor{{}, {Type: ActorType("unknown")}} {
+		assert.False(t, unknown.HasPermission(ctx, sdb, PermissionReadDashboard))
+		assert.False(t, unknown.HasPermission(ctx, sdb, PermissionQueryData))
+		assert.False(t, unknown.CanReadData(ctx, sdb))
+	}
+
+	// API key checks + nil DB guard
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-validate"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorAPIKey, ID: "k-dash"}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query", Permissions: CLIDevPermissions}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).HasPermission(ctx, nil, PermissionQueryData))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).CanReadData(ctx, nil))
+}

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -2209,4 +2210,42 @@ func TestSkipRateLimitForDataReaders(t *testing.T) {
 			assert.Equal(t, http.StatusOK, rec.Code)
 		}
 	})
+
+	t.Run("public and nil actors fail closed and are rate limited", func(t *testing.T) {
+		for _, actor := range []*core.Actor{nil, {Type: core.ActorPublic}, {}} {
+			e := makeEcho(actor)
+			for i := 0; i < 2; i++ {
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+				assert.Equal(t, http.StatusOK, rec.Code)
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+		}
+	})
+
+	t.Run("scoped API key cannot bypass rate limiter", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorAPIKey, ID: "data-reader", Permissions: core.CLIDevPermissions})
+		for i := 0; i < 2; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	})
+}
+
+func TestRetryAfterForRate(t *testing.T) {
+	assert.Equal(t, "1", retryAfterForRate(5.0))
+	assert.Equal(t, "2", retryAfterForRate(0.5))
+	assert.Equal(t, "60", retryAfterForRate(1.0/60.0))
+	assert.Equal(t, "60", retryAfterForRate(0))
+	assert.Equal(t, "60", retryAfterForRate(-1))
+	assert.Equal(t, "60", retryAfterForRate(rate.Limit(math.NaN())))
+	assert.Equal(t, "1", retryAfterForRate(rate.Inf))
+	assert.Equal(t, "1", retryAfterForRate(rate.Limit(math.Inf(1))))
+	assert.Equal(t, "86400", retryAfterForRate(rate.Limit(1e-20)))
 }
