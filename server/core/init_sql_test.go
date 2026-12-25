@@ -62,6 +62,7 @@ func TestInitSQLConfigurationOption(t *testing.T) {
 		false,
 		false,
 		false,
+		false,
 		true,
 		"shaper.ingest.",
 		"shaper.state.",
@@ -138,6 +139,7 @@ func TestInitSQLConfigurationOptionMemoryMode(t *testing.T) {
 		false,
 		false,
 		true,
+		false,
 		false,
 		false,
 		false,
@@ -228,6 +230,7 @@ func TestNewAdminEmailValidation(t *testing.T) {
 			false,
 			false,
 			false,
+			false,
 			true,
 			"shaper.ingest.",
 			"shaper.state.",
@@ -307,7 +310,7 @@ func TestNewPgSessionVarsPrefixValidation(t *testing.T) {
 			"test", "node-1", "dev", sdb, ddb, ":memory:",
 			"", "", "", false, "", "_shaper", logger, "/",
 			15*time.Minute, 24*time.Hour, 7*24*time.Hour,
-			false, false, true, false, false, false, true,
+			false, false, true, false, false, false, false, true,
 			"shaper.ingest.", "shaper.state.", "state-stream", 0,
 			"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 			"tasks-stream", "shaper.tasks.", "task-consumer",
@@ -347,7 +350,7 @@ func TestNewAllowedSQLFunctionsParsingAndWarning(t *testing.T) {
 		"test", "node-1", "dev", sdb, ddb, ":memory:",
 		"", "", "", false, "", "_shaper", logger, "/",
 		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
-		false, false, true, false, false, false, true,
+		false, false, true, false, false, false, false, true,
 		"shaper.ingest.", "shaper.state.", "state-stream", 0,
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
@@ -378,7 +381,7 @@ func TestNewBlockedDuckDBFunctionsParsing(t *testing.T) {
 		"test", "node-1", "dev", sdb, ddb, ":memory:",
 		"", "", "", false, "", "_shaper", logger, "/",
 		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
-		false, false, true, false, false, false, true,
+		false, false, true, false, false, false, false, true,
 		"shaper.ingest.", "shaper.state.", "state-stream", 0,
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
@@ -397,7 +400,7 @@ func TestNewBlockedDuckDBFunctionsParsing(t *testing.T) {
 		"test", "node-1", "dev", sdb, ddb2, ":memory:",
 		"", "", "", false, "", "_shaper", logger, "/",
 		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
-		false, false, true, false, false, false, true,
+		false, false, true, false, false, false, false, true,
 		"shaper.ingest.", "shaper.state.", "state-stream", 0,
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
@@ -406,5 +409,34 @@ func TestNewBlockedDuckDBFunctionsParsing(t *testing.T) {
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid --blocked-duckdb-functions")
+}
+
+func TestNewNoCustomSQLImpliesNoEdit(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+
+	ddb, err := sqlx.Open("duckdb", ":memory:")
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	app, err := New(
+		"test", "node-1", "dev", sdb, ddb, ":memory:",
+		"", "", "", false, "", "_shaper", logger, "/",
+		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
+		false, false, true, false, true, false, false, true,
+		"shaper.ingest.", "shaper.state.", "state-stream", 0,
+		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
+		"tasks-stream", "shaper.tasks.", "task-consumer",
+		"results-stream", "shaper.task-results.", 0, "broadcast",
+		"", "", "", "", false, "", "", "",
+	)
+	require.NoError(t, err)
+	assert.True(t, app.NoCustomSQL)
+	assert.True(t, app.NoEdit)
+	assert.Contains(t, logBuf.String(), "Running custom SQL disabled")
 }
 

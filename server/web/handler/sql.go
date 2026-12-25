@@ -13,6 +13,13 @@ import (
 
 func ExecuteSQL(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		if app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden,
+				struct {
+					Error string `json:"error"`
+				}{Error: "Custom SQL is disabled"}, "  ")
+		}
+
 		var request struct {
 			SQL string `json:"sql"`
 		}

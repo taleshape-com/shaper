@@ -157,4 +157,25 @@ func TestExecuteSQL(t *testing.T) {
 			t.Errorf("expected status 400, got %d", rec.Code)
 		}
 	})
+
+	t.Run("disabled when NoCustomSQL is set", func(t *testing.T) {
+		disabledApp := &core.App{DuckDB: db, NoCustomSQL: true}
+		reqBody, _ := json.Marshal(map[string]string{
+			"sql": "SELECT 1",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/sql", bytes.NewReader(reqBody))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := ExecuteSQL(disabledApp)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("expected status 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "Custom SQL is disabled") {
+			t.Errorf("unexpected error message: %s", rec.Body.String())
+		}
+	})
 }

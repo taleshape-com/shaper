@@ -56,6 +56,7 @@ type App struct {
 	NoPasswordProtectedSharing bool
 	NoTasks                    bool
 	NoEdit                     bool
+	NoCustomSQL                bool
 	NoAPIKeys                  bool
 	NoIngest                   bool
 	NoChromeSandbox            bool
@@ -114,6 +115,7 @@ func New(
 	noPasswordProtectedSharing bool,
 	noTasks bool,
 	noEdit bool,
+	noCustomSQL bool,
 	noAPIKeys bool,
 	noIngest bool,
 	noChromeSandbox bool,
@@ -237,8 +239,11 @@ func New(
 	if noTasks {
 		logger.Info("Tasks functionality disabled.")
 	}
-	if noEdit {
-		logger.Info("Dashboard editing via UI disabled.")
+	if noCustomSQL {
+		noEdit = true
+		logger.Info("Running custom SQL disabled (editing also disabled).")
+	} else if noEdit {
+		logger.Info("Saving and editing via UI disabled.")
 	}
 	if noAPIKeys {
 		logger.Info("API keys disabled.")
@@ -313,6 +318,7 @@ func New(
 		NoPasswordProtectedSharing:  noPasswordProtectedSharing,
 		NoTasks:                     noTasks,
 		NoEdit:                      noEdit,
+		NoCustomSQL:                 noCustomSQL,
 		NoAPIKeys:                   noAPIKeys,
 		NoIngest:                    noIngest,
 		NoChromeSandbox:             noChromeSandbox,
@@ -565,11 +571,13 @@ func (app *App) setupStreamAndConsumer() error {
 	app.DownloadsKv = downloadsKV
 
 	if !app.NoTasks {
-		taskBroadcastSub, err := app.NATSConn.Subscribe(app.TaskBroadcastSubject, app.HandleTaskBroadcast)
-		if err != nil {
-			return fmt.Errorf("failed to subscribe to task broadcast: %w", err)
+		if !app.NoEdit && !app.NoCustomSQL {
+			taskBroadcastSub, err := app.NATSConn.Subscribe(app.TaskBroadcastSubject, app.HandleTaskBroadcast)
+			if err != nil {
+				return fmt.Errorf("failed to subscribe to task broadcast: %w", err)
+			}
+			app.TaskBroadcastSubscription = taskBroadcastSub
 		}
-		app.TaskBroadcastSubscription = taskBroadcastSub
 
 		// Task run results are published to all nodes in the cluster via this stream to ensure all nodes have task state in the database and schedule tasks.
 		// We are not using the state stream for results since task results have different persistence requirements. Task results potentitally happen more frequently than state changes, but they do not need to be retained after each node processed them.

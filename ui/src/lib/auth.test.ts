@@ -24,6 +24,7 @@ describe("auth", () => {
     loginRequired: true,
     tasksEnabled: true,
     editEnabled: true,
+    customSqlEnabled: true,
     apiKeysEnabled: true,
     ingestEnabled: true,
     publicSharingEnabled: true,

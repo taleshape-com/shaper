@@ -66,7 +66,7 @@ export const Route = createFileRoute("/dashboards_/$id/edit")({
   },
   beforeLoad: ({ params, search }) => {
     const systemConfig = getSystemConfig();
-    if (!systemConfig.editEnabled) {
+    if (!systemConfig.editEnabled && !systemConfig.customSqlEnabled) {
       throw redirect({
         to: "/dashboards/$id",
         params: { id: params.id },
@@ -464,7 +464,7 @@ function DashboardEditor () {
   return (
     <MenuProvider currentPath={dashboard.path}>
       <Helmet>
-        <title>Edit Dashboard - {dashboard.name}</title>
+        <title>{systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - {dashboard.name}</title>
       </Helmet>
 
       <div className="h-dvh flex flex-col">
@@ -493,32 +493,40 @@ function DashboardEditor () {
                 </div>
               </div>
               <VariablesMenu onVariablesChange={previewDashboard} unsetVariables={unsetVariables} />
-              {(systemConfig.publicSharingEnabled ||
-                systemConfig.passwordProtectedSharingEnabled) && (
-                <div className="my-2 px-4">
-                  <Button
-                    onClick={handleOpenVisibilityDialog}
-                    variant="secondary"
-                    className="mt-4 capitalize"
-                  >
-                    {dashboard.visibility === "password-protected"
-                      ? "Password Protected"
-                      : dashboard.visibility || "private"}
-                    <RiArrowDownSLine className="size-4 inline ml-1.5 mt-0.5 fill-ctext2 dark:fill-dtext2" />
-                  </Button>
-                  {(dashboard.visibility === "public" ||
+              {systemConfig.editEnabled &&
+                (systemConfig.publicSharingEnabled ||
+                  systemConfig.passwordProtectedSharingEnabled) ? (
+                  <div className="my-2 px-4">
+                    <Button
+                      onClick={handleOpenVisibilityDialog}
+                      variant="secondary"
+                      className="mt-4 capitalize"
+                    >
+                      {dashboard.visibility === "password-protected"
+                        ? "Password Protected"
+                        : dashboard.visibility || "private"}
+                      <RiArrowDownSLine className="size-4 inline ml-1.5 mt-0.5 fill-ctext2 dark:fill-dtext2" />
+                    </Button>
+                    {(dashboard.visibility === "public" ||
                       dashboard.visibility === "password-protected") && (
+                      <PublicLink href={`../../view/${params.id}`} />
+                    )}
+                  </div>
+                ) : (dashboard.visibility === "public" ||
+                  dashboard.visibility === "password-protected") && (
+                  <div className="my-2 px-4">
                     <PublicLink href={`../../view/${params.id}`} />
-                  )}
-                </div>
+                  </div>
+                )}
+              {systemConfig.editEnabled && (
+                <Button
+                  onClick={() => setShowDeleteDialog(true)}
+                  variant="destructive"
+                  className="mt-4 mx-4"
+                >
+                  Delete Dashboard
+                </Button>
               )}
-              <Button
-                onClick={() => setShowDeleteDialog(true)}
-                variant="destructive"
-                className="mt-4 mx-4"
-              >
-                Delete Dashboard
-              </Button>
               <div className="text-xs text-ctext2 dark:text-dtext2 mt-4 mx-4 opacity-85">
                 {loadDuration ? (
                   <span>
@@ -533,7 +541,7 @@ function DashboardEditor () {
               </div>
             </MenuTrigger>
 
-            {editingName ? (
+            {systemConfig.editEnabled && editingName ? (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -580,19 +588,25 @@ function DashboardEditor () {
               </form>
             ) : (
               <div className="hidden sm:block flex-grow">
-                <Tooltip
-                  showArrow={false}
-                  asChild
-                  content="Click to edit dashboard name"
-                >
-                  <h1
-                    className="font-semibold font-display cursor-pointer hover:bg-cbga dark:hover:bg-dbga px-2 py-1 rounded inline-block"
-                    onClick={() => setEditingName(true)}
+                {systemConfig.editEnabled ? (
+                  <Tooltip
+                    showArrow={false}
+                    asChild
+                    content="Click to edit dashboard name"
                   >
+                    <h1
+                      className="font-semibold font-display cursor-pointer hover:bg-cbga dark:hover:bg-dbga px-2 py-1 rounded inline-block"
+                      onClick={() => setEditingName(true)}
+                    >
+                      {name}
+                      <RiPencilLine className="size-4 inline ml-1.5 mb-1" />
+                    </h1>
+                  </Tooltip>
+                ) : (
+                  <h1 className="font-semibold font-display px-2 py-1 inline-block">
                     {name}
-                    <RiPencilLine className="size-4 inline ml-1.5 mb-1" />
                   </h1>
-                </Tooltip>
+                )}
               </div>
             )}
 
@@ -618,19 +632,21 @@ function DashboardEditor () {
                   Discard
                 </Button>
               </Tooltip>
-              <Tooltip showArrow={false} asChild content="Save Dashboard">
-                <Button
-                  onClick={handleSave}
-                  className={cx("ml-2", {
-                    hidden: editorQuery === dashboard.content,
-                  })}
-                  disabled={saving || editorQuery === dashboard.content}
-                  isLoading={saving}
-                  variant="secondary"
-                >
-                  Save
-                </Button>
-              </Tooltip>
+              {systemConfig.editEnabled && (
+                <Tooltip showArrow={false} asChild content="Save Dashboard">
+                  <Button
+                    onClick={handleSave}
+                    className={cx("ml-2", {
+                      hidden: editorQuery === dashboard.content,
+                    })}
+                    disabled={saving || editorQuery === dashboard.content}
+                    isLoading={saving}
+                    variant="secondary"
+                  >
+                    Save
+                  </Button>
+                </Tooltip>
+              )}
               <Tooltip
                 showArrow={false}
                 asChild

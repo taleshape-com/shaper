@@ -38,6 +38,9 @@ func CreateDashboard(app *App, ctx context.Context, name string, content string,
 		id = cuid2.Generate()
 	}
 	if temporary {
+		if app.NoCustomSQL {
+			return "", fmt.Errorf("custom SQL is disabled")
+		}
 		key := TMP_DASHBOARD_PREFIX + id
 		d := TmpDashboard{
 			Name:    name,

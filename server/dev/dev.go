@@ -34,6 +34,9 @@ func RunDevCommand(ctx context.Context, configPath, urlOverride, credentialsFile
 	if err != nil {
 		return err
 	}
+	if systemCfg.NoCustomSQL() {
+		return fmt.Errorf("dev mode preview is disabled on this server because custom SQL is disabled")
+	}
 
 	client, err := newCLIClient(ctx, cfg.URL, store, systemCfg.LoginRequired)
 	if err != nil {

@@ -41,6 +41,12 @@ func Validate(app *core.App) echo.HandlerFunc {
 			}
 		}
 
+		if app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Custom SQL is disabled"}, "  ")
+		}
+
 		var req ValidateRequest
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request body"})

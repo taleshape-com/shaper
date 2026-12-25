@@ -639,7 +639,7 @@ function Index () {
                   ? getSystemConfig().tasksEnabled ? "Create a dashboard or task" : "Create a dashboard"
                   : "System is set to read-only. Create a first dashboard or task as file, deploy them and they will show up here."}
               </p>
-              {getSystemConfig().editEnabled && (
+              {getSystemConfig().editEnabled ? (
                 <Link to="/new" search={{ path }}>
                   <Button>
                     <RiAddFill
@@ -647,6 +647,16 @@ function Index () {
                       aria-hidden={true}
                     />
                     New
+                  </Button>
+                </Link>
+              ) : getSystemConfig().customSqlEnabled && (
+                <Link to="/new" search={{ path }}>
+                  <Button variant="secondary">
+                    <RiCodeSSlashFill
+                      className="-ml-1 mr-1.5 size-4 shrink-0"
+                      aria-hidden={true}
+                    />
+                    Test SQL
                   </Button>
                 </Link>
               )}
@@ -937,7 +947,7 @@ function Index () {
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex gap-4 justify-end">
-                          {getSystemConfig().editEnabled && (
+                          {getSystemConfig().editEnabled ? (
                             <>
                               {app.type === "_folder" ? (
                                 <button
@@ -981,6 +991,19 @@ function Index () {
                                 </Tooltip>
                               </button>
                             </>
+                          ) : getSystemConfig().customSqlEnabled && app.type === "dashboard" && (
+                            <Link
+                              to="/dashboards/$id/edit"
+                              params={{ id: app.id }}
+                              className={cx(
+                                "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
+                                "hover:underline transition-colors duration-200",
+                              )}
+                            >
+                              <Tooltip showArrow={false} content="Test SQL">
+                                <RiCodeSSlashFill className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
+                              </Tooltip>
+                            </Link>
                           )}
                         </div>
                       </TableCell>

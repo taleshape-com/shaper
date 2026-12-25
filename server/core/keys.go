@@ -154,6 +154,29 @@ func ListAPIKeys(app *App, ctx context.Context) (APIKeyListResult, error) {
 	return APIKeyListResult{Keys: result}, nil
 }
 
+func validateAPIKeyPermissions(app *App, permissions []string, existing map[string]bool) ([]string, error) {
+	normalized := NormalizePermissions(permissions)
+	allowed := make(map[string]bool, len(AllPermissions))
+	for _, p := range AllPermissions {
+		allowed[p] = true
+	}
+	for _, p := range normalized {
+		if !allowed[p] {
+			return nil, fmt.Errorf("invalid permission %q", p)
+		}
+		if existing != nil && existing[p] {
+			continue
+		}
+		if app.NoIngest && p == PermissionIngestData {
+			return nil, fmt.Errorf("permission %q is not allowed when data ingestion is disabled", p)
+		}
+		if app.NoCustomSQL && (p == PermissionQueryData || p == PermissionDashboardPreview) {
+			return nil, fmt.Errorf("permission %q is not allowed when custom SQL is disabled", p)
+		}
+	}
+	return normalized, nil
+}
+
 func CreateAPIKey(app *App, ctx context.Context, name string, permissions []string) (string, string, error) {
 	if app.NoAPIKeys {
 		return "", "", fmt.Errorf("API keys are disabled")
@@ -161,6 +184,10 @@ func CreateAPIKey(app *App, ctx context.Context, name string, permissions []stri
 	actor := ActorFromContext(ctx)
 	if actor == nil {
 		return "", "", fmt.Errorf("no actor in context")
+	}
+	validatedPerms, err := validateAPIKeyPermissions(app, permissions, nil)
+	if err != nil {
+		return "", "", err
 	}
 	name = strings.TrimSpace(name)
 	id := cuid2.Generate()
@@ -178,10 +205,10 @@ func CreateAPIKey(app *App, ctx context.Context, name string, permissions []stri
 		Name:        name,
 		Hash:        hash,
 		Salt:        salt,
-		Permissions: NormalizePermissions(permissions),
+		Permissions: validatedPerms,
 		CreatedBy:   actor.String(),
 	}
-	err := app.SubmitState(ctx, "create_api_key", payload)
+	err = app.SubmitState(ctx, "create_api_key", payload)
 	return id, key, err
 }
 
@@ -279,9 +306,28 @@ func UpdateAPIKeyPermissions(app *App, ctx context.Context, id string, permissio
 		return fmt.Errorf("no actor in context")
 	}
 
+	var existingPerms map[string]bool
+	if app.Sqlite != nil {
+		var rawPerms *string
+		if err := app.Sqlite.GetContext(ctx, &rawPerms, `SELECT permissions FROM api_keys WHERE id = $1`, id); err == nil && rawPerms != nil && *rawPerms != "" {
+			var parsed []string
+			if json.Unmarshal([]byte(*rawPerms), &parsed) == nil {
+				existingPerms = make(map[string]bool, len(parsed))
+				for _, p := range NormalizePermissions(parsed) {
+					existingPerms[p] = true
+				}
+			}
+		}
+	}
+
+	validatedPerms, err := validateAPIKeyPermissions(app, permissions, existingPerms)
+	if err != nil {
+		return err
+	}
+
 	payload := UpdateAPIKeyPermissionsPayload{
 		ID:          id,
-		Permissions: NormalizePermissions(permissions),
+		Permissions: validatedPerms,
 		Timestamp:   time.Now(),
 		UpdatedBy:   actor.String(),
 	}
