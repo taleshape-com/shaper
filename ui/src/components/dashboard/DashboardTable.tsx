@@ -52,14 +52,16 @@ function TruncatedCellTooltip ({
           sideOffset={6}
           collisionPadding={8}
           className={cx(
-            "shaper-table-cell-tooltip visible z-[110] max-w-md max-h-64 overflow-y-auto select-text rounded-md px-3 py-2 text-xs leading-relaxed shadow-md whitespace-pre-wrap break-words",
+            "shaper-table-cell-tooltip visible z-[110] max-w-md select-text rounded-md text-xs leading-relaxed shadow-md",
             "text-ctexti dark:text-dtexti bg-cbgi dark:bg-dbgi",
             isMono && "font-mono",
             "will-change-[transform,opacity]",
             "data-[side=bottom]:animate-slideDownAndFade data-[side=left]:animate-slideLeftAndFade data-[side=right]:animate-slideRightAndFade data-[side=top]:animate-slideUpAndFade data-[state=closed]:animate-hide",
           )}
         >
-          <TextWithLinks text={fullText} />
+          <div className="max-h-64 overflow-y-auto px-3 py-2 whitespace-pre-wrap break-words">
+            <TextWithLinks text={fullText} />
+          </div>
           <TooltipPrimitives.Arrow
             className="border-none fill-cbgi dark:fill-dbgi -translate-y-px"
             width={12}
