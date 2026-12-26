@@ -8,6 +8,7 @@ const PLATFORMS = {
   'darwin-x64': '@taleshape/shaper-darwin-x64',
   'linux-arm64': '@taleshape/shaper-linux-arm64',
   'linux-x64': '@taleshape/shaper-linux-x64',
+  'win32-x64': '@taleshape/shaper-win32-x64',
 };
 
 function getBinaryPath() {

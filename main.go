@@ -14,7 +14,7 @@ import (
 	"net/mail"
 	"os"
 	"os/signal"
-	"path"
+	"path/filepath"
 	"reflect"
 	"shaper/server/comms"
 	"shaper/server/core"
@@ -403,7 +403,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	version := flags.Bool('v', "version", "show version")
 	logLevel := flags.StringLong("log-level", "info", "log level: debug, info, warn, error")
 	addr := flags.StringLong("addr", "localhost:5454", "HTTP server address. Not used if --tls-domain is set. In that case, server is automatically listening on the ports 80 and 443.")
-	dataDir := flags.String('d', "dir", path.Join(homeDir, ".shaper"), "directory to store data, by default set to /data in docker container)")
+	dataDir := flags.String('d', "dir", filepath.Join(homeDir, ".shaper"), "directory to store data, by default set to /data in docker container)")
 	customCSS := flags.StringLong("css", "", "CSS string to inject into the frontend")
 	customCSSFile := flags.StringLong("css-file", "", "Path to CSS file to inject into the frontend (can be reloaded at runtime by sending SIGHUP)")
 	favicon := flags.StringLong("favicon", "", "path to override favicon. Must end .svg or .ico. When not set and basepath is set, the top-level /favicon.ico is used")
@@ -563,7 +563,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 
 		tlsCacheDir := *tlsCache
 		if tlsCacheDir == "" {
-			tlsCacheDir = path.Join(*dataDir, "letsencrypt-cache")
+			tlsCacheDir = filepath.Join(*dataDir, "letsencrypt-cache")
 		}
 
 		maxStore, err := strconv.ParseInt(*natsMaxStore, 10, 64)
@@ -578,7 +578,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			}
 		}
 
-		natsDir := path.Join(*dataDir, "nats")
+		natsDir := filepath.Join(*dataDir, "nats")
 		if *natsJSDir != "" {
 			natsDir = *natsJSDir
 		}
@@ -597,7 +597,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			bpath += "/"
 		}
 
-		initSQLFilePath := path.Join(*dataDir, "init.sql")
+		initSQLFilePath := filepath.Join(*dataDir, "init.sql")
 		if *initSQLFile != "" {
 			initSQLFilePath = *initSQLFile
 		}
@@ -1064,12 +1064,12 @@ func Run(cfg Config) func(context.Context) {
 	// connect to SQLite
 	sqliteDBxFile := cfg.SQLiteDB
 	if cfg.SQLiteDB == "" {
-		sqliteDBxFile = path.Join(cfg.DataDir, "shaper_internal.sqlite")
+		sqliteDBxFile = filepath.Join(cfg.DataDir, "shaper_internal.sqlite")
 	}
 
 	duckDBFile := cfg.DuckDB
 	if cfg.DuckDB == "" {
-		duckDBFile = path.Join(cfg.DataDir, "shaper.duckdb")
+		duckDBFile = filepath.Join(cfg.DataDir, "shaper.duckdb")
 	}
 
 	// Attempt to restore snapshots if databases don't exist and snapshots are configured
@@ -1331,7 +1331,7 @@ func Run(cfg Config) func(context.Context) {
 		_ = cssStore.Reload()
 	})
 
-	metrics.Init()
+	metrics.Init(cfg.DataDir)
 
 	return func(ctx context.Context) {
 		logger.Info("Initiating shutdown...")
@@ -1348,7 +1348,10 @@ func Run(cfg Config) func(context.Context) {
 		c.Close()
 		logger.Info("Closing DB connections...")
 		if err := duckdbSqlxDb.Close(); err != nil {
-			logger.ErrorContext(ctx, "Error closing database connection", slog.Any("error", err))
+			logger.ErrorContext(ctx, "Error closing DuckDB connection", slog.Any("error", err))
+		}
+		if err := sqliteDbx.Close(); err != nil {
+			logger.ErrorContext(ctx, "Error closing SQLite connection", slog.Any("error", err))
 		}
 	}
 }
@@ -1368,7 +1371,7 @@ func getExecutableModTime() (time.Time, error) {
 func getOrGenerateNodeID(dataDir, nameFile, defaultFileName string) string {
 	fileName := nameFile
 	if fileName == "" {
-		fileName = path.Join(dataDir, defaultFileName)
+		fileName = filepath.Join(dataDir, defaultFileName)
 	}
 	name := ""
 	if _, err := os.Stat(fileName); err == nil {
@@ -1396,7 +1399,7 @@ func getOrGenerateNodeID(dataDir, nameFile, defaultFileName string) string {
 func getOrGenerateConsumerName(dataDir, nameFile, defaultFileName, prefix, nodeID string) string {
 	fileName := nameFile
 	if fileName == "" {
-		fileName = path.Join(dataDir, defaultFileName)
+		fileName = filepath.Join(dataDir, defaultFileName)
 	}
 	name := ""
 	if _, err := os.Stat(fileName); err == nil {

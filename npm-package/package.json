@@ -36,7 +36,8 @@
     "@taleshape/shaper-darwin-arm64": "0.0.0",
     "@taleshape/shaper-darwin-x64": "0.0.0",
     "@taleshape/shaper-linux-arm64": "0.0.0",
-    "@taleshape/shaper-linux-x64": "0.0.0"
+    "@taleshape/shaper-linux-x64": "0.0.0",
+    "@taleshape/shaper-win32-x64": "0.0.0"
   },
   "engines": {
     "node": ">=18"

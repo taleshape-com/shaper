@@ -272,8 +272,10 @@ func normalizeDashboardPath(relDir string) string {
 }
 
 // stripAppMetadata removes the ID and SyncTime prefixes, their newlines, and the following empty line from content.
+// It normalizes CRLF line endings to LF so Windows checkouts/edits match server content cleanly.
 func stripAppMetadata(content string) string {
-	lines := strings.Split(content, "\n")
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
 	var newLines []string
 	inMetadata := true
 	hadMetadata := false
@@ -795,7 +797,8 @@ func appsDiffer(local LocalApp, remote api.App) bool {
 	}
 	// Compare content without the ID prefix (local has it, remote doesn't)
 	localContent := stripAppMetadata(local.Content)
-	return localContent != remote.Content
+	remoteContent := strings.ReplaceAll(remote.Content, "\r\n", "\n")
+	return localContent != remoteContent
 }
 
 func logDeployChanges(ops []api.AppRequest, local map[string]LocalApp, remote map[string]api.App) {

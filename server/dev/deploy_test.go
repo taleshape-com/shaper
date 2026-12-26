@@ -1065,3 +1065,30 @@ func TestDeployOnStartup_WaitsForNATSStateReplayIntoFreshSQLite(t *testing.T) {
 	}
 }
 
+func TestStripAppMetadataAndAppsDifferCRLF(t *testing.T) {
+	localCRLF := "-- shaperid:dash1\r\n-- shapersync:2026-01-01T00:00:00Z\r\n\r\nSELECT 1;\r\nSELECT 2;\r\n"
+	stripped := stripAppMetadata(localCRLF)
+	want := "SELECT 1;\nSELECT 2;\n"
+	if stripped != want {
+		t.Fatalf("stripAppMetadata(CRLF) = %q, want %q", stripped, want)
+	}
+
+	localApp := LocalApp{
+		ID:      "dash1",
+		Name:    "Sales",
+		Type:    "dashboard",
+		Path:    "/",
+		Content: localCRLF,
+	}
+	remoteApp := api.App{
+		ID:      "dash1",
+		Name:    "Sales",
+		Type:    "dashboard",
+		Path:    "/",
+		Content: "SELECT 1;\nSELECT 2;\n",
+	}
+	if appsDiffer(localApp, remoteApp) {
+		t.Fatal("expected CRLF local content and LF remote content not to differ")
+	}
+}
+

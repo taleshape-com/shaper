@@ -10,8 +10,12 @@ Let's just make sure we talk it through before writing code to make sure you spe
 ## Setup
 
 1. Make sure you have [Node.js](https://nodejs.org/en/download/) and [Go](https://go.dev/doc/install) installed
-2. To generate PDFs you also need Google Chrome or Chromium installed
-3. Install dependencies: `npm install`
+2. Because DuckDB uses CGO, you also need a C/C++ compiler:
+   - **Linux**: `build-essential` (GCC)
+   - **macOS**: Xcode Command Line Tools
+   - **Windows (amd64)**: MinGW-w64 GCC (e.g. via [MSYS2](https://www.msys2.org/) or [WinLibs](https://winlibs.com/)) on your `PATH`
+3. To generate PDFs you also need Google Chrome or Chromium installed
+4. Install dependencies: `npm install`
 
 
 ## Running Shaper from Source
