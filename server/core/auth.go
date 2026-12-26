@@ -64,8 +64,18 @@ func (a Actor) HasPermission(ctx context.Context, db *sqlx.DB, permission string
 	if a.Permissions != nil && !permissionsContain(a.Permissions, permission) {
 		return false
 	}
-	if a.Type != ActorAPIKey {
-		return true // Users and others have all permissions (within any token scope)
+	switch a.Type {
+	case ActorUser, ActorNoAuth, ActorTask:
+		return true // Users and internal actors have all permissions (within any token scope)
+	case ActorPublic:
+		return permission == PermissionReadDashboard
+	case ActorAPIKey:
+		// Checked against stored API key permissions below.
+	default:
+		return false
+	}
+	if db == nil {
+		return false
 	}
 
 	var permissions *string
@@ -83,6 +93,16 @@ func (a Actor) HasPermission(ctx context.Context, db *sqlx.DB, permission string
 		return false
 	}
 	return permissionsContain(perms, permission)
+}
+
+// CanReadData reports whether this actor has permission to read arbitrary query
+// or dashboard data directly (excluding public single-dashboard tokens and unknown actor types).
+func (a Actor) CanReadData(ctx context.Context, db *sqlx.DB) bool {
+	if a.Type == ActorPublic {
+		return false
+	}
+	return a.HasPermission(ctx, db, PermissionQueryData) ||
+		a.HasPermission(ctx, db, PermissionReadDashboard)
 }
 
 func (a Actor) String() string {

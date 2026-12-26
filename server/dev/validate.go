@@ -6,11 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	maxValidateRateLimitRetries = 6
+	maxValidateRetryAfter       = 60 * time.Second
 )
 
 type ValidateResponse struct {
@@ -156,8 +164,11 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 			return err
 		}
 
-		resp, err := client.DoRequest(ctx, http.MethodPost, "/api/validate", reqBody)
+		resp, err := doValidateRequest(ctx, client, reqBody, displayPath, sleepWithContext)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			fmt.Printf("ERROR communicating with server for %s: %v\n", displayPath, err)
 			errorsCount++
 			hasErrors = true
@@ -205,4 +216,79 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 
 	fmt.Println("\nAll dashboards are valid!")
 	return nil
+}
+
+func doValidateRequest(ctx context.Context, client appsRequester, reqBody []byte, displayPath string, sleepFn func(context.Context, time.Duration) error) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := client.DoRequest(ctx, http.MethodPost, "/api/validate", reqBody)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusTooManyRequests || attempt >= maxValidateRateLimitRetries {
+			return resp, nil
+		}
+
+		wait := parseRetryAfter(resp.Header.Get("Retry-After"), attempt)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+
+		if wait >= 2*time.Second {
+			fmt.Fprintf(os.Stderr, "Rate limited, waiting %s before retrying %s...\n", wait.Round(time.Second), displayPath)
+		}
+		if err := sleepFn(ctx, wait); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func parseRetryAfter(header string, attempt int) time.Duration {
+	const maxRetryAfterSecs = int(maxValidateRetryAfter / time.Second)
+	header = strings.TrimSpace(header)
+	if header != "" {
+		if secs, err := strconv.Atoi(header); err == nil && secs > 0 {
+			if secs >= maxRetryAfterSecs {
+				return maxValidateRetryAfter
+			}
+			return time.Duration(secs) * time.Second
+		}
+		if retryTime, err := http.ParseTime(header); err == nil {
+			wait := time.Until(retryTime)
+			if wait > 0 {
+				if wait > maxValidateRetryAfter {
+					return maxValidateRetryAfter
+				}
+				return wait
+			}
+		}
+	}
+	// Missing, invalid, zero, or past Retry-After falls back to bounded exponential backoff
+	// rather than retrying immediately in a tight loop.
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= 6 {
+		return maxValidateRetryAfter
+	}
+	wait := time.Second << attempt
+	if wait > maxValidateRetryAfter {
+		return maxValidateRetryAfter
+	}
+	return wait
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
