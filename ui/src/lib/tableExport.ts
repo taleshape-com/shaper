@@ -91,54 +91,42 @@ export function formatTimeOfDay (ms: number): string {
   return millis > 0 ? `${base}.${pad3(millis)}` : base;
 }
 
+// Matches server/core/stream_query.go intervalToString (e.g. "10d 5h 30m 15.068s", "0.000s").
 export function formatDuration (ms: number): string {
   if (!Number.isFinite(ms)) {
     return "";
   }
   if (ms === 0) {
-    return "0s";
+    return "0.000s";
   }
   const isNegative = ms < 0;
   const abs = Math.abs(ms);
   const days = Math.floor(abs / MS_PER_DAY);
   const hours = Math.floor((abs % MS_PER_DAY) / 3_600_000);
   const minutes = Math.floor((abs % 3_600_000) / 60_000);
-  const seconds = Math.floor((abs % 60_000) / 1_000);
-  const millis = Math.floor(abs % 1_000);
+  const seconds = (abs % 60_000) / 1_000;
 
   const parts: string[] = [];
-  if (days > 0) parts.push(`${days}d`);
-  if (hours > 0) parts.push(`${hours}h`);
-  if (minutes > 0) parts.push(`${minutes}m`);
-  if (millis > 0) {
-    parts.push(`${seconds}.${pad3(millis)}s`);
-  } else if (seconds > 0 || parts.length === 0) {
-    parts.push(`${seconds}s`);
+  if (days !== 0) parts.push(`${isNegative ? -days : days}d`);
+  if (hours !== 0) parts.push(`${isNegative ? -hours : hours}h`);
+  if (minutes !== 0) parts.push(`${isNegative ? -minutes : minutes}m`);
+  if (seconds !== 0 || parts.length === 0) {
+    const signedSeconds = isNegative ? -seconds : seconds;
+    parts.push(`${signedSeconds.toFixed(3)}s`);
   }
 
-  return `${isNegative ? "-" : ""}${parts.join(" ")}`;
+  return parts.join(" ");
 }
 
-function formatDateValue (
-  ms: number,
-  columnType: "year" | "month" | "date" | "hour" | "timestamp",
-): string {
+// Matches Go's time.Time.Format(time.RFC3339) used by server/core/stream_query.go.
+function formatRFC3339 (ms: number): string {
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) {
     return "";
   }
   const year = formatYear(d.getUTCFullYear());
-  if (columnType === "year") {
-    return year;
-  }
   const month = pad2(d.getUTCMonth() + 1);
-  if (columnType === "month") {
-    return `${year}-${month}`;
-  }
   const day = pad2(d.getUTCDate());
-  if (columnType === "date") {
-    return `${year}-${month}-${day}`;
-  }
   const hours = pad2(d.getUTCHours());
   const minutes = pad2(d.getUTCMinutes());
   const seconds = pad2(d.getUTCSeconds());
@@ -147,36 +135,60 @@ function formatDateValue (
   return millis > 0 ? `${base}.${pad3(millis)}Z` : `${base}Z`;
 }
 
-function serializeValueForCSV (value: TableCellValue, column?: Column): { text: string; isNumericLiteral: boolean } {
+function isTimestampColumnType (colType?: Column["type"]): boolean {
+  return (
+    colType === "year" ||
+    colType === "month" ||
+    colType === "date" ||
+    colType === "hour" ||
+    colType === "timestamp"
+  );
+}
+
+// Matches server/core/stream_query.go formatValue for text/CSV/XLSX fallback values.
+function formatExportTextValue (value: TableCellValue, column?: Column): string {
   if (value === null || value === undefined) {
-    return { text: "", isNumericLiteral: false };
+    return "";
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => formatExportTextValue(item)).join(", ");
   }
   if (typeof value === "object") {
-    return { text: JSON.stringify(value), isNumericLiteral: false };
+    return JSON.stringify(value);
   }
   const colType = column?.type;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      return { text: "", isNumericLiteral: false };
+      return "";
     }
-    if (
-      colType === "year" ||
-      colType === "month" ||
-      colType === "date" ||
-      colType === "hour" ||
-      colType === "timestamp"
-    ) {
-      return { text: formatDateValue(value, colType), isNumericLiteral: false };
+    if (isTimestampColumnType(colType)) {
+      return formatRFC3339(value);
     }
     if (colType === "time") {
-      return { text: formatTimeOfDay(value), isNumericLiteral: false };
+      return formatTimeOfDay(value);
     }
     if (colType === "duration") {
-      return { text: formatDuration(value), isNumericLiteral: false };
+      return formatDuration(value);
     }
+  }
+  return String(value);
+}
+
+function serializeValueForCSV (value: TableCellValue, column?: Column): { text: string; isNumericLiteral: boolean } {
+  if (value === null || value === undefined) {
+    return { text: "", isNumericLiteral: false };
+  }
+  const colType = column?.type;
+  if (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    !isTimestampColumnType(colType) &&
+    colType !== "time" &&
+    colType !== "duration"
+  ) {
     return { text: String(value), isNumericLiteral: true };
   }
-  return { text: String(value), isNumericLiteral: false };
+  return { text: formatExportTextValue(value, column), isNumericLiteral: false };
 }
 
 function serializeValueForJSON (value: TableCellValue, column?: Column): unknown {
@@ -191,14 +203,8 @@ function serializeValueForJSON (value: TableCellValue, column?: Column): unknown
     if (!Number.isFinite(value)) {
       return null;
     }
-    if (
-      colType === "year" ||
-      colType === "month" ||
-      colType === "date" ||
-      colType === "hour" ||
-      colType === "timestamp"
-    ) {
-      return formatDateValue(value, colType);
+    if (isTimestampColumnType(colType)) {
+      return formatRFC3339(value);
     }
     if (colType === "time") {
       return formatTimeOfDay(value);
@@ -225,6 +231,7 @@ function escapeCSV (value: string, isNumericLiteral = false): string {
   return safe;
 }
 
+// Matches Go's encoding/csv output in server/core/stream_query.go (LF-terminated rows).
 export function generateTableCSV (
   headers: Column[],
   data: TableCellValue[][],
@@ -238,7 +245,7 @@ export function generateTableCSV (
       }),
     ),
   ];
-  return rows.map((row) => row.join(",")).join("\n");
+  return rows.map((row) => row.join(",")).join("\n") + "\n";
 }
 
 function buildUniqueColumnKeys (headers: Column[]): string[] {
@@ -259,6 +266,7 @@ function buildUniqueColumnKeys (headers: Column[]): string[] {
   });
 }
 
+// Matches server/core/stream_query.go StreamSQLToJSONWithConn (array of typed row objects).
 export function generateTableJSON (
   headers: Column[],
   data: TableCellValue[][],
@@ -274,7 +282,7 @@ export function generateTableJSON (
   return JSON.stringify(records, null, 2);
 }
 
-// --- XLSX (OOXML SpreadsheetML) generator ---
+// --- XLSX (OOXML SpreadsheetML) generator matching server/core/stream_query.go StreamQueryXLSX ---
 
 export function columnIndexToName (index: number): string {
   let name = "";
@@ -352,16 +360,13 @@ function toExcelDateSerial (ms: number): number | null {
   return ms / MS_PER_DAY + offset;
 }
 
-// Style indices matching xl/styles.xml cellXfs below.
-const STYLE_HEADER = 1;
-const STYLE_NUMBER = 2;
-const STYLE_PERCENT = 3;
-const STYLE_DATE = 4;
-const STYLE_DATETIME = 5;
-const STYLE_MONTH = 6;
-const STYLE_TIME = 7;
-const STYLE_DURATION = 8;
-const STYLE_TEXT = 9;
+// Style indices matching xl/styles.xml cellXfs below (aligned with server StreamQueryXLSX).
+const STYLE_HEADER = 1; // Bold, center/center, Text
+const STYLE_DATETIME = 2; // NumFmt 22 ("m/d/yy h:mm"), center
+const STYLE_NUMBER = 3; // NumFmt 0 (General), right
+const STYLE_TEXT = 4; // NumFmt 49 ("@"), left, wrapText
+const STYLE_INTERVAL = 5; // NumFmt 46 ("[h]:mm:ss"), center
+const STYLE_TIME = 6; // NumFmt 21 ("h:mm:ss"), center
 
 function sliceWithoutSplittingSurrogate (text: string, maxUnits: number): string {
   if (text.length <= maxUnits) {
@@ -400,18 +405,21 @@ function renderXLSXCell (
   column: Column | undefined,
 ): { xml: string; displayWidth: number } {
   if (value === null || value === undefined) {
-    return { xml: "", displayWidth: 4 };
+    // Matches server StreamQueryXLSX: empty text cell with display width 4.
+    return { xml: inlineStringCell(ref, "", STYLE_TEXT), displayWidth: 4 };
   }
 
   if (typeof value === "boolean") {
+    // Matches server StreamQueryXLSX: booleans formatted as text ("true"/"false"), left-aligned.
+    const str = String(value);
     return {
-      xml: `<c r="${ref}" t="b"><v>${value ? 1 : 0}</v></c>`,
-      displayWidth: value ? 4 : 5,
+      xml: inlineStringCell(ref, str, STYLE_TEXT),
+      displayWidth: str.length,
     };
   }
 
   if (typeof value === "object") {
-    const str = JSON.stringify(value);
+    const str = formatExportTextValue(value, column);
     return {
       xml: inlineStringCell(ref, str, STYLE_TEXT),
       displayWidth: str.length,
@@ -421,44 +429,28 @@ function renderXLSXCell (
   const colType = column?.type;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      return { xml: "", displayWidth: 4 };
+      return { xml: inlineStringCell(ref, "", STYLE_TEXT), displayWidth: 4 };
     }
-    if (colType === "year") {
-      const d = new Date(value);
-      if (!Number.isNaN(d.getTime())) {
-        const year = d.getUTCFullYear();
-        return {
-          xml: `<c r="${ref}" t="n" s="${STYLE_NUMBER}"><v>${year}</v></c>`,
-          displayWidth: 6,
-        };
-      }
-    }
-    if (colType === "month" || colType === "date" || colType === "hour" || colType === "timestamp") {
+    if (isTimestampColumnType(colType)) {
       const serial = toExcelDateSerial(value);
       if (serial !== null) {
-        const style =
-          colType === "month"
-            ? STYLE_MONTH
-            : colType === "date"
-              ? STYLE_DATE
-              : STYLE_DATETIME;
-        const width = colType === "month" ? 8 : colType === "date" ? 11 : 20;
+        // Matches server StreamQueryXLSX: NumFmt 22 ("m/d/yy h:mm"), centered, width 20.
         return {
-          xml: `<c r="${ref}" t="n" s="${style}"><v>${serial}</v></c>`,
-          displayWidth: width,
+          xml: `<c r="${ref}" s="${STYLE_DATETIME}"><v>${serial}</v></c>`,
+          displayWidth: 20,
         };
       }
-      const fallback = formatDateValue(value, colType);
+      const fallback = formatRFC3339(value);
       return {
         xml: inlineStringCell(ref, fallback, STYLE_TEXT),
-        displayWidth: fallback.length,
+        displayWidth: 20,
       };
     }
     if (colType === "time") {
       if (value >= 0) {
         return {
-          xml: `<c r="${ref}" t="n" s="${STYLE_TIME}"><v>${value / MS_PER_DAY}</v></c>`,
-          displayWidth: 10,
+          xml: `<c r="${ref}" s="${STYLE_TIME}"><v>${(value / MS_PER_DAY).toFixed(6)}</v></c>`,
+          displayWidth: formatTimeOfDay(value).length,
         };
       }
       const fallback = formatTimeOfDay(value);
@@ -468,26 +460,23 @@ function renderXLSXCell (
       };
     }
     if (colType === "duration") {
+      // Matches server StreamQueryXLSX: 6 decimal places of days, NumFmt 46 ("[h]:mm:ss"), centered.
+      const width = formatDuration(value).length;
       if (value >= 0) {
         return {
-          xml: `<c r="${ref}" t="n" s="${STYLE_DURATION}"><v>${value / MS_PER_DAY}</v></c>`,
-          displayWidth: Math.max(10, formatDuration(value).length),
+          xml: `<c r="${ref}" s="${STYLE_INTERVAL}"><v>${(value / MS_PER_DAY).toFixed(6)}</v></c>`,
+          displayWidth: width,
         };
       }
       const fallback = formatDuration(value);
       return {
         xml: inlineStringCell(ref, fallback, STYLE_TEXT),
-        displayWidth: fallback.length,
+        displayWidth: width,
       };
     }
-    if (colType === "percent") {
-      return {
-        xml: `<c r="${ref}" t="n" s="${STYLE_PERCENT}"><v>${value}</v></c>`,
-        displayWidth: Math.max(8, `${Math.round(value * 10000) / 100}%`.length),
-      };
-    }
+    // Numbers & percents: matches server StreamQueryXLSX styles["number"] (General, right-aligned).
     return {
-      xml: `<c r="${ref}" t="n" s="${STYLE_NUMBER}"><v>${value}</v></c>`,
+      xml: `<c r="${ref}" s="${STYLE_NUMBER}"><v>${value}</v></c>`,
       displayWidth: String(value).length,
     };
   }
@@ -499,7 +488,7 @@ function renderXLSXCell (
   };
 }
 
-function buildSheetXML (headers: Column[], data: TableCellValue[][]): string {
+function buildSheetXML (headers: Column[], data: TableCellValue[][]): { sheetXML: string; filterRange: string | null } {
   const numCols = headers.length;
   if (numCols > EXCEL_MAX_COLS) {
     throw new Error(`XLSX export supports at most ${EXCEL_MAX_COLS} columns (got ${numCols})`);
@@ -538,6 +527,11 @@ function buildSheetXML (headers: Column[], data: TableCellValue[][]): string {
     }
   }
 
+  const lastRow = data.length + 1;
+  const filterRange = numCols > 0 ? `$A$1:$${colNames[numCols - 1]}$${lastRow}` : null;
+  const sheetPrXML = filterRange ? "<sheetPr filterMode=\"true\"/>" : "";
+  const dimensionXML = numCols > 0 ? `<dimension ref="A1:${colNames[numCols - 1]}${lastRow}"/>` : "<dimension ref=\"A1\"/>";
+
   const sheetViews =
     numCols > 0
       ? "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>"
@@ -553,20 +547,22 @@ function buildSheetXML (headers: Column[], data: TableCellValue[][]): string {
         .join("")}</cols>`
       : "";
 
-  const autoFilterXML =
-    numCols > 0
-      ? `<autoFilter ref="A1:${colNames[numCols - 1]}${data.length + 1}"/>`
-      : "";
+  const autoFilterXML = filterRange ? `<autoFilter ref="${filterRange}"/>` : "";
 
-  return [
+  const sheetXML = [
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
     "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+    sheetPrXML,
+    dimensionXML,
     sheetViews,
+    "<sheetFormatPr defaultRowHeight=\"15\"/>",
     colsXML,
     `<sheetData>${rowChunks.join("")}</sheetData>`,
     autoFilterXML,
     "</worksheet>",
   ].join("");
+
+  return { sheetXML, filterRange };
 }
 
 const CONTENT_TYPES_XML =
@@ -585,11 +581,18 @@ const ROOT_RELS_XML =
   "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>" +
   "</Relationships>";
 
-const WORKBOOK_XML =
-  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
-  "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">" +
-  "<sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>" +
-  "</workbook>";
+function buildWorkbookXML (filterRange: string | null): string {
+  const definedNames = filterRange
+    ? `<definedNames><definedName hidden="1" localSheetId="0" name="_xlnm._FilterDatabase">&apos;Sheet1&apos;!${filterRange}</definedName></definedNames>`
+    : "";
+  return (
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+    "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">" +
+    "<sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>" +
+    definedNames +
+    "</workbook>"
+  );
+}
 
 const WORKBOOK_RELS_XML =
   "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
@@ -601,14 +604,9 @@ const WORKBOOK_RELS_XML =
 const STYLES_XML =
   "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
   "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">" +
-  "<numFmts count=\"3\">" +
-  "<numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/>" +
-  "<numFmt numFmtId=\"165\" formatCode=\"yyyy-mm-dd hh:mm:ss\"/>" +
-  "<numFmt numFmtId=\"166\" formatCode=\"yyyy-mm\"/>" +
-  "</numFmts>" +
   "<fonts count=\"2\">" +
-  "<font><sz val=\"11\"/><name val=\"Calibri\"/></font>" +
-  "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font>" +
+  "<font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>" +
+  "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>" +
   "</fonts>" +
   "<fills count=\"2\">" +
   "<fill><patternFill patternType=\"none\"/></fill>" +
@@ -616,18 +614,16 @@ const STYLES_XML =
   "</fills>" +
   "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>" +
   "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>" +
-  "<cellXfs count=\"10\">" +
+  "<cellXfs count=\"7\">" +
   "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>" +
   "<xf numFmtId=\"49\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>" +
+  "<xf numFmtId=\"22\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
   "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>" +
-  "<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>" +
-  "<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
-  "<xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
-  "<xf numFmtId=\"166\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
-  "<xf numFmtId=\"21\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
-  "<xf numFmtId=\"46\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
   "<xf numFmtId=\"49\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" wrapText=\"1\"/></xf>" +
+  "<xf numFmtId=\"46\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
+  "<xf numFmtId=\"21\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
   "</cellXfs>" +
+  "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>" +
   "</styleSheet>";
 
 // --- Minimal ZIP archive builder (RFC 1951 deflate-raw with STORE fallback) ---
@@ -793,11 +789,11 @@ export async function generateTableXLSX (
   headers: Column[],
   data: TableCellValue[][],
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const sheetXML = buildSheetXML(headers, data);
+  const { sheetXML, filterRange } = buildSheetXML(headers, data);
   return createZip([
     { name: "[Content_Types].xml", content: CONTENT_TYPES_XML },
     { name: "_rels/.rels", content: ROOT_RELS_XML },
-    { name: "xl/workbook.xml", content: WORKBOOK_XML },
+    { name: "xl/workbook.xml", content: buildWorkbookXML(filterRange) },
     { name: "xl/_rels/workbook.xml.rels", content: WORKBOOK_RELS_XML },
     { name: "xl/styles.xml", content: STYLES_XML },
     { name: "xl/worksheets/sheet1.xml", content: sheetXML },

@@ -94,18 +94,18 @@ describe("tableExport", () => {
       expect(formatTimeOfDay(Number.POSITIVE_INFINITY)).toBe("");
     });
 
-    it("formats positive, zero, negative, and non-finite durations", () => {
-      expect(formatDuration(0)).toBe("0s");
-      expect(formatDuration(90_000)).toBe("1m 30s");
+    it("formats durations matching server intervalToString (%.3fs) and guards non-finite values", () => {
+      expect(formatDuration(0)).toBe("0.000s");
+      expect(formatDuration(90_000)).toBe("1m 30.000s");
       expect(formatDuration(86_400_000 + 7_200_000 + 1_500)).toBe("1d 2h 1.500s");
-      expect(formatDuration(-3_660_000)).toBe("-1h 1m");
+      expect(formatDuration(-3_660_000)).toBe("-1h -1m");
       expect(formatDuration(Number.NaN)).toBe("");
       expect(formatDuration(Number.POSITIVE_INFINITY)).toBe("");
     });
   });
 
   describe("generateTableCSV", () => {
-    it("escapes commas, quotes, and newlines and serializes typed columns", () => {
+    it("escapes commas, quotes, and newlines and matches server CSV serialization", () => {
       const headers: Column[] = [
         col("Name", "string"),
         col("Amount", "number"),
@@ -115,6 +115,7 @@ describe("tableExport", () => {
         col("Time", "time"),
         col("Duration", "duration"),
         col("Meta", "object"),
+        col("Tags", "array"),
       ];
       const data = [
         [
@@ -126,19 +127,20 @@ describe("tableExport", () => {
           14 * 3_600_000 + 5 * 60_000 + 9_000,
           90_000,
           { role: "admin" },
+          ["a", "b"],
         ],
-        [null, undefined, false, null, null, null, 0, [1, 2]],
+        [null, undefined, false, null, null, null, 0, null, [1, 2]],
       ];
 
       const csv = generateTableCSV(headers, data);
       expect(csv).toBe([
-        "Name,Amount,Active,Date,Timestamp,Time,Duration,Meta",
-        "\"Alice, \"\"The Boss\"\"\nLine 2\",1234.5,true,2025-01-15,2025-01-15T14:30:00Z,14:05:09,1m 30s,\"{\"\"role\"\":\"\"admin\"\"}\"",
-        ",,false,,,,0s,\"[1,2]\"",
-      ].join("\n"));
+        "Name,Amount,Active,Date,Timestamp,Time,Duration,Meta,Tags",
+        "\"Alice, \"\"The Boss\"\"\nLine 2\",1234.5,true,2025-01-15T00:00:00Z,2025-01-15T14:30:00Z,14:05:09,1m 30.000s,\"{\"\"role\"\":\"\"admin\"\"}\",\"a, b\"",
+        ",,false,,,,0.000s,,\"1, 2\"",
+      ].join("\n") + "\n");
     });
 
-    it("handles year, month, hour, and BCE date columns", () => {
+    it("formats year, month, hour, and BCE date columns as RFC3339", () => {
       const headers: Column[] = [
         col("Year", "year"),
         col("Month", "month"),
@@ -149,7 +151,7 @@ describe("tableExport", () => {
       bce.setUTCFullYear(-5, 0, 1);
       const data = [[Date.UTC(2025, 0, 1), Date.UTC(2025, 5, 1), Date.UTC(2025, 5, 15, 8, 0, 0), bce.getTime()]];
       expect(generateTableCSV(headers, data)).toBe(
-        "Year,Month,Hour,BCE\n2025,2025-06,2025-06-15T08:00:00Z,'-0005-01-01",
+        "Year,Month,Hour,BCE\n2025-01-01T00:00:00Z,2025-06-01T00:00:00Z,2025-06-15T08:00:00Z,'-0005-01-01T00:00:00Z\n",
       );
     });
 
@@ -172,7 +174,7 @@ describe("tableExport", () => {
         "'-cmd|' /C calc'!A0,-0.25,'@SUM(A1:A2)",
         "'\t=1+1,100,'  =2+2",
         "\"'\r=3+3\",0,normal text",
-      ].join("\n"));
+      ].join("\n") + "\n");
     });
   });
 
@@ -191,18 +193,19 @@ describe("tableExport", () => {
   });
 
   describe("generateTableJSON", () => {
-    it("exports an array of typed row objects", () => {
+    it("exports an array of typed row objects matching server JSON serialization", () => {
       const headers: Column[] = [
         col("name", "string"),
         col("count", "number"),
         col("ratio", "percent"),
         col("ok", "boolean"),
         col("day", "date"),
+        col("dur", "duration"),
         col("tags", "array"),
       ];
       const data = [
-        ["Widget", 42, 0.25, true, Date.UTC(2025, 2, 10), ["a", "b"]],
-        [null, Number.NaN, null, false, null, null],
+        ["Widget", 42, 0.25, true, Date.UTC(2025, 2, 10), 90_000, ["a", "b"]],
+        [null, Number.NaN, null, false, null, null, null],
       ];
 
       const parsed = JSON.parse(generateTableJSON(headers, data));
@@ -212,7 +215,8 @@ describe("tableExport", () => {
           count: 42,
           ratio: 0.25,
           ok: true,
-          day: "2025-03-10",
+          day: "2025-03-10T00:00:00Z",
+          dur: "1m 30.000s",
           tags: ["a", "b"],
         },
         {
@@ -221,6 +225,7 @@ describe("tableExport", () => {
           ratio: null,
           ok: false,
           day: null,
+          dur: null,
           tags: null,
         },
       ]);
@@ -245,7 +250,7 @@ describe("tableExport", () => {
   });
 
   describe("generateTableXLSX", () => {
-    it("produces a valid OOXML ZIP archive with typed cells, styles, freeze pane, and autofilter", async () => {
+    it("produces a valid OOXML ZIP archive matching server StreamQueryXLSX styles, widths, freeze pane, and autofilter", async () => {
       const headers: Column[] = [
         col("Label", "string"),
         col("Amount", "number"),
@@ -258,6 +263,7 @@ describe("tableExport", () => {
         col("Time", "time"),
         col("Duration", "duration"),
         col("Meta", "object"),
+        col("Tags", "array"),
       ];
       const data = [
         [
@@ -272,18 +278,20 @@ describe("tableExport", () => {
           6 * 3_600_000,
           12 * 3_600_000,
           { k: "v" },
+          ["x", "y"],
         ],
         [
           "x".repeat(40_000), // exceeds Excel 32,767-char cell limit
           Number.NaN,
           null,
           false,
-          Date.UTC(1899, 11, 31), // pre-1900 fallback to string
+          Date.UTC(1899, 11, 31), // pre-1900 fallback to RFC3339 string
           Date.UTC(1900, 0, 15), // pre-1900-02-29 leap bug adjustment
-          Date.UTC(10000, 0, 1), // post-9999 fallback to string
+          Date.UTC(10000, 0, 1), // post-9999 fallback to RFC3339 string
           null,
           null,
           -3_600_000, // negative duration fallback to string
+          null,
           null,
         ],
       ];
@@ -301,34 +309,46 @@ describe("tableExport", () => {
       ]);
 
       const sheet = files["xl/worksheets/sheet1.xml"];
-      // Header row, freeze pane, and autofilter
+      const workbook = files["xl/workbook.xml"];
+      const styles = files["xl/styles.xml"];
+
+      // Styles match server StreamQueryXLSX (bold centered header, NumFmt 22 datetime, right-aligned number, left-aligned wrap text, NumFmt 46 interval)
+      expect(styles).toContain("numFmtId=\"22\"");
+      expect(styles).toContain("numFmtId=\"46\"");
+      expect(styles).toContain("numFmtId=\"49\"");
+
+      // Header row, freeze pane, autofilter, and workbook _FilterDatabase definedName
+      expect(sheet).toContain("<sheetPr filterMode=\"true\"/>");
       expect(sheet).toContain("<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>");
-      expect(sheet).toContain("<autoFilter ref=\"A1:K3\"/>");
+      expect(sheet).toContain("<autoFilter ref=\"$A$1:$L$3\"/>");
+      expect(workbook).toContain("name=\"_xlnm._FilterDatabase\">&apos;Sheet1&apos;!$A$1:$L$3</definedName>");
       expect(sheet).toContain("<c r=\"A1\" t=\"inlineStr\" s=\"1\"><is><t>Label</t></is></c>");
 
-      // Row 2 typed cells (leading \x00 stripped so escaped text starts with space -> xml:space="preserve")
-      expect(sheet).toContain("<c r=\"A2\" t=\"inlineStr\" s=\"9\"><is><t xml:space=\"preserve\"> A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos; </t></is></c>");
-      expect(sheet).toContain("<c r=\"B2\" t=\"n\" s=\"2\"><v>123.45</v></c>");
-      expect(sheet).toContain("<c r=\"C2\" t=\"n\" s=\"3\"><v>0.5</v></c>");
-      expect(sheet).toContain("<c r=\"D2\" t=\"b\"><v>1</v></c>");
+      // Row 2 typed cells matching server StreamQueryXLSX styles:
+      // s=2 datetime (NumFmt 22), s=3 number, s=4 text, s=5 interval (NumFmt 46), s=6 time (NumFmt 21)
+      expect(sheet).toContain("<c r=\"A2\" t=\"inlineStr\" s=\"4\"><is><t xml:space=\"preserve\"> A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos; </t></is></c>");
+      expect(sheet).toContain("<c r=\"B2\" s=\"3\"><v>123.45</v></c>");
+      expect(sheet).toContain("<c r=\"C2\" s=\"3\"><v>0.5</v></c>");
+      expect(sheet).toContain("<c r=\"D2\" t=\"inlineStr\" s=\"4\"><is><t>true</t></is></c>");
       // 2025-01-15 in Excel serial: Date.UTC(2025, 0, 15) / 86400000 + 25569 = 45672
-      expect(sheet).toContain("<c r=\"E2\" t=\"n\" s=\"4\"><v>45672</v></c>");
-      expect(sheet).toContain("<c r=\"F2\" t=\"n\" s=\"5\"><v>45672.5</v></c>");
-      expect(sheet).toContain("<c r=\"G2\" t=\"n\" s=\"6\"><v>45658</v></c>");
-      expect(sheet).toContain("<c r=\"H2\" t=\"n\" s=\"2\"><v>2025</v></c>");
-      expect(sheet).toContain("<c r=\"I2\" t=\"n\" s=\"7\"><v>0.25</v></c>");
-      expect(sheet).toContain("<c r=\"J2\" t=\"n\" s=\"8\"><v>0.5</v></c>");
-      expect(sheet).toContain("<c r=\"K2\" t=\"inlineStr\" s=\"9\"><is><t>{&quot;k&quot;:&quot;v&quot;}</t></is></c>");
+      expect(sheet).toContain("<c r=\"E2\" s=\"2\"><v>45672</v></c>");
+      expect(sheet).toContain("<c r=\"F2\" s=\"2\"><v>45672.5</v></c>");
+      expect(sheet).toContain("<c r=\"G2\" s=\"2\"><v>45658</v></c>");
+      expect(sheet).toContain("<c r=\"H2\" s=\"2\"><v>45658</v></c>");
+      expect(sheet).toContain("<c r=\"I2\" s=\"6\"><v>0.250000</v></c>");
+      expect(sheet).toContain("<c r=\"J2\" s=\"5\"><v>0.500000</v></c>");
+      expect(sheet).toContain("<c r=\"K2\" t=\"inlineStr\" s=\"4\"><is><t>{&quot;k&quot;:&quot;v&quot;}</t></is></c>");
+      expect(sheet).toContain("<c r=\"L2\" t=\"inlineStr\" s=\"4\"><is><t>x, y</t></is></c>");
 
       // Row 3 edge cases
-      expect(sheet).toContain(`<c r="A3" t="inlineStr" s="9"><is><t>${"x".repeat(32_767)}</t></is></c>`);
+      expect(sheet).toContain(`<c r="A3" t="inlineStr" s="4"><is><t>${"x".repeat(32_767)}</t></is></c>`);
       expect(sheet).not.toContain("NaN");
-      expect(sheet).toContain("<c r=\"D3\" t=\"b\"><v>0</v></c>");
-      expect(sheet).toContain("<c r=\"E3\" t=\"inlineStr\" s=\"9\"><is><t>1899-12-31</t></is></c>");
+      expect(sheet).toContain("<c r=\"D3\" t=\"inlineStr\" s=\"4\"><is><t>false</t></is></c>");
+      expect(sheet).toContain("<c r=\"E3\" t=\"inlineStr\" s=\"4\"><is><t>1899-12-31T00:00:00Z</t></is></c>");
       // 1900-01-15 -> serial 15 (with 1900 leap bug adjustment)
-      expect(sheet).toContain("<c r=\"F3\" t=\"n\" s=\"5\"><v>15</v></c>");
-      expect(sheet).toContain("<c r=\"G3\" t=\"inlineStr\" s=\"9\"><is><t>10000-01</t></is></c>");
-      expect(sheet).toContain("<c r=\"J3\" t=\"inlineStr\" s=\"9\"><is><t>-1h</t></is></c>");
+      expect(sheet).toContain("<c r=\"F3\" s=\"2\"><v>15</v></c>");
+      expect(sheet).toContain("<c r=\"G3\" t=\"inlineStr\" s=\"4\"><is><t>10000-01-01T00:00:00Z</t></is></c>");
+      expect(sheet).toContain("<c r=\"J3\" t=\"inlineStr\" s=\"4\"><is><t>-1h</t></is></c>");
     });
 
     it("escapes OOXML _xHHHH_ sequences, strips lone surrogates, and uses explicit Text format", async () => {
@@ -349,13 +369,13 @@ describe("tableExport", () => {
       expect(sheet).toContain("<t>_x005F_x0000_ and _x005F_x202E_</t>");
       expect(sheet).toContain("<t>oklone</t>");
       // Surrogate pair at boundary is dropped cleanly instead of emitting a lone high surrogate
-      expect(sheet).toContain(`<c r="A4" t="inlineStr" s="9"><is><t>${"a".repeat(32_766)}</t></is></c>`);
+      expect(sheet).toContain(`<c r="A4" t="inlineStr" s="4"><is><t>${"a".repeat(32_766)}</t></is></c>`);
     });
 
     it("handles empty tables and empty headers cleanly", async () => {
       const emptyRowsBytes = await generateTableXLSX([col("Only", "string")], []);
       const emptyRowsFiles = unzipEntries(emptyRowsBytes);
-      expect(emptyRowsFiles["xl/worksheets/sheet1.xml"]).toContain("<autoFilter ref=\"A1:A1\"/>");
+      expect(emptyRowsFiles["xl/worksheets/sheet1.xml"]).toContain("<autoFilter ref=\"$A$1:$A$1\"/>");
 
       const noHeadersBytes = await generateTableXLSX([], []);
       const noHeadersFiles = unzipEntries(noHeadersBytes);
