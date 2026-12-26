@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -179,6 +180,37 @@ func CreateAdminUser(app *App, ctx context.Context, email string, password strin
 
 	success = true
 	return id, nil
+}
+
+func logIgnoredAdminFlags(app *App, ctx context.Context) {
+	if app.Logger == nil {
+		return
+	}
+
+	email := strings.TrimSpace(strings.ToLower(app.AdminEmail))
+
+	var passwordHash sql.NullString
+	err := app.Sqlite.GetContext(ctx, &passwordHash, `SELECT password_hash FROM users WHERE email = $1 AND deleted_at IS NULL`, email)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			var userCount int
+			if countErr := app.Sqlite.GetContext(ctx, &userCount, `SELECT COUNT(*) FROM users WHERE deleted_at IS NULL`); countErr == nil && userCount == 0 {
+				app.Logger.Info("Skipping initial admin user creation because user setup is already in progress", slog.String("email", email))
+				return
+			}
+			app.Logger.Warn("Ignoring --admin-email and --admin-password because users already exist; configured email does not match any existing user", slog.String("email", email))
+			return
+		}
+		app.Logger.Warn("Ignoring --admin-email and --admin-password because user setup is already completed", slog.String("email", email), slog.Any("error", err))
+		return
+	}
+
+	if !passwordHash.Valid || bcrypt.CompareHashAndPassword([]byte(passwordHash.String), []byte(app.AdminPassword)) != nil {
+		app.Logger.Warn("Ignoring --admin-email and --admin-password because users already exist; configured password does not match the existing user", slog.String("email", email))
+		return
+	}
+
+	app.Logger.Info("Skipping initial admin user creation because users already exist; --admin-email and --admin-password are only used on first startup and can be removed", slog.String("email", email))
 }
 
 func HandleCreateUser(app *App, data []byte) bool {

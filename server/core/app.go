@@ -481,10 +481,12 @@ func (app *App) Init(nc *nats.Conn) error {
 
 	if app.AdminEmail != "" && app.AdminPassword != "" {
 		_, err := CreateAdminUser(app, context.Background(), app.AdminEmail, app.AdminPassword, "")
-		if err != nil && !errors.Is(err, ErrUserSetupCompleted) {
-			return fmt.Errorf("failed to create initial admin user: %w", err)
-		}
-		if err == nil {
+		if err != nil {
+			if !errors.Is(err, ErrUserSetupCompleted) {
+				return fmt.Errorf("failed to create initial admin user: %w", err)
+			}
+			logIgnoredAdminFlags(app, context.Background())
+		} else {
 			app.Logger.Info("Created initial admin user", slog.String("email", app.AdminEmail))
 		}
 	}
