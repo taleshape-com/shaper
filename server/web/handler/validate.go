@@ -12,9 +12,14 @@ import (
 )
 
 type ValidateRequest struct {
-	Type   string `json:"type"`
-	SQL    string `json:"sql"`
-	DryRun bool   `json:"dryRun,omitempty"`
+	Type string `json:"type"`
+	SQL  string `json:"sql"`
+	// StaticOnly only binds/plans data-reading queries without executing them.
+	// Side-effect statements (e.g. SET VARIABLE, CREATE TEMP TABLE/VIEW, CALL)
+	// still execute so later statements can bind against them.
+	StaticOnly bool `json:"staticOnly,omitempty"`
+	// DryRun is the deprecated name of StaticOnly.
+	DryRun bool `json:"dryRun,omitempty"`
 }
 
 type ValidateResponse struct {
@@ -54,15 +59,13 @@ func Validate(app *core.App) echo.HandlerFunc {
 		// Fail closed: redact runtime errors and omit exact timing unless the
 		// caller has data-reading permission (unscoped user session, no-auth, or
 		// an API key granted data:query / dashboard:read).
-		canReadData := actor != nil &&
-			(actor.HasPermission(ctx, app.Sqlite, core.PermissionQueryData) ||
-				actor.HasPermission(ctx, app.Sqlite, core.PermissionReadDashboard))
+		canReadData := actor != nil && actor.CanReadData(ctx, app.Sqlite)
 		redact := !canReadData
 
 		start := time.Now()
 		err := core.ValidateDashboard(app, ctx, req.SQL, core.ValidateOptions{
 			RedactDataErrors: redact,
-			StaticOnly:       req.DryRun,
+			StaticOnly:       req.StaticOnly || req.DryRun,
 		})
 		var duration int64
 		if !redact {

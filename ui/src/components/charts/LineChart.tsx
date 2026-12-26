@@ -12,6 +12,14 @@ import {
   extractMarkLineNumber,
   getMarkLineAxisBounds,
   getMarkLineLabelAlignment,
+  measureTextWidth,
+  getCategoryXAxisLabelLayout,
+  getCategoryLabelInterval,
+  isCategoryLabelShown,
+  getContinuousAxisLabelValues,
+  getSortedContinuousValues,
+  toContinuousNumber,
+  getCategoryXAxisNameGap,
 } from "../../lib/chartUtils";
 import { cx, getNameIfSet } from "../../lib/utils";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
@@ -21,6 +29,7 @@ import { Column, isDatableType, MarkLine } from "../../lib/types";
 import { formatValue, echartsEncode } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { EChart } from "./EChart";
+import { useCategoryAxisLength } from "./useCategoryAxisLength";
 
 interface LineChartProps extends React.HTMLAttributes<HTMLDivElement> {
   chartId: string;
@@ -89,6 +98,56 @@ const LineChart = (props: LineChartProps) => {
   const chartRef = useRef<ECharts | null>(null);
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
+
+  const isTimestampData = isDatableType(indexType);
+  const isNumericData = indexType === "number" || indexType === "percent";
+  const isContinuousData = isTimestampData || isNumericData;
+
+  const dataCopy = React.useMemo(() => {
+    if (!isContinuousData && markLines && markLines.length > 0) {
+      const existingX = new Set(data.map((item) => String(item[index])));
+      const missingXLines: Record<string, any>[] = [];
+      for (const m of markLines) {
+        if (!m.isYAxis) {
+          const catVal = String(m.value);
+          if (!existingX.has(catVal)) {
+            existingX.add(catVal);
+            missingXLines.push({ [index]: catVal });
+          }
+        }
+      }
+      if (missingXLines.length > 0) {
+        return [...data, ...missingXLines];
+      }
+    }
+    return data;
+  }, [data, isContinuousData, index, markLines]);
+
+  const hasMarkLines = Boolean(markLines && markLines.length > 0);
+  const isEmpty = data.length === 0;
+  const isCompletelyEmpty = isEmpty && !hasMarkLines;
+  const isCategoryAxis = !isContinuousData && !isCompletelyEmpty;
+  const continuousXValues = React.useMemo(
+    () => (isContinuousData && !isCompletelyEmpty ? getSortedContinuousValues(data, index) : undefined),
+    [data, index, isContinuousData, isCompletelyEmpty],
+  );
+  const continuousXSpan = React.useMemo(
+    () => continuousXValues && continuousXValues.length >= 2
+      ? [toContinuousNumber(continuousXValues[0]), toContinuousNumber(continuousXValues[continuousXValues.length - 1])] as const
+      : undefined,
+    [continuousXValues],
+  );
+  // Measures the category axis, or for continuous x axes the pixel span between the first and last value.
+  const [categoryAxisLength, measureCategoryAxis] = useCategoryAxisLength(
+    chartRef,
+    "x",
+    isCategoryAxis || continuousXSpan !== undefined,
+    isCategoryAxis ? dataCopy.length : (continuousXValues?.length ?? 0),
+    chartWidth,
+    chartHeight,
+    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, markLines],
+    isCategoryAxis ? undefined : continuousXSpan,
+  );
   const hoveredChartIdRef = useRef<string | null>(null);
 
   const { hoveredIndex, hoveredChartId, hoveredIndexType, setHoverState } =
@@ -127,10 +186,6 @@ const LineChart = (props: LineChartProps) => {
     const cleanCategories = categories.map(toSingleLine);
     const categoryColors = constructCategoryColors(cleanCategories, colorsByCategory, isDarkMode, chartId);
 
-    const isTimestampData = isDatableType(indexType);
-    const isNumericData = indexType === "number" || indexType === "percent";
-    const isContinuousData = isTimestampData || isNumericData;
-
     const yLineValues: number[] = [];
     const xLineValues: number[] = [];
     if (markLines) {
@@ -142,24 +197,6 @@ const LineChart = (props: LineChartProps) => {
           const num = extractMarkLineNumber(m.value, isTimestampData);
           if (num !== undefined) xLineValues.push(num);
         }
-      }
-    }
-
-    let dataCopy = data;
-    if (!isContinuousData && markLines && markLines.length > 0) {
-      const existingX = new Set(data.map((item) => String(item[index])));
-      const missingXLines: Record<string, any>[] = [];
-      for (const m of markLines) {
-        if (!m.isYAxis) {
-          const catVal = String(m.value);
-          if (!existingX.has(catVal)) {
-            existingX.add(catVal);
-            missingXLines.push({ [index]: catVal });
-          }
-        }
-      }
-      if (missingXLines.length > 0) {
-        dataCopy = [...data, ...missingXLines];
       }
     }
 
@@ -366,30 +403,37 @@ const LineChart = (props: LineChartProps) => {
     }
     const spaceForXaxisLabel = 10 + (cleanXAxisLabel ? 25 : 0);
     const xData = !isContinuousData ? dataCopy.map((item) => item[index]) : undefined;
-    const rawCustomValues = isContinuousData
-      ? Array.from(new Set(data.map((item) => item[index]).filter((val) => val != null))).sort((a, b) => {
-        const numA = typeof a === "number" ? a : new Date(a).getTime();
-        const numB = typeof b === "number" ? b : new Date(b).getTime();
-        return numA - numB;
-      })
-      : undefined;
+    const rawCustomValues = continuousXValues;
     const xValues = isContinuousData ? rawCustomValues : xData;
     const xSpace = (chartWidth - 2 * chartPadding + (cleanYAxisLabel ? 50 : 30));
     const shortenLabel = xValues && xValues.length > 0 ? (xSpace / xValues.length) * (0.10 + (0.00004 * xSpace)) : true;
 
-    let maxLabelLen = 0;
-    (xValues ?? []).forEach(x => {
-      const v = indexFormatter(indexType === "duration" || indexType === "time" ? new Date(x).getTime() : x, shortenLabel);
-      if (v.length > maxLabelLen) {
-        maxLabelLen = v.length;
-      }
-    });
-    const hasManyLabels = typeof shortenLabel === "number" && shortenLabel <= 12;
-    const shouldRotateXLabel = !isContinuousData && !cleanXAxisLabel && hasManyLabels;
-    const hasMarkLines = Boolean(markLines && markLines.length > 0);
-    const isEmpty = data.length === 0;
-    const isCompletelyEmpty = isEmpty && !hasMarkLines;
-    const customValues = hasManyLabels || isCompletelyEmpty ? undefined : rawCustomValues;
+    const customValues = isCompletelyEmpty ? undefined : rawCustomValues;
+
+    const gridLeft = (cleanYAxisLabel ? 45 : 15) + chartPadding;
+    const gridRight = 16 + chartPadding + (cleanYAxisLabel ? 20 : 0);
+    const labelFont = `12px ${chartFont}`;
+    // Rough estimate of the width taken by the value axis labels.
+    const valueAxisLabelSpace = 30;
+    // Category axis labels are laid out at a regular interval instead of relying on hideOverlap,
+    // which would hide labels irregularly.
+    const xCategoryLabelLayout = xData && !isCompletelyEmpty
+      ? getCategoryXAxisLabelLayout({
+        labelWidths: xData.map((x) => measureTextWidth(toSingleLine(indexFormatter(indexType === "duration" || indexType === "time" ? new Date(x).getTime() : x, shortenLabel)), labelFont)),
+        axisLength: categoryAxisLength ?? (chartWidth - gridLeft - gridRight - valueAxisLabelSpace),
+      })
+      : undefined;
+    // Continuous axis labels are shown for every n-th data point at a regular step instead of relying on hideOverlap.
+    const xContinuousLabelValues = customValues && customValues.length > 0
+      ? getContinuousAxisLabelValues({
+        values: customValues.map(toContinuousNumber),
+        labelWidths: customValues.map((x) => measureTextWidth(toSingleLine(indexFormatter(indexType === "duration" || indexType === "time" ? new Date(x).getTime() : x, shortenLabel)), labelFont)),
+        spanPx: categoryAxisLength ?? (chartWidth - gridLeft - gridRight - valueAxisLabelSpace),
+        isTime: isTimestampData,
+        alignToValue: indexType === "number" || indexType === "percent" || indexType === "time" || indexType === "duration",
+        labelEnds: indexType === "time" || indexType === "duration",
+      })
+      : undefined;
 
     return {
       title: {
@@ -660,8 +704,8 @@ const LineChart = (props: LineChartProps) => {
         height: cleanCategories.length > 4 ? 40 : 20, // Allow more height for multi-row
       },
       grid: {
-        left: (cleanYAxisLabel ? 45 : 15) + chartPadding,
-        right: 16 + chartPadding + (cleanYAxisLabel ? 20 : 0),
+        left: gridLeft,
+        right: gridRight,
         top: 10 + legendTopOffset + labelTopOffset + chartPadding,
         bottom: (cleanXAxisLabel ? 32 : 8) + chartPadding,
         outerBoundsMode: "same",
@@ -682,9 +726,9 @@ const LineChart = (props: LineChartProps) => {
         scale: !isCompletelyEmpty && isNumericData ? true : undefined,
         axisLabel: {
           show: true,
-          customValues,
-          showMinLabel: true,
-          showMaxLabel: true,
+          customValues: xContinuousLabelValues,
+          showMinLabel: xCategoryLabelLayout ? isCategoryLabelShown(xCategoryLabelLayout, 0) : true,
+          showMaxLabel: xCategoryLabelLayout ? isCategoryLabelShown(xCategoryLabelLayout, (xData?.length ?? 1) - 1) : true,
           formatter: (value: any) => {
             if (isCompletelyEmpty) {
               return " ";
@@ -694,10 +738,12 @@ const LineChart = (props: LineChartProps) => {
           color: isCompletelyEmpty ? "transparent" : textColorSecondary,
           fontFamily: chartFont,
           fontSize: 12,
-          interval: xData && !shouldRotateXLabel ? Math.floor((maxLabelLen / 13) * xData.length / (chartWidth / 80)) : undefined,
-          rotate: shouldRotateXLabel ? 45 : 0,
+          interval: getCategoryLabelInterval(xCategoryLabelLayout),
+          rotate: xCategoryLabelLayout?.rotate ?? 0,
+          width: xCategoryLabelLayout?.width,
+          overflow: "truncate",
           padding: [4, 8, 4, 8],
-          hideOverlap: true,
+          hideOverlap: !xCategoryLabelLayout && !xContinuousLabelValues,
         },
         axisPointer: {
           type: "line",
@@ -724,14 +770,14 @@ const LineChart = (props: LineChartProps) => {
         },
         axisTick: {
           show: false,
-          customValues,
+          customValues: xContinuousLabelValues,
         },
         splitLine: {
           show: false,
         },
         name: cleanXAxisLabel,
         nameLocation: "middle",
-        nameGap: 36,
+        nameGap: getCategoryXAxisNameGap(xCategoryLabelLayout),
         nameTextStyle: {
           color: textColor,
           fontFamily: chartFont,
@@ -835,6 +881,14 @@ const LineChart = (props: LineChartProps) => {
     bandUpperName,
     chartId,
     dateFormats,
+    dataCopy,
+    isTimestampData,
+    isNumericData,
+    isContinuousData,
+    isEmpty,
+    isCompletelyEmpty,
+    categoryAxisLength,
+    continuousXValues,
   ]);
 
   useEffect(() => {
@@ -875,6 +929,7 @@ const LineChart = (props: LineChartProps) => {
   // Event handlers for the EChart component
   const chartEvents = React.useMemo(() => {
     return {
+      rendered: measureCategoryAxis,
       // Add tooltip event handler
       showTip: (params: any) => {
         // Handle both dataIndex and axisValue approaches
@@ -902,7 +957,7 @@ const LineChart = (props: LineChartProps) => {
         }
       },
     };
-  }, [indexType, data, index, chartId, setHoverState]);
+  }, [indexType, data, index, chartId, setHoverState, measureCategoryAxis]);
 
   const handleChartReady = useCallback((chart: ECharts) => {
     chartRef.current = chart;

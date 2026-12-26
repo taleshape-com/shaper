@@ -73,6 +73,8 @@ func TestStripSQLComments(t *testing.T) {
 		{"Unterminated block comment", "SELECT /* unterminated", "SELECT  "},
 		{"Block comment with semicolon", "SELECT /* ; */ 1", "SELECT   1"},
 		{"Block and line comments mixed", "SELECT /* block */ 1 -- line\nFROM t", "SELECT   1 \nFROM t"},
+		{"Dollar-quoted string with comments", "SELECT $$-- not a comment /* also not */$$ FROM t", "SELECT $$-- not a comment /* also not */$$ FROM t"},
+		{"Tagged dollar-quoted string with quote", "SELECT $tag$' -- keep $tag$ -- strip", "SELECT $tag$' -- keep $tag$ "},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -107,6 +109,11 @@ func TestSplitSQLQueriesBlockComments(t *testing.T) {
 			"SELECT /* ' */ ; DROP TABLE foo; SELECT /* ' */ 1",
 			[]string{"SELECT /* ' */ ", "DROP TABLE foo", "SELECT /* ' */ 1"},
 		},
+		{
+			"Dollar-quoted string with semicolon and single quote",
+			"SELECT $$a; 'b'$$; SELECT $tag$c;d$tag$",
+			[]string{"SELECT $$a; 'b'$$", "SELECT $tag$c;d$tag$"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -115,6 +122,21 @@ func TestSplitSQLQueriesBlockComments(t *testing.T) {
 			assert.Equal(t, tt.expected, got)
 		})
 	}
+
+	_, err := SplitSQLQueries("SELECT $$unterminated")
+	assert.Error(t, err)
+}
+
+func TestDollarQuoteTag(t *testing.T) {
+	assert.Equal(t, "$$", dollarQuoteTag("$$hello$$", 0))
+	assert.Equal(t, "$tag_1$", dollarQuoteTag("$tag_1$hello$tag_1$", 0))
+	assert.Equal(t, "", dollarQuoteTag("$1", 0))
+	assert.Equal(t, "", dollarQuoteTag("$1$", 0))
+	assert.Equal(t, "", dollarQuoteTag("$bad-tag$", 0))
+	assert.Equal(t, "", dollarQuoteTag("$unclosed", 0))
+	// A '$' right after an identifier character is part of the identifier.
+	assert.Equal(t, "", dollarQuoteTag("x$$", 1))
+	assert.Equal(t, "", dollarQuoteTag("a$b$", 1))
 }
 
 func TestEscapeSQLString(t *testing.T) {
@@ -134,3 +156,99 @@ func TestEscapeSQLIdentifier(t *testing.T) {
 	assert.Equal(t, "mycol", EscapeSQLIdentifier("my\x00col"))
 }
 
+
+func TestSplitSQLQueriesStringLiterals(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected []string
+	}{
+		{
+			"E-string backslash-escaped quote does not hide semicolons",
+			`SELECT E'\'x'; CREATE TABLE t (a INT); SELECT 1, E'\'x'`,
+			[]string{`SELECT E'\'x'`, "CREATE TABLE t (a INT)", `SELECT 1, E'\'x'`},
+		},
+		{
+			"Lowercase e-string",
+			`SELECT e'\\'; SELECT 2`,
+			[]string{`SELECT e'\\'`, "SELECT 2"},
+		},
+		{
+			"Identifier ending in e before a string is not an E-string",
+			`SELECT xe'\'; SELECT 2`,
+			[]string{`SELECT xe'\'`, "SELECT 2"},
+		},
+		{
+			"Dollar signs inside identifiers do not start dollar quotes",
+			"SELECT 1 AS x$$, 'a;b'; SELECT 1 AS a$b$; SELECT $b$;$b$",
+			[]string{"SELECT 1 AS x$$, 'a;b'", "SELECT 1 AS a$b$", "SELECT $b$;$b$"},
+		},
+		{
+			"Plain string backslash is not an escape",
+			`SELECT 'a\'; SELECT 2`,
+			[]string{`SELECT 'a\'`, "SELECT 2"},
+		},
+		{
+			"Dollar-quoted string hides semicolon and quotes",
+			"SELECT $q$ ' ; $q$; CREATE TABLE t (a INT); SELECT $r$ ' $r$",
+			[]string{"SELECT $q$ ' ; $q$", "CREATE TABLE t (a INT)", "SELECT $r$ ' $r$"},
+		},
+		{
+			"Empty dollar tag",
+			"SELECT $$ ; ' $$; SELECT 2",
+			[]string{"SELECT $$ ; ' $$", "SELECT 2"},
+		},
+		{
+			"Dollar tags are case-sensitive",
+			"SELECT $a$ $A$ ; $a$; SELECT 2",
+			[]string{"SELECT $a$ $A$ ; $a$", "SELECT 2"},
+		},
+		{
+			"Positional parameters are not dollar quotes",
+			"SELECT $1, $2; SELECT 3",
+			[]string{"SELECT $1, $2", "SELECT 3"},
+		},
+		{
+			"Quoted identifier containing a single quote",
+			`SELECT 1 AS "it's"; SELECT 2`,
+			[]string{`SELECT 1 AS "it's"`, "SELECT 2"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := SplitSQLQueries(tt.input)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+
+	_, err := SplitSQLQueries("SELECT 1;\nSELECT $a$ ;")
+	assert.ErrorContains(t, err, "unclosed dollar-quoted string starting in line 2")
+	_, err = SplitSQLQueries(`SELECT E'\'`)
+	assert.ErrorContains(t, err, "unclosed single quote starting in line 1")
+}
+
+func TestStripSQLCommentsStringLiterals(t *testing.T) {
+	assert.Equal(t, "SELECT $a$ -- x $a$, 1 \n", StripSQLComments("SELECT $a$ -- x $a$, 1 -- c\n"))
+	assert.Equal(t, `SELECT E'\' /* x */', 1  `, StripSQLComments(`SELECT E'\' /* x */', 1 /* c */`))
+	assert.Equal(t, `SELECT "a--b" `, StripSQLComments(`SELECT "a--b" -- c`))
+	assert.Equal(t, "SELECT 1 \rSELECT 2", StripSQLComments("SELECT 1 -- c\rSELECT 2"))
+}
+
+func TestSQLLexerHelpersBoundsAndLineComments(t *testing.T) {
+	// Out-of-bounds indices must not panic.
+	for _, idx := range []int{-1, 0, 5} {
+		kind, end, closed := SQLQuotedSpan("", idx)
+		assert.Equal(t, SQLQuoteNone, kind)
+		assert.Equal(t, idx, end)
+		assert.False(t, closed)
+		assert.Equal(t, idx, SQLBlockCommentEnd("", idx))
+		assert.Equal(t, idx, SQLLineCommentEnd("", idx))
+	}
+
+	// SQLLineCommentEnd stops before \n or \r, or at EOF.
+	assert.Equal(t, 6, SQLLineCommentEnd("-- abc\nSELECT 1", 0))
+	assert.Equal(t, 6, SQLLineCommentEnd("-- abc\rSELECT 1", 0))
+	assert.Equal(t, 6, SQLLineCommentEnd("-- abc", 0))
+	assert.Equal(t, 0, SQLLineCommentEnd("- not a comment", 0))
+}

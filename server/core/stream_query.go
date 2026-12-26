@@ -80,7 +80,7 @@ func prepareDownloadQuery(
 	variables map[string]any,
 ) (*sqlx.Conn, func(), string, string, string, error) {
 	if queryID == -1 {
-		discConn, discCleanup, err := app.getDashboardConn(ctx)
+		discConn, discInPgTx, discCleanup, err := app.getDashboardConn(ctx, variables)
 		if err != nil {
 			return nil, nil, "", "", "", err
 		}
@@ -105,7 +105,7 @@ func prepareDownloadQuery(
 				return false, err
 			},
 		}
-		discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks)
+		discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks, discInPgTx)
 		if err != nil {
 			discCleanup()
 			return nil, nil, "", "", "", err
@@ -133,13 +133,17 @@ func prepareDownloadQuery(
 		return nil, nil, "", "", "", fmt.Errorf("dashboard '%s' has no query for query index: %d", dashboardID, queryID)
 	}
 	query := sqls[queryID]
-	if !IsAllowedStatement(app, query) {
-		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d", queryID+1)
+	if err := checkDashboardStatement(app, queryID, query); err != nil {
+		return nil, nil, "", "", "", err
 	}
 
-	conn, cleanup, err := app.getDashboardConn(ctx)
+	conn, inPgTx, cleanup, err := app.getDashboardConn(ctx, variables)
 	if err != nil {
 		return nil, nil, "", "", "", err
+	}
+	if inPgTx && isTransactionControlStatement(query) {
+		cleanup()
+		return nil, nil, "", "", "", fmt.Errorf("disallowed SQL statement in query %d: transaction control statements are not allowed while PostgreSQL session variables are enabled", queryID+1)
 	}
 
 	targetReached := false
@@ -158,7 +162,7 @@ func prepareDownloadQuery(
 		},
 	}
 
-	exec, err = newSQLExecRunner(app, ctx, conn, dashboardID, sqls, params, variables, hooks)
+	exec, err = newSQLExecRunner(app, ctx, conn, dashboardID, sqls, params, variables, hooks, inPgTx)
 	if err != nil {
 		cleanup()
 		return nil, nil, "", "", "", fmt.Errorf("failed to get variable prefix: %w", err)
@@ -221,8 +225,8 @@ func StreamSQLToCSV(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
-	if !IsAllowedStatement(app, sqlQuery) {
-		return fmt.Errorf("disallowed SQL statement")
+	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
+		return err
 	}
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
@@ -284,8 +288,8 @@ func StreamSQLToJSON(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
-	if !IsAllowedStatement(app, sqlQuery) {
-		return fmt.Errorf("disallowed SQL statement")
+	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
+		return err
 	}
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
@@ -540,6 +544,9 @@ func StreamQueryXLSX(
 		if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
 			if rows != nil {
 				_ = rows.Close()
+			}
+			if err != nil {
+				return fmt.Errorf("error executing query: %w", err)
 			}
 			return fmt.Errorf("Error cleaning up vars in query %d: %v", queryID, cleanupErr)
 		}
@@ -804,7 +811,7 @@ func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []s
 	}
 
 	var err error
-	exec, err = newSQLExecRunner(app, ctx, conn, "", sqlQueries, queryParams, variables, hooks)
+	exec, err = newSQLExecRunner(app, ctx, conn, "", sqlQueries, queryParams, variables, hooks, false)
 	if err != nil {
 		return "", "", err
 	}

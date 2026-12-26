@@ -56,7 +56,15 @@ declare module "@tanstack/react-router" {
         localStorage.setItem(localStorageJwtKey, token);
         localStorage.removeItem(localStorageTokenKey);
         localStorage.removeItem(localStorageVariablesKey);
-        window.history.replaceState({}, "", cleanUrl);
+        try {
+          window.history.replaceState({}, "", cleanUrl);
+        } catch {
+          try {
+            window.history.replaceState({}, "", window.shaper.defaultBaseUrl || "/");
+          } catch {
+            window.location.hash = "";
+          }
+        }
       }
     }
 

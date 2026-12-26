@@ -92,7 +92,9 @@ DropdownMenuSubMenuContent.displayName = "DropdownMenuSubMenuContent";
 
 const DropdownMenuContent = React.forwardRef<
   React.ElementRef<typeof DropdownMenuPrimitives.Content>,
-  React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitives.Content>
+  React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitives.Content> & {
+    container?: HTMLElement | null;
+  }
 >(
   (
     {
@@ -101,40 +103,48 @@ const DropdownMenuContent = React.forwardRef<
       collisionPadding = 8,
       align = "center",
       loop = true,
+      container,
       ...props
     },
     forwardedRef,
-  ) => (
-    <DropdownMenuPrimitives.Portal container={document.querySelector(".shaper-scope")}>
-      <DropdownMenuPrimitives.Content
-        ref={forwardedRef}
-        className={cx(
-          // base
-          "relative z-50 overflow-y-auto overflow-x-hidden rounded-md border p-1 shadow-xl shadow-black/[2.5%]",
-          // widths
-          "min-w-48",
-          // heights
-          "max-h-[var(--radix-popper-available-height)]",
-          // background color
-          "bg-cbg dark:bg-dbg",
-          // text color
-          "text-ctext dark:text-dtext",
-          // border color
-          "border-cb dark:border-db",
-          // transition
-          "will-change-[transform,opacity]",
-          "data-[state=closed]:animate-hide",
-          "data-[side=bottom]:animate-slideDownAndFade data-[side=left]:animate-slideLeftAndFade data-[side=right]:animate-slideRightAndFade data-[side=top]:animate-slideUpAndFade",
-          className,
-        )}
-        sideOffset={sideOffset}
-        align={align}
-        collisionPadding={collisionPadding}
-        loop={loop}
-        {...props}
-      />
-    </DropdownMenuPrimitives.Portal>
-  ),
+  ) => {
+    let portalContainer = container;
+    if (portalContainer === undefined && typeof document !== "undefined") {
+      const scope = document.querySelector(".shaper-scope") as HTMLElement | null;
+      portalContainer = scope === document.documentElement ? document.body : scope;
+    }
+    return (
+      <DropdownMenuPrimitives.Portal container={portalContainer ?? undefined}>
+        <DropdownMenuPrimitives.Content
+          ref={forwardedRef}
+          className={cx(
+            // base
+            "relative z-50 overflow-y-auto overflow-x-hidden rounded-md border p-1 shadow-xl shadow-black/[2.5%]",
+            // widths
+            "min-w-48",
+            // heights
+            "max-h-[var(--radix-popper-available-height)]",
+            // background color
+            "bg-cbg dark:bg-dbg",
+            // text color
+            "text-ctext dark:text-dtext",
+            // border color
+            "border-cb dark:border-db",
+            // transition
+            "will-change-[transform,opacity]",
+            "data-[state=closed]:animate-hide",
+            "data-[side=bottom]:animate-slideDownAndFade data-[side=left]:animate-slideLeftAndFade data-[side=right]:animate-slideRightAndFade data-[side=top]:animate-slideUpAndFade",
+            className,
+          )}
+          sideOffset={sideOffset}
+          align={align}
+          collisionPadding={collisionPadding}
+          loop={loop}
+          {...props}
+        />
+      </DropdownMenuPrimitives.Portal>
+    );
+  },
 );
 DropdownMenuContent.displayName = "DropdownMenuContent";
 

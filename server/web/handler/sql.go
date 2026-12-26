@@ -48,11 +48,11 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 				}{Error: "Only one SQL query is allowed"}, "  ")
 		}
 
-		if !core.IsAllowedStatement(app, queries[0]) {
+		if err := core.ValidateDashboardStatement(app, queries[0]); err != nil {
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
 					Error string `json:"error"`
-				}{Error: "disallowed SQL statement"}, "  ")
+				}{Error: err.Error()}, "  ")
 		}
 
 		// Set headers for CSV file download

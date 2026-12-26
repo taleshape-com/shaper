@@ -37,16 +37,18 @@ type App struct {
 	DuckDBSecretDir             string
 	AllowedDuckDBExtensions     []string
 	NoDuckDBCommunityExtensions bool
-	InitSQL                     string
-	Logger                      *slog.Logger
-	LoginRequired               bool
-	BasePath                    string
-	SSOLoginURL                 string
-	AdminEmail                  string
-	AdminPassword               string
-	JWTSecret                   []byte
-	JWTSecretStatic             bool
-	APIToken                    string
+	// BlockedDuckDBFunctions are additional functions dashboards may not call.
+	BlockedDuckDBFunctions []string
+	InitSQL                string
+	Logger                 *slog.Logger
+	LoginRequired          bool
+	BasePath               string
+	SSOLoginURL            string
+	AdminEmail             string
+	AdminPassword          string
+	JWTSecret              []byte
+	JWTSecretStatic        bool
+	APIToken               string
 
 	JWTExp                     time.Duration
 	SessionExp                 time.Duration
@@ -85,7 +87,10 @@ type App struct {
 	TaskBroadcastSubject       string
 	TaskBroadcastSubscription  *nats.Subscription
 	TaskTimers                 map[string]*time.Timer
-	InternalDBName             string
+	InternalDBName              string
+	NoPgSessionVars             bool
+	PgSessionVarsPrefix         string
+	AllowedSQLFunctions         []string
 }
 
 func New(
@@ -134,6 +139,10 @@ func New(
 	apiToken string,
 	adminEmail string,
 	adminPassword string,
+	noPgSessionVars bool,
+	pgSessionVarsPrefix string,
+	allowedSQLFunctions string,
+	blockedDuckDBFunctions string,
 ) (*App, error) {
 	if adminEmail != "" && ssoLoginURL != "" {
 		return nil, fmt.Errorf("cannot set admin-email and sso-login-url at the same time")
@@ -157,6 +166,11 @@ func New(
 		if ssoLoginURL == "" && (adminEmail == "" || adminPassword == "") {
 			return nil, fmt.Errorf("api-token requires either sso-login-url or both admin-email and admin-password to be set")
 		}
+	}
+
+	validPgPrefix, err := ValidatePgSessionVarsPrefix(pgSessionVarsPrefix)
+	if err != nil {
+		return nil, err
 	}
 
 	logger.Info("Setting up SQLite")
@@ -198,6 +212,12 @@ func New(
 
 			if _, err := conn.ExecContext(context.Background(), varPrefix+initSQL); err != nil {
 				return nil, fmt.Errorf("failed to execute init-sql: %w", err)
+			}
+		}
+
+		if !noPgSessionVars {
+			if err := disablePgCtidScanIfAvailable(context.Background(), duckDbx); err != nil {
+				return nil, fmt.Errorf("failed to configure PostgreSQL session variables: %w", err)
 			}
 		}
 
@@ -248,6 +268,9 @@ func New(
 	if noDuckDBCommunityExtensions {
 		logger.Info("DuckDB community extensions disabled.")
 	}
+	if noPgSessionVars {
+		logger.Info("Automatic PostgreSQL session variable propagation disabled.")
+	}
 	var allowedExts []string
 	if allowedDuckDBExtensions != "" {
 		for _, ext := range strings.Split(allowedDuckDBExtensions, ",") {
@@ -257,6 +280,25 @@ func New(
 			}
 		}
 		logger.Info("DuckDB allowed extensions configured", slog.Any("extensions", allowedExts))
+	}
+	var allowedSQLFuncs []string
+	if allowedSQLFunctions != "" {
+		for _, fn := range strings.Split(allowedSQLFunctions, ",") {
+			trimmed := strings.ToLower(strings.TrimSpace(fn))
+			if trimmed != "" {
+				allowedSQLFuncs = append(allowedSQLFuncs, trimmed)
+			}
+		}
+		if len(allowedSQLFuncs) > 0 {
+			logger.Warn("DEPRECATED: --allowed-sql-functions is set; allowing blocked SQL functions weakens dashboard SQL validation and will be removed in a future release", slog.Any("functions", allowedSQLFuncs))
+		}
+	}
+	blockedSQLFuncs, err := ParseBlockedDuckDBFunctions(blockedDuckDBFunctions)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --blocked-duckdb-functions: %w", err)
+	}
+	if len(blockedSQLFuncs) > 0 {
+		logger.Info("Blocked DuckDB functions configured", slog.Any("functions", blockedSQLFuncs))
 	}
 
 	app := &App{
@@ -270,6 +312,7 @@ func New(
 		DuckDBSecretDir:             duckDBSecretDir,
 		AllowedDuckDBExtensions:     allowedExts,
 		NoDuckDBCommunityExtensions: noDuckDBCommunityExtensions,
+		BlockedDuckDBFunctions:      blockedSQLFuncs,
 		InitSQL:                     initSQL,
 		Logger:                      logger,
 		LoginRequired:               loginRequired,
@@ -308,6 +351,9 @@ func New(
 		TaskBroadcastSubject:        taskBroadcastSubject,
 		TaskTimers:                  make(map[string]*time.Timer),
 		InternalDBName:              internalDBName,
+		NoPgSessionVars:             noPgSessionVars,
+		PgSessionVarsPrefix:         validPgPrefix,
+		AllowedSQLFunctions:         allowedSQLFuncs,
 	}
 	return app, nil
 }
@@ -418,6 +464,13 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 		}
 	}
 
+	if !app.NoPgSessionVars {
+		if err := disablePgCtidScanIfAvailable(ctx, dbx); err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("failed to configure PostgreSQL session variables: %w", err)
+		}
+	}
+
 	if _, err := dbx.Exec("SET lock_configuration = true"); err != nil {
 		cleanup()
 		return nil, nil, fmt.Errorf("failed to lock configuration: %w", err)
@@ -445,10 +498,12 @@ func (app *App) Init(nc *nats.Conn) error {
 
 	if app.AdminEmail != "" && app.AdminPassword != "" {
 		_, err := CreateAdminUser(app, context.Background(), app.AdminEmail, app.AdminPassword, "")
-		if err != nil && !errors.Is(err, ErrUserSetupCompleted) {
-			return fmt.Errorf("failed to create initial admin user: %w", err)
-		}
-		if err == nil {
+		if err != nil {
+			if !errors.Is(err, ErrUserSetupCompleted) {
+				return fmt.Errorf("failed to create initial admin user: %w", err)
+			}
+			logIgnoredAdminFlags(app, context.Background())
+		} else {
 			app.Logger.Info("Created initial admin user", slog.String("email", app.AdminEmail))
 		}
 	}
@@ -785,6 +840,19 @@ func (app *App) IsExtensionAllowed(name string) bool {
 		return true
 	}
 	for _, allowed := range app.AllowedDuckDBExtensions {
+		if strings.ToLower(strings.TrimSpace(allowed)) == clean {
+			return true
+		}
+	}
+	return false
+}
+
+func (app *App) IsSQLFunctionAllowed(name string) bool {
+	if app == nil || len(app.AllowedSQLFunctions) == 0 {
+		return false
+	}
+	clean := strings.ToLower(strings.TrimSpace(name))
+	for _, allowed := range app.AllowedSQLFunctions {
 		if strings.ToLower(strings.TrimSpace(allowed)) == clean {
 			return true
 		}
