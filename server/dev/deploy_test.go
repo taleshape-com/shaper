@@ -136,9 +136,13 @@ func TestDeployOnStartup(t *testing.T) {
 	ctx := context.Background()
 
 	// Test 1: non-existent directory
-	err := DeployOnStartup(ctx, app, "/non/existent/dir/path/xyz")
+	missingDir := filepath.Join(t.TempDir(), "non-existent", "dir")
+	err := DeployOnStartup(ctx, app, missingDir)
 	if err == nil {
 		t.Fatalf("expected error for non-existent directory")
+	}
+	if _, statErr := os.Stat(missingDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected non-existent deploy directory not to be created")
 	}
 
 	// Test 2: valid directory with a dashboard

@@ -26,8 +26,12 @@ const (
 )
 
 func DeployOnStartup(ctx context.Context, app *core.App, deployDir string) error {
-	if err := ensureDirExists(deployDir); err != nil {
+	stat, err := os.Stat(deployDir)
+	if err != nil {
 		return fmt.Errorf("deploy directory error: %w", err)
+	}
+	if !stat.IsDir() {
+		return fmt.Errorf("deploy directory error: %s is not a directory", deployDir)
 	}
 
 	logger := app.Logger
