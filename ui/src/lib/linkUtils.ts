@@ -32,11 +32,14 @@ export const isSafeUrl = (url: string): boolean => {
   // Validate protocols using WHATWG URL parser
   try {
     const parsed = new URL(trimmed);
+    if (parsed.protocol === "mailto:") {
+      return true;
+    }
     return (
-      (parsed.protocol === "https:" ||
-        parsed.protocol === "http:" ||
-        parsed.protocol === "mailto:") &&
-      Boolean(parsed.hostname || parsed.protocol === "mailto:")
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
     );
   } catch {
     return false;
@@ -99,6 +102,18 @@ export const trimBareUrl = (rawUrl: string): { url: string; trailing: string } =
   let trailing = "";
   const trailingPunctuation = /[.,:;!?'"”’>]$/;
 
+  let openParens = 0;
+  let closeParens = 0;
+  let openBrackets = 0;
+  let closeBrackets = 0;
+  for (let i = 0; i < url.length; i++) {
+    const ch = url[i];
+    if (ch === "(") openParens++;
+    else if (ch === ")") closeParens++;
+    else if (ch === "[") openBrackets++;
+    else if (ch === "]") closeBrackets++;
+  }
+
   while (url.length > 0) {
     if (trailingPunctuation.test(url)) {
       trailing = url.slice(-1) + trailing;
@@ -106,24 +121,18 @@ export const trimBareUrl = (rawUrl: string): { url: string; trailing: string } =
       continue;
     }
     // Check if ending with ')' and parens in url are unbalanced
-    if (url.endsWith(")")) {
-      const openParens = (url.match(/\(/g) || []).length;
-      const closeParens = (url.match(/\)/g) || []).length;
-      if (closeParens > openParens) {
-        trailing = url.slice(-1) + trailing;
-        url = url.slice(0, -1);
-        continue;
-      }
+    if (url.endsWith(")") && closeParens > openParens) {
+      closeParens--;
+      trailing = ")" + trailing;
+      url = url.slice(0, -1);
+      continue;
     }
     // Check if ending with ']' and brackets in url are unbalanced
-    if (url.endsWith("]")) {
-      const openBrackets = (url.match(/\[/g) || []).length;
-      const closeBrackets = (url.match(/\]/g) || []).length;
-      if (closeBrackets > openBrackets) {
-        trailing = url.slice(-1) + trailing;
-        url = url.slice(0, -1);
-        continue;
-      }
+    if (url.endsWith("]") && closeBrackets > openBrackets) {
+      closeBrackets--;
+      trailing = "]" + trailing;
+      url = url.slice(0, -1);
+      continue;
     }
     break;
   }
@@ -135,7 +144,8 @@ export const trimBareUrl = (rawUrl: string): { url: string; trailing: string } =
 // Handles balanced single-level parens inside markdown URLs like (https://en.wikipedia.org/wiki/Go_(programming_language))
 const TOKEN_REGEX = /(\n)|\[([^\]]*)\]\(((?:[^\s()]|\([^\s()]+\))+)\)(?:\{([^{}]+)\})?|(https?:\/\/[^\s<]+)/g;
 
-export const FAST_CHECK_REGEX = /https?:\/\/|\[[^\]]*\]\([^)\s]+\)|\n/;
+// Strictly O(N) linear pre-check to avoid quadratic backtracking on malformed `[...](...` inputs.
+export const FAST_CHECK_REGEX = /https?:\/\/|\]\([^\s)]|\n/;
 
 export interface TextPart {
   type: "text" | "url" | "linebreak";
