@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -125,7 +124,7 @@ A live-preview automatically opens in your browser.
 The filename before the .dashboard.sql extension is the dashboard name.
 Create sub-directories to organize dashboards into folders.`)
 
-	if err := notify.Watch(path.Join(absWatchDir, "..."), c, notify.Create, notify.Write); err != nil {
+	if err := notify.Watch(filepath.Join(absWatchDir, "..."), c, notify.Create, notify.Write); err != nil {
 		return nil, err
 	}
 
@@ -182,10 +181,9 @@ func (d *Dev) handleAppFile(absWatchDir, p string) {
 		return
 	}
 
-	// TODO: on windows need to convert \ to /
-	fPath, found := strings.CutPrefix(path.Dir(p), absWatchDir)
-	if !found {
-		fmt.Printf("ERROR: Failed removing prefix '%s' from dir %s\n", absWatchDir, path.Dir(p))
+	fPath, err := relativeWatchFolderPath(absWatchDir, p)
+	if err != nil {
+		fmt.Printf("ERROR: Failed removing prefix '%s' from dir %s: %s\n", absWatchDir, filepath.Dir(p), err)
 		return
 	}
 
@@ -193,9 +191,10 @@ func (d *Dev) handleAppFile(absWatchDir, p string) {
 	if isTask {
 		suffix = TASK_SUFFIX
 	}
-	name, found := strings.CutSuffix(path.Base(p), suffix)
+	baseName := filepath.Base(p)
+	name, found := strings.CutSuffix(baseName, suffix)
 	if !found {
-		fmt.Printf("ERROR: Failed removing suffix '%s' from file name '%s'\n", suffix, path.Base(p))
+		fmt.Printf("ERROR: Failed removing suffix '%s' from file name '%s'\n", suffix, baseName)
 		return
 	}
 
@@ -447,11 +446,31 @@ type AppMetadata struct {
 	SyncTimestamp *time.Time
 }
 
+// relativeWatchFolderPath returns the slash-normalized folder path of filePath
+// relative to absWatchDir: "" for files directly inside absWatchDir, or "/sub/dir"
+// for files in subdirectories.
+func relativeWatchFolderPath(absWatchDir, filePath string) (string, error) {
+	relDir, err := filepath.Rel(absWatchDir, filepath.Dir(filePath))
+	if err != nil {
+		return "", err
+	}
+	if relDir == ".." || strings.HasPrefix(relDir, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path %s is outside watch directory %s", filePath, absWatchDir)
+	}
+	if relDir == "." {
+		return "", nil
+	}
+	return "/" + filepath.ToSlash(relDir), nil
+}
+
 // extractAppMetadata reads the leading comments from the file content to extract the Shaper ID and Sync Timestamp.
 func extractAppMetadata(content string) AppMetadata {
 	var meta AppMetadata
 	lines := strings.Split(content, "\n")
 	for _, line := range lines {
+		// Strip trailing CR so CRLF files on Windows parse cleanly while preserving
+		// trailing space/tab validation.
+		line = strings.TrimSuffix(line, "\r")
 		// Use raw line for prefix matching to catch trailing spaces correctly
 		if strings.HasPrefix(line, shaperIDPrefix) {
 			id := strings.TrimPrefix(line, shaperIDPrefix)

@@ -136,9 +136,13 @@ func TestDeployOnStartup(t *testing.T) {
 	ctx := context.Background()
 
 	// Test 1: non-existent directory
-	err := DeployOnStartup(ctx, app, "/non/existent/dir/path/xyz")
+	missingDir := filepath.Join(t.TempDir(), "non-existent", "dir")
+	err := DeployOnStartup(ctx, app, missingDir)
 	if err == nil {
 		t.Fatalf("expected error for non-existent directory")
+	}
+	if _, statErr := os.Stat(missingDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected non-existent deploy directory not to be created")
 	}
 
 	// Test 2: valid directory with a dashboard
@@ -1062,6 +1066,33 @@ func TestDeployOnStartup_WaitsForNATSStateReplayIntoFreshSQLite(t *testing.T) {
 	}
 	if len(after) != extraDashboards+2 { // dash_sales + dash_sales-conflict-1 + extras
 		t.Errorf("expected %d apps after deploy, got %d", extraDashboards+2, len(after))
+	}
+}
+
+func TestStripAppMetadataAndAppsDifferCRLF(t *testing.T) {
+	localCRLF := "-- shaperid:dash1\r\n-- shapersync:2026-01-01T00:00:00Z\r\n\r\nSELECT 1;\r\nSELECT 2;\r\n"
+	stripped := stripAppMetadata(localCRLF)
+	want := "SELECT 1;\nSELECT 2;\n"
+	if stripped != want {
+		t.Fatalf("stripAppMetadata(CRLF) = %q, want %q", stripped, want)
+	}
+
+	localApp := LocalApp{
+		ID:      "dash1",
+		Name:    "Sales",
+		Type:    "dashboard",
+		Path:    "/",
+		Content: localCRLF,
+	}
+	remoteApp := api.App{
+		ID:      "dash1",
+		Name:    "Sales",
+		Type:    "dashboard",
+		Path:    "/",
+		Content: "SELECT 1;\nSELECT 2;\n",
+	}
+	if appsDiffer(localApp, remoteApp) {
+		t.Fatal("expected CRLF local content and LF remote content not to differ")
 	}
 }
 

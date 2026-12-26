@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"shaper/server/api"
 	"strings"
 	"syscall"
@@ -95,10 +96,11 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 			suffix = TASK_SUFFIX
 		}
 		relFilePath := filepath.Join(strings.TrimPrefix(app.Path, "/"), sanitizeFileName(app.Name)+suffix)
-		if existingName, exists := seenPaths[relFilePath]; exists {
+		pathKey := canonicalPathKey(relFilePath)
+		if existingName, exists := seenPaths[pathKey]; exists {
 			return fmt.Errorf("duplicate app name %q in folder %q (conflicts with %q) - please rename one of them before pulling", app.Name, app.Path, existingName)
 		}
-		seenPaths[relFilePath] = app.Name
+		seenPaths[pathKey] = app.Name
 
 		localPath, existsLocally := localIDs[app.ID]
 
@@ -284,6 +286,17 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 		}
 
 		if actualPath != expectedPath {
+			if isSameFile(actualPath, expectedPath) {
+				// Case-only rename on a case-insensitive filesystem (e.g. Windows NTFS / macOS APFS):
+				// writeAppFile overwrote the existing file, so rename it to update casing instead of deleting it.
+				if err := os.Rename(actualPath, expectedPath); err != nil {
+					fmt.Printf("ERROR: Failed to rename app file '%s' to '%s': %s\n", actualPath, expectedPath, err)
+					deleteErrors = append(deleteErrors, err)
+				} else {
+					fmt.Printf("Renamed app file: %s -> %s\n", actualPath, expectedPath)
+				}
+				continue
+			}
 			// App was moved/renamed remotely, delete OLD local file path.
 			// The new file path has already been written by the write loop above.
 			if err := os.Remove(actualPath); err != nil {
@@ -421,10 +434,72 @@ func extractShaperID(content string) string {
 }
 
 func sanitizeFileName(name string) string {
+	return sanitizeFileNameForOS(name, runtime.GOOS)
+}
+
+var windowsReservedNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM1": {}, "COM2": {}, "COM3": {}, "COM4": {}, "COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
+func sanitizeFileNameForOS(name, goos string) string {
 	// Escape slashes and backslashes to prevent path traversal
 	name = strings.ReplaceAll(name, "/", "_")
 	name = strings.ReplaceAll(name, "\\", "_")
-	return name
+	if goos != "windows" {
+		return name
+	}
+
+	var sb strings.Builder
+	sb.Grow(len(name))
+	for _, r := range name {
+		switch {
+		case r < 0x20:
+			sb.WriteByte('_')
+		case r == '<' || r == '>' || r == ':' || r == '"' || r == '|' || r == '?' || r == '*':
+			sb.WriteByte('_')
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	sanitized := strings.TrimRight(sb.String(), " .")
+	if sanitized == "" {
+		sanitized = "_"
+	}
+	// Windows forbids reserved device names even with extensions (e.g. CON.dashboard.sql)
+	base := sanitized
+	if dot := strings.IndexByte(base, '.'); dot != -1 {
+		base = base[:dot]
+	}
+	if _, reserved := windowsReservedNames[strings.ToUpper(base)]; reserved {
+		sanitized = "_" + sanitized
+	}
+	return sanitized
+}
+
+func canonicalPathKey(p string) string {
+	return canonicalPathKeyForOS(p, runtime.GOOS)
+}
+
+func canonicalPathKeyForOS(p, goos string) string {
+	cleaned := filepath.Clean(p)
+	if goos == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func isSameFile(pathA, pathB string) bool {
+	infoA, err := os.Stat(pathA)
+	if err != nil {
+		return false
+	}
+	infoB, err := os.Stat(pathB)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
 }
 
 func validateInsideBaseDir(baseDir, targetPath string) error {
@@ -468,6 +543,10 @@ func getExpectedFilePath(baseDir string, app api.App) (string, error) {
 	fileName := sanitizeFileName(app.Name) + suffix
 	filePath := filepath.Join(dirPath, fileName)
 
+	if err := validateInsideBaseDir(baseDir, filePath); err != nil {
+		return "", err
+	}
+
 	// Convert to absolute path for comparison
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
@@ -501,6 +580,10 @@ func writeAppFile(baseDir string, app api.App) error {
 	}
 	fileName := sanitizeFileName(app.Name) + suffix
 	filePath := filepath.Join(dirPath, fileName)
+
+	if err := validateInsideBaseDir(baseDir, filePath); err != nil {
+		return err
+	}
 
 	meta := extractAppMetadata(app.Content)
 	if meta.ID == "" {

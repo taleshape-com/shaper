@@ -40,6 +40,16 @@ func TestHasLeadingShaperIDComment(t *testing.T) {
 			content:  "-- shaperid:ckb0example12345678901234 extra\nselect 1",
 			expected: false,
 		},
+		{
+			name:     "valid comment with CRLF newline",
+			content:  "-- shaperid:ckb0example12345678901234\r\nselect 1\r\n",
+			expected: true,
+		},
+		{
+			name:     "comment with trailing spaces before CRLF is invalid",
+			content:  "-- shaperid:ckb0example12345678901234   \r\nselect 1\r\n",
+			expected: false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -150,5 +160,43 @@ func TestEnsureShaperIDsForDir(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(content), "-- shaperid:") {
 		t.Fatalf("expected ensured file to start with shaper ID comment, got %q", string(content))
+	}
+}
+
+func TestExtractAppMetadataCRLF(t *testing.T) {
+	content := "-- shaperid:abc123\r\n-- shapersync:2026-01-02T03:04:05Z\r\n\r\nSELECT 1;\r\n"
+	meta := extractAppMetadata(content)
+	if meta.ID != "abc123" {
+		t.Fatalf("expected ID 'abc123', got %q", meta.ID)
+	}
+	if meta.SyncTimestamp == nil || meta.SyncTimestamp.Format("2006-01-02T15:04:05Z") != "2026-01-02T03:04:05Z" {
+		t.Fatalf("expected parsed SyncTimestamp, got %v", meta.SyncTimestamp)
+	}
+}
+
+func TestRelativeWatchFolderPath(t *testing.T) {
+	watchDir := t.TempDir()
+
+	rootFile := filepath.Join(watchDir, "sales.dashboard.sql")
+	got, err := relativeWatchFolderPath(watchDir, rootFile)
+	if err != nil {
+		t.Fatalf("unexpected error for root file: %v", err)
+	}
+	if got != "" {
+		t.Fatalf("expected empty folder path for root file, got %q", got)
+	}
+
+	nestedFile := filepath.Join(watchDir, "team", "q1", "sales.dashboard.sql")
+	got, err = relativeWatchFolderPath(watchDir, nestedFile)
+	if err != nil {
+		t.Fatalf("unexpected error for nested file: %v", err)
+	}
+	if got != "/team/q1" {
+		t.Fatalf("expected '/team/q1', got %q", got)
+	}
+
+	outsideFile := filepath.Join(filepath.Dir(watchDir), "other", "sales.dashboard.sql")
+	if _, err := relativeWatchFolderPath(watchDir, outsideFile); err == nil {
+		t.Fatal("expected error for file outside watch directory")
 	}
 }
