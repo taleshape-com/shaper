@@ -412,6 +412,22 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 					Error string `json:"error"`
 				}{Error: err.Error()}, "  ")
 			}
+			if errors.Is(err, core.ErrQueryTimeout) {
+				c.Logger().Error("dashboard query timed out:", slog.Any("error", err))
+				return c.JSONPretty(http.StatusRequestTimeout, struct {
+					Error string `json:"error"`
+				}{Error: core.ErrQueryTimeout.Error()}, "  ")
+			}
+			if errors.Is(err, core.ErrQueryResultTooLarge) {
+				c.Logger().Error("dashboard query result too large:", slog.Any("error", err))
+				errMsg := err.Error()
+				if hasId && !strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
+					errMsg = core.ErrQueryResultTooLarge.Error()
+				}
+				return c.JSONPretty(http.StatusRequestEntityTooLarge, struct {
+					Error string `json:"error"`
+				}{Error: errMsg}, "  ")
+			}
 			c.Logger().Error("error getting dashboard:", slog.Any("error", err))
 			// If the JWT is restricted to a dashboardId, we don't return the actual error to the client.
 			// But if the JWT is generic, we return it.
@@ -879,8 +895,8 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 	// Disable caching so CDNs and browsers never cache authenticated download responses or one-time URLs
 	c.Response().Header().Set("Cache-Control", "private, no-store")
 
-	// Create a writer that writes to the response
-	writer := c.Response().Writer
+	// Pass c.Response() (not c.Response().Writer) so Echo tracks Committed accurately
+	writer := c.Response()
 
 	var streamErr error
 	switch fileType {
@@ -949,15 +965,33 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 			c.Logger().Error("streaming error after response started:", slog.Any("error", streamErr))
 			return streamErr
 		}
-		// If headers haven't been sent yet, return JSON error
+		// If headers haven't been sent yet, clear download headers and return JSON error
+		c.Response().Header().Del(echo.HeaderContentDisposition)
+		c.Response().Header().Del("Transfer-Encoding")
 		c.Logger().Error("error downloading file:", slog.Any("error", streamErr))
+		statusCode := http.StatusInternalServerError
 		errMsg := streamErr.Error()
-		if hasId && !strings.HasPrefix(intent.DashboardID, core.TMP_DASHBOARD_PREFIX) {
+		if errors.Is(streamErr, core.ErrQueryTimeout) {
+			statusCode = http.StatusRequestTimeout
+			errMsg = core.ErrQueryTimeout.Error()
+		} else if errors.Is(streamErr, core.ErrDownloadTooLarge) || errors.Is(streamErr, core.ErrDownloadTooManyRows) || errors.Is(streamErr, core.ErrQueryResultTooLarge) {
+			statusCode = http.StatusRequestEntityTooLarge
+			if hasId && !strings.HasPrefix(intent.DashboardID, core.TMP_DASHBOARD_PREFIX) {
+				switch {
+				case errors.Is(streamErr, core.ErrDownloadTooManyRows):
+					errMsg = core.ErrDownloadTooManyRows.Error()
+				case errors.Is(streamErr, core.ErrDownloadTooLarge):
+					errMsg = core.ErrDownloadTooLarge.Error()
+				default:
+					errMsg = core.ErrQueryResultTooLarge.Error()
+				}
+			}
+		} else if hasId && !strings.HasPrefix(intent.DashboardID, core.TMP_DASHBOARD_PREFIX) {
 			errMsg = "error downloading file"
 		}
 		// TODO: since these downloads are handled by the browser, the user won't see the JSON. The browser doesn't even load the body for error responses here. need some better experience for errors for downloads. maybe we have to go back to doing downloads via JS?
 		return c.JSONPretty(
-			http.StatusInternalServerError,
+			statusCode,
 			struct {
 				Error string `json:"error"`
 			}{Error: errMsg},

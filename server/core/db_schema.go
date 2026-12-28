@@ -167,6 +167,9 @@ func InitSQLite(sdb *sqlx.DB) error {
 	if err := migrateInvitesTable(sdb); err != nil {
 		return fmt.Errorf("error migrating invites table: %w", err)
 	}
+	if err := migrateUsersTable(sdb); err != nil {
+		return fmt.Errorf("error migrating users table: %w", err)
+	}
 
 	// Create task_runs table
 	_, err = sdb.Exec(`
@@ -221,6 +224,81 @@ func migrateInvitesTable(sdb *sqlx.DB) error {
 		if _, err := tx.Exec(`UPDATE invites SET code_hash = $1 WHERE code_hash = $2`, hashInviteCode(c), c); err != nil {
 			return err
 		}
+	}
+
+	return tx.Commit()
+}
+
+func migrateUsersTable(sdb *sqlx.DB) error {
+	tx, err := sdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Clean up any pre-existing duplicate active users for the same normalized email,
+	// preserving the oldest active row (smallest rowid, matching Login's resolution order)
+	// before enforcing the partial unique index.
+	var dupIDs []string
+	rows, err := tx.Query(`
+		SELECT id FROM users
+		WHERE deleted_at IS NULL
+		AND rowid NOT IN (
+			SELECT MIN(rowid)
+			FROM users
+			WHERE deleted_at IS NULL
+			GROUP BY lower(trim(email))
+		)
+	`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		dupIDs = append(dupIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, id := range dupIDs {
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = $1`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM invites WHERE created_by = $1`, (&Actor{Type: ActorUser, ID: id}).String()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			`UPDATE users SET deleted_at = CURRENT_TIMESTAMP, deleted_by = 'migration:dedup_email' WHERE id = $1 AND deleted_at IS NULL`,
+			id,
+		); err != nil {
+			return err
+		}
+	}
+
+	// Normalize remaining active user emails so exact-match lookups (e.g. Login)
+	// remain consistent with idx_users_active_email.
+	if _, err := tx.Exec(`
+		UPDATE users
+		SET email = lower(trim(email))
+		WHERE deleted_at IS NULL
+		AND email != lower(trim(email))
+	`); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_users_active_email
+		ON users (lower(trim(email)))
+		WHERE deleted_at IS NULL
+	`); err != nil {
+		return err
 	}
 
 	return tx.Commit()

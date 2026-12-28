@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"shaper/server/core"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestTokenAuth_DashboardIDRestriction(t *testing.T) {
@@ -1496,3 +1498,91 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 	})
 }
 
+func TestLogin_NoAccountEnumeration(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+
+	pwHash, err := bcrypt.GenerateFromPassword([]byte("CorrectPass123!"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatalf("failed to hash password: %v", err)
+	}
+	if _, err := app.Sqlite.Exec(`
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-enum-active', 'alice@example.com', 'Alice', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at, deleted_at)
+		VALUES ('u-enum-deleted', 'deleted@example.com', 'Deleted', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-enum-nopw', 'nopw@example.com', 'NoPW', NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+	`, string(pwHash), string(pwHash)); err != nil {
+		t.Fatalf("failed to seed users: %v", err)
+	}
+
+	h := Login(app, nil)
+	callLogin := func(email, password string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{
+			"email":    email,
+			"password": password,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		if err := h(e.NewContext(req, rec)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		return rec
+	}
+
+	longPassword := strings.Repeat("x", 100)
+	cases := []struct {
+		name     string
+		email    string
+		password string
+	}{
+		{"unknown email", "does-not-exist@example.com", "wrong-password"},
+		{"existing email wrong password", "alice@example.com", "wrong-password"},
+		{"existing email uppercase wrong password", "ALICE@EXAMPLE.COM", "wrong-password"},
+		{"existing email >72-byte password", "alice@example.com", longPassword},
+		{"unknown email >72-byte password", "does-not-exist@example.com", longPassword},
+		{"soft-deleted user right password", "deleted@example.com", "CorrectPass123!"},
+		{"null password_hash user", "nopw@example.com", "wrong-password"},
+		{"malformed password_hash user", "test@example.com", "wrong-password"},
+		{"existing email empty password", "alice@example.com", ""},
+		{"unknown email empty password", "does-not-exist@example.com", ""},
+	}
+
+	var expectedBody string
+	for _, tc := range cases {
+		rec := callLogin(tc.email, tc.password)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: expected 401, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+		var res map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("%s: failed to unmarshal response: %v", tc.name, err)
+		}
+		if res["error"] != "Invalid email or password" {
+			t.Errorf("%s: expected generic error message, got %q", tc.name, res["error"])
+		}
+		if expectedBody == "" {
+			expectedBody = rec.Body.String()
+		} else if rec.Body.String() != expectedBody {
+			t.Errorf("%s: response body %q differs from %q", tc.name, rec.Body.String(), expectedBody)
+		}
+	}
+
+	// Internal DB errors must return 500 with a generic message, never leaking raw SQL errors
+	if _, err := app.Sqlite.Exec(`DROP TABLE sessions; DROP TABLE users`); err != nil {
+		t.Fatalf("failed to drop users table: %v", err)
+	}
+	recErr := callLogin("alice@example.com", "wrong-password")
+	if recErr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 on DB error, got %d: %s", recErr.Code, recErr.Body.String())
+	}
+	var errRes map[string]string
+	if err := json.Unmarshal(recErr.Body.Bytes(), &errRes); err != nil {
+		t.Fatalf("failed to unmarshal 500 response: %v", err)
+	}
+	if errRes["error"] != "Internal server error" {
+		t.Errorf("expected generic 500 error, got %q", errRes["error"])
+	}
+}

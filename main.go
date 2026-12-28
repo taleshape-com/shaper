@@ -130,6 +130,12 @@ type Config struct {
 	AllowedDuckDBExtensions     string
 	NoDuckDBCommunityExtensions bool
 	BlockedDuckDBFunctions      string
+	QueryTimeout                time.Duration
+	QueryMaxRows                int
+	QueryMaxBytes               int64
+	DownloadTimeout             time.Duration
+	DownloadMaxRows             int
+	DownloadMaxBytes            int64
 	InitSQL                     string
 	InitSQLFile                 string
 	SnapshotTime                string
@@ -451,6 +457,12 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	allowedDuckDBExtensions := flags.StringLong("allowed-duckdb-extensions", "", "Comma-separated list of allowed DuckDB extensions (e.g. 'httpfs,parquet,json')")
 	noDuckDBCommunityExtensions := flags.BoolLong("no-duckdb-community-extensions", "Disable installing DuckDB community extensions")
 	blockedDuckDBFunctions := flags.StringLong("blocked-duckdb-functions", "", "Comma-separated list of DuckDB functions that dashboard SQL may not call (e.g. 'query_table,read_text')")
+	queryTimeout := flags.DurationLong("query-timeout", core.DefaultQueryTimeout, "Maximum execution time per dashboard query statement")
+	queryMaxRows := flags.IntLong("query-max-rows", core.QUERY_MAX_ROWS, "Maximum number of rows returned per dashboard render query")
+	queryMaxBytes := flags.Int64Long("query-max-bytes", core.DefaultQueryMaxBytes, "Maximum estimated result size in bytes per dashboard render query")
+	downloadTimeout := flags.DurationLong("download-timeout", core.DefaultDownloadTimeout, "Maximum execution time for download and /api/sql queries")
+	downloadMaxRows := flags.IntLong("download-max-rows", core.DefaultDownloadMaxRows, "Maximum number of rows returned by download and /api/sql queries (XLSX downloads are additionally capped at 100000 rows)")
+	downloadMaxBytes := flags.Int64Long("download-max-bytes", core.DefaultDownloadMaxBytes, "Maximum result size in bytes for download and /api/sql queries (XLSX cell data is additionally capped at 25 MiB)")
 	deprecatedSchema := flags.StringLong("schema", "_shaper", "DEPRECATED: Was used for system state in DuckDB, not used in Sqlite after data is migrated")
 	jwtExp := flags.DurationLong("jwtexp", 15*time.Minute, "JWT expiration duration")
 	ssoLoginURL := flags.StringLong("sso-login-url", "", "SSO Login URL to redirect users when authentication is missing or expired")
@@ -576,6 +588,25 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			}
 		}
 
+		if *queryTimeout <= 0 {
+			return fmt.Errorf("--query-timeout must be greater than 0")
+		}
+		if *queryMaxRows <= 0 {
+			return fmt.Errorf("--query-max-rows must be greater than 0")
+		}
+		if *queryMaxBytes <= 0 {
+			return fmt.Errorf("--query-max-bytes must be greater than 0")
+		}
+		if *downloadTimeout <= 0 {
+			return fmt.Errorf("--download-timeout must be greater than 0")
+		}
+		if *downloadMaxRows <= 0 {
+			return fmt.Errorf("--download-max-rows must be greater than 0")
+		}
+		if *downloadMaxBytes <= 0 {
+			return fmt.Errorf("--download-max-bytes must be greater than 0")
+		}
+
 		tlsCacheDir := *tlsCache
 		if tlsCacheDir == "" {
 			tlsCacheDir = path.Join(*dataDir, "letsencrypt-cache")
@@ -677,6 +708,12 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			AllowedDuckDBExtensions:     *allowedDuckDBExtensions,
 			NoDuckDBCommunityExtensions: *noDuckDBCommunityExtensions,
 			BlockedDuckDBFunctions:      *blockedDuckDBFunctions,
+			QueryTimeout:                *queryTimeout,
+			QueryMaxRows:                *queryMaxRows,
+			QueryMaxBytes:               *queryMaxBytes,
+			DownloadTimeout:             *downloadTimeout,
+			DownloadMaxRows:             *downloadMaxRows,
+			DownloadMaxBytes:            *downloadMaxBytes,
 			InitSQL:                     *initSQL,
 			InitSQLFile:                 initSQLFilePath,
 			SnapshotTime:                *snapshotTime,
@@ -1268,6 +1305,12 @@ func Run(cfg Config) func(context.Context) {
 		logger.Error("Failed to create application core", slog.Any("error", err))
 		os.Exit(1)
 	}
+	app.QueryTimeout = cfg.QueryTimeout
+	app.QueryMaxRows = cfg.QueryMaxRows
+	app.QueryMaxBytes = cfg.QueryMaxBytes
+	app.DownloadTimeout = cfg.DownloadTimeout
+	app.DownloadMaxRows = cfg.DownloadMaxRows
+	app.DownloadMaxBytes = cfg.DownloadMaxBytes
 
 	// TODO: refactor - comms should be part of core
 	c, err := comms.New(comms.Config{

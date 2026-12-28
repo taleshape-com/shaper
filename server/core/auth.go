@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"shaper/server/util"
@@ -527,12 +528,19 @@ func Logout(app *App, ctx context.Context, sessionID string) error {
 	return app.SubmitState(ctx, "delete_session", payload)
 }
 
+var ErrInvalidCredentials = errors.New("invalid email or password")
+
+// dummyPasswordHash is a valid bcrypt hash at bcrypt.DefaultCost (10) generated from
+// random bytes. Login compares against it when an email is not found (or has no stored
+// hash) so unknown-email and wrong-password attempts perform equivalent bcrypt work.
+var dummyPasswordHash = []byte("$2a$10$UL0N1zeEKo6.wMepln/6M.hQVMUSPRbUEja2ZxH2NKDYx/Rjb9yKm")
+
 func Login(app *App, ctx context.Context, email string, password string) (string, error) {
 	email = strings.TrimSpace(strings.ToLower(email))
 
 	var user struct {
-		ID           string `db:"id"`
-		PasswordHash string `db:"password_hash"`
+		ID           string         `db:"id"`
+		PasswordHash sql.NullString `db:"password_hash"`
 	}
 
 	err := app.Sqlite.GetContext(ctx, &user,
@@ -542,12 +550,26 @@ func Login(app *App, ctx context.Context, email string, password string) (string
 		 AND email = $1`,
 		email,
 	)
-	if err != nil {
+
+	hashToCompare := dummyPasswordHash
+	userFound := false
+	if err == nil {
+		if user.PasswordHash.Valid && user.PasswordHash.String != "" {
+			hashToCompare = []byte(user.PasswordHash.String)
+			userFound = true
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return "", fmt.Errorf("error finding user: %w", err)
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
-		return "", fmt.Errorf("invalid password")
+	compareErr := bcrypt.CompareHashAndPassword(hashToCompare, []byte(password))
+	if !userFound || compareErr != nil {
+		// If a stored hash was malformed and rejected before running Blowfish rounds,
+		// run a dummy comparison so timing remains uniform.
+		if userFound && compareErr != nil && !errors.Is(compareErr, bcrypt.ErrMismatchedHashAndPassword) {
+			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
+		}
+		return "", ErrInvalidCredentials
 	}
 
 	return CreateSessionForUser(app, ctx, user.ID)

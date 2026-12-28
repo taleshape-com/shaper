@@ -10,15 +10,16 @@ import (
 	"shaper/server/core"
 	"strings"
 	"testing"
+	"time"
 
+	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v4"
-	_ "github.com/duckdb/duckdb-go/v2"
 )
 
 func TestExecuteSQL(t *testing.T) {
 	e := echo.New()
-	
+
 	db, err := sqlx.Open("duckdb", "")
 	if err != nil {
 		t.Fatalf("failed to open duckdb: %v", err)
@@ -26,7 +27,7 @@ func TestExecuteSQL(t *testing.T) {
 	defer db.Close()
 
 	app := &core.App{DuckDB: db}
-	
+
 	t.Run("valid single query", func(t *testing.T) {
 		reqBody, _ := json.Marshal(map[string]string{
 			"sql": "SELECT 1 as id, 'hello' as name",
@@ -68,7 +69,7 @@ func TestExecuteSQL(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("expected status 400, got %d", rec.Code)
 		}
-		
+
 		if !strings.Contains(rec.Body.String(), "Only one SQL query is allowed") {
 			t.Errorf("unexpected error message: %s", rec.Body.String())
 		}
@@ -176,6 +177,76 @@ func TestExecuteSQL(t *testing.T) {
 		}
 		if !strings.Contains(rec.Body.String(), "Custom SQL is disabled") {
 			t.Errorf("unexpected error message: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("result exceeding DownloadMaxBytes returns 413", func(t *testing.T) {
+		limitedApp := &core.App{
+			DuckDB:           db,
+			DownloadMaxBytes: 256,
+		}
+		reqBody, _ := json.Marshal(map[string]string{
+			"sql": "SELECT repeat('A', 2048) AS payload",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/sql", bytes.NewReader(reqBody))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := ExecuteSQL(limitedApp)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("expected status 413, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("query exceeding DownloadTimeout returns 408", func(t *testing.T) {
+		timedApp := &core.App{
+			DuckDB:          db,
+			DownloadTimeout: 50 * time.Millisecond,
+		}
+		reqBody, _ := json.Marshal(map[string]string{
+			"sql": "SELECT count(*) FROM range(20000000) a, range(20000000) b WHERE (a.range + b.range) % 997 = 0",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/sql", bytes.NewReader(reqBody))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := ExecuteSQL(timedApp)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusRequestTimeout {
+			t.Errorf("expected status 408, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("mid-stream byte limit failure does not append JSON error or exceed DownloadMaxBytes", func(t *testing.T) {
+		limitedApp := &core.App{
+			DuckDB:           db,
+			DownloadMaxBytes: 150,
+		}
+		reqBody, _ := json.Marshal(map[string]string{
+			"sql": "SELECT range AS id, repeat('B', 40) AS payload FROM range(20)",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/sql", bytes.NewReader(reqBody))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		err := ExecuteSQL(limitedApp)(c)
+		if err == nil {
+			t.Fatalf("expected mid-stream error, got nil")
+		}
+		if !c.Response().Committed {
+			t.Errorf("expected response to be marked Committed after streaming started")
+		}
+		if strings.Contains(rec.Body.String(), `"error"`) {
+			t.Errorf("JSON error must not be appended to partial CSV stream: %s", rec.Body.String())
+		}
+		if int64(rec.Body.Len()) > limitedApp.DownloadMaxBytes {
+			t.Errorf("stream exceeded DownloadMaxBytes: %d > %d", rec.Body.Len(), limitedApp.DownloadMaxBytes)
 		}
 	})
 }

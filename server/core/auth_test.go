@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -678,4 +680,106 @@ func TestActorCanReadDataAndFailClosed(t *testing.T) {
 	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query", Permissions: CLIDevPermissions}).CanReadData(ctx, sdb))
 	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).HasPermission(ctx, nil, PermissionQueryData))
 	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).CanReadData(ctx, nil))
+}
+
+func TestLogin_AccountEnumerationProtection(t *testing.T) {
+	// Ensure dummyPasswordHash is a valid bcrypt hash matching bcrypt.DefaultCost
+	// and executes full Blowfish verification rounds.
+	cost, err := bcrypt.Cost(dummyPasswordHash)
+	require.NoError(t, err, "dummyPasswordHash must be a valid bcrypt hash")
+	assert.Equal(t, bcrypt.DefaultCost, cost, "dummyPasswordHash cost must match bcrypt.DefaultCost")
+	assert.ErrorIs(t, bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte("probe")), bcrypt.ErrMismatchedHashAndPassword)
+
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, InitSQLite(sdb))
+
+	pwHash, err := bcrypt.GenerateFromPassword([]byte("CorrectPassword123!"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	_, err = sdb.Exec(`
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-active', 'active@example.com', 'Active User', ?, ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at, deleted_at)
+		VALUES ('u-deleted', 'deleted@example.com', 'Deleted User', ?, ?, ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-nopw', 'nopw@example.com', 'No Password User', NULL, ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-emptypw', 'emptypw@example.com', 'Empty Password User', '', ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-badhash', 'badhash@example.com', 'Malformed Hash User', 'not-a-valid-bcrypt-hash', ?, ?);
+	`, string(pwHash), now, now, string(pwHash), now, now, now, now, now, now, now, now, now)
+	require.NoError(t, err)
+
+	app := &App{
+		LoginRequired: true,
+		Sqlite:        sdb,
+	}
+	ctx := t.Context()
+
+	longPassword := strings.Repeat("a", 100)
+
+	// All invalid credential scenarios must return identical ErrInvalidCredentials
+	cases := []struct {
+		name     string
+		email    string
+		password string
+	}{
+		{"unknown email", "nobody@example.com", "WrongPassword123!"},
+		{"existing email wrong password", "active@example.com", "WrongPassword123!"},
+		{"existing email >72-byte password", "active@example.com", longPassword},
+		{"unknown email >72-byte password", "nobody@example.com", longPassword},
+		{"soft-deleted email right password", "deleted@example.com", "CorrectPassword123!"},
+		{"user with null password_hash", "nopw@example.com", "WrongPassword123!"},
+		{"user with empty password_hash", "emptypw@example.com", "WrongPassword123!"},
+		{"user with malformed password_hash", "badhash@example.com", "WrongPassword123!"},
+	}
+
+	var firstErrMsg string
+	for _, tc := range cases {
+		tok, err := Login(app, ctx, tc.email, tc.password)
+		assert.Empty(t, tok, tc.name)
+		require.Error(t, err, tc.name)
+		assert.True(t, errors.Is(err, ErrInvalidCredentials), "%s: expected ErrInvalidCredentials, got %v", tc.name, err)
+		if firstErrMsg == "" {
+			firstErrMsg = err.Error()
+		} else {
+			assert.Equal(t, firstErrMsg, err.Error(), "%s: error string must match across all failure modes", tc.name)
+		}
+	}
+
+	// Verify unknown-email and malformed-hash logins perform equivalent bcrypt work
+	// (no fast-path timing gap). Interleaving samples avoids correlated CPU burst bias,
+	// and taking the minimum over 3 samples filters out OS scheduling jitter.
+	var minWrongPw, minUnknown, minBadHash time.Duration
+	for i := range 3 {
+		start := time.Now()
+		_, _ = Login(app, ctx, "active@example.com", "WrongPassword123!")
+		if d := time.Since(start); i == 0 || d < minWrongPw {
+			minWrongPw = d
+		}
+
+		start = time.Now()
+		_, _ = Login(app, ctx, "nobody@example.com", "WrongPassword123!")
+		if d := time.Since(start); i == 0 || d < minUnknown {
+			minUnknown = d
+		}
+
+		start = time.Now()
+		_, _ = Login(app, ctx, "badhash@example.com", "WrongPassword123!")
+		if d := time.Since(start); i == 0 || d < minBadHash {
+			minBadHash = d
+		}
+	}
+
+	assert.GreaterOrEqual(t, minUnknown, minWrongPw/3,
+		"unknown-email login (%v) was significantly faster than wrong-password login (%v)", minUnknown, minWrongPw)
+	assert.LessOrEqual(t, minUnknown, minWrongPw*3,
+		"unknown-email login (%v) was significantly slower than wrong-password login (%v)", minUnknown, minWrongPw)
+	assert.GreaterOrEqual(t, minBadHash, minWrongPw/3,
+		"malformed-hash login (%v) was significantly faster than wrong-password login (%v)", minBadHash, minWrongPw)
+	assert.LessOrEqual(t, minBadHash, minWrongPw*3,
+		"malformed-hash login (%v) was significantly slower than wrong-password login (%v)", minBadHash, minWrongPw)
 }

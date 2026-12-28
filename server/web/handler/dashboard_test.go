@@ -1008,3 +1008,125 @@ func TestDashboard_NoEditAllowsTemporaryDashboards(t *testing.T) {
 	})
 }
 
+func TestDashboard_QueryResultSizeAndTimeLimits(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+
+	now := time.Now().UTC()
+	_, err := app.Sqlite.Exec(`
+		INSERT INTO apps (id, name, content, created_at, updated_at, visibility, type) VALUES
+			('dash-big', 'Big Dash', 'SELECT repeat(''A'', 4096) AS payload;', ?, ?, 'public', 'dashboard'),
+			('dash-many', 'Many Rows', 'SELECT range AS id FROM range(10);', ?, ?, 'public', 'dashboard'),
+			('dash-slow', 'Slow Dash', 'SELECT count(*) AS n FROM range(20000000) a, range(20000000) b WHERE (a.range + b.range) % 997 = 0;', ?, ?, 'public', 'dashboard')
+	`, now, now, now, now, now, now)
+	if err != nil {
+		t.Fatalf("failed to seed dashboards: %v", err)
+	}
+
+	t.Run("GetDashboard returns 413 when result exceeds QueryMaxBytes", func(t *testing.T) {
+		limited := *app
+		limited.QueryMaxBytes = 512
+
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-big", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, createDashboardScopedToken("dash-big"))
+		c.SetParamNames("id")
+		c.SetParamValues("dash-big")
+
+		if err := GetDashboard(&limited)(c); err != nil {
+			t.Fatalf("GetDashboard failed: %v", err)
+		}
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("expected 413, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("GetDashboard returns 408 when query exceeds QueryTimeout", func(t *testing.T) {
+		timed := *app
+		timed.QueryTimeout = 50 * time.Millisecond
+
+		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-slow", nil)
+		rec := httptest.NewRecorder()
+		c := newContextWithUser(e, req, rec, createDashboardScopedToken("dash-slow"))
+		c.SetParamNames("id")
+		c.SetParamValues("dash-slow")
+
+		if err := GetDashboard(&timed)(c); err != nil {
+			t.Fatalf("GetDashboard failed: %v", err)
+		}
+		if rec.Code != http.StatusRequestTimeout {
+			t.Errorf("expected 408, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("Download returns 413 on byte/row limit and 408 on timeout", func(t *testing.T) {
+		limited := *app
+		limited.DownloadMaxBytes = 256
+		limited.DownloadMaxRows = 5
+		limited.DownloadTimeout = 50 * time.Millisecond
+
+		for _, tc := range []struct {
+			name     string
+			dashID   string
+			filename string
+			wantCode int
+		}{
+			{"csv big row", "dash-big", "big.csv", http.StatusRequestEntityTooLarge},
+			{"json big row", "dash-big", "big.json", http.StatusRequestEntityTooLarge},
+			{"xlsx big row", "dash-big", "big.xlsx", http.StatusRequestEntityTooLarge},
+			{"xlsx too many rows", "dash-many", "many.xlsx", http.StatusRequestEntityTooLarge},
+			{"csv timeout", "dash-slow", "slow.csv", http.StatusRequestTimeout},
+			{"xlsx timeout", "dash-slow", "slow.xlsx", http.StatusRequestTimeout},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "/api/dashboards/"+tc.dashID+"/download/"+tc.filename, nil)
+				rec := httptest.NewRecorder()
+				c := newContextWithUser(e, req, rec, createDashboardScopedToken(tc.dashID))
+				c.SetParamNames("id", "filename")
+				c.SetParamValues(tc.dashID, tc.filename)
+
+				if err := RequestDashboardDownload(&limited, "http://localhost:8080", "2006-01-02")(c); err != nil {
+					t.Fatalf("RequestDashboardDownload failed: %v", err)
+				}
+				if rec.Code != tc.wantCode {
+					t.Errorf("%s: expected %d, got %d: %s", tc.name, tc.wantCode, rec.Code, rec.Body.String())
+				}
+				if cd := rec.Header().Get(echo.HeaderContentDisposition); cd != "" {
+					t.Errorf("%s: expected Content-Disposition to be cleared on error, got %q", tc.name, cd)
+				}
+			})
+		}
+
+		// Mid-stream row/byte limit failure must NOT append JSON error onto already-committed CSV/JSON stream
+		for _, tc := range []struct {
+			name     string
+			dashID   string
+			filename string
+		}{
+			{"csv mid-stream too many rows", "dash-many", "many.csv"},
+			{"json mid-stream too many rows", "dash-many", "many.json"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "/api/dashboards/"+tc.dashID+"/download/"+tc.filename, nil)
+				rec := httptest.NewRecorder()
+				c := newContextWithUser(e, req, rec, createDashboardScopedToken(tc.dashID))
+				c.SetParamNames("id", "filename")
+				c.SetParamValues(tc.dashID, tc.filename)
+
+				err := RequestDashboardDownload(&limited, "http://localhost:8080", "2006-01-02")(c)
+				if err == nil {
+					t.Fatalf("%s: expected mid-stream error, got nil", tc.name)
+				}
+				if !c.Response().Committed {
+					t.Errorf("%s: expected response to be marked Committed after streaming started", tc.name)
+				}
+				if bytes.Contains(rec.Body.Bytes(), []byte(`"error"`)) {
+					t.Errorf("%s: JSON error payload must not be appended to committed stream: %s", tc.name, rec.Body.String())
+				}
+				if int64(rec.Body.Len()) > limited.DownloadMaxBytes {
+					t.Errorf("%s: committed stream exceeded DownloadMaxBytes (%d > %d)", tc.name, rec.Body.Len(), limited.DownloadMaxBytes)
+				}
+			})
+		}
+	})
+}

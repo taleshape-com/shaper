@@ -88,10 +88,17 @@ type App struct {
 	TaskBroadcastSubject       string
 	TaskBroadcastSubscription  *nats.Subscription
 	TaskTimers                 map[string]*time.Timer
-	InternalDBName              string
-	NoPgSessionVars             bool
-	PgSessionVarsPrefix         string
-	AllowedSQLFunctions         []string
+	InternalDBName             string
+	NoPgSessionVars            bool
+	PgSessionVarsPrefix        string
+	AllowedSQLFunctions        []string
+	QueryTimeout               time.Duration
+	QueryMaxRows               int
+	QueryMaxBytes              int64
+	DashboardMaxBytes          int64
+	DownloadTimeout            time.Duration
+	DownloadMaxRows            int
+	DownloadMaxBytes           int64
 }
 
 func New(
@@ -498,6 +505,14 @@ func (app *App) Init(nc *nats.Conn) error {
 		return fmt.Errorf("failed to setup streams and consumers: %w", err)
 	}
 
+	if !app.LoginRequired {
+		loginRequired, err := isLoginRequired(app.Sqlite)
+		if err != nil {
+			return fmt.Errorf("failed to re-check login requirement after stream replay: %w", err)
+		}
+		app.LoginRequired = loginRequired
+	}
+
 	if err := LoadJWTSecret(app); err != nil {
 		return fmt.Errorf("failed to load JWT secret: %w", err)
 	}
@@ -750,7 +765,6 @@ func isLoginRequired(sdb *sqlx.DB) (bool, error) {
 	err := sdb.Get(&count, `
 		SELECT count(*)
 		FROM users
-		WHERE deleted_at IS NULL
 	`)
 	return count > 0, err
 }
