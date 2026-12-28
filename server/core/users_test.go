@@ -462,4 +462,258 @@ func TestInviteHashingAndMigration(t *testing.T) {
 	}
 }
 
+func TestHandleClaimInvite_InvariantEnforcement(t *testing.T) {
+	db, err := sqlx.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	defer db.Close()
 
+	if err := InitSQLite(db); err != nil {
+		t.Fatalf("failed to init sqlite: %v", err)
+	}
+
+	app := &App{
+		Sqlite:    db,
+		InviteExp: 24 * time.Hour,
+	}
+	now := time.Now().UTC()
+
+	// Seed a single-use invite
+	code1 := "SINGLEUSE123"
+	code1Hash := hashInviteCode(code1)
+	_, err = db.Exec(`INSERT INTO invites (code_hash, email, created_at, created_by) VALUES (?, ?, ?, ?)`,
+		code1Hash, "alice@example.com", now, "user:admin")
+	if err != nil {
+		t.Fatalf("failed to insert invite: %v", err)
+	}
+
+	// 1. First claim succeeds and consumes the invite
+	claim1, _ := json.Marshal(ClaimInvitePayload{
+		CodeHash:     code1Hash,
+		Email:        "alice@example.com",
+		Name:         "Alice 1",
+		PasswordHash: "hash1",
+		UserId:       "user-alice-1",
+		Timestamp:    now,
+	})
+	if !HandleClaimInvite(app, claim1) {
+		t.Fatalf("first HandleClaimInvite failed")
+	}
+
+	var count int
+	if err := db.Get(&count, `SELECT COUNT(*) FROM users WHERE lower(trim(email)) = 'alice@example.com' AND deleted_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 active user, got %d", count)
+	}
+
+	// 2. Idempotent replay of the exact same winning claim returns true and keeps 1 user
+	if !HandleClaimInvite(app, claim1) {
+		t.Fatalf("idempotent replay of HandleClaimInvite failed")
+	}
+	if err := db.Get(&count, `SELECT COUNT(*) FROM users WHERE lower(trim(email)) = 'alice@example.com' AND deleted_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 active user after replay, got %d", count)
+	}
+
+	// 3. Second concurrent claim of the SAME invite code with a different UserId must be ignored (returns true to ack)
+	claim2, _ := json.Marshal(ClaimInvitePayload{
+		CodeHash:     code1Hash,
+		Email:        "alice@example.com",
+		Name:         "Alice 2",
+		PasswordHash: "hash2",
+		UserId:       "user-alice-2",
+		Timestamp:    now,
+	})
+	if !HandleClaimInvite(app, claim2) {
+		t.Fatalf("second HandleClaimInvite should ack stream message")
+	}
+	if err := db.Get(&count, `SELECT COUNT(*) FROM users WHERE lower(trim(email)) = 'alice@example.com' AND deleted_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 active user after duplicate invite claim, got %d", count)
+	}
+	var secondExists bool
+	if err := db.Get(&secondExists, `SELECT EXISTS(SELECT 1 FROM users WHERE id = 'user-alice-2')`); err != nil {
+		t.Fatal(err)
+	}
+	if secondExists {
+		t.Fatalf("duplicate user-alice-2 should not have been created")
+	}
+
+	// 4. Even if a second distinct invite exists for the same email (case/whitespace variant), claiming it must not create a duplicate user
+	code2Hash := hashInviteCode("SECONDINVITE")
+	_, err = db.Exec(`INSERT INTO invites (code_hash, email, created_at, created_by) VALUES (?, ?, ?, ?)`,
+		code2Hash, "alice@example.com", now, "user:admin")
+	if err != nil {
+		t.Fatalf("failed to insert second invite: %v", err)
+	}
+	claim3, _ := json.Marshal(ClaimInvitePayload{
+		CodeHash:     code2Hash,
+		Email:        "  ALICE@EXAMPLE.COM ",
+		Name:         "Alice 3",
+		PasswordHash: "hash3",
+		UserId:       "user-alice-3",
+		Timestamp:    now,
+	})
+	if !HandleClaimInvite(app, claim3) {
+		t.Fatalf("HandleClaimInvite for already-registered email should ack")
+	}
+	if err := db.Get(&count, `SELECT COUNT(*) FROM users WHERE lower(trim(email)) = 'alice@example.com' AND deleted_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 active user after second invite for same email, got %d", count)
+	}
+	var invite2Exists bool
+	if err := db.Get(&invite2Exists, `SELECT EXISTS(SELECT 1 FROM invites WHERE code_hash = ?)`, code2Hash); err != nil {
+		t.Fatal(err)
+	}
+	if invite2Exists {
+		t.Fatalf("stale invite for already-registered email should have been cleaned up")
+	}
+
+	// 5. Schema partial unique index must reject direct duplicate active inserts (including case/whitespace variants)
+	_, err = db.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('user-dup', ' ALICE@example.com ', 'Dup', 'h', ?, ?)`, now, now)
+	if err == nil {
+		t.Fatalf("expected partial unique index idx_users_active_email to reject duplicate active email")
+	}
+
+	// 6. Soft-deleting Alice allows re-inviting and claiming the same email cleanly (also test legacy plaintext Code)
+	_, err = db.Exec(`UPDATE users SET deleted_at = ? WHERE id = 'user-alice-1'`, now)
+	if err != nil {
+		t.Fatalf("failed to soft delete alice: %v", err)
+	}
+	code3 := "REINVITE1234"
+	code3Hash := hashInviteCode(code3)
+	_, err = db.Exec(`INSERT INTO invites (code_hash, email, created_at, created_by) VALUES (?, ?, ?, ?)`,
+		code3Hash, "alice@example.com", now, "user:admin")
+	if err != nil {
+		t.Fatalf("failed to insert re-invite: %v", err)
+	}
+	claimReinvite, _ := json.Marshal(ClaimInvitePayload{
+		Code:         code3,
+		Email:        "alice@example.com",
+		Name:         "Alice Returned",
+		PasswordHash: "hash4",
+		UserId:       "user-alice-4",
+		Timestamp:    now,
+	})
+	if !HandleClaimInvite(app, claimReinvite) {
+		t.Fatalf("re-invite HandleClaimInvite failed")
+	}
+	if err := db.Get(&count, `SELECT COUNT(*) FROM users WHERE lower(trim(email)) = 'alice@example.com' AND deleted_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 active user after re-invite, got %d", count)
+	}
+
+	// 7. Replaying the original soft-deleted user's claim must remain idempotent and not affect user-alice-4
+	if !HandleClaimInvite(app, claim1) {
+		t.Fatalf("replaying soft-deleted user's claim1 should succeed idempotently")
+	}
+	if err := db.Get(&count, `SELECT COUNT(*) FROM users WHERE lower(trim(email)) = 'alice@example.com' AND deleted_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected still 1 active user after replaying claim1, got %d", count)
+	}
+}
+
+func TestMigrateUsersTable_DeduplicatesActiveEmails(t *testing.T) {
+	db, err := sqlx.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	now := time.Now().UTC()
+
+	// Simulate a legacy DB without idx_users_active_email that already accumulated duplicate active rows
+	_, err = db.Exec(`
+		CREATE TABLE users (
+			id TEXT PRIMARY KEY,
+			email TEXT NOT NULL,
+			password_hash TEXT,
+			name TEXT NOT NULL,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			created_by TEXT,
+			updated_by TEXT,
+			deleted_at DATETIME,
+			deleted_by TEXT
+		);
+		CREATE TABLE sessions (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			hash TEXT NOT NULL,
+			salt TEXT NOT NULL,
+			created_at DATETIME NOT NULL,
+			FOREIGN KEY(user_id) REFERENCES users(id)
+		);
+	`)
+	if err != nil {
+		t.Fatalf("failed to create legacy tables: %v", err)
+	}
+
+	_, err = db.Exec(`
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at, deleted_at) VALUES
+			('u-soft-del', 'dup@example.com', 'Previously Deleted', 'h0', ?, ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES
+			('u-oldest', ' DUP@Example.com ', 'Oldest', 'h1', ?, ?),
+			('u-dup-1',  'dup@example.com',    'Dup 1',  'h2', ?, ?),
+			('u-dup-2',  ' dup@example.com ',  'Dup 2',  'h3', ?, ?),
+			('u-other',  'other@example.com',  'Other',  'h4', ?, ?);
+		INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES
+			('s-oldest', 'u-oldest', 'h', 's', ?),
+			('s-dup-1',  'u-dup-1',  'h', 's', ?);
+	`, now.Add(-time.Hour), now.Add(-time.Hour), now.Add(-time.Minute), now, now, now.Add(time.Second), now.Add(time.Second), now.Add(2*time.Second), now.Add(2*time.Second), now, now, now, now)
+	if err != nil {
+		t.Fatalf("failed to seed duplicate users: %v", err)
+	}
+
+	// InitSQLite should deduplicate active rows, keep and normalize the oldest row, remove duplicate sessions, and create the unique index
+	if err := InitSQLite(db); err != nil {
+		t.Fatalf("InitSQLite failed on legacy duplicate users: %v", err)
+	}
+	// Running InitSQLite a second time must remain idempotent
+	if err := InitSQLite(db); err != nil {
+		t.Fatalf("second InitSQLite failed: %v", err)
+	}
+
+	var activeIDs []string
+	if err := db.Select(&activeIDs, `SELECT id FROM users WHERE deleted_at IS NULL ORDER BY id`); err != nil {
+		t.Fatal(err)
+	}
+	if len(activeIDs) != 2 || activeIDs[0] != "u-oldest" || activeIDs[1] != "u-other" {
+		t.Fatalf("expected active users [u-oldest u-other], got %v", activeIDs)
+	}
+
+	var survivingEmail string
+	if err := db.Get(&survivingEmail, `SELECT email FROM users WHERE id = 'u-oldest'`); err != nil {
+		t.Fatal(err)
+	}
+	if survivingEmail != "dup@example.com" {
+		t.Fatalf("expected surviving oldest user email to be normalized to dup@example.com, got %q", survivingEmail)
+	}
+
+	var sessIDs []string
+	if err := db.Select(&sessIDs, `SELECT id FROM sessions ORDER BY id`); err != nil {
+		t.Fatal(err)
+	}
+	if len(sessIDs) != 1 || sessIDs[0] != "s-oldest" {
+		t.Fatalf("expected only s-oldest session to remain, got %v", sessIDs)
+	}
+
+	// Verify unique index is enforced after migration
+	_, err = db.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('u-new-dup', 'dup@example.com', 'New Dup', 'h', ?, ?)`, now, now)
+	if err == nil {
+		t.Fatalf("expected unique index to reject duplicate active email after migration")
+	}
+}
