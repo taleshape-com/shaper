@@ -83,12 +83,17 @@ func Login(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.Handl
 			}
 		}
 
-		// If a token is provided, validate it
 		sessionToken, err := core.Login(app, c.Request().Context(), loginRequest.Email, loginRequest.Password)
 		if err != nil {
-			return c.JSONPretty(http.StatusBadRequest, struct {
-				Error string `json:"error"`
-			}{Error: err.Error()}, "  ")
+			if errors.Is(err, core.ErrInvalidCredentials) {
+				return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid email or password"})
+			}
+			if app.Logger != nil {
+				app.Logger.Error("error during login", slog.Any("error", err))
+			} else {
+				c.Logger().Error("error during login:", err)
+			}
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Internal server error"})
 		} else if sessionToken == "" {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid email or password"})
 		}

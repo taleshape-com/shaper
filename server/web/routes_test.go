@@ -202,8 +202,8 @@ func TestRoutes_LoginRateLimiterIntegration(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		e.ServeHTTP(rec, req)
-		// Should reach handler and return 400 (no db configured in app), but NOT 429
-		assert.Equal(t, http.StatusBadRequest, rec.Code, "request %d should return 400", i)
+		// Should reach handler and return 401 (invalid credentials), NOT 429
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, "request %d should return 401", i)
 	}
 
 	// 6th attempt for alice@example.com from same IP should be rate limited with 429
@@ -225,7 +225,7 @@ func TestRoutes_LoginRateLimiterIntegration(t *testing.T) {
 	reqBob.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	recBob := httptest.NewRecorder()
 	e.ServeHTTP(recBob, reqBob)
-	assert.Equal(t, http.StatusBadRequest, recBob.Code, "different user on same IP should not be rate limited")
+	assert.Equal(t, http.StatusUnauthorized, recBob.Code, "different user on same IP should not be rate limited")
 
 	// Alice trying from a different IP should NOT be blocked
 	reqAliceOtherIP := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(`{"email":"alice@example.com","password":"wrong"}`))
@@ -233,7 +233,7 @@ func TestRoutes_LoginRateLimiterIntegration(t *testing.T) {
 	reqAliceOtherIP.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	recAliceOtherIP := httptest.NewRecorder()
 	e.ServeHTTP(recAliceOtherIP, reqAliceOtherIP)
-	assert.Equal(t, http.StatusBadRequest, recAliceOtherIP.Code, "same user on different IP should not be rate limited")
+	assert.Equal(t, http.StatusUnauthorized, recAliceOtherIP.Code, "same user on different IP should not be rate limited")
 }
 
 func TestPublicAuthRateLimiter(t *testing.T) {
