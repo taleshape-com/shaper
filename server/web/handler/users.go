@@ -49,6 +49,18 @@ func DeleteUser(app *core.App) echo.HandlerFunc {
 
 		err := core.DeleteUser(app, c.Request().Context(), c.Param("id"))
 		if err != nil {
+			if errors.Is(err, core.ErrCannotDeleteLastUser) {
+				return c.JSONPretty(http.StatusConflict,
+					struct {
+						Error string `json:"error"`
+					}{Error: err.Error()}, "  ")
+			}
+			if errors.Is(err, core.ErrUserNotFound) {
+				return c.JSONPretty(http.StatusNotFound,
+					struct {
+						Error string `json:"error"`
+					}{Error: err.Error()}, "  ")
+			}
 			c.Logger().Error("error deleting user:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
