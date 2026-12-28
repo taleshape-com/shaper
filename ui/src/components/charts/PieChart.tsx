@@ -51,6 +51,7 @@ const PieChart = (props: PieChartProps) => {
   const chartRef = useRef<ECharts | null>(null);
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
+  const [fontsReadyCount, setFontsReadyCount] = React.useState(0);
   const { isDarkMode } = React.useContext(DarkModeContext);
   const dateFormats = useDateFormats();
   const isPercent = valueType === "percent";
@@ -58,6 +59,7 @@ const PieChart = (props: PieChartProps) => {
   const breakdownLabel = translate("Breakdown");
 
   const chartOptions = React.useMemo(() => {
+    void fontsReadyCount;
     const theme = getThemeColors(isDarkMode, chartId);
     const chartFont = getChartFont(chartId);
     const displayFont = getDisplayFont(chartId);
@@ -287,6 +289,7 @@ const PieChart = (props: PieChartProps) => {
     isPercent,
     chartId,
     dateFormats,
+    fontsReadyCount,
   ]);
 
   const handleChartReady = useCallback((chart: ECharts) => {
@@ -300,6 +303,10 @@ const PieChart = (props: PieChartProps) => {
     setChartHeight(chart.getHeight());
   }, []);
 
+  const handleFontsReady = useCallback(() => {
+    setFontsReadyCount((c) => c + 1);
+  }, []);
+
   return (
     <div
       className={cx("h-full w-full relative select-none overflow-hidden", className)}
@@ -310,6 +317,7 @@ const PieChart = (props: PieChartProps) => {
         option={chartOptions}
         onChartReady={handleChartReady}
         onResize={handleChartResize}
+        onFontsReady={handleFontsReady}
         data-chart-id={chartId}
       />
     </div>

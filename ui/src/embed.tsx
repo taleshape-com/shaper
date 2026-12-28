@@ -4,6 +4,7 @@ import "./index.css";
 import ReactDOM from "react-dom/client";
 import { EmbedComponent, type EmbedProps } from "./components/Embed";
 import { RemoveScroll } from "react-remove-scroll/UI";
+import { waitForChartFonts } from "./lib/chartUtils";
 import "./lib/globals";
 
 (RemoveScroll.defaultProps ?? {}).enabled = false;
@@ -120,6 +121,8 @@ function checkIsDynamicHeight (container: HTMLElement): boolean {
 export function dashboard ({ container, ...initialProps }: EmbedArgs) {
   injectCustomCSS(initialProps.baseUrl);
   container.classList.add("shaper-scope");
+  // Start loading configured chart fonts (including custom CSS overrides) while dashboard data loads.
+  void waitForChartFonts(container);
 
   if (typeof window !== "undefined") {
     // Automatically detect if the container has dynamic height (e.g. height: auto)
