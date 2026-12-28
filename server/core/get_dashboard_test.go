@@ -1031,15 +1031,23 @@ SELECT 100 AS val;
 		}
 	})
 
-	t.Run("CSS sanitizes closing style tags for security", func(t *testing.T) {
+	t.Run("CSS sanitizes closing style tags and drops non-CSS markup", func(t *testing.T) {
 		dq := DashboardQuery{
 			Content: `SELECT '</style><script>alert(1)</script>'::CSS;`,
 			ID:      "test-css-sanitization",
 		}
 		result, err := QueryDashboard(app, ctx, dq, url.Values{}, nil)
 		assert.NoError(t, err)
-		assert.NotNil(t, result.CSS)
-		assert.Equal(t, `<\/style><script>alert(1)</script>`, *result.CSS)
+		assert.Nil(t, result.CSS)
+
+		dqInString := DashboardQuery{
+			Content: `SELECT '.card { content: "</style><script>alert(1)</script>"; }'::CSS;`,
+			ID:      "test-css-sanitization-string",
+		}
+		result2, err := QueryDashboard(app, ctx, dqInString, url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.NotNil(t, result2.CSS)
+		assert.Equal(t, `.card { content: "<\/style><script>alert(1)</script>"; }`, *result2.CSS)
 	})
 
 	t.Run("Card with LINK in same SELECT as LABEL", func(t *testing.T) {

@@ -106,11 +106,141 @@ describe("scopeDashboardCSS", () => {
     expect(scoped).toContain("h1 { color: red; }");
   });
 
-  it("should hoist @import rules above @scope block", () => {
-    const css = "@import url(\"https://fonts.googleapis.com/css?family=Inter\");\n.card { border-radius: 4px; }";
+  it("should drop @import rules (including escaped/uppercase variants) instead of hoisting them", () => {
+    const css = `@import url("https://fonts.googleapis.com/css?family=Inter");
+@IMPORT "https://evil.example/a.css";
+@\\69 mport url("https://evil.example/b.css");
+.card { border-radius: 4px; }`;
     const scoped = scopeDashboardCSS(css, "shaper-instance-abc");
-    expect(scoped.startsWith("@import url(\"https://fonts.googleapis.com/css?family=Inter\");\n@supports")).toBe(true);
+    expect(scoped).not.toContain("@import");
+    expect(scoped).not.toContain("fonts.googleapis.com");
+    expect(scoped).not.toContain("evil.example");
+    expect(scoped.startsWith("@supports")).toBe(true);
     expect(scoped).toContain("@scope (.shaper-instance-abc)");
+    expect(scoped).toContain(".card { border-radius: 4px; }");
+  });
+
+  it("should prevent unbalanced braces and malformed strings from escaping the scope wrapper", () => {
+    const payloads = [
+      "} } body { background: red !important; } {",
+      ".card { color: red; } } } html { display: none; }",
+      ".card { color: red;",
+      ".a { content: \"unclosed\n} } body { background: red; }\"; }",
+      "@media print { .a { color: red; }",
+    ];
+    for (const payload of payloads) {
+      const scoped = scopeDashboardCSS(payload, "shaper-instance-safe");
+      if (!scoped) continue;
+      // Count braces outside strings to verify wrapper stays strictly balanced
+      let depth = 0;
+      let inStr: string | null = null;
+      for (let i = 0; i < scoped.length; i++) {
+        const c = scoped[i];
+        if (inStr) {
+          if (c === "\\") { i++; continue; }
+          if (c === inStr) inStr = null;
+          continue;
+        }
+        if (c === "\"" || c === "'") { inStr = c; continue; }
+        if (c === "{") depth++;
+        if (c === "}") {
+          depth--;
+          expect(depth).toBeGreaterThanOrEqual(0);
+        }
+      }
+      expect(depth).toBe(0);
+      expect(scoped).not.toContain("body {");
+      expect(scoped).not.toContain("html {");
+    }
+  });
+
+  it("should block hash and dimension token differential breakouts (10url(/*), #url(/*))", () => {
+    const payloads = [
+      ".a { --x: 10url(/*); --y: \"*/ ) } } } body { background: red !important; } @media all { .b { --z: \"; }",
+      ".a { --x: #url(/*); --y: \"*/ ) } } } body { background: red !important; } @media all { .b { --z: \"; }",
+      ".a { --x: #0url(/*); --y: \"*/ ) } } } body { background: red !important; } @media all { .b { --z: \"; }",
+      ".a { --x: .5url(/*); --y: \"*/ ) } } } body { background: red !important; } @media all { .b { --z: \"; }",
+      ".a { --x: -1url(/*); --y: \"*/ ) } } } body { background: red !important; } @media all { .b { --z: \"; }",
+      ".a { --x: 1e2url(/*); --y: \"*/ ) } } } body { background: red !important; } @media all { .b { --z: \"; }",
+    ];
+    for (const payload of payloads) {
+      const scoped = scopeDashboardCSS(payload, "shaper-instance-diff");
+      expect(scoped).not.toContain("body { background: red");
+    }
+  });
+
+  it("should not corrupt CSS escapes or re-synthesize </style> via HTML comment markers", () => {
+    const resynth1 = scopeDashboardCSS(".a { content: \"</st<-->!--yle><script>alert(1)</script>\"; }", "shaper-instance-s");
+    expect(resynth1.toLowerCase()).not.toContain("</style");
+
+    const resynth2 = scopeDashboardCSS(".a { --x: </st---->>yle><script>alert(1)</script>; }", "shaper-instance-s");
+    expect(resynth2.toLowerCase()).not.toContain("</style");
+
+    const escBreak = scopeDashboardCSS(".a { content: \"\\-->\"; --x: \" } } } body { background: red !important; } @media all { .c { --y: \"; }", "shaper-instance-s");
+    expect(escBreak).not.toContain("\"\\\"\"");
+    expect(escBreak).toContain("\\--\\>");
+  });
+
+  it("should block CSS nesting fallback escapes (&, nested :has(&), :has(:root), :not(html), :root + *)", () => {
+    const css = [
+      "*:has(&) { background: red; }",
+      "div:has(&) { display: none; }",
+      "div { body:has(&) { background: red; } }",
+      ":root { *:has(&) { background: red; } }",
+      ":root { & + * { display: none; } }",
+      "*:has(:root) { background: red; }",
+      "*:not(html) { background: red; }",
+      "div:not(body) { display: none; }",
+      ":is(div, :root) { background: red; }",
+      ":root + * { display: none; }",
+      "body ~ * { background: red; }",
+      "html.dark + nav { display: none; }",
+      "+ * { display: none; }",
+      "~ nav { background: red; }",
+      ".a, + * { display: none; }",
+      "@media all { + * { display: none; } }",
+      ":root { + * { display: none; } }",
+      ":root { color: blue; ~ * { background: red; } }",
+      ".ok { color: green; &:hover { color: lime; } }",
+    ].join("\n");
+    const scoped = scopeDashboardCSS(css, "shaper-instance-nest");
+    expect(scoped).not.toContain("background: red");
+    expect(scoped).not.toContain("display: none");
+    expect(scoped).toContain(".ok { color: green; &:hover { color: lime; } }");
+  });
+
+  it("should drop disallowed global at-rules (@charset, @page, @property, @font-face, @keyframes, @layer) and escape closing style tags", () => {
+    const css = `@charset "UTF-8";
+@page { margin: 0; }
+@property --x { syntax: "*"; inherits: false; }
+@font-face { font-family: "Inter"; src: url("https://evil.example/blank.woff2"); }
+@keyframes spin { from { opacity: 0; } to { opacity: 1; } }
+@layer base { body { color: red; } }
+.card { content: "</style><script>alert(1)</script>"; }`;
+    const scoped = scopeDashboardCSS(css, "shaper-instance-at");
+    expect(scoped).not.toContain("@charset");
+    expect(scoped).not.toContain("@page");
+    expect(scoped).not.toContain("@property");
+    expect(scoped).not.toContain("@font-face");
+    expect(scoped).not.toContain("@keyframes");
+    expect(scoped).not.toContain("@layer");
+    expect(scoped).not.toContain("evil.example");
+    expect(scoped).not.toContain("</style>");
+    expect(scoped).toContain("<\\/style>");
+  });
+
+  it("should not rewrite body/html inside class names, attribute values, functional args, or declaration values", () => {
+    const css = ".card-body { content: \"body\"; font-family: body; }\n[data-part=\"html\"] { color: red; }\n.el::part(body) { color: blue; }\nhtml.dark .card { color: white; }";
+    const scoped = scopeDashboardCSS(css, "shaper-instance-sel");
+    expect(scoped).toContain(".card-body { content: \"body\"; font-family: body; }");
+    expect(scoped).toContain("[data-part=\"html\"] { color: red; }");
+    expect(scoped).toContain(".el::part(body) { color: blue; }");
+    expect(scoped).toContain(":scope.dark .card { color: white; }");
+    expect(scoped).toContain("&.dark .card { color: white; }");
+  });
+
+  it("should reject invalid scopeClass values", () => {
+    expect(scopeDashboardCSS(".a { color: red; }", "bad) { } body {")).toBe("");
   });
 
   it("should map body, html, :root to :scope in @scope block and & in nesting block", () => {
