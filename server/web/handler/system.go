@@ -14,7 +14,8 @@ func GetSystemConfig(app *core.App) echo.HandlerFunc {
 		return c.JSON(http.StatusOK, map[string]any{
 			"loginRequired":                   app.LoginRequired,
 			"tasksEnabled":                    !app.NoTasks,
-			"editEnabled":                     !app.NoEdit,
+			"editEnabled":                     !app.NoEdit && !app.NoCustomSQL,
+			"customSqlEnabled":                !app.NoCustomSQL,
 			"apiKeysEnabled":                  !app.NoAPIKeys,
 			"ingestEnabled":                   !app.NoIngest,
 			"publicSharingEnabled":            !app.NoPublicSharing,

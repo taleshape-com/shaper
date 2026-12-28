@@ -104,6 +104,9 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 	defer conn.Close()
 
 	for _, sqlString := range candidateSQLs {
+		if err := ValidateTaskStatement(app, sqlString); err != nil {
+			return nil, "", err
+		}
 		rows, err := conn.QueryxContext(ctx, sqlString)
 		if err != nil {
 			continue
@@ -511,6 +514,12 @@ func ManualTaskRun(app *App, ctx context.Context, content string) (TaskResult, e
 	if app.NoTasks {
 		return TaskResult{}, fmt.Errorf("tasks are disabled")
 	}
+	if app.NoCustomSQL {
+		return TaskResult{}, fmt.Errorf("custom SQL is disabled")
+	}
+	if app.NoEdit {
+		return TaskResult{}, fmt.Errorf("editing is disabled")
+	}
 	_, scheduleType, err := getNextTaskRun(app, ctx, content)
 	if err != nil {
 		return TaskResult{}, fmt.Errorf("failed to get next task run: %w", err)
@@ -539,6 +548,9 @@ func broadcastManualTask(app *App, content string) {
 }
 
 func (app *App) HandleTaskBroadcast(msg *nats.Msg) {
+	if app.NoTasks || app.NoEdit || app.NoCustomSQL {
+		return
+	}
 	var payload BroadCastPayload
 	err := json.Unmarshal(msg.Data, &payload)
 	if err != nil {

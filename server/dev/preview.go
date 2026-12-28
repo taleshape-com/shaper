@@ -29,6 +29,9 @@ func RunPreviewCommand(ctx context.Context, configPath, urlOverride, credentials
 	if err != nil {
 		return err
 	}
+	if systemCfg.NoCustomSQL() {
+		return fmt.Errorf("dashboard preview is disabled on this server because custom SQL is disabled")
+	}
 
 	client, err := newCLIClient(ctx, cfg.URL, store, systemCfg.LoginRequired)
 	if err != nil {

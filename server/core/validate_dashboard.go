@@ -84,6 +84,9 @@ func usesDynamicCatalogLookup(sqlString string) bool {
 //     data-dependent errors, passing any failure through a fail-closed sanitizer
 //     so actual cell values can never appear in the returned error message.
 func ValidateDashboard(app *App, ctx context.Context, content string, opts ValidateOptions) error {
+	if app.NoCustomSQL {
+		return fmt.Errorf("custom SQL is disabled")
+	}
 	if !opts.RedactDataErrors && !opts.StaticOnly {
 		_, err := QueryDashboard(app, ctx, DashboardQuery{
 			Content: content,
