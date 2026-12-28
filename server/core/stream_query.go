@@ -308,7 +308,7 @@ func StreamQueryCSV(
 		}
 	}()
 
-	return streamSQLToCSVWithConn(conn, dlCtx, ctx, varPrefix+query+";", writer, app.downloadMaxRows(), app.downloadMaxBytes())
+	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+query+";", writer)
 }
 
 // StreamSQLToCSV executes a single SQL query and streams the result as CSV.
@@ -336,7 +336,7 @@ func StreamSQLToCSV(
 	defer conn.Close()
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
-	return streamSQLToCSVWithConn(conn, dlCtx, ctx, varPrefix+sqlQuery, writer, app.downloadMaxRows(), app.downloadMaxBytes())
+	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+sqlQuery, writer)
 }
 
 // Stream the result of a dashboard query as JSON file to client.
@@ -545,6 +545,22 @@ func jsonValue(value any) any {
 	}
 }
 
+type csvStreamLimitsKeyType struct{}
+
+type csvStreamLimits struct {
+	parentCtx context.Context
+	maxRows   int
+	maxBytes  int64
+}
+
+func withCSVStreamLimits(queryCtx, parentCtx context.Context, maxRows int, maxBytes int64) context.Context {
+	return context.WithValue(queryCtx, csvStreamLimitsKeyType{}, csvStreamLimits{
+		parentCtx: parentCtx,
+		maxRows:   maxRows,
+		maxBytes:  maxBytes,
+	})
+}
+
 // StreamSQLToCSVWithConn executes a single SQL query using an existing connection and streams the result as CSV.
 func StreamSQLToCSVWithConn(
 	conn *sqlx.Conn,
@@ -552,20 +568,20 @@ func StreamSQLToCSVWithConn(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
-	dlCtx, cancel := withQueryTimeout(ctx, DefaultDownloadTimeout)
-	defer cancel()
-	return streamSQLToCSVWithConn(conn, dlCtx, ctx, sqlQuery, writer, DefaultDownloadMaxRows, DefaultDownloadMaxBytes)
-}
+	queryCtx := ctx
+	parentCtx := ctx
+	maxRows := DefaultDownloadMaxRows
+	maxBytes := int64(DefaultDownloadMaxBytes)
+	if cfg, ok := ctx.Value(csvStreamLimitsKeyType{}).(csvStreamLimits); ok {
+		parentCtx = cfg.parentCtx
+		maxRows = cfg.maxRows
+		maxBytes = cfg.maxBytes
+	} else {
+		var cancel context.CancelFunc
+		queryCtx, cancel = withQueryTimeout(ctx, DefaultDownloadTimeout)
+		defer cancel()
+	}
 
-func streamSQLToCSVWithConn(
-	conn *sqlx.Conn,
-	queryCtx context.Context,
-	parentCtx context.Context,
-	sqlQuery string,
-	writer io.Writer,
-	maxRows int,
-	maxBytes int64,
-) error {
 	rows, err := conn.QueryContext(queryCtx, sqlQuery)
 	if err != nil {
 		return fmt.Errorf("error executing query: %w", wrapQueryTimeoutErr(queryCtx, parentCtx, err))
