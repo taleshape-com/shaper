@@ -80,6 +80,25 @@ func prepareDownloadQuery(
 	variables map[string]any,
 ) (*sqlx.Conn, func(), string, string, string, error) {
 	if queryID == -1 {
+		// Fast path for single-statement dashboards (including DownloadSQL temporary dashboards):
+		// avoid executing the target query twice or capping it with render limits during discovery.
+		singleIdx := -1
+		nonEmptyCount := 0
+		for i, s := range sqls {
+			if strings.TrimSpace(s) != "" {
+				singleIdx = i
+				nonEmptyCount++
+			}
+		}
+		if nonEmptyCount == 1 {
+			onlySQL := strings.TrimSpace(sqls[singleIdx])
+			if !isSideEffect(app, onlySQL) && !excludedTypesRegex.MatchString(strings.ToUpper(onlySQL)) {
+				queryID = singleIdx
+			}
+		}
+	}
+
+	if queryID == -1 {
 		discConn, discInPgTx, discCleanup, err := app.getDashboardConn(ctx, variables)
 		if err != nil {
 			return nil, nil, "", "", "", err
@@ -89,6 +108,75 @@ func prepareDownloadQuery(
 		pendingDownloadType := ""
 		var discExec *sqlExecRunner
 		discHooks := sqlExecHooks{
+			runQuery: func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
+				varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
+				if varPrefix != "" {
+					if _, err := discConn.ExecContext(ctx, varPrefix); err != nil {
+						if varCleanup != "" {
+							cCtx, cCancel := cleanupContext(ctx)
+							_, _ = discConn.ExecContext(cCtx, varCleanup)
+							cCancel()
+						}
+						return nil, nil, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
+					}
+				}
+				rows, err := discConn.QueryxContext(ctx, sqlString+";")
+				if varCleanup != "" {
+					cCtx, cCancel := cleanupContext(ctx)
+					_, cleanupErr := discConn.ExecContext(cCtx, varCleanup)
+					cCancel()
+					if cleanupErr != nil {
+						if rows != nil {
+							_ = rows.Close()
+						}
+						if err != nil {
+							return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
+						}
+						return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %w", queryIndex, cleanupErr)
+					}
+				}
+				if err != nil {
+					return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
+				}
+				defer rows.Close()
+
+				colTypes, err := rows.ColumnTypes()
+				if err != nil {
+					return nil, nil, err
+				}
+				// Control queries (TAB, DROPDOWN, DROPDOWN_MULTI) need their full option rows;
+				// content queries only need column types (and at most 1 row for metadata checks)
+				// during discovery so large downloadable queries are not rejected by render limits.
+				needsAllRows := isTab(colTypes)
+				if !needsAllRows {
+					for _, ct := range colTypes {
+						dt := ct.DatabaseTypeName()
+						if dt == "DROPDOWN" || dt == "DROPDOWN_MULTI" {
+							needsAllRows = true
+							break
+						}
+					}
+				}
+				if needsAllRows {
+					return app.scanDashboardRows(ctx, rows, queryIndex, dashboardID)
+				}
+				// For non-control queries, inspect at most 1 row (for LABEL/SECTION/DOWNLOAD_* metadata)
+				// without buffering the entire result set.
+				if rows.Next() {
+					row, err := rows.SliceScan()
+					if err != nil {
+						return nil, nil, err
+					}
+					if _, exceeded := estimateRowBytesBounded(row, app.downloadMaxBytes()); exceeded {
+						return nil, nil, fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, app.downloadMaxBytes())
+					}
+					return Rows{row}, colTypes, nil
+				}
+				if err := rows.Err(); err != nil {
+					return nil, nil, err
+				}
+				return Rows{}, colTypes, nil
+			},
 			onDownloadDataQuery: func(queryIndex int, _ string) {
 				if pendingDownloadType == downloadType {
 					activeDownloadTargets = append(activeDownloadTargets, queryIndex)
@@ -202,20 +290,25 @@ func StreamQueryCSV(
 		return fmt.Errorf("failed to split SQL queries: %w", err)
 	}
 
-	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, ctx, dashboardId, sqls, queryID, "csv", params, variables)
+	dlCtx, cancel := withQueryTimeout(ctx, app.downloadTimeout())
+	defer cancel()
+
+	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, dlCtx, dashboardId, sqls, queryID, "csv", params, variables)
 	if err != nil {
-		return err
+		return wrapQueryTimeoutErr(dlCtx, ctx, err)
 	}
 	defer cleanup()
 	defer func() {
 		if varCleanup != "" {
-			if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
+			cCtx, cCancel := cleanupContext(ctx)
+			defer cCancel()
+			if _, cleanupErr := conn.ExecContext(cCtx, varCleanup); cleanupErr != nil && app != nil && app.Logger != nil {
 				app.Logger.ErrorContext(ctx, "Error cleaning up vars", "error", cleanupErr)
 			}
 		}
 	}()
 
-	return StreamSQLToCSVWithConn(conn, ctx, varPrefix+query+";", writer)
+	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+query+";", writer)
 }
 
 // StreamSQLToCSV executes a single SQL query and streams the result as CSV.
@@ -228,19 +321,22 @@ func StreamSQLToCSV(
 	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
 		return err
 	}
-	db, cleanup, err := app.GetDuckDB(ctx)
+	dlCtx, cancel := withQueryTimeout(ctx, app.downloadTimeout())
+	defer cancel()
+
+	db, cleanup, err := app.GetDuckDB(dlCtx)
 	if err != nil {
-		return fmt.Errorf("Error getting DB: %v", err)
+		return fmt.Errorf("Error getting DB: %w", wrapQueryTimeoutErr(dlCtx, ctx, err))
 	}
 	defer cleanup()
-	conn, err := db.Connx(ctx)
+	conn, err := db.Connx(dlCtx)
 	if err != nil {
-		return fmt.Errorf("Error getting conn: %v", err)
+		return fmt.Errorf("Error getting conn: %w", wrapQueryTimeoutErr(dlCtx, ctx, err))
 	}
 	defer conn.Close()
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
-	return StreamSQLToCSVWithConn(conn, ctx, varPrefix+sqlQuery, writer)
+	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+sqlQuery, writer)
 }
 
 // Stream the result of a dashboard query as JSON file to client.
@@ -265,20 +361,25 @@ func StreamQueryJSON(
 		return fmt.Errorf("failed to split SQL queries: %w", err)
 	}
 
-	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, ctx, dashboardId, sqls, queryID, "json", params, variables)
+	dlCtx, cancel := withQueryTimeout(ctx, app.downloadTimeout())
+	defer cancel()
+
+	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, dlCtx, dashboardId, sqls, queryID, "json", params, variables)
 	if err != nil {
-		return err
+		return wrapQueryTimeoutErr(dlCtx, ctx, err)
 	}
 	defer cleanup()
 	defer func() {
 		if varCleanup != "" {
-			if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
+			cCtx, cCancel := cleanupContext(ctx)
+			defer cCancel()
+			if _, cleanupErr := conn.ExecContext(cCtx, varCleanup); cleanupErr != nil && app != nil && app.Logger != nil {
 				app.Logger.ErrorContext(ctx, "Error cleaning up vars", "error", cleanupErr)
 			}
 		}
 	}()
 
-	return StreamSQLToJSONWithConn(conn, ctx, varPrefix+query+";", writer)
+	return streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+query+";", writer, app.downloadMaxRows(), app.downloadMaxBytes())
 }
 
 // StreamSQLToJSON executes a single SQL query and streams the result as JSON.
@@ -291,19 +392,22 @@ func StreamSQLToJSON(
 	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
 		return err
 	}
-	db, cleanup, err := app.GetDuckDB(ctx)
+	dlCtx, cancel := withQueryTimeout(ctx, app.downloadTimeout())
+	defer cancel()
+
+	db, cleanup, err := app.GetDuckDB(dlCtx)
 	if err != nil {
-		return fmt.Errorf("Error getting DB: %v", err)
+		return fmt.Errorf("Error getting DB: %w", wrapQueryTimeoutErr(dlCtx, ctx, err))
 	}
 	defer cleanup()
-	conn, err := db.Connx(ctx)
+	conn, err := db.Connx(dlCtx)
 	if err != nil {
-		return fmt.Errorf("Error getting conn: %v", err)
+		return fmt.Errorf("Error getting conn: %w", wrapQueryTimeoutErr(dlCtx, ctx, err))
 	}
 	defer conn.Close()
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
-	return StreamSQLToJSONWithConn(conn, ctx, varPrefix+sqlQuery, writer)
+	return streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+sqlQuery, writer, app.downloadMaxRows(), app.downloadMaxBytes())
 }
 
 // StreamSQLToJSONWithConn executes a single SQL query using an existing connection and streams the result as JSON.
@@ -313,9 +417,23 @@ func StreamSQLToJSONWithConn(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
-	rows, err := conn.QueryContext(ctx, sqlQuery)
+	dlCtx, cancel := withQueryTimeout(ctx, DefaultDownloadTimeout)
+	defer cancel()
+	return streamSQLToJSONWithConn(conn, dlCtx, ctx, sqlQuery, writer, DefaultDownloadMaxRows, DefaultDownloadMaxBytes)
+}
+
+func streamSQLToJSONWithConn(
+	conn *sqlx.Conn,
+	queryCtx context.Context,
+	parentCtx context.Context,
+	sqlQuery string,
+	writer io.Writer,
+	maxRows int,
+	maxBytes int64,
+) error {
+	rows, err := conn.QueryContext(queryCtx, sqlQuery)
 	if err != nil {
-		return fmt.Errorf("error executing query: %w", err)
+		return fmt.Errorf("error executing query: %w", wrapQueryTimeoutErr(queryCtx, parentCtx, err))
 	}
 	defer rows.Close()
 
@@ -325,9 +443,7 @@ func StreamSQLToJSONWithConn(
 		return fmt.Errorf("error getting columns: %w", err)
 	}
 
-	if _, err := writer.Write([]byte("[")); err != nil {
-		return fmt.Errorf("error writing JSON start: %w", err)
-	}
+	lw := &limitedWriter{w: writer, max: maxBytes}
 
 	// Prepare containers for row data
 	values := make([]any, len(columns))
@@ -336,39 +452,71 @@ func StreamSQLToJSONWithConn(
 		valuePtrs[i] = &values[i]
 	}
 
-	encoder := json.NewEncoder(writer)
 	first := true
+	rowCount := 0
 	// Stream rows
 	for rows.Next() {
-		if !first {
-			if _, err := writer.Write([]byte(",")); err != nil {
-				return fmt.Errorf("error writing JSON separator: %w", err)
-			}
+		if maxRows > 0 && rowCount >= maxRows {
+			return fmt.Errorf("%w (%d rows)", ErrDownloadTooManyRows, maxRows)
 		}
-		first = false
+		rowCount++
 
 		// Scan the row into our value containers
 		if err := rows.Scan(valuePtrs...); err != nil {
-			return fmt.Errorf("error scanning row: %w", err)
+			return fmt.Errorf("error scanning row: %w", wrapQueryTimeoutErr(queryCtx, parentCtx, err))
 		}
 
 		// Convert values to map
-		rowMap := make(map[string]any)
+		rowMap := make(map[string]any, len(columns))
 		for i, colName := range columns {
 			rowMap[colName] = jsonValue(values[i])
 		}
 
-		// Write the record
-		if err := encoder.Encode(rowMap); err != nil {
+		encoded, err := json.Marshal(rowMap)
+		if err != nil {
 			return fmt.Errorf("error encoding JSON record: %w", err)
+		}
+		encoded = append(encoded, '\n')
+
+		if first {
+			// Check combined size including opening '[' and closing ']' before committing first byte
+			if maxBytes > 0 && int64(len(encoded))+2 > maxBytes {
+				return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxBytes)
+			}
+			if _, err := lw.Write([]byte("[")); err != nil {
+				return fmt.Errorf("error writing JSON start: %w", err)
+			}
+			first = false
+		} else {
+			if maxBytes > 0 && int64(len(encoded))+2 > maxBytes-lw.written {
+				return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxBytes)
+			}
+			if _, err := lw.Write([]byte(",")); err != nil {
+				return fmt.Errorf("error writing JSON separator: %w", err)
+			}
+		}
+
+		if _, err := lw.Write(encoded); err != nil {
+			return fmt.Errorf("error writing JSON record: %w", err)
 		}
 	}
 
-	if _, err := writer.Write([]byte("]")); err != nil {
+	if err := rows.Err(); err != nil {
+		return wrapQueryTimeoutErr(queryCtx, parentCtx, err)
+	}
+
+	if first {
+		if _, err := lw.Write([]byte("[]")); err != nil {
+			return fmt.Errorf("error writing empty JSON array: %w", err)
+		}
+		return nil
+	}
+
+	if _, err := lw.Write([]byte("]")); err != nil {
 		return fmt.Errorf("error writing JSON end: %w", err)
 	}
 
-	return rows.Err()
+	return nil
 }
 
 func jsonValue(value any) any {
@@ -397,6 +545,22 @@ func jsonValue(value any) any {
 	}
 }
 
+type csvStreamLimitsKeyType struct{}
+
+type csvStreamLimits struct {
+	parentCtx context.Context
+	maxRows   int
+	maxBytes  int64
+}
+
+func withCSVStreamLimits(queryCtx, parentCtx context.Context, maxRows int, maxBytes int64) context.Context {
+	return context.WithValue(queryCtx, csvStreamLimitsKeyType{}, csvStreamLimits{
+		parentCtx: parentCtx,
+		maxRows:   maxRows,
+		maxBytes:  maxBytes,
+	})
+}
+
 // StreamSQLToCSVWithConn executes a single SQL query using an existing connection and streams the result as CSV.
 func StreamSQLToCSVWithConn(
 	conn *sqlx.Conn,
@@ -404,13 +568,23 @@ func StreamSQLToCSVWithConn(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
-	// Create a CSV writer
-	csvWriter := csv.NewWriter(writer)
-	defer csvWriter.Flush()
+	queryCtx := ctx
+	parentCtx := ctx
+	maxRows := DefaultDownloadMaxRows
+	maxBytes := int64(DefaultDownloadMaxBytes)
+	if cfg, ok := ctx.Value(csvStreamLimitsKeyType{}).(csvStreamLimits); ok {
+		parentCtx = cfg.parentCtx
+		maxRows = cfg.maxRows
+		maxBytes = cfg.maxBytes
+	} else {
+		var cancel context.CancelFunc
+		queryCtx, cancel = withQueryTimeout(ctx, DefaultDownloadTimeout)
+		defer cancel()
+	}
 
-	rows, err := conn.QueryContext(ctx, sqlQuery)
+	rows, err := conn.QueryContext(queryCtx, sqlQuery)
 	if err != nil {
-		return fmt.Errorf("error executing query: %w", err)
+		return fmt.Errorf("error executing query: %w", wrapQueryTimeoutErr(queryCtx, parentCtx, err))
 	}
 	defer rows.Close()
 
@@ -420,7 +594,10 @@ func StreamSQLToCSVWithConn(
 		return fmt.Errorf("error getting columns: %w", err)
 	}
 
-	// Write header
+	lw := &limitedWriter{w: writer, max: maxBytes}
+	csvWriter := csv.NewWriter(lw)
+
+	// Write header into buffer (flushed once the first row passes limits or when empty)
 	if err := csvWriter.Write(columns); err != nil {
 		return fmt.Errorf("error writing headers: %w", err)
 	}
@@ -433,10 +610,16 @@ func StreamSQLToCSVWithConn(
 	}
 
 	// Stream rows
+	rowCount := 0
 	for rows.Next() {
+		if maxRows > 0 && rowCount >= maxRows {
+			return fmt.Errorf("%w (%d rows)", ErrDownloadTooManyRows, maxRows)
+		}
+		rowCount++
+
 		// Scan the row into our value containers
 		if err := rows.Scan(valuePtrs...); err != nil {
-			return fmt.Errorf("error scanning row: %w", err)
+			return fmt.Errorf("error scanning row: %w", wrapQueryTimeoutErr(queryCtx, parentCtx, err))
 		}
 
 		// Convert values to strings
@@ -450,23 +633,30 @@ func StreamSQLToCSVWithConn(
 			return fmt.Errorf("error writing record: %w", err)
 		}
 
-		// Flush periodically to ensure streaming
+		// Flush periodically to ensure streaming and enforce byte limits eagerly
 		csvWriter.Flush()
 		if err := csvWriter.Error(); err != nil {
 			return fmt.Errorf("error flushing CSV writer: %w", err)
 		}
 	}
 
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return wrapQueryTimeoutErr(queryCtx, parentCtx, err)
+	}
+
+	csvWriter.Flush()
+	if err := csvWriter.Error(); err != nil {
+		return fmt.Errorf("error flushing CSV writer: %w", err)
+	}
+
+	return nil
 }
 
-// Stream the result of a dashboard query as CSV file to client.
+// Stream the result of a dashboard query as XLSX file to client.
 // Same as dashboard, it handles variables from JWT and from URL params.
 // We format headers and different values in a way that is suitable for Excel.
 // Note that while the interface is streaming, the whole file is rendered in memory.
 // This is a restriction of the excelize library and maybe of the XLSX format itself.
-//
-// TODO: Limit file size and for large files tell user to use CSV instead.
 func StreamQueryXLSX(
 	app *App,
 	ctx context.Context,
@@ -488,14 +678,18 @@ func StreamQueryXLSX(
 		return fmt.Errorf("failed to split SQL queries: %w", err)
 	}
 
-	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, ctx, dashboardId, sqls, queryID, "xlsx", params, variables)
+	dlCtx, cancel := withQueryTimeout(ctx, app.downloadTimeout())
+	defer cancel()
+
+	conn, cleanup, varPrefix, varCleanup, query, err := prepareDownloadQuery(app, dlCtx, dashboardId, sqls, queryID, "xlsx", params, variables)
 	if err != nil {
-		return err
+		return wrapQueryTimeoutErr(dlCtx, ctx, err)
 	}
 	defer cleanup()
 
 	// Create a new XLSX file
 	xlsx := excelize.NewFile()
+	defer func() { _ = xlsx.Close() }()
 	// TODO: Support specifying sheet name
 	sheetName := "Sheet1"
 
@@ -539,16 +733,22 @@ func StreamQueryXLSX(
 		}),
 	}
 
-	rows, err := conn.QueryContext(ctx, varPrefix+query+";")
+	rows, err := conn.QueryContext(dlCtx, varPrefix+query+";")
+	if err != nil {
+		err = wrapQueryTimeoutErr(dlCtx, ctx, err)
+	}
 	if varCleanup != "" {
-		if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
+		cCtx, cCancel := cleanupContext(ctx)
+		_, cleanupErr := conn.ExecContext(cCtx, varCleanup)
+		cCancel()
+		if cleanupErr != nil {
 			if rows != nil {
 				_ = rows.Close()
 			}
 			if err != nil {
 				return fmt.Errorf("error executing query: %w", err)
 			}
-			return fmt.Errorf("Error cleaning up vars in query %d: %v", queryID, cleanupErr)
+			return fmt.Errorf("Error cleaning up vars in query %d: %w", queryID, cleanupErr)
 		}
 	}
 	if err != nil {
@@ -565,8 +765,16 @@ func StreamQueryXLSX(
 	// Initialize maxWidths slice to track maximum width for each column
 	maxWidths := make([]float64, len(columns))
 
+	maxRows := app.xlsxMaxRows()
+	maxCellBytes := app.xlsxMaxBytes()
+	var totalBytes int64
+
 	// Write headers
 	for colIdx, column := range columns {
+		totalBytes += int64(len(column)) + 16
+		if maxCellBytes > 0 && totalBytes > maxCellBytes {
+			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxCellBytes)
+		}
 		cell, err := excelize.CoordinatesToCellName(colIdx+1, 1)
 		if err != nil {
 			return fmt.Errorf("error converting coordinates: %w", err)
@@ -584,14 +792,34 @@ func StreamQueryXLSX(
 	}
 
 	// Stream rows
+	rowCount := 0
 	rowIdx := 2 // Start from row 2 (after headers)
 	for rows.Next() {
+		if maxRows > 0 && rowCount >= maxRows {
+			return fmt.Errorf("%w (%d rows)", ErrDownloadTooManyRows, maxRows)
+		}
+		rowCount++
+
 		// Scan the row into our value containers
 		if err := rows.Scan(valuePtrs...); err != nil {
+			scanErr := wrapQueryTimeoutErr(dlCtx, ctx, err)
 			if closeErr := rows.Close(); closeErr != nil {
-				return fmt.Errorf("Error closing rows after scan error. Scan Err: %v. Close Err: %v", err, closeErr)
+				return fmt.Errorf("Error closing rows after scan error. Scan Err: %w. Close Err: %v", scanErr, closeErr)
 			}
-			return fmt.Errorf("error scanning row: %w", err)
+			return fmt.Errorf("error scanning row: %w", scanErr)
+		}
+
+		var rowBudget int64
+		if maxCellBytes > 0 {
+			rowBudget = maxCellBytes - totalBytes
+			if rowBudget < 0 {
+				rowBudget = 0
+			}
+		}
+		rowBytes, exceeded := estimateRowBytesBounded(values, rowBudget)
+		totalBytes += rowBytes
+		if exceeded || (maxCellBytes > 0 && totalBytes > maxCellBytes) {
+			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxCellBytes)
 		}
 
 		// Write values to cells
@@ -615,7 +843,7 @@ func StreamQueryXLSX(
 	}
 
 	if err := rows.Err(); err != nil {
-		return err
+		return wrapQueryTimeoutErr(dlCtx, ctx, err)
 	}
 
 	// Set column widths based on content
@@ -644,8 +872,9 @@ func StreamQueryXLSX(
 		ActivePane:  "bottomLeft",
 	})
 
-	// Write the XLSX file to the writer
-	return xlsx.Write(writer)
+	// Write the XLSX file to the writer under the download byte cap
+	lw := &limitedWriter{w: writer, max: app.downloadMaxBytes()}
+	return xlsx.Write(lw)
 }
 
 // getDisplayWidth returns the approximate display width of a value.

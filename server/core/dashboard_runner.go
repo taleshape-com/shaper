@@ -75,6 +75,7 @@ type sqlExecRunner struct {
 	nextIsDownload         bool
 	nextMarkLines          []MarkLine
 	stopped                bool
+	totalRenderBytes       int64
 }
 
 func newSQLExecRunner(
@@ -280,21 +281,56 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 		}
 
 		var (
-			queryRows Rows
-			colTypes  []*sql.ColumnType
+			queryRows    Rows
+			colTypes     []*sql.ColumnType
+			scannedBytes int64
 		)
+		dashMaxBytes := r.app.dashboardMaxBytes()
+		var remainingBudget int64
+		if dashMaxBytes > 0 {
+			remainingBudget = dashMaxBytes - r.totalRenderBytes
+			if remainingBudget <= 0 {
+				return fmt.Errorf("%w (%d bytes total across dashboard)", ErrQueryResultTooLarge, dashMaxBytes)
+			}
+		}
 		if r.hooks.runQuery != nil {
 			queryRows, colTypes, err = r.hooks.runQuery(queryIndex, sqlString, r.singleVars, r.multiVars)
-		} else {
-			queryRows, colTypes, err = r.app.runDashboardQuery(r.ctx, r.conn, sqlString, queryIndex, r.dashboardID, r.singleVars, r.multiVars)
-		}
-		if err != nil {
-			return err
-		}
-		if len(setMatches) > 0 {
-			if err := readSQLVariables(r.ctx, r.conn, setMatches, r.sqlDefaultVars); err != nil {
+			if err != nil {
 				return err
 			}
+			if dashMaxBytes > 0 {
+				for _, row := range queryRows {
+					rem := dashMaxBytes - r.totalRenderBytes
+					if rem < 0 {
+						rem = 0
+					}
+					rowBytes, exceeded := estimateRowBytesBounded(row, rem)
+					r.totalRenderBytes += rowBytes
+					if exceeded || r.totalRenderBytes > dashMaxBytes {
+						return fmt.Errorf("%w (%d bytes total across dashboard)", ErrQueryResultTooLarge, dashMaxBytes)
+					}
+				}
+			}
+		} else {
+			queryRows, colTypes, scannedBytes, err = r.app.runDashboardQueryWithBudget(r.ctx, r.conn, sqlString, queryIndex, r.dashboardID, r.singleVars, r.multiVars, remainingBudget)
+			if err != nil {
+				return err
+			}
+			r.totalRenderBytes += scannedBytes
+		}
+		if len(setMatches) > 0 {
+			var varBudget int64
+			if dashMaxBytes > 0 {
+				varBudget = dashMaxBytes - r.totalRenderBytes
+				if varBudget <= 0 {
+					return fmt.Errorf("%w (%d bytes total across dashboard)", ErrQueryResultTooLarge, dashMaxBytes)
+				}
+			}
+			varBytes, err := readSQLVariables(r.app, r.ctx, r.conn, setMatches, r.sqlDefaultVars, varBudget)
+			if err != nil {
+				return err
+			}
+			r.totalRenderBytes += varBytes
 		}
 
 		if isSideEffect(r.app, sqlString) {

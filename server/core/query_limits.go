@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"time"
+
+	"github.com/duckdb/duckdb-go/v2"
+)
+
+const (
+	// Render path defaults
+	DefaultQueryTimeout      = 30 * time.Second
+	DefaultQueryMaxBytes     = 10 * 1024 * 1024 // 10 MiB per query
+	DefaultDashboardMaxBytes = 25 * 1024 * 1024 // 25 MiB cumulative per dashboard render
+
+	// Download path defaults (CSV, JSON, /api/sql)
+	DefaultDownloadTimeout  = 2 * time.Minute
+	DefaultDownloadMaxRows  = 1_000_000
+	DefaultDownloadMaxBytes = 100 * 1024 * 1024 // 100 MiB
+
+	// XLSX files are built entirely in memory by excelize, so cap them more tightly
+	DefaultXLSXMaxRows  = 100_000
+	DefaultXLSXMaxBytes = 25 * 1024 * 1024 // 25 MiB of cell data
+
+	varCleanupTimeout = 5 * time.Second
+)
+
+var (
+	ErrQueryTimeout        = errors.New("query execution timed out")
+	ErrQueryResultTooLarge = errors.New("query result exceeded maximum size limit")
+	ErrDownloadTooLarge    = errors.New("download exceeded maximum size limit")
+	ErrDownloadTooManyRows = errors.New("download exceeded maximum row limit")
+)
+
+func (app *App) queryTimeout() time.Duration {
+	if app != nil && app.QueryTimeout > 0 {
+		return app.QueryTimeout
+	}
+	return DefaultQueryTimeout
+}
+
+func (app *App) downloadTimeout() time.Duration {
+	if app != nil && app.DownloadTimeout > 0 {
+		return app.DownloadTimeout
+	}
+	return DefaultDownloadTimeout
+}
+
+func (app *App) queryMaxRows() int {
+	if app != nil && app.QueryMaxRows > 0 {
+		return app.QueryMaxRows
+	}
+	return QUERY_MAX_ROWS
+}
+
+func (app *App) queryMaxBytes() int64 {
+	if app != nil && app.QueryMaxBytes > 0 {
+		return app.QueryMaxBytes
+	}
+	return DefaultQueryMaxBytes
+}
+
+func (app *App) dashboardMaxBytes() int64 {
+	if app != nil && app.DashboardMaxBytes > 0 {
+		return app.DashboardMaxBytes
+	}
+	limit := int64(DefaultDashboardMaxBytes)
+	if perQuery := app.queryMaxBytes(); perQuery > limit {
+		return perQuery
+	}
+	return limit
+}
+
+func (app *App) downloadMaxRows() int {
+	if app != nil && app.DownloadMaxRows > 0 {
+		return app.DownloadMaxRows
+	}
+	return DefaultDownloadMaxRows
+}
+
+func (app *App) downloadMaxBytes() int64 {
+	if app != nil && app.DownloadMaxBytes > 0 {
+		return app.DownloadMaxBytes
+	}
+	return DefaultDownloadMaxBytes
+}
+
+func (app *App) xlsxMaxRows() int {
+	limit := app.downloadMaxRows()
+	if limit > DefaultXLSXMaxRows {
+		return DefaultXLSXMaxRows
+	}
+	return limit
+}
+
+func (app *App) xlsxMaxBytes() int64 {
+	limit := app.downloadMaxBytes()
+	if limit > DefaultXLSXMaxBytes {
+		return DefaultXLSXMaxBytes
+	}
+	return limit
+}
+
+// withQueryTimeout returns a child context bounded by timeout unless ctx already
+// has a tighter deadline.
+func withQueryTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// wrapQueryTimeoutErr normalizes DuckDB interrupt/deadline errors caused by a
+// statement timeout into ErrQueryTimeout so callers can detect it reliably.
+func wrapQueryTimeoutErr(queryCtx context.Context, parentCtx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrQueryTimeout) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		(errors.Is(queryCtx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil) {
+		return fmt.Errorf("%w: %w", ErrQueryTimeout, err)
+	}
+	return err
+}
+
+// cleanupContext returns a short-lived non-cancelled context derived from parentCtx
+// for cleaning up DuckDB session variables even after a statement timed out.
+func cleanupContext(parentCtx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parentCtx), varCleanupTimeout)
+}
+
+// limitedWriter enforces a strict byte cap on streamed output. No bytes are
+// written to the underlying writer once writing p would exceed max.
+type limitedWriter struct {
+	w       io.Writer
+	max     int64
+	written int64
+}
+
+func (lw *limitedWriter) Write(p []byte) (int, error) {
+	if lw.max > 0 && int64(len(p)) > lw.max-lw.written {
+		return 0, fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, lw.max)
+	}
+	n, err := lw.w.Write(p)
+	lw.written += int64(n)
+	return n, err
+}
+
+// estimateRowBytesBounded estimates the byte footprint of a scanned result row
+// using an iterative worklist (no depth cutoff bypass), stopping early as soon
+// as the estimate exceeds budget (when budget > 0). Returns (bytes, exceeded).
+func estimateRowBytesBounded(row []any, budget int64) (int64, bool) {
+	total := int64(16) // base per-row overhead
+	if budget > 0 && total > budget {
+		return total, true
+	}
+	stack := make([]any, 0, len(row))
+	for _, v := range row {
+		stack = append(stack, v)
+	}
+	return estimateStackBytes(stack, total, budget)
+}
+
+func estimateValueBytesBounded(v any, budget int64) (int64, bool) {
+	return estimateStackBytes([]any{v}, 0, budget)
+}
+
+func estimateStackBytes(stack []any, total int64, budget int64) (int64, bool) {
+	for len(stack) > 0 {
+		last := len(stack) - 1
+		v := stack[last]
+		stack = stack[:last]
+
+		if v == nil {
+			total += 8
+		} else {
+			switch val := v.(type) {
+			case string:
+				total += int64(len(val)) + 16
+			case []byte:
+				total += int64(len(val)) + 16
+			case bool,
+				int, int8, int16, int32, int64,
+				uint, uint8, uint16, uint32, uint64,
+				float32, float64,
+				duckdb.Decimal,
+				duckdb.UUID:
+				total += 16
+			case time.Time, duckdb.Interval:
+				total += 32
+			case *big.Int:
+				if val == nil {
+					total += 8
+				} else {
+					total += int64(len(val.Bits())*8) + 16
+				}
+			case duckdb.Union:
+				total += 16
+				stack = append(stack, val.Value)
+			case []any:
+				total += 16
+				stack = append(stack, val...)
+			case map[string]any:
+				total += 16
+				for k, item := range val {
+					total += int64(len(k)) + 16
+					stack = append(stack, item)
+				}
+			case duckdb.Map:
+				total += 16
+				for k, item := range val {
+					total += 16
+					stack = append(stack, k, item)
+				}
+			default:
+				total += int64(len(fmt.Sprint(val))) + 16
+			}
+		}
+
+		if budget > 0 && total > budget {
+			return total, true
+		}
+	}
+	return total, false
+}
