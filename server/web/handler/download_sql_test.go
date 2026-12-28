@@ -183,6 +183,40 @@ func TestDownloadSQL(t *testing.T) {
 		}
 	})
 
+	t.Run("valid SQL download with static API token", func(t *testing.T) {
+		tokenApp := *app
+		tokenApp.LoginRequired = true
+		tokenApp.APIToken = "static-api-token-download-test"
+
+		reqBody, _ := json.Marshal(map[string]string{
+			"sql": "SELECT 1 as id, 'hello' as name",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/download/test.csv", bytes.NewReader(reqBody))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+		c.SetParamNames("filename")
+		c.SetParamValues("test.csv")
+
+		actor := &core.Actor{Type: core.ActorAPIToken}
+		ctx := core.ContextWithActor(req.Context(), actor)
+		c.SetRequest(req.WithContext(ctx))
+
+		h := DownloadSQL(&tokenApp, "http://localhost", "2006-01-02")
+		if err := h(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("expected status 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		expected := "id,name\n1,hello\n"
+		if rec.Body.String() != expected {
+			t.Errorf("expected %q, got %q", expected, rec.Body.String())
+		}
+	})
+
 	t.Run("missing SQL", func(t *testing.T) {
 		reqBody, _ := json.Marshal(map[string]string{
 			"sql": "",
