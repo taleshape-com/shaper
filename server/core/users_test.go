@@ -349,6 +349,66 @@ func TestHandleDeleteUser(t *testing.T) {
 	if !invite2Exists {
 		t.Fatalf("expected invite created by user 2 to remain")
 	}
+
+	// Insert a session for user 2 (now the last remaining active user)
+	_, err = db.Exec(`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES (?, ?, ?, ?, ?)`,
+		"session-2", user2ID, "hash", "salt", now)
+	if err != nil {
+		t.Fatalf("failed to insert session 2: %v", err)
+	}
+
+	// Attempting to delete user 2 (the last remaining active user) must be refused while still acking the stream message
+	delLastData, _ := json.Marshal(DeleteUserPayload{
+		ID:        user2ID,
+		Timestamp: now.Add(2 * time.Hour),
+		DeletedBy: user2Actor,
+	})
+	if !HandleDeleteUser(app, delLastData) {
+		t.Fatalf("HandleDeleteUser for last user should return true to ack stream message")
+	}
+
+	// Verify user 2 is still active, and its session and invite are untouched
+	var user2DeletedAt *time.Time
+	if err := db.Get(&user2DeletedAt, `SELECT deleted_at FROM users WHERE id = ?`, user2ID); err != nil {
+		t.Fatalf("failed to query user 2 deleted_at: %v", err)
+	}
+	if user2DeletedAt != nil {
+		t.Fatalf("expected last active user 2 NOT to be soft-deleted")
+	}
+	if err := db.Get(&sessionCount, `SELECT COUNT(*) FROM sessions WHERE user_id = ?`, user2ID); err != nil {
+		t.Fatalf("failed to count user 2 sessions: %v", err)
+	}
+	if sessionCount != 1 {
+		t.Fatalf("expected user 2 session to remain intact, got %d", sessionCount)
+	}
+	if err := db.Get(&invite2Exists, `SELECT EXISTS(SELECT 1 FROM invites WHERE code_hash = ?)`, invite2Hash); err != nil {
+		t.Fatalf("failed to check invite 2 after refused delete: %v", err)
+	}
+	if !invite2Exists {
+		t.Fatalf("expected user 2 invite to remain intact after refused delete")
+	}
+
+	// Idempotent replay of user 1's delete succeeds and preserves user 2
+	if !HandleDeleteUser(app, data) {
+		t.Fatalf("idempotent replay of HandleDeleteUser for user 1 failed")
+	}
+	var activeCount int
+	if err := db.Get(&activeCount, `SELECT COUNT(*) FROM users WHERE deleted_at IS NULL`); err != nil {
+		t.Fatalf("failed to count active users: %v", err)
+	}
+	if activeCount != 1 {
+		t.Fatalf("expected 1 active user after replay, got %d", activeCount)
+	}
+
+	// Deleting a non-existent user acks without error
+	delMissingData, _ := json.Marshal(DeleteUserPayload{
+		ID:        "user-nonexistent",
+		Timestamp: now.Add(3 * time.Hour),
+		DeletedBy: user2Actor,
+	})
+	if !HandleDeleteUser(app, delMissingData) {
+		t.Fatalf("HandleDeleteUser for missing user should ack")
+	}
 }
 
 func TestInviteHashingAndMigration(t *testing.T) {
@@ -715,5 +775,33 @@ func TestMigrateUsersTable_DeduplicatesActiveEmails(t *testing.T) {
 	_, err = db.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('u-new-dup', 'dup@example.com', 'New Dup', 'h', ?, ?)`, now, now)
 	if err == nil {
 		t.Fatalf("expected unique index to reject duplicate active email after migration")
+	}
+}
+
+func TestIsLoginRequired_FailsClosedWhenOnlySoftDeletedUsersExist(t *testing.T) {
+	db, err := sqlx.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	if err := InitSQLite(db); err != nil {
+		t.Fatalf("failed to init sqlite: %v", err)
+	}
+
+	req, err := isLoginRequired(db)
+	if err != nil || req {
+		t.Fatalf("expected isLoginRequired=false on fresh DB, got %v err=%v", req, err)
+	}
+
+	now := time.Now().UTC()
+	_, err = db.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at, deleted_at) VALUES ('u-del', 'del@example.com', 'Deleted', 'h', ?, ?, ?)`, now, now, now)
+	if err != nil {
+		t.Fatalf("failed to insert soft-deleted user: %v", err)
+	}
+
+	req, err = isLoginRequired(db)
+	if err != nil || !req {
+		t.Fatalf("expected isLoginRequired=true when only soft-deleted user exists, got %v err=%v", req, err)
 	}
 }

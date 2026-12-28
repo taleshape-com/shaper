@@ -84,6 +84,23 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 				t.Errorf("expected non-401 status, got %d: %s", rec.Code, rec.Body.String())
 			}
 		})
+
+		t.Run("deleting the last active user is rejected with 409", func(t *testing.T) {
+			token := createUserToken()
+			req := httptest.NewRequest(http.MethodDelete, "/api/users/test-user-id", nil)
+			rec := httptest.NewRecorder()
+			c := newContextWithUser(e, req, rec, token)
+			c.SetParamNames("id")
+			c.SetParamValues("test-user-id")
+
+			h := DeleteUser(app)
+			if err := h(c); err != nil {
+				t.Fatalf("handler failed: %v", err)
+			}
+			if rec.Code != http.StatusConflict {
+				t.Errorf("expected status 409 when deleting last active user, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
 	})
 
 	t.Run("UpdatePassword", func(t *testing.T) {

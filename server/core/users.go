@@ -26,6 +26,8 @@ var (
 	ErrUserSetupCompleted     = errors.New("user setup already completed")
 	ErrInviteAlreadyClaimed   = errors.New("invite has already been claimed")
 	ErrEmailAlreadyRegistered = errors.New("email is already registered")
+	ErrCannotDeleteLastUser   = errors.New("cannot delete the last user")
+	ErrUserNotFound           = errors.New("user not found")
 )
 
 const setupClaimStaleTimeout = 30 * time.Second
@@ -47,7 +49,7 @@ func claimSetup(app *App, ctx context.Context) (bool, error) {
 
 	// Key already exists. Check if setup is already completed or if the claim is stale.
 	var userCount int
-	dbErr := app.Sqlite.GetContext(ctx, &userCount, `SELECT COUNT(*) FROM users WHERE deleted_at IS NULL`)
+	dbErr := app.Sqlite.GetContext(ctx, &userCount, `SELECT COUNT(*) FROM users`)
 	if dbErr == nil && userCount > 0 {
 		return false, ErrUserSetupCompleted
 	}
@@ -119,9 +121,9 @@ func CreateAdminUser(app *App, ctx context.Context, email string, password strin
 		name = email
 	}
 
-	// Check if any users exist
+	// Check if any users have ever been created (fail closed even if rows were soft-deleted)
 	var count int
-	err := app.Sqlite.GetContext(ctx, &count, `SELECT COUNT(*) FROM users WHERE deleted_at IS NULL`)
+	err := app.Sqlite.GetContext(ctx, &count, `SELECT COUNT(*) FROM users`)
 	if err != nil {
 		return "", fmt.Errorf("failed to check existing users: %w", err)
 	}
@@ -236,9 +238,9 @@ func HandleCreateUser(app *App, data []byte) bool {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Ensure database invariant: only the first active user can be created via create_user
+	// Ensure database invariant: only the initial user can be created via create_user
 	var existingCount int
-	err = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE deleted_at IS NULL AND id != $1`, payload.ID).Scan(&existingCount)
+	err = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE id != $1`, payload.ID).Scan(&existingCount)
 	if err != nil {
 		if app.Logger != nil {
 			app.Logger.Error("failed to check existing users in HandleCreateUser", slog.Any("error", err))
@@ -562,7 +564,7 @@ func DeleteUser(app *App, ctx context.Context, id string) error {
 		return fmt.Errorf("failed to query user: %w", err)
 	}
 	if count == 0 {
-		return fmt.Errorf("user not found")
+		return ErrUserNotFound
 	}
 
 	// Don't allow deleting the last active user
@@ -571,7 +573,7 @@ func DeleteUser(app *App, ctx context.Context, id string) error {
 		return fmt.Errorf("failed to check remaining users: %w", err)
 	}
 	if count <= 1 {
-		return fmt.Errorf("cannot delete the last user")
+		return ErrCannotDeleteLastUser
 	}
 
 	err = app.SubmitState(ctx, "delete_user", DeleteUserPayload{
@@ -582,6 +584,16 @@ func DeleteUser(app *App, ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("failed to submit delete user state: %w", err)
 	}
+
+	// Verify that the user was actually deleted and not rejected by the last-user invariant
+	var stillActive bool
+	err = app.Sqlite.GetContext(ctx, &stillActive, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL)`, id)
+	if err != nil {
+		return fmt.Errorf("failed to verify user deletion: %w", err)
+	}
+	if stillActive {
+		return ErrCannotDeleteLastUser
+	}
 	return nil
 }
 
@@ -589,16 +601,54 @@ func HandleDeleteUser(app *App, data []byte) bool {
 	var payload DeleteUserPayload
 	err := json.Unmarshal(data, &payload)
 	if err != nil {
-		app.Logger.Error("failed to unmarshal delete user payload", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to unmarshal delete user payload", slog.Any("error", err))
+		}
 		return false
 	}
 
 	tx, err := app.Sqlite.Begin()
 	if err != nil {
-		app.Logger.Error("failed to begin transaction", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to begin transaction", slog.Any("error", err))
+		}
 		return false
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Check whether the target user exists and whether it is already soft-deleted (idempotent replay)
+	var alreadyDeleted bool
+	err = tx.QueryRow(`SELECT deleted_at IS NOT NULL FROM users WHERE id = $1`, payload.ID).Scan(&alreadyDeleted)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			if app.Logger != nil {
+				app.Logger.Warn("ignoring delete_user event because user does not exist", slog.String("user_id", payload.ID))
+			}
+			return true
+		}
+		if app.Logger != nil {
+			app.Logger.Error("failed to check target user in HandleDeleteUser", slog.Any("error", err))
+		}
+		return false
+	}
+
+	if !alreadyDeleted {
+		// Enforce invariant atomically: never delete the last active user.
+		var otherActiveCount int
+		err = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE deleted_at IS NULL AND id != $1`, payload.ID).Scan(&otherActiveCount)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to count remaining active users in HandleDeleteUser", slog.Any("error", err))
+			}
+			return false
+		}
+		if otherActiveCount < 1 {
+			if app.Logger != nil {
+				app.Logger.Warn("ignoring delete_user event because it would delete the last active user", slog.String("user_id", payload.ID))
+			}
+			return true
+		}
+	}
 
 	// Delete user's sessions first
 	_, err = tx.Exec(
@@ -606,7 +656,9 @@ func HandleDeleteUser(app *App, data []byte) bool {
 		payload.ID,
 	)
 	if err != nil {
-		app.Logger.Error("failed to delete user sessions", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to delete user sessions", slog.Any("error", err))
+		}
 		return false
 	}
 
@@ -616,25 +668,33 @@ func HandleDeleteUser(app *App, data []byte) bool {
 		(&Actor{Type: ActorUser, ID: payload.ID}).String(),
 	)
 	if err != nil {
-		app.Logger.Error("failed to delete user invites", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to delete user invites", slog.Any("error", err))
+		}
 		return false
 	}
 
-	// Then soft delete the user
-	_, err = tx.Exec(
-		`UPDATE users SET deleted_at = $1, deleted_by = $2 WHERE id = $3`,
-		payload.Timestamp,
-		payload.DeletedBy,
-		payload.ID,
-	)
-	if err != nil {
-		app.Logger.Error("failed to soft delete user", slog.Any("error", err))
-		return false
+	// Then soft delete the user if not already soft-deleted
+	if !alreadyDeleted {
+		_, err = tx.Exec(
+			`UPDATE users SET deleted_at = $1, deleted_by = $2 WHERE id = $3 AND deleted_at IS NULL`,
+			payload.Timestamp,
+			payload.DeletedBy,
+			payload.ID,
+		)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to soft delete user", slog.Any("error", err))
+			}
+			return false
+		}
 	}
 
 	err = tx.Commit()
 	if err != nil {
-		app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+		}
 		return false
 	}
 	return true

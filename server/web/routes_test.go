@@ -1429,10 +1429,12 @@ func TestRoutes_StateAwareTokenRevocation(t *testing.T) {
 		pwHashA := string(pwHashABytes)
 		_, err = sdb.Exec(`
 			INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
-			VALUES ('user-rev', 'rev@example.com', 'Rev User', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+			VALUES
+				('user-admin', 'admin-rev@example.com', 'Admin User', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+				('user-rev', 'rev@example.com', 'Rev User', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
 			INSERT INTO sessions (id, user_id, hash, salt, created_at)
 			VALUES ('sess-rev-1', 'user-rev', 'hash1', 'salt1', CURRENT_TIMESTAMP);
-		`, pwHashA)
+		`, pwHashA, pwHashA)
 		require.NoError(t, err)
 
 		makeUserJWT := func(sessionID string, pwHash string, longLived bool) string {
