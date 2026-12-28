@@ -57,7 +57,7 @@ func TestValidateDashboardDownload(t *testing.T) {
 		assert.False(t, allowed)
 	})
 
-	// Dashboard with variable
+	// Dashboard with dynamic variable ID (disallowed for security)
 	_, err = sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
 		VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
 		"source-var-dash", "dashboard", "Source Var", "SELECT getvariable('target_id')::ID, 'Download'::DOWNLOAD_PDF", "public")
@@ -65,10 +65,25 @@ func TestValidateDashboardDownload(t *testing.T) {
 		t.Fatalf("failed to insert dashboard: %v", err)
 	}
 
-	t.Run("Valid download reference with variable", func(t *testing.T) {
+	t.Run("Rejects dynamic download reference with token variable", func(t *testing.T) {
 		allowed, err := ValidateDashboardDownload(app, ctx, "source-var-dash", "target-dash", url.Values{}, map[string]any{"target_id": "target-dash"})
-		assert.NoError(t, err)
-		assert.True(t, allowed)
+		assert.ErrorIs(t, err, ErrDynamicDownloadPDFID)
+		assert.False(t, allowed)
+	})
+
+	// Dashboard with viewer-controlled input variable ID (Strix CWE-639 PoC)
+	_, err = sdb.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at, visibility)
+		VALUES (?, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+		"source-input-dash", "dashboard", "Source Input",
+		"SELECT ''::INPUT AS target_id;\nSELECT getvariable('target_id')::ID, 'Download'::DOWNLOAD_PDF;", "public")
+	if err != nil {
+		t.Fatalf("failed to insert dashboard: %v", err)
+	}
+
+	t.Run("Rejects viewer-controlled input variable as PDF download target", func(t *testing.T) {
+		allowed, err := ValidateDashboardDownload(app, ctx, "source-input-dash", "target-dash", url.Values{"target_id": []string{"target-dash"}}, nil)
+		assert.ErrorIs(t, err, ErrDynamicDownloadPDFID)
+		assert.False(t, allowed)
 	})
 }
 

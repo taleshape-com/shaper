@@ -224,7 +224,19 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 				}
 			}
 		},
-		onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+		onRenderQuery: func(queryIndex int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			var staticDownloadID string
+			if rInfo.Download == "pdf" && rInfo.DownloadIdIndex != nil {
+				for _, idIdx := range findAllColumnsByTag(colTypes, "ID") {
+					extracted, err := extractStaticDownloadPDFID(sqlString, idIdx, len(colTypes))
+					if err != nil {
+						return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+					}
+					if idIdx == *rInfo.DownloadIdIndex {
+						staticDownloadID = extracted
+					}
+				}
+			}
 			query := Query{Columns: []Column{}, Rows: queryRows}
 			var classValue *string
 			if exec.nextClass != "" {
@@ -297,10 +309,14 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 						if rInfo.DownloadIdIndex != nil {
 							v := query.Rows[0][*rInfo.DownloadIdIndex]
 							if v == nil {
-								id = ""
-							} else {
-								id = v.(duckdb.Union).Value.(string)
+								return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, ErrDynamicDownloadPDFID)
 							}
+							u, ok := v.(duckdb.Union)
+							runtimeID, strOk := u.Value.(string)
+							if !ok || !strOk || runtimeID != staticDownloadID {
+								return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, ErrDynamicDownloadPDFID)
+							}
+							id = staticDownloadID
 						}
 						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", id, url.QueryEscape(filename), rInfo.Download, queryString)
 					} else {
@@ -493,20 +509,38 @@ func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId 
 	found := false
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
-		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+		onRenderQuery: func(_ int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
 			if rInfo.Download == "pdf" {
-				id := sourceDashboardId
-				if rInfo.DownloadIdIndex != nil && len(queryRows) > 0 {
-					v := queryRows[0][*rInfo.DownloadIdIndex]
-					if v != nil {
-						id = v.(duckdb.Union).Value.(string)
-					} else {
-						id = ""
+				var staticDownloadID string
+				if rInfo.DownloadIdIndex != nil {
+					for _, idIdx := range findAllColumnsByTag(colTypes, "ID") {
+						extracted, err := extractStaticDownloadPDFID(sqlString, idIdx, len(colTypes))
+						if err != nil {
+							return false, err
+						}
+						if idIdx == *rInfo.DownloadIdIndex {
+							staticDownloadID = extracted
+						}
 					}
 				}
-				if id == targetDashboardId {
-					found = true
-					return true, nil
+				if len(queryRows) > 0 {
+					id := sourceDashboardId
+					if rInfo.DownloadIdIndex != nil {
+						v := queryRows[0][*rInfo.DownloadIdIndex]
+						if v == nil {
+							return false, ErrDynamicDownloadPDFID
+						}
+						u, ok := v.(duckdb.Union)
+						runtimeID, strOk := u.Value.(string)
+						if !ok || !strOk || runtimeID != staticDownloadID {
+							return false, ErrDynamicDownloadPDFID
+						}
+						id = staticDownloadID
+					}
+					if id == targetDashboardId {
+						found = true
+						return true, nil
+					}
 				}
 			}
 			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
@@ -1610,6 +1611,40 @@ func TestRoutes_StateAwareTokenRevocation(t *testing.T) {
 		e.ServeHTTP(recStream, reqStream)
 		assert.Equal(t, http.StatusUnauthorized, recStream.Code)
 		assert.Empty(t, recStream.Header().Get(echo.HeaderContentDisposition))
+	})
+
+	t.Run("public share token cannot export unrelated private dashboard via viewer-controlled PDF ID variable", func(t *testing.T) {
+		origDSN := app.DuckDBDSN
+		app.DuckDBDSN = ":memory:"
+		t.Cleanup(func() { app.DuckDBDSN = origDSN })
+		now := time.Now().UTC()
+		_, err := sdb.Exec(`
+			INSERT INTO apps (id, name, content, created_at, updated_at, visibility, type)
+			VALUES ('source-dynamic-pdf-dash', 'Dynamic PDF Picker', 'SELECT ''''::INPUT AS target_id; SELECT getvariable(''target_id'')::ID, ''Download''::DOWNLOAD_PDF;', ?, ?, 'public', 'dashboard')
+		`, now, now)
+		require.NoError(t, err)
+		_, err = sdb.Exec(`
+			INSERT INTO apps (id, name, content, created_at, updated_at, visibility, type)
+			VALUES ('private-secret-dash', 'Private Secret Dash', 'SELECT ''TOP-SECRET-VALUE'' AS secret;', ?, ?, 'private', 'dashboard')
+		`, now, now)
+		require.NoError(t, err)
+
+		reqPub := httptest.NewRequest(http.MethodPost, "/api/auth/public", strings.NewReader(`{"dashboardId":"source-dynamic-pdf-dash"}`))
+		reqPub.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recPub := httptest.NewRecorder()
+		e.ServeHTTP(recPub, reqPub)
+		require.Equal(t, http.StatusOK, recPub.Code)
+		var pubRes struct {
+			JWT string `json:"jwt"`
+		}
+		require.NoError(t, json.Unmarshal(recPub.Body.Bytes(), &pubRes))
+
+		varsParam := base64.StdEncoding.EncodeToString([]byte(`{"target_id":["private-secret-dash"]}`))
+		reqDl := httptest.NewRequest(http.MethodGet, "/api/dashboards/private-secret-dash/download/export.pdf?mode=url&vars="+varsParam, nil)
+		reqDl.Header.Set("Authorization", "Bearer "+pubRes.JWT)
+		recDl := httptest.NewRecorder()
+		e.ServeHTTP(recDl, reqDl)
+		assert.Equal(t, http.StatusUnauthorized, recDl.Code)
 	})
 }
 

@@ -488,6 +488,10 @@ func sanitizeRuntimeError(queryNum int, err error) string {
 // processing), ensuring cell values embedded in Shaper's Go error messages are
 // never returned verbatim.
 func sanitizePostQueryError(err error) error {
+	if errors.Is(err, ErrDynamicDownloadPDFID) {
+		return err
+	}
+
 	msg := strings.TrimSpace(err.Error())
 
 	// Pre-execution / purely structural Shaper errors (never contain row values).
