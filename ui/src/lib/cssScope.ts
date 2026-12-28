@@ -972,7 +972,7 @@ function serializeRules (rules: CssRule[], rootReplacement: string): string {
 function escapeStyleBreakout (css: string): string {
   return css
     .replace(/<!--/g, "<\\!--")
-    .replace(/-->/g, "--\\>")
+    .replace(/--(!?)>/g, "--$1\\>")
     .replace(/<\s*\/\s*style/gi, "<\\/style");
 }
 

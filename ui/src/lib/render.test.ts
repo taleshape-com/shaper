@@ -179,6 +179,10 @@ describe("scopeDashboardCSS", () => {
     const escBreak = scopeDashboardCSS(".a { content: \"\\-->\"; --x: \" } } } body { background: red !important; } @media all { .c { --y: \"; }", "shaper-instance-s");
     expect(escBreak).not.toContain("\"\\\"\"");
     expect(escBreak).toContain("\\--\\>");
+
+    const bangEnd = scopeDashboardCSS(".a { content: \"--!>\"; }", "shaper-instance-s");
+    expect(bangEnd).not.toContain("--!>");
+    expect(bangEnd).toContain("--!\\>");
   });
 
   it("should block CSS nesting fallback escapes (&, nested :has(&), :has(:root), :not(html), :root + *)", () => {

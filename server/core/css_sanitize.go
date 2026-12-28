@@ -75,6 +75,7 @@ func sanitizeCSS(css string) string {
 func escapeStyleBreakout(s string) string {
 	s = strings.ReplaceAll(s, "<!--", `<\!--`)
 	s = strings.ReplaceAll(s, "-->", `--\>`)
+	s = strings.ReplaceAll(s, "--!>", `--!\>`)
 	s = closeStyleTagRegex.ReplaceAllString(s, `<\/style`)
 	return s
 }

@@ -155,6 +155,9 @@ func TestSanitizeCSS(t *testing.T) {
 
 		out2 := sanitizeCSS(`<!-- .a { color: red; } -->`)
 		assert.Equal(t, `.a { color: red; }`, out2)
+
+		out3 := sanitizeCSS(`.a { content: "--!>"; }`)
+		assert.Equal(t, `.a { content: "--!\>"; }`, out3)
 	})
 
 	t.Run("drops excessively deep nesting without panicking", func(t *testing.T) {
