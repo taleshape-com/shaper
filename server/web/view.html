@@ -10,49 +10,6 @@
     <div id="dashboard-container" class="h-dvh xl:px-[4%] 2xl:px-[6%] 4xl:px-[10%]"></div>
 
     <script src="../embed/shaper.js"></script>
-
-    <script>
-      function varsFromSearch() {
-        const vars = {};
-        for (const [key, value] of (new URLSearchParams(window.location.search))) {
-          try {
-            vars[key] = JSON.parse(decodeURIComponent(value));
-          } catch (e) {
-            console.warn("Failed to parse variable %s with value %s:", key, value, e);
-            vars[key] = value;
-          }
-        }
-        return vars;
-      }
-
-      const { pathname } = window.location;
-      const parts = pathname.split("/")
-      const dashboardId = parts[parts.length - (pathname.endsWith("/") ? 2 : 1)];
-
-      const dashboard = shaper.dashboard({
-        container: document.getElementById("dashboard-container"),
-        dashboardId,
-        vars: varsFromSearch(),
-        onVarsChanged(newVars) {
-          const url = new URL(window.location.toString());
-          for (const [key, value] of Object.entries(newVars)) {
-            if (value === undefined) {
-              url.searchParams.delete(key);
-            } else {
-              url.searchParams.set(key, encodeURIComponent(JSON.stringify(value)));
-            }
-          }
-          history.replaceState(null, "", url);
-        },
-        onTitleChanged(newTitle) {
-          document.title = newTitle;
-        },
-      });
-
-      window.addEventListener("popstate", function() {
-        dashboard.update({ vars: varsFromSearch() });
-      });
-    </script>
+    <script src="../embed/view.js"></script>
   </body>
 </html>
-
