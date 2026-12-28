@@ -515,6 +515,114 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{123}}))
 		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{""}}))
 	})
+
+	t.Run("ValidateAPIToken and ValidToken handle static API token", func(t *testing.T) {
+		assert.False(t, ValidateAPIToken(nil, "token"))
+		assert.False(t, ValidateAPIToken(&App{}, "token"))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, ""))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, "wrong"))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, "much-longer-wrong-token"))
+		assert.True(t, ValidateAPIToken(&App{APIToken: "secret"}, "secret"))
+
+		appWithToken := &App{
+			LoginRequired: true,
+			APIToken:      "my-api-token-value-1234",
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		info, err := ValidToken(appWithToken, t.Context(), "my-api-token-value-1234")
+		require.NoError(t, err)
+		assert.True(t, info.Valid)
+		assert.True(t, info.IsAPIToken)
+		assert.False(t, info.IsUser)
+		assert.Empty(t, info.APIKeyID)
+
+		info, err = ValidToken(appWithToken, t.Context(), "wrong-token")
+		require.NoError(t, err)
+		assert.False(t, info.Valid)
+	})
+
+	t.Run("ValidateJWTClaims validates apiToken claim value, dashboardId, and tokenRev", func(t *testing.T) {
+		tokenVal := "configured-token-value-1234"
+		appWithToken := &App{
+			LoginRequired: true,
+			APIToken:      tokenVal,
+			Sqlite:        sdb,
+		}
+		rev := ComputeAPITokenRevision(tokenVal)
+
+		actor := ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    rev,
+		})
+		require.NotNil(t, actor)
+		assert.Equal(t, ActorAPIToken, actor.Type)
+
+		// Reject when APIToken is not configured
+		appNoToken := &App{
+			LoginRequired: true,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(appNoToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    rev,
+		}))
+
+		// Reject non-true apiToken values even if userId is also present
+		for _, badVal := range []any{false, "", nil, 1, "true"} {
+			assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+				"apiToken":    badVal,
+				"dashboardId": "dash-1",
+				"tokenRev":    rev,
+				"userId":      "user-1",
+			}), "expected nil for apiToken=%v", badVal)
+		}
+
+		// Reject apiToken JWT without dashboardId
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken": true,
+			"tokenRev": rev,
+		}))
+
+		// Reject apiToken JWT with missing or rotated tokenRev
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+		}))
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    ComputeAPITokenRevision("rotated-different-token-value"),
+		}))
+
+		// Reject apiToken JWT for temporary dashboard when NoCustomSQL is enabled
+		appNoCustomSQL := &App{
+			LoginRequired: true,
+			APIToken:      tokenVal,
+			NoCustomSQL:   true,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(appNoCustomSQL, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": TMP_DASHBOARD_PREFIX + "123",
+			"tokenRev":    rev,
+		}))
+		assert.NotNil(t, ValidateJWTClaims(appNoCustomSQL, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    rev,
+		}))
+	})
+
+	t.Run("ActorAPIToken has all permissions without DB lookup", func(t *testing.T) {
+		actor := Actor{Type: ActorAPIToken}
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionDeploy))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionReadMetrics))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionGenerateJWT))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionQueryData))
+	})
 }
 
 func TestNormalizePermissions(t *testing.T) {
@@ -524,4 +632,50 @@ func TestNormalizePermissions(t *testing.T) {
 		NormalizePermissions([]string{PermissionReadSchema, PermissionDeployDryRunLegacy, PermissionDashboardPreview, PermissionDeployValidate}),
 	)
 	assert.True(t, IsAllowedCLIPermission(PermissionDeployDryRunLegacy))
+}
+
+func TestActorCanReadDataAndFailClosed(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	_, err = sdb.Exec(`CREATE TABLE api_keys (id TEXT PRIMARY KEY, permissions TEXT)`)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO api_keys (id, permissions) VALUES
+		('k-validate', '["deploy:validate"]'),
+		('k-query', '["data:query"]'),
+		('k-dash', '["dashboard:read"]')`)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+
+	// Unscoped privileged actors can read data
+	assert.True(t, (Actor{Type: ActorUser, ID: "u1"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorNoAuth}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorTask}).CanReadData(ctx, sdb))
+
+	// Scoped CLI user cannot read data
+	assert.False(t, (Actor{Type: ActorUser, ID: "u1", Permissions: CLIDevPermissions}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorUser, ID: "u1", Permissions: CLIFullPermissions}).CanReadData(ctx, sdb))
+
+	// Public actor can only read its dashboard, never arbitrary data or other permissions
+	pub := Actor{Type: ActorPublic}
+	assert.True(t, pub.HasPermission(ctx, sdb, PermissionReadDashboard))
+	assert.False(t, pub.HasPermission(ctx, sdb, PermissionQueryData))
+	assert.False(t, pub.HasPermission(ctx, sdb, PermissionDeployValidate))
+	assert.False(t, pub.CanReadData(ctx, sdb))
+
+	// Zero-value and unknown actor types fail closed
+	for _, unknown := range []Actor{{}, {Type: ActorType("unknown")}} {
+		assert.False(t, unknown.HasPermission(ctx, sdb, PermissionReadDashboard))
+		assert.False(t, unknown.HasPermission(ctx, sdb, PermissionQueryData))
+		assert.False(t, unknown.CanReadData(ctx, sdb))
+	}
+
+	// API key checks + nil DB guard
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-validate"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorAPIKey, ID: "k-dash"}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query", Permissions: CLIDevPermissions}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).HasPermission(ctx, nil, PermissionQueryData))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).CanReadData(ctx, nil))
 }

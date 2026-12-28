@@ -146,6 +146,7 @@ type Config struct {
 	NoChromeSandbox             bool
 	SSOLoginURL                 string
 	JWTSecret                   string
+	APIToken                    string
 	AdminEmail                  string
 	AdminPassword               string
 	NoPgSessionVars             bool
@@ -454,8 +455,9 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	jwtExp := flags.DurationLong("jwtexp", 15*time.Minute, "JWT expiration duration")
 	ssoLoginURL := flags.StringLong("sso-login-url", "", "SSO Login URL to redirect users when authentication is missing or expired")
 	jwtSecret := flags.StringLong("jwt-secret", "", "Static shared secret for signing and validating JWTs")
-	adminEmail := flags.StringLong("admin-email", "", "Email address for the initial admin user to be automatically created on startup")
-	adminPassword := flags.StringLong("admin-password", "", "Password for the initial admin user to be automatically created on startup")
+	apiToken := flags.StringLong("api-token", "", "Static API token for server-to-server authentication (prefer setting via SHAPER_API_TOKEN env var). Acts as a pre-configured API key with all permissions, requires either --sso-login-url or --admin-email/--admin-password, and must be at least 16 characters")
+	adminEmail := flags.StringLong("admin-email", "", "Email address for the initial admin user created on first startup when no users exist yet. Ignored on subsequent startups and can be removed after setup.")
+	adminPassword := flags.StringLong("admin-password", "", "Password for the initial admin user created on first startup when no users exist yet. Ignored on subsequent startups and can be removed after setup.")
 	sessionExp := flags.DurationLong("sessionexp", 30*24*time.Hour, "Session expiration duration")
 	inviteExp := flags.DurationLong("inviteexp", 7*24*time.Hour, "Invite expiration duration")
 	streamPrefix := flags.StringLong("stream-prefix", "", "Prefix for NATS stream and KV bucket names. Must be a valid NATS subject name")
@@ -560,6 +562,17 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			addr, err := mail.ParseAddress(*adminEmail)
 			if err != nil || addr.Address != *adminEmail {
 				return fmt.Errorf("--admin-email must be a valid email address")
+			}
+		}
+		if *apiToken != "" {
+			if strings.TrimSpace(*apiToken) != *apiToken {
+				return fmt.Errorf("--api-token must not contain leading or trailing whitespace")
+			}
+			if len(*apiToken) < core.MinAPITokenLength {
+				return fmt.Errorf("--api-token must be at least %d characters long", core.MinAPITokenLength)
+			}
+			if *ssoLoginURL == "" && (*adminEmail == "" || *adminPassword == "") {
+				return fmt.Errorf("--api-token requires either --sso-login-url or both --admin-email and --admin-password to be set")
 			}
 		}
 
@@ -680,6 +693,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			NoChromeSandbox:             *noChromeSandbox,
 			SSOLoginURL:                 *ssoLoginURL,
 			JWTSecret:                   *jwtSecret,
+			APIToken:                    *apiToken,
 			AdminEmail:                  *adminEmail,
 			AdminPassword:               *adminPassword,
 			NoPgSessionVars:             *noPgSessionVars,
@@ -1242,6 +1256,7 @@ func Run(cfg Config) func(context.Context) {
 		cfg.TaskBroadcastSubject,
 		cfg.SSOLoginURL,
 		cfg.JWTSecret,
+		cfg.APIToken,
 		cfg.AdminEmail,
 		cfg.AdminPassword,
 		cfg.NoPgSessionVars,

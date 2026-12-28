@@ -224,6 +224,22 @@ func TestDeploy_NoEditAndNoCustomSQLActorRestriction(t *testing.T) {
 					t.Errorf("expected API key deploy to pass 403 gate and reach 400 validation, got %d: %s", rec.Code, rec.Body.String())
 				}
 			})
+
+			t.Run("API token actor allowed", func(t *testing.T) {
+				apiTokenBody := `{"apps":[{"operation":"create","type":"dashboard","data":{"name":"","path":"/","content":"SELECT 1;"}}]}`
+				req := httptest.NewRequest(http.MethodPost, "/api/deploy", bytes.NewReader([]byte(apiTokenBody)))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				req = req.WithContext(core.ContextWithActor(req.Context(), &core.Actor{Type: core.ActorAPIToken}))
+				rec := httptest.NewRecorder()
+				c := e.NewContext(req, rec)
+
+				if err := Deploy(app)(c); err != nil {
+					t.Fatalf("handler failed: %v", err)
+				}
+				if rec.Code != http.StatusBadRequest {
+					t.Errorf("expected API token deploy to pass 403 gate and reach 400 validation, got %d: %s", rec.Code, rec.Body.String())
+				}
+			})
 		})
 	}
 }

@@ -52,7 +52,7 @@ func Deploy(app *core.App) echo.HandlerFunc {
 
 		ctx := c.Request().Context()
 		actor := core.ActorFromContext(ctx)
-		if (app.NoEdit || app.NoCustomSQL) && (actor == nil || actor.Type != core.ActorAPIKey) {
+		if (app.NoEdit || app.NoCustomSQL) && (actor == nil || (actor.Type != core.ActorAPIKey && actor.Type != core.ActorAPIToken)) {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Deployment without an API key is disabled on this server because editing is disabled"}, "  ")

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	_ "github.com/duckdb/duckdb-go/v2"
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/jmoiron/sqlx"
 	"github.com/labstack/echo/v4"
@@ -2167,4 +2169,360 @@ func TestValidateRateLimiter(t *testing.T) {
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	assert.Equal(t, "60", rec.Header().Get("Retry-After"))
+}
+
+func TestValidateRateLimiter_DefaultAllowsManyDashboards(t *testing.T) {
+	e := echo.New()
+	limiter := ValidateRateLimiter()
+	e.POST("/api/validate", func(c echo.Context) error {
+		return c.NoContent(http.StatusOK)
+	}, func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			ctx := core.ContextWithActor(c.Request().Context(), &core.Actor{
+				Type:        core.ActorUser,
+				ID:          "cli-user",
+				Permissions: core.CLIDevPermissions,
+			})
+			c.SetRequest(c.Request().WithContext(ctx))
+			return next(c)
+		}
+	}, limiter)
+
+	// Default burst must handle validating hundreds of dashboards without 429s
+	for i := 0; i < 500; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/validate", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, "request %d should succeed within burst", i+1)
+	}
+
+	// Eventually exceeding the burst triggers 429 with a short Retry-After matching the refill rate
+	got429 := false
+	for i := 0; i < 50; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/validate", nil)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+			got429 = true
+			break
+		}
+	}
+	assert.True(t, got429, "expected requests beyond burst to be rate limited")
+}
+
+func TestSkipRateLimitForDataReaders(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	_, err = sdb.Exec(`CREATE TABLE api_keys (id TEXT PRIMARY KEY, permissions TEXT)`)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO api_keys (id, permissions) VALUES ('validate-only', '["deploy:validate"]'), ('data-reader', '["deploy:validate","data:query"]')`)
+	require.NoError(t, err)
+
+	app := &core.App{Sqlite: sdb}
+
+	makeEcho := func(actor *core.Actor) *echo.Echo {
+		e := echo.New()
+		limiter := skipRateLimitForDataReaders(app, ValidateRateLimiterWithConfig(1.0/60.0, 2, time.Minute))
+		e.POST("/api/validate", func(c echo.Context) error {
+			return c.NoContent(http.StatusOK)
+		}, func(next echo.HandlerFunc) echo.HandlerFunc {
+			return func(c echo.Context) error {
+				ctx := core.ContextWithActor(c.Request().Context(), actor)
+				c.SetRequest(c.Request().WithContext(ctx))
+				return next(c)
+			}
+		}, limiter)
+		return e
+	}
+
+	t.Run("scoped CLI user is rate limited", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorUser, ID: "u-scoped", Permissions: core.CLIDevPermissions})
+		for i := 0; i < 2; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	})
+
+	t.Run("validate-only API key is rate limited", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorAPIKey, ID: "validate-only"})
+		for i := 0; i < 2; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	})
+
+	t.Run("data-reading API key bypasses rate limiter", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorAPIKey, ID: "data-reader"})
+		for i := 0; i < 5; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	})
+
+	t.Run("unscoped user bypasses rate limiter", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorUser, ID: "u-full"})
+		for i := 0; i < 5; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	})
+
+	t.Run("no-auth actor bypasses rate limiter", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorNoAuth})
+		for i := 0; i < 5; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	})
+
+	t.Run("public and nil actors fail closed and are rate limited", func(t *testing.T) {
+		for _, actor := range []*core.Actor{nil, {Type: core.ActorPublic}, {}} {
+			e := makeEcho(actor)
+			for i := 0; i < 2; i++ {
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+				assert.Equal(t, http.StatusOK, rec.Code)
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+		}
+	})
+
+	t.Run("scoped API key cannot bypass rate limiter", func(t *testing.T) {
+		e := makeEcho(&core.Actor{Type: core.ActorAPIKey, ID: "data-reader", Permissions: core.CLIDevPermissions})
+		for i := 0; i < 2; i++ {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/validate", nil))
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	})
+}
+
+func TestRetryAfterForRate(t *testing.T) {
+	assert.Equal(t, "1", retryAfterForRate(5.0))
+	assert.Equal(t, "2", retryAfterForRate(0.5))
+	assert.Equal(t, "60", retryAfterForRate(1.0/60.0))
+	assert.Equal(t, "60", retryAfterForRate(0))
+	assert.Equal(t, "60", retryAfterForRate(-1))
+	assert.Equal(t, "60", retryAfterForRate(rate.Limit(math.NaN())))
+	assert.Equal(t, "1", retryAfterForRate(rate.Inf))
+	assert.Equal(t, "1", retryAfterForRate(rate.Limit(math.Inf(1))))
+	assert.Equal(t, "86400", retryAfterForRate(rate.Limit(1e-20)))
+}
+
+func TestRoutes_APIToken(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	ddb, err := sqlx.Open("duckdb", "")
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	now := time.Now()
+	_, err = sdb.Exec(
+		`INSERT INTO apps (id, name, content, created_at, updated_at, type) VALUES (?, ?, ?, ?, ?, 'dashboard')`,
+		"dash-1", "Sales", "SELECT 1 AS value", now, now,
+	)
+	require.NoError(t, err)
+
+	secret := []byte("test-secret-key-32-bytes-long!")
+	apiToken := "static-api-token-for-route-tests-123"
+	tmpKV := &memKV{}
+	dlKV := &memKV{}
+
+	app := &core.App{
+		LoginRequired:   true,
+		APIToken:        apiToken,
+		NoTasks:         true,
+		JWTSecret:       secret,
+		JWTExp:          time.Hour,
+		Sqlite:          sdb,
+		DuckDB:          ddb,
+		TmpDashboardsKv: tmpKV,
+		DownloadsKv:     dlKV,
+		Logger:          slog.Default(),
+	}
+
+	e := echo.New()
+	mockFS := fstest.MapFS{
+		"dist/index.html": &fstest.MapFile{Data: []byte("<html></html>")},
+	}
+	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+	t.Run("setup endpoint is rejected when APIToken is configured", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"email":"attacker@example.com","password":"pass","name":"Attacker"}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusConflict, rec.Code)
+	})
+
+	t.Run("direct API token authenticates API routes and downloads", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/metrics", ""},
+			{http.MethodGet, "/api/apps", ""},
+			{http.MethodGet, "/api/schema", ""},
+			{http.MethodPost, "/api/sql", `{"sql":"SELECT 1 AS a"}`},
+			{http.MethodPost, "/api/download/out.csv", `{"sql":"SELECT 1 AS a"}`},
+			{http.MethodGet, "/api/dashboards/dash-1/download/out.csv", ""},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+apiToken)
+			if tc.body != "" {
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusOK, rec.Code, "%s %s failed: %s", tc.method, tc.path, rec.Body.String())
+		}
+	})
+
+	t.Run("direct API token cannot create or update permanent dashboards outside deploy", func(t *testing.T) {
+		reqCreate := httptest.NewRequest(http.MethodPost, "/api/dashboards", strings.NewReader(`{"name":"Perm","content":"SELECT 1","temporary":false}`))
+		reqCreate.Header.Set("Authorization", "Bearer "+apiToken)
+		reqCreate.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recCreate := httptest.NewRecorder()
+		e.ServeHTTP(recCreate, reqCreate)
+		assert.Equal(t, http.StatusForbidden, recCreate.Code)
+
+		reqSave := httptest.NewRequest(http.MethodPost, "/api/dashboards/dash-1/query", strings.NewReader(`{"content":"SELECT 2"}`))
+		reqSave.Header.Set("Authorization", "Bearer "+apiToken)
+		reqSave.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recSave := httptest.NewRecorder()
+		e.ServeHTTP(recSave, reqSave)
+		assert.Equal(t, http.StatusForbidden, recSave.Code)
+
+		// Temporary dashboards are allowed
+		reqTmp := httptest.NewRequest(http.MethodPost, "/api/dashboards", strings.NewReader(`{"name":"Tmp","content":"SELECT 1","temporary":true}`))
+		reqTmp.Header.Set("Authorization", "Bearer "+apiToken)
+		reqTmp.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recTmp := httptest.NewRecorder()
+		e.ServeHTTP(recTmp, reqTmp)
+		assert.Equal(t, http.StatusCreated, recTmp.Code)
+	})
+
+	t.Run("dashboard-scoped JWT minted via API token is scoped and revoked on rotation", func(t *testing.T) {
+		mintReq := httptest.NewRequest(http.MethodPost, "/api/auth/token", strings.NewReader(`{"token":"`+apiToken+`","dashboardId":"dash-1"}`))
+		mintReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		mintRec := httptest.NewRecorder()
+		e.ServeHTTP(mintRec, mintReq)
+		require.Equal(t, http.StatusOK, mintRec.Code)
+
+		var mintRes struct {
+			JWT string `json:"jwt"`
+		}
+		require.NoError(t, json.Unmarshal(mintRec.Body.Bytes(), &mintRes))
+		require.NotEmpty(t, mintRes.JWT)
+
+		// Allowed on its own dashboard
+		reqDash := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-1", nil)
+		reqDash.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+		recDash := httptest.NewRecorder()
+		e.ServeHTTP(recDash, reqDash)
+		assert.Equal(t, http.StatusOK, recDash.Code)
+
+		// Rejected on other dashboards and non-dashboard routes
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/dashboards/other-dash"},
+			{http.MethodGet, "/api/apps"},
+			{http.MethodGet, "/api/users"},
+			{http.MethodPost, "/api/auth/token"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s should be 401", tc.method, tc.path)
+		}
+
+		// Rotating APIToken immediately invalidates previously minted JWTs
+		app.APIToken = "rotated-static-api-token-value-999"
+		reqAfterRotate := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-1", nil)
+		reqAfterRotate.Header.Set("Authorization", "Bearer "+mintRes.JWT)
+		recAfterRotate := httptest.NewRecorder()
+		e.ServeHTTP(recAfterRotate, reqAfterRotate)
+		assert.Equal(t, http.StatusUnauthorized, recAfterRotate.Code)
+
+		// Restore for any subsequent tests
+		app.APIToken = apiToken
+	})
+
+	t.Run("NoAPIKeys with APIToken keeps data/sql/metrics/download routes enabled while disabling /api/keys", func(t *testing.T) {
+		appNoKeys := &core.App{
+			LoginRequired:   true,
+			NoAPIKeys:       true,
+			APIToken:        apiToken,
+			NoTasks:         true,
+			JWTSecret:       secret,
+			JWTExp:          time.Hour,
+			Sqlite:          sdb,
+			DuckDB:          ddb,
+			TmpDashboardsKv: &memKV{},
+			DownloadsKv:     &memKV{},
+			Logger:          slog.Default(),
+		}
+		eNoKeys := echo.New()
+		routes(eNoKeys, appNoKeys, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
+
+		registered := make(map[string]bool)
+		for _, r := range eNoKeys.Routes() {
+			registered[r.Method+" "+r.Path] = true
+		}
+
+		// Key management UI endpoints remain disabled
+		for _, route := range []string{
+			http.MethodGet + " /api/keys",
+			http.MethodPost + " /api/keys",
+			http.MethodPost + " /api/keys/:id/permissions",
+			http.MethodDelete + " /api/keys/:id",
+		} {
+			assert.False(t, registered[route], "route %s should remain unregistered when NoAPIKeys is true", route)
+		}
+
+		// Programmatic API endpoints remain enabled for APIToken
+		for _, route := range []string{
+			http.MethodGet + " /metrics",
+			http.MethodPost + " /api/data/:table_name",
+			http.MethodPost + " /api/sql",
+			http.MethodPost + " /api/download/:filename",
+		} {
+			assert.True(t, registered[route], "route %s should be registered when APIToken is configured", route)
+		}
+
+		reqSQL := httptest.NewRequest(http.MethodPost, "/api/sql", strings.NewReader(`{"sql":"SELECT 1 AS a"}`))
+		reqSQL.Header.Set("Authorization", "Bearer "+apiToken)
+		reqSQL.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recSQL := httptest.NewRecorder()
+		eNoKeys.ServeHTTP(recSQL, reqSQL)
+		assert.Equal(t, http.StatusOK, recSQL.Code)
+	})
 }

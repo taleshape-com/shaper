@@ -12,6 +12,7 @@ import { App } from "./App";
 import { routeTree } from "./routeTree.gen";
 import { ErrorComponent } from "./components/ErrorComponent";
 import { loadSystemConfig } from "./lib/system";
+import { waitForChartFonts } from "./lib/chartUtils";
 import { localStorageJwtKey, localStorageTokenKey, localStorageVariablesKey, extractAndClearTokenFromUrl } from "./lib/auth";
 import "./lib/globals";
 
@@ -67,6 +68,9 @@ declare module "@tanstack/react-router" {
         }
       }
     }
+
+    // Start loading configured chart fonts in parallel with initial API requests.
+    void waitForChartFonts();
 
     await loadSystemConfig();
     const root = ReactDOM.createRoot(rootElement);
