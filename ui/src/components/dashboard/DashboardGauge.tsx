@@ -32,8 +32,10 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
   const { isDarkMode } = React.useContext(DarkModeContext);
   const dateFormats = useDateFormats();
   const [chartSize, setChartSize] = React.useState<{ width: number, height: number }>({ width: 0, height: 0 });
+  const [fontsReadyCount, setFontsReadyCount] = React.useState(0);
 
   const chartOptions = React.useMemo(() => {
+    void fontsReadyCount;
     const theme = getThemeColors(isDarkMode, chartId);
     const chartFont = getChartFont(chartId);
     const displayFont = getDisplayFont(chartId);
@@ -250,6 +252,7 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
     chartSize,
     chartId,
     dateFormats,
+    fontsReadyCount,
   ]);
 
   const handleChartReady = useCallback((chart: ECharts) => {
@@ -261,6 +264,10 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
     setChartSize({ width: chart.getWidth(), height: chart.getHeight() });
   }, []);
 
+  const handleFontsReady = useCallback(() => {
+    setFontsReadyCount((c) => c + 1);
+  }, []);
+
   return (
     <div className="w-full h-full min-h-[240px] relative select-none overflow-hidden">
       <EChart
@@ -268,6 +275,7 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
         option={chartOptions}
         onChartReady={handleChartReady}
         onResize={handleChartResize}
+        onFontsReady={handleFontsReady}
         data-chart-id={chartId}
       />
     </div>

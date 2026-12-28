@@ -3,12 +3,8 @@
 import type { ECharts } from "echarts/core";
 import * as echarts from "echarts/core";
 
-// Helper function to get computed CSS value
-export const getComputedCssValue = (
-  cssVar: string,
-  target?: Element | string | null,
-): string => {
-  if (typeof document === "undefined") return `var(${cssVar})`;
+const resolveScopedElement = (target?: Element | string | null): Element | null => {
+  if (typeof document === "undefined") return null;
 
   let el: Element | null = null;
   if (typeof target === "string") {
@@ -38,12 +34,23 @@ export const getComputedCssValue = (
   }
 
   // Find the closest dashboard container, or fallback to the first .shaper-scope (preferring non-html dashboard div), or documentElement
-  const scopedEl =
+  return (
     el?.closest?.(".shaper-scope") ??
     el ??
     document.querySelector(".shaper-scope:not(html)") ??
     document.querySelector(".shaper-scope") ??
-    document.documentElement;
+    document.documentElement
+  );
+};
+
+// Helper function to get computed CSS value
+export const getComputedCssValue = (
+  cssVar: string,
+  target?: Element | string | null,
+): string => {
+  if (typeof document === "undefined") return `var(${cssVar})`;
+
+  const scopedEl = resolveScopedElement(target);
 
   const getStyle =
     typeof window !== "undefined" && window.getComputedStyle
@@ -76,6 +83,317 @@ export const getDisplayFont = (target?: Element | string | null): string => {
   if (typeof window === "undefined") return "sans-serif";
   const font = getComputedCssValue("--shaper-display-font", target);
   return font && !font.startsWith("var(--") ? font : "sans-serif";
+};
+
+const CHART_FONT_WEIGHTS = [400, 500] as const;
+const DISPLAY_FONT_WEIGHTS = [600] as const;
+const FONT_LOAD_SAMPLE_TEXT = " 0a";
+const DEFAULT_FONT_LOAD_TIMEOUT_MS = 2000;
+
+const GENERIC_FONT_FAMILIES = new Set([
+  "serif",
+  "sans-serif",
+  "monospace",
+  "cursive",
+  "fantasy",
+  "system-ui",
+  "ui-serif",
+  "ui-sans-serif",
+  "ui-monospace",
+  "ui-rounded",
+  "emoji",
+  "math",
+  "fangsong",
+]);
+
+const settledFontDescriptors = new Set<string>();
+const inFlightFontLoads = new Map<string, Promise<void>>();
+let settledStyleLinks = new WeakSet<HTMLLinkElement>();
+let settledStyleContents = new WeakMap<Element, string>();
+
+// Reset internal font-loading caches (for tests).
+export const resetChartFontLoadCache = (): void => {
+  settledFontDescriptors.clear();
+  inFlightFontLoads.clear();
+  settledStyleLinks = new WeakSet<HTMLLinkElement>();
+  settledStyleContents = new WeakMap<Element, string>();
+};
+
+// Split a CSS font-family list on commas outside quotes.
+const splitFontFamilyList = (fontFamily: string): string[] => {
+  const result: string[] = [];
+  let current = "";
+  let quote: "'" | "\"" | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < fontFamily.length; i++) {
+    const ch = fontFamily[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ",") {
+      const trimmed = current.trim();
+      if (trimmed) result.push(trimmed);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const trimmed = current.trim();
+  if (trimmed) result.push(trimmed);
+  return result;
+};
+
+// Format a CSS font-family list for use in a CSS font shorthand passed to document.fonts.load.
+// Returns null if the list only contains CSS generic families (no webfont to load).
+export const formatFontFamilyForLoad = (fontFamily: string): string | null => {
+  const families = splitFontFamilyList(fontFamily);
+  if (families.length === 0) return null;
+
+  let hasNonGeneric = false;
+  const formatted = families.map((token) => {
+    const lower = token.toLowerCase();
+    if (GENERIC_FONT_FAMILIES.has(lower)) {
+      return lower;
+    }
+    hasNonGeneric = true;
+    if (
+      (token.startsWith("\"") && token.endsWith("\"") && token.length >= 2) ||
+      (token.startsWith("'") && token.endsWith("'") && token.length >= 2)
+    ) {
+      return token;
+    }
+    const escaped = token.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
+    return `"${escaped}"`;
+  });
+
+  return hasNonGeneric ? formatted.join(", ") : null;
+};
+
+export const getChartFontDescriptors = (target?: Element | string | null): string[] => {
+  const descriptors: string[] = [];
+  const seen = new Set<string>();
+
+  const add = (fontFamily: string, size: number, weights: readonly number[]) => {
+    const formatted = formatFontFamilyForLoad(fontFamily);
+    if (!formatted) return;
+    for (const weight of weights) {
+      const desc = `${weight} ${size}px ${formatted}`;
+      if (!seen.has(desc)) {
+        seen.add(desc);
+        descriptors.push(desc);
+      }
+    }
+  };
+
+  add(getChartFont(target), 12, CHART_FONT_WEIGHTS);
+  add(getDisplayFont(target), 15, DISPLAY_FONT_WEIGHTS);
+
+  return descriptors;
+};
+
+const getPendingCustomCssLink = (): HTMLLinkElement | null => {
+  if (typeof document === "undefined" || typeof document.getElementById !== "function") return null;
+  const el = document.getElementById("shaper-custom-css");
+  if (!el || el.tagName?.toUpperCase() !== "LINK") return null;
+  const link = el as HTMLLinkElement;
+  if (settledStyleLinks.has(link) || link.sheet) {
+    settledStyleLinks.add(link);
+    return null;
+  }
+  return link;
+};
+
+const hasPendingScopedImport = (target?: Element | string | null): boolean => {
+  const scopedEl = resolveScopedElement(target);
+  if (!scopedEl || typeof scopedEl.querySelectorAll !== "function") return false;
+  try {
+    const styles = scopedEl.querySelectorAll("style");
+    for (let i = 0; i < styles.length; i++) {
+      const styleEl = styles[i] as HTMLStyleElement;
+      const content = styleEl.textContent ?? "";
+      if (settledStyleContents.get(styleEl) === content) {
+        continue;
+      }
+      const sheet = styleEl.sheet;
+      if (!sheet) continue;
+      const rules = sheet.cssRules;
+      for (let j = 0; j < rules.length; j++) {
+        const rule = rules[j] as CSSImportRule;
+        // CSSRule.IMPORT_RULE === 3
+        if (rule.type === 3 && !rule.styleSheet) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // Ignore stylesheet access errors
+  }
+  return false;
+};
+
+const markScopedStylesSettled = (target?: Element | string | null): void => {
+  const scopedEl = resolveScopedElement(target);
+  if (!scopedEl || typeof scopedEl.querySelectorAll !== "function") return;
+  try {
+    const styles = scopedEl.querySelectorAll("style");
+    for (let i = 0; i < styles.length; i++) {
+      const styleEl = styles[i];
+      settledStyleContents.set(styleEl, styleEl.textContent ?? "");
+    }
+  } catch {
+    // Ignore stylesheet access errors
+  }
+};
+
+const withTimeout = <T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> => {
+  if (timeoutMs <= 0) {
+    return promise.catch(() => undefined);
+  }
+  return new Promise<T | undefined>((resolve) => {
+    let finished = false;
+    const timer = setTimeout(() => {
+      if (!finished) {
+        finished = true;
+        resolve(undefined);
+      }
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (!finished) {
+          finished = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+      },
+      () => {
+        if (!finished) {
+          finished = true;
+          clearTimeout(timer);
+          resolve(undefined);
+        }
+      },
+    );
+  });
+};
+
+const waitForLink = (link: HTMLLinkElement, timeoutMs: number): Promise<void> => {
+  if (settledStyleLinks.has(link) || link.sheet) {
+    settledStyleLinks.add(link);
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      settledStyleLinks.add(link);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      link.removeEventListener?.("load", finish);
+      link.removeEventListener?.("error", finish);
+      resolve();
+    };
+    const timer = timeoutMs > 0 ? setTimeout(finish, timeoutMs) : undefined;
+    link.addEventListener?.("load", finish, { once: true });
+    link.addEventListener?.("error", finish, { once: true });
+    if (link.sheet) {
+      finish();
+    }
+  });
+};
+
+const loadSingleDescriptor = (
+  fonts: FontFaceSet,
+  desc: string,
+  timeoutMs: number,
+): Promise<void> => {
+  if (settledFontDescriptors.has(desc)) {
+    return Promise.resolve();
+  }
+  const existing = inFlightFontLoads.get(desc);
+  if (existing) {
+    return existing;
+  }
+  const loadPromise = (async () => {
+    try {
+      await withTimeout(fonts.load(desc, FONT_LOAD_SAMPLE_TEXT), timeoutMs);
+    } catch {
+      // Ignore invalid font descriptors or failed network loads
+    } finally {
+      settledFontDescriptors.add(desc);
+      inFlightFontLoads.delete(desc);
+    }
+  })();
+  inFlightFontLoads.set(desc, loadPromise);
+  return loadPromise;
+};
+
+// Returns true synchronously when the chart fonts for target have already been loaded
+// (or when the CSS Font Loading API is unavailable, e.g. SSR/tests).
+export const areChartFontsReady = (target?: Element | string | null): boolean => {
+  if (typeof document === "undefined") return true;
+  const fonts = document.fonts;
+  if (!fonts || typeof fonts.load !== "function") return true;
+  if (getPendingCustomCssLink()) return false;
+  if (hasPendingScopedImport(target)) return false;
+
+  const descriptors = getChartFontDescriptors(target);
+  if (descriptors.length === 0) return true;
+
+  return descriptors.every((desc) => settledFontDescriptors.has(desc));
+};
+
+// Waits for pending stylesheets (custom.css, @import in dashboard CSS) and loads
+// all font weights used by ECharts for the resolved --shaper-font and --shaper-display-font
+// CSS variables. Bounded by timeoutMs so broken/slow font URLs never block rendering.
+export const waitForChartFonts = async (
+  target?: Element | string | null,
+  timeoutMs: number = DEFAULT_FONT_LOAD_TIMEOUT_MS,
+): Promise<void> => {
+  if (typeof document === "undefined") return;
+  const fonts = document.fonts;
+  if (!fonts || typeof fonts.load !== "function") return;
+
+  const deadline = Date.now() + timeoutMs;
+  const remaining = () => (timeoutMs > 0 ? Math.max(1, deadline - Date.now()) : 0);
+
+  const pendingLink = getPendingCustomCssLink();
+  if (pendingLink) {
+    await waitForLink(pendingLink, remaining());
+  }
+
+  if (fonts.ready) {
+    await withTimeout(fonts.ready, remaining());
+  }
+  markScopedStylesSettled(target);
+
+  const descriptors = getChartFontDescriptors(target);
+  if (descriptors.length === 0) return;
+
+  await Promise.all(
+    descriptors.map((desc) => loadSingleDescriptor(fonts, desc, remaining())),
+  );
 };
 
 // Function to get theme-appropriate colors

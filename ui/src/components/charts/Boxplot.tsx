@@ -82,6 +82,7 @@ const Boxplot = (props: BoxplotProps) => {
   const chartRef = useRef<ECharts | null>(null);
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
+  const [fontsReadyCount, setFontsReadyCount] = React.useState(0);
 
   const cleanXData = React.useMemo(() => {
     let result = xData.map(toSingleLine);
@@ -123,7 +124,7 @@ const Boxplot = (props: BoxplotProps) => {
     isCategoryAxis ? cleanXData.length : 0,
     chartWidth,
     chartHeight,
-    [data, cleanXData, valueFormatter, indexFormatter, xAxisLabel, yAxisLabel, label, subtitle, markLines],
+    [data, cleanXData, valueFormatter, indexFormatter, xAxisLabel, yAxisLabel, label, subtitle, markLines, fontsReadyCount],
   );
   const hoveredChartIdRef = useRef<string | null>(null);
 
@@ -148,6 +149,7 @@ const Boxplot = (props: BoxplotProps) => {
 
   // Memoize the chart options to prevent unnecessary re-renders
   const chartOptions = React.useMemo(() => {
+    void fontsReadyCount;
     // Get computed colors for theme
     const { primaryColor, borderColor, backgroundColor, textColor, textColorSecondary, referenceLineColor } = getThemeColors(isDarkMode, chartId);
     const chartFont = getChartFont(chartId);
@@ -578,6 +580,7 @@ const Boxplot = (props: BoxplotProps) => {
     isEmpty,
     isCompletelyEmpty,
     categoryAxisLength,
+    fontsReadyCount,
   ]);
 
   useEffect(() => {
@@ -653,6 +656,10 @@ const Boxplot = (props: BoxplotProps) => {
     setChartHeight(chart.getHeight());
   }, []);
 
+  const handleFontsReady = useCallback(() => {
+    setFontsReadyCount((c) => c + 1);
+  }, []);
+
   return (
     <div
       className={cx("h-full w-full relative select-none overflow-hidden", className)}
@@ -664,6 +671,7 @@ const Boxplot = (props: BoxplotProps) => {
         events={chartEvents}
         onChartReady={handleChartReady}
         onResize={handleChartResize}
+        onFontsReady={handleFontsReady}
         data-chart-id={chartId}
       />
     </div>

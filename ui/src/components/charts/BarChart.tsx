@@ -84,6 +84,7 @@ const BarChart = (props: BarChartProps) => {
   const hoveredChartIdRef = useRef<string | null>(null);
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
+  const [fontsReadyCount, setFontsReadyCount] = React.useState(0);
 
   const isTimestampData = isDatableType(indexType);
   const isNumericData = indexType === "number" || indexType === "percent";
@@ -170,7 +171,7 @@ const BarChart = (props: BarChartProps) => {
     isCategoryAxis ? dataCopy.length : (continuousXValues?.length ?? 0),
     chartWidth,
     chartHeight,
-    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, type, markLines],
+    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, type, markLines, fontsReadyCount],
     isCategoryAxis ? undefined : continuousXSpan,
   );
 
@@ -194,6 +195,7 @@ const BarChart = (props: BarChartProps) => {
 
   // Memoize the chart options to prevent unnecessary re-renders
   const chartOptions = React.useMemo(() => {
+    void fontsReadyCount;
     // Get computed colors for theme
     const { borderColor, textColor, textColorSecondary, referenceLineColor, backgroundColorSecondary, textColorInverted, backgroundColorInverted } = getThemeColors(isDarkMode, chartId);
     const chartFont = getChartFont(chartId);
@@ -915,6 +917,7 @@ const BarChart = (props: BarChartProps) => {
     isCompletelyEmpty,
     categoryAxisLength,
     continuousXValues,
+    fontsReadyCount,
   ]);
 
   useEffect(() => {
@@ -1023,6 +1026,10 @@ const BarChart = (props: BarChartProps) => {
     setChartHeight(chart.getHeight());
   }, []);
 
+  const handleFontsReady = useCallback(() => {
+    setFontsReadyCount((c) => c + 1);
+  }, []);
+
   return (
     <div
       className={cx("h-full w-full relative select-none overflow-hidden", className)}
@@ -1034,6 +1041,7 @@ const BarChart = (props: BarChartProps) => {
         events={chartEvents}
         onChartReady={handleChartReady}
         onResize={handleChartResize}
+        onFontsReady={handleFontsReady}
         data-chart-id={chartId}
       />
     </div>
