@@ -133,7 +133,7 @@ func StreamDashboardPdf(
 			});
 		`),
 		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
-			h, err := headerWithContext(ctx, headerImage)
+			h, err := header(ctx, headerImage)
 			if err != nil {
 				logger.Warn("failed to load header image for pdf", slog.String("image", headerImage), slog.String("dashboard", dashboardId), slog.Any("error", err))
 			}
@@ -285,11 +285,7 @@ func StreamDashboardPng(
 	return err
 }
 
-func header(imageURL string) (string, error) {
-	return headerWithContext(context.Background(), imageURL)
-}
-
-func headerWithContext(ctx context.Context, imageURL string) (string, error) {
+func header(ctx context.Context, imageURL string) (string, error) {
 	if imageURL == "" {
 		return "<span></span>", nil
 	}
