@@ -4,6 +4,7 @@ import { z } from "zod";
 import * as React from "react";
 import { goToLoginPage, parseJwt } from "./utils";
 import {
+  ISystemConfig,
   loadSystemConfig,
   getSystemConfig,
   reloadSystemConfig,
@@ -44,6 +45,7 @@ export const isCompactJwt = (token: string) =>
 
 const httpSchemeRegex = /^https?:\/\//i;
 const validHeaderValueRegex = /^[\x21-\x7e ]+$/;
+const strictCompactJwtRegex = /^ey[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 /**
  * Resolves a redirect target to an allowed same-origin URL within Shaper's configured base path,
@@ -199,6 +201,99 @@ export function extractAndClearTokenFromUrl (
   const cleanUrl = normalizedPathname + cleanSearch + newHash;
 
   return { token, cleanUrl };
+}
+
+/**
+ * Validates and applies a URL-supplied SSO/external JWT token.
+ *
+ * Defends against login CSRF and session clobbering:
+ * - Rejects URL tokens unless external JWT auth (ssoLoginUrl or jwtSecretStatic) is enabled.
+ * - Validates JWT structure, header safety, userId, expiry, and disallows scoped/built-in session tokens.
+ * - Never overwrites an active existing session (verified via testLogin; fails closed on transient errors).
+ * - Validates the candidate token with the server (/api/auth/token) before storing anything in localStorage.
+ */
+export async function applyUrlToken (token: string): Promise<boolean> {
+  if (typeof window === "undefined" || !token) {
+    return false;
+  }
+  let config: ISystemConfig;
+  try {
+    config = getSystemConfig();
+  } catch {
+    return false;
+  }
+  if (!config.loginRequired || (!config.ssoLoginUrl && !config.jwtSecretStatic)) {
+    return false;
+  }
+  if (!strictCompactJwtRegex.test(token)) {
+    return false;
+  }
+  const claims = parseJwtSafe(token);
+  if (
+    !claims ||
+    typeof claims.userId !== "string" ||
+    claims.userId.length === 0 ||
+    typeof claims.exp !== "number" ||
+    Date.now() / 1000 >= claims.exp ||
+    Object.prototype.hasOwnProperty.call(claims, "dashboardId") ||
+    Object.prototype.hasOwnProperty.call(claims, "permissions") ||
+    Object.prototype.hasOwnProperty.call(claims, "apiToken") ||
+    Object.prototype.hasOwnProperty.call(claims, "apiKeyId") ||
+    Object.prototype.hasOwnProperty.call(claims, "public") ||
+    claims.longLived === true
+  ) {
+    return false;
+  }
+  const hasSessionId = Object.prototype.hasOwnProperty.call(claims, "sessionId");
+  const hasPwdRev = Object.prototype.hasOwnProperty.call(claims, "pwdRev");
+  if ((!config.ssoLoginUrl && hasSessionId) || (hasSessionId && hasPwdRev)) {
+    return false;
+  }
+
+  // Protect any active existing session from being silently replaced.
+  const existingJwt = localStorage.getItem(localStorageJwtKey);
+  const existingSessionToken = localStorage.getItem(localStorageTokenKey);
+  if (existingJwt || existingSessionToken) {
+    let stillLoggedIn: boolean;
+    try {
+      stillLoggedIn = await testLogin({ skipConfigReload: true });
+    } catch {
+      return false;
+    }
+    if (stillLoggedIn) {
+      return false;
+    }
+    // If testLogin left credentials in place (e.g. transient 5xx or network error),
+    // keep the existing session intact rather than clobbering it.
+    if (localStorage.getItem(localStorageJwtKey) || localStorage.getItem(localStorageTokenKey)) {
+      return false;
+    }
+  }
+
+  // Validate the candidate token server-side before writing it to localStorage.
+  try {
+    const response = await fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    });
+    if (response.status !== 200) {
+      return false;
+    }
+    const res = await response.json().catch(() => null);
+    if (!res || typeof res.jwt !== "string" || !strictCompactJwtRegex.test(res.jwt)) {
+      return false;
+    }
+    localStorage.setItem(localStorageJwtKey, res.jwt);
+    localStorage.removeItem(localStorageTokenKey);
+    localStorage.removeItem(localStorageVariablesKey);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export const AuthContext = React.createContext<IAuthContext | null>(null);
@@ -431,8 +526,10 @@ export const getJwt = async (force = false) => {
   return newJwt;
 };
 
-export const testLogin = async () => {
-  await reloadSystemConfig();
+export const testLogin = async (options?: { skipConfigReload?: boolean }) => {
+  if (!options?.skipConfigReload) {
+    await reloadSystemConfig();
+  }
   if (!getSystemConfig().loginRequired) {
     return true;
   }
