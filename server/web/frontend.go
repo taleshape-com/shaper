@@ -17,7 +17,9 @@ import (
 	"path"
 	"regexp"
 	"shaper/server/core"
+	"shaper/server/pdf"
 	"shaper/server/web/webutil"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,16 +65,19 @@ func serveFavicon(frontendFS fs.FS, favicon string, modTime time.Time) echo.Hand
 	}
 }
 
-func serveCustomCSS(customCSS any, modTime time.Time) echo.HandlerFunc {
-	var store *CustomCSSStore
+func resolveCustomCSSStore(customCSS any, modTime time.Time) *CustomCSSStore {
 	switch v := customCSS.(type) {
 	case *CustomCSSStore:
-		store = v
+		return v
 	case string:
-		store = NewCustomCSSStore("", "", v, modTime, nil)
+		return NewCustomCSSStore("", "", v, modTime, nil)
 	default:
-		store = NewCustomCSSStore("", "", "", modTime, nil)
+		return NewCustomCSSStore("", "", "", modTime, nil)
 	}
+}
+
+func serveCustomCSS(customCSS any, modTime time.Time) echo.HandlerFunc {
+	store := resolveCustomCSSStore(customCSS, modTime)
 
 	return func(c echo.Context) error {
 		content, etag, currentModTime, lastModified := store.Get()
@@ -147,17 +152,60 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 	}
 }
 
-func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
+func buildPublicPreviewURL(c echo.Context, configuredBasePath string, dashboardID string, version string) string {
+	relPath := "api/public/" + url.PathEscape(dashboardID) + "/preview.png?v=" + url.QueryEscape(version)
+
+	// If --basepath is configured as a full URL, treat it as authoritative and do not let
+	// request headers override its origin or path prefix.
+	if strings.HasPrefix(configuredBasePath, "http://") || strings.HasPrefix(configuredBasePath, "https://") {
+		return webutil.NormalizeBasePath(configuredBasePath) + relPath
+	}
+
+	req := c.Request()
+	trustedProxy := webutil.IsTrustedProxy(req)
+
+	bp := webutil.NormalizeBasePath(configuredBasePath)
+	if trustedProxy {
+		if prefix := req.Header.Get("X-Forwarded-Prefix"); prefix != "" {
+			if clean, ok := webutil.SanitizeForwardedPrefix(prefix); ok {
+				bp = clean
+			}
+		}
+	}
+
+	scheme := "http"
+	if req.TLS != nil || (trustedProxy && strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https")) {
+		scheme = "https"
+	}
+
+	host := req.Host
+	if host == "" && trustedProxy {
+		host = req.Header.Get("X-Forwarded-Host")
+	}
+	if host == "" {
+		return bp + relPath
+	}
+
+	u := url.URL{
+		Scheme: scheme,
+		Host:   host,
+	}
+	return u.String() + bp + relPath
+}
+
+func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time, cssStore *CustomCSSStore, previewCache *PreviewCache) echo.HandlerFunc {
 	staticEtag := generateETag(modTime, int64(len(viewHTML)))
 	lastModified := modTime.UTC().Format(http.TimeFormat)
 	return func(c echo.Context) error {
+		c.Response().Header().Add("Vary", "Host, X-Forwarded-Proto, X-Forwarded-Prefix")
+
 		dashboardID := c.Param("id")
-		title := ""
+		var info *core.PublicDashboardInfo
 		if dashboardID != "" {
-			title = core.GetPublicDashboardName(app, c.Request().Context(), dashboardID)
+			info = core.GetPublicDashboardInfo(app, c.Request().Context(), dashboardID)
 		}
 
-		if title == "" {
+		if info == nil {
 			c.Response().Header().Set("ETag", `"`+staticEtag+`"`)
 			c.Response().Header().Set("Last-Modified", lastModified)
 
@@ -179,15 +227,43 @@ func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time) echo.Hand
 			return nil
 		}
 
-		escaped := html.EscapeString(title)
+		escapedTitle := html.EscapeString(info.Name)
+		var metaTags strings.Builder
+		metaTags.WriteString("<title>" + escapedTitle + "</title>")
+		metaTags.WriteString("\n    <meta property=\"og:title\" content=\"" + escapedTitle + "\" />")
+		metaTags.WriteString("\n    <meta property=\"og:type\" content=\"website\" />")
+
+		if previewCache != nil && previewCache.Enabled() {
+			version := previewCache.VersionHash(info)
+			previewURL := html.EscapeString(buildPublicPreviewURL(c, app.BasePath, info.ID, version))
+			metaTags.WriteString("\n    <meta property=\"og:image\" content=\"" + previewURL + "\" />")
+			metaTags.WriteString("\n    <meta property=\"og:image:width\" content=\"" + strconv.Itoa(pdf.PREVIEW_WIDTH) + "\" />")
+			metaTags.WriteString("\n    <meta property=\"og:image:height\" content=\"" + strconv.Itoa(pdf.PREVIEW_HEIGHT) + "\" />")
+			metaTags.WriteString("\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />")
+			metaTags.WriteString("\n    <meta name=\"twitter:title\" content=\"" + escapedTitle + "\" />")
+			metaTags.WriteString("\n    <meta name=\"twitter:image\" content=\"" + previewURL + "\" />")
+
+			previewCache.Prewarm(info)
+		}
+
 		content := bytes.Replace(viewHTML,
 			[]byte("<title>loading...</title>"),
-			[]byte("<title>"+escaped+"</title>\n    <meta property=\"og:title\" content=\""+escaped+"\" />"),
+			[]byte(metaTags.String()),
 			1)
+
+		effectiveModTime := modTime
+		if info.UpdatedAt.After(effectiveModTime) {
+			effectiveModTime = info.UpdatedAt
+		}
+		if cssStore != nil {
+			if _, _, cssModTime, _ := cssStore.Get(); cssModTime.After(effectiveModTime) {
+				effectiveModTime = cssModTime
+			}
+		}
 
 		etag := generateContentETag(content)
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
-		c.Response().Header().Set("Last-Modified", lastModified)
+		c.Response().Header().Set("Last-Modified", effectiveModTime.UTC().Format(http.TimeFormat))
 
 		if match := c.Request().Header.Get("If-None-Match"); match != "" {
 			if strings.Contains(match, etag) {
@@ -195,7 +271,7 @@ func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time) echo.Hand
 			}
 		}
 
-		http.ServeContent(c.Response(), c.Request(), "view.html", modTime, bytes.NewReader(content))
+		http.ServeContent(c.Response(), c.Request(), "view.html", effectiveModTime, bytes.NewReader(content))
 		return nil
 	}
 }

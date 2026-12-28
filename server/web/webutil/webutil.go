@@ -59,6 +59,48 @@ func ResolveBasePath(c echo.Context, configuredBasePath string) string {
 	return configuredBasePath
 }
 
+// IsTrustedProxy reports whether the immediate peer IP (r.RemoteAddr) is on a loopback,
+// link-local, or private network, matching Echo's default X-Forwarded-* trust boundary.
+func IsTrustedProxy(r *http.Request) bool {
+	if r == nil || r.RemoteAddr == "" {
+		return false
+	}
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+// SanitizeForwardedPrefix validates an X-Forwarded-Prefix path value, rejecting absolute URLs,
+// protocol-relative prefixes, query/fragment injection, traversal, whitespace, and control characters.
+func SanitizeForwardedPrefix(prefix string) (string, bool) {
+	if prefix == "" {
+		return "", false
+	}
+	if strings.Contains(prefix, "://") || strings.HasPrefix(prefix, "//") {
+		return "", false
+	}
+	if strings.ContainsAny(prefix, "?#\\") {
+		return "", false
+	}
+	for _, r := range prefix {
+		if r <= 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	for _, seg := range strings.Split(prefix, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	return NormalizeBasePath(prefix), true
+}
+
 // GetRequestURL reconstructs the full URL, handling reverse proxy scenarios
 func GetRequestURL(r *http.Request) *url.URL {
 	// Start with the scheme (http/https)

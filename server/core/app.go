@@ -12,6 +12,7 @@ import (
 	"shaper/server/util"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -23,6 +24,7 @@ import (
 const (
 	CONFIG_KEY_JWT_SECRET  = "jwt-secret"
 	CONFIG_KEY_SETUP_CLAIM = "setup-claim"
+	DefaultPreviewTTL      = 24 * time.Hour
 )
 
 // TODO: Rename App struct + file to Core to not confuse with apps data type
@@ -96,9 +98,35 @@ type App struct {
 	QueryMaxRows               int
 	QueryMaxBytes              int64
 	DashboardMaxBytes          int64
-	DownloadTimeout            time.Duration
-	DownloadMaxRows            int
-	DownloadMaxBytes           int64
+	DownloadTimeout              time.Duration
+	DownloadMaxRows              int
+	DownloadMaxBytes             int64
+	PreviewCacheDir              string
+	PreviewTTL                   time.Duration
+	onDashboardPreviewInvalidate atomic.Pointer[func(string)]
+}
+
+// SetOnDashboardPreviewInvalidate registers a thread-safe callback invoked when a dashboard's
+// cached preview screenshot should be invalidated (e.g. deleted or made non-public).
+func (app *App) SetOnDashboardPreviewInvalidate(fn func(dashboardID string)) {
+	if app == nil {
+		return
+	}
+	if fn == nil {
+		app.onDashboardPreviewInvalidate.Store(nil)
+		return
+	}
+	app.onDashboardPreviewInvalidate.Store(&fn)
+}
+
+// InvalidateDashboardPreview invokes the registered preview invalidation callback, if any.
+func (app *App) InvalidateDashboardPreview(dashboardID string) {
+	if app == nil || dashboardID == "" {
+		return
+	}
+	if fnPtr := app.onDashboardPreviewInvalidate.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(dashboardID)
+	}
 }
 
 func New(
@@ -367,6 +395,7 @@ func New(
 		NoPgSessionVars:             noPgSessionVars,
 		PgSessionVarsPrefix:         validPgPrefix,
 		AllowedSQLFunctions:         allowedSQLFuncs,
+		PreviewTTL:                  DefaultPreviewTTL,
 	}
 	return app, nil
 }
