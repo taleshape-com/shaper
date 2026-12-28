@@ -87,10 +87,17 @@ type App struct {
 	TaskBroadcastSubject       string
 	TaskBroadcastSubscription  *nats.Subscription
 	TaskTimers                 map[string]*time.Timer
-	InternalDBName              string
-	NoPgSessionVars             bool
-	PgSessionVarsPrefix         string
-	AllowedSQLFunctions         []string
+	InternalDBName             string
+	NoPgSessionVars            bool
+	PgSessionVarsPrefix        string
+	AllowedSQLFunctions        []string
+	QueryTimeout               time.Duration
+	QueryMaxRows               int
+	QueryMaxBytes              int64
+	DashboardMaxBytes          int64
+	DownloadTimeout            time.Duration
+	DownloadMaxRows            int
+	DownloadMaxBytes           int64
 }
 
 func New(
