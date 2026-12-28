@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -275,6 +276,11 @@ func ClaimInvite(app *core.App) echo.HandlerFunc {
 
 		userId, err := core.ClaimInvite(app, c.Request().Context(), code, req.Name, req.Password)
 		if err != nil {
+			if errors.Is(err, core.ErrInviteAlreadyClaimed) || errors.Is(err, core.ErrEmailAlreadyRegistered) {
+				return c.JSONPretty(http.StatusConflict, struct {
+					Error string `json:"error"`
+				}{Error: err.Error()}, "  ")
+			}
 			c.Logger().Error("error claiming invite:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusBadRequest, struct {
 				Error string `json:"error"`

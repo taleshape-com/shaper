@@ -22,7 +22,11 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-var ErrUserSetupCompleted = errors.New("user setup already completed")
+var (
+	ErrUserSetupCompleted     = errors.New("user setup already completed")
+	ErrInviteAlreadyClaimed   = errors.New("invite has already been claimed")
+	ErrEmailAlreadyRegistered = errors.New("email is already registered")
+)
 
 const setupClaimStaleTimeout = 30 * time.Second
 
@@ -190,7 +194,7 @@ func logIgnoredAdminFlags(app *App, ctx context.Context) {
 	email := strings.TrimSpace(strings.ToLower(app.AdminEmail))
 
 	var passwordHash sql.NullString
-	err := app.Sqlite.GetContext(ctx, &passwordHash, `SELECT password_hash FROM users WHERE email = $1 AND deleted_at IS NULL`, email)
+	err := app.Sqlite.GetContext(ctx, &passwordHash, `SELECT password_hash FROM users WHERE lower(trim(email)) = $1 AND deleted_at IS NULL`, email)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			var userCount int
@@ -248,11 +252,12 @@ func HandleCreateUser(app *App, data []byte) bool {
 		return true
 	}
 
+	email := strings.TrimSpace(strings.ToLower(payload.Email))
 	_, err = tx.Exec(
 		`INSERT OR IGNORE INTO users (
 			id, email, name, password_hash, created_at, updated_at, created_by, updated_by
 		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6)`,
-		payload.ID, payload.Email, payload.Name, payload.PasswordHash, payload.Timestamp, payload.CreatedBy,
+		payload.ID, email, payload.Name, payload.PasswordHash, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {
 		if app.Logger != nil {
@@ -303,7 +308,7 @@ func DeleteInvite(app *App, ctx context.Context, email string) error {
 	// Check if invite exists
 	var exists bool
 	err := app.Sqlite.GetContext(ctx, &exists,
-		`SELECT EXISTS(SELECT 1 FROM invites WHERE email = $1)`,
+		`SELECT EXISTS(SELECT 1 FROM invites WHERE lower(trim(email)) = $1)`,
 		email)
 	if err != nil {
 		return fmt.Errorf("failed to check invite existence: %w", err)
@@ -331,8 +336,8 @@ func HandleDeleteInvite(app *App, data []byte) bool {
 
 	if payload.Email != "" {
 		_, err = app.Sqlite.Exec(
-			`DELETE FROM invites WHERE email = $1`,
-			payload.Email,
+			`DELETE FROM invites WHERE lower(trim(email)) = $1`,
+			strings.TrimSpace(strings.ToLower(payload.Email)),
 		)
 	} else {
 		_, err = app.Sqlite.Exec(
@@ -697,19 +702,19 @@ func CreateInvite(app *App, ctx context.Context, email string) (*Invite, error) 
 	// Check if email is already registered
 	var existingUser bool
 	err := app.Sqlite.GetContext(ctx, &existingUser,
-		`SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND deleted_at IS NULL)`,
+		`SELECT EXISTS(SELECT 1 FROM users WHERE lower(trim(email)) = $1 AND deleted_at IS NULL)`,
 		email)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check existing user: %w", err)
 	}
 	if existingUser {
-		return nil, fmt.Errorf("email is already registered")
+		return nil, ErrEmailAlreadyRegistered
 	}
 
 	// Check if there's already a pending invite
 	var existingInvite bool
 	err = app.Sqlite.GetContext(ctx, &existingInvite,
-		`SELECT EXISTS(SELECT 1 FROM invites WHERE email = $1)`,
+		`SELECT EXISTS(SELECT 1 FROM invites WHERE lower(trim(email)) = $1)`,
 		email)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check existing invite: %w", err)
@@ -743,6 +748,22 @@ func CreateInvite(app *App, ctx context.Context, email string) (*Invite, error) 
 		return nil, err
 	}
 
+	// Verify that this invite was actually created and not rejected by invariant enforcement
+	var created bool
+	err = app.Sqlite.GetContext(ctx, &created, `SELECT EXISTS(SELECT 1 FROM invites WHERE code_hash = $1)`, codeHash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify invite creation: %w", err)
+	}
+	if !created {
+		var nowRegistered bool
+		if checkErr := app.Sqlite.GetContext(ctx, &nowRegistered,
+			`SELECT EXISTS(SELECT 1 FROM users WHERE lower(trim(email)) = $1 AND deleted_at IS NULL)`,
+			email); checkErr == nil && nowRegistered {
+			return nil, ErrEmailAlreadyRegistered
+		}
+		return nil, fmt.Errorf("invite already exists for this email")
+	}
+
 	return &Invite{
 		Code:      code,
 		Email:     email,
@@ -754,7 +775,9 @@ func HandleCreateInvite(app *App, data []byte) bool {
 	var payload CreateInvitePayload
 	err := json.Unmarshal(data, &payload)
 	if err != nil {
-		app.Logger.Error("failed to unmarshal create invite payload", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to unmarshal create invite payload", slog.Any("error", err))
+		}
 		return false
 	}
 
@@ -762,15 +785,75 @@ func HandleCreateInvite(app *App, data []byte) bool {
 	if codeHash == "" {
 		codeHash = normalizeInviteCodeHash(payload.Code)
 	}
+	email := strings.TrimSpace(strings.ToLower(payload.Email))
 
-	_, err = app.Sqlite.Exec(
+	tx, err := app.Sqlite.Begin()
+	if err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to begin transaction", slog.Any("error", err))
+		}
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Idempotent replay of the exact same invite
+	var sameCodeExists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM invites WHERE code_hash = $1)`, codeHash).Scan(&sameCodeExists); err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to check existing invite code", slog.Any("error", err))
+		}
+		return false
+	}
+	if sameCodeExists {
+		return true
+	}
+
+	// Enforce invariants: do not create an invite for an already-active user or duplicate pending invite
+	var activeUserExists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE lower(trim(email)) = $1 AND deleted_at IS NULL)`, email).Scan(&activeUserExists); err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to check existing user in HandleCreateInvite", slog.Any("error", err))
+		}
+		return false
+	}
+	if activeUserExists {
+		if app.Logger != nil {
+			app.Logger.Warn("ignoring create_invite event because email is already registered")
+		}
+		return true
+	}
+
+	var pendingInviteExists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM invites WHERE lower(trim(email)) = $1)`, email).Scan(&pendingInviteExists); err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to check existing invite in HandleCreateInvite", slog.Any("error", err))
+		}
+		return false
+	}
+	if pendingInviteExists {
+		if app.Logger != nil {
+			app.Logger.Warn("ignoring create_invite event because pending invite already exists")
+		}
+		return true
+	}
+
+	_, err = tx.Exec(
 		`INSERT OR IGNORE INTO invites (
 			code_hash, email, created_at, created_by
 		) VALUES ($1, $2, $3, $4)`,
-		codeHash, payload.Email, payload.Timestamp, payload.CreatedBy,
+		codeHash, email, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {
-		app.Logger.Error("failed to insert invite into DB", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to insert invite into DB", slog.Any("error", err))
+		}
+		return false
+	}
+
+	if err := tx.Commit(); err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+		}
 		return false
 	}
 	return true
@@ -822,15 +905,16 @@ func ClaimInvite(app *App, ctx context.Context, code string, name string, passwo
 	}
 
 	// Check if email is already registered
+	email := strings.TrimSpace(strings.ToLower(invite.Email))
 	var existingUser bool
 	err = app.Sqlite.GetContext(ctx, &existingUser,
-		`SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND deleted_at IS NULL)`,
-		invite.Email)
+		`SELECT EXISTS(SELECT 1 FROM users WHERE lower(trim(email)) = $1 AND deleted_at IS NULL)`,
+		email)
 	if err != nil {
 		return "", fmt.Errorf("failed to check existing user: %w", err)
 	}
 	if existingUser {
-		return "", fmt.Errorf("email is already registered")
+		return "", ErrEmailAlreadyRegistered
 	}
 
 	// Generate password hash
@@ -842,7 +926,7 @@ func ClaimInvite(app *App, ctx context.Context, code string, name string, passwo
 	userId := cuid2.Generate()
 	payload := ClaimInvitePayload{
 		CodeHash:     codeHash,
-		Email:        invite.Email,
+		Email:        email,
 		Name:         name,
 		PasswordHash: string(passwordHash),
 		UserId:       userId,
@@ -853,6 +937,16 @@ func ClaimInvite(app *App, ctx context.Context, code string, name string, passwo
 	if err != nil {
 		return "", fmt.Errorf("failed to submit claim invite state: %w", err)
 	}
+
+	// Verify that this user was actually created and not rejected by invariant enforcement
+	var created bool
+	err = app.Sqlite.GetContext(ctx, &created, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL)`, userId)
+	if err != nil {
+		return "", fmt.Errorf("failed to verify user creation: %w", err)
+	}
+	if !created {
+		return "", ErrInviteAlreadyClaimed
+	}
 	return userId, nil
 }
 
@@ -860,47 +954,137 @@ func HandleClaimInvite(app *App, data []byte) bool {
 	var payload ClaimInvitePayload
 	err := json.Unmarshal(data, &payload)
 	if err != nil {
-		app.Logger.Error("failed to unmarshal claim invite payload", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to unmarshal claim invite payload", slog.Any("error", err))
+		}
 		return false
 	}
 
 	tx, err := app.Sqlite.Begin()
 	if err != nil {
-		app.Logger.Error("failed to begin transaction", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to begin transaction", slog.Any("error", err))
+		}
 		return false
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	// Create the user
-	_, err = tx.Exec(
-		`INSERT OR IGNORE INTO users (
-			id, email, name, password_hash, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $5)`,
-		payload.UserId, payload.Email, payload.Name, payload.PasswordHash, payload.Timestamp,
-	)
-	if err != nil {
-		app.Logger.Error("failed to insert user into DB", slog.Any("error", err))
-		return false
-	}
 
 	codeHash := payload.CodeHash
 	if codeHash == "" {
 		codeHash = normalizeInviteCodeHash(payload.Code)
 	}
+	email := strings.TrimSpace(strings.ToLower(payload.Email))
 
-	// Delete the invite
-	_, err = tx.Exec(
-		`DELETE FROM invites WHERE code_hash = $1`,
-		codeHash,
+	// Idempotent replay: if this exact user ID already exists, ensure the invite is removed and ack.
+	var alreadyCreated bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, payload.UserId).Scan(&alreadyCreated)
+	if err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to check existing user id in HandleClaimInvite", slog.Any("error", err))
+		}
+		return false
+	}
+	if alreadyCreated {
+		if _, err := tx.Exec(`DELETE FROM invites WHERE code_hash = $1`, codeHash); err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to delete invite during replay", slog.Any("error", err))
+			}
+			return false
+		}
+		if err := tx.Commit(); err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+			}
+			return false
+		}
+		return true
+	}
+
+	// Atomically consume the single-use invite inside the transaction.
+	res, err := tx.Exec(
+		`DELETE FROM invites WHERE code_hash = $1 AND lower(trim(email)) = $2`,
+		codeHash, email,
 	)
 	if err != nil {
-		app.Logger.Error("failed to delete invite", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to delete invite", slog.Any("error", err))
+		}
+		return false
+	}
+	rowsDeleted, err := res.RowsAffected()
+	if err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to check deleted invite rows", slog.Any("error", err))
+		}
+		return false
+	}
+	if rowsDeleted == 0 {
+		if app.Logger != nil {
+			app.Logger.Warn("ignoring claim_invite event because invite no longer exists", slog.String("user_id", payload.UserId))
+		}
+		return true
+	}
+
+	// Enforce active-email uniqueness invariant before inserting.
+	// The partial unique index idx_users_active_email also enforces this at the schema level.
+	var activeEmailExists bool
+	err = tx.QueryRow(
+		`SELECT EXISTS(SELECT 1 FROM users WHERE lower(trim(email)) = $1 AND deleted_at IS NULL)`,
+		email,
+	).Scan(&activeEmailExists)
+	if err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to check existing email in HandleClaimInvite", slog.Any("error", err))
+		}
+		return false
+	}
+	if activeEmailExists {
+		if app.Logger != nil {
+			app.Logger.Warn("ignoring claim_invite event because email is already registered", slog.String("user_id", payload.UserId))
+		}
+		// Clean up any lingering invites for this already-registered email.
+		if _, err := tx.Exec(`DELETE FROM invites WHERE lower(trim(email)) = $1`, email); err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to clean up stale invites", slog.Any("error", err))
+			}
+			return false
+		}
+		if err := tx.Commit(); err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+			}
+			return false
+		}
+		return true
+	}
+
+	// Clean up any other pending invites for the same email (e.g. legacy duplicates)
+	if _, err := tx.Exec(`DELETE FROM invites WHERE lower(trim(email)) = $1`, email); err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to clean up duplicate invites for email", slog.Any("error", err))
+		}
+		return false
+	}
+
+	// Create the user
+	_, err = tx.Exec(
+		`INSERT INTO users (
+			id, email, name, password_hash, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $5)`,
+		payload.UserId, email, payload.Name, payload.PasswordHash, payload.Timestamp,
+	)
+	if err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to insert user into DB", slog.Any("error", err))
+		}
 		return false
 	}
 
 	err = tx.Commit()
 	if err != nil {
-		app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+		}
 		return false
 	}
 
