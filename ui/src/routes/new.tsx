@@ -32,6 +32,7 @@ import { RiCodeSSlashFill, RiBarChart2Line, RiArrowRightSLine } from "@remixicon
 import { Input } from "../components/tremor/Input";
 import { VariablesMenu } from "../components/VariablesMenu";
 import { SqlEditor } from "../components/SqlEditor";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
 import { PreviewError } from "../components/PreviewError";
 import { TaskResults, TaskResult } from "../components/TaskResults";
 import {
@@ -425,8 +426,8 @@ function NewDashboard () {
       </title>
 
       <div className="h-dvh flex flex-col">
-        <div className="h-[42dvh] flex flex-col overflow-y-hidden max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none">
-          <div className="flex items-center px-2 border-b border-cb dark:border-none">
+        <ResizableEditorPane>
+          <div className="flex items-center px-2 border-b border-cb dark:border-none shrink-0">
             <MenuTrigger className="pr-2">
               {appType === "dashboard" && (
                 <VariablesMenu
@@ -560,16 +561,16 @@ function NewDashboard () {
             </Tooltip>
           </div>
 
-          <div className="flex-grow">
+          <div className="flex-grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
               content={editorQuery}
             />
           </div>
-        </div>
+        </ResizableEditorPane>
 
-        <DashboardWrapper className="flex-grow overflow-y-auto relative">
+        <DashboardWrapper className="flex-grow min-h-0 overflow-y-auto relative">
           {previewError && <PreviewError>{previewError}</PreviewError>}
           {appType === "dashboard" ? (
             <Dashboard

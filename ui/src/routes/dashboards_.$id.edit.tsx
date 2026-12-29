@@ -47,6 +47,7 @@ import {
 import { VariablesMenu } from "../components/VariablesMenu";
 import { PublicLink } from "../components/PublicLink";
 import { SqlEditor } from "../components/SqlEditor";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
 import { PreviewError } from "../components/PreviewError";
 import "../lib/editorInit";
 import { getSystemConfig } from "../lib/system";
@@ -465,8 +466,8 @@ function DashboardEditor () {
       <title>{`${systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - ${dashboard.name}`}</title>
 
       <div className="h-dvh flex flex-col">
-        <div className="h-[42dvh] flex flex-col overflow-y-hidden max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none">
-          <div className="flex items-center p-2 border-b border-cb dark:border-none">
+        <ResizableEditorPane>
+          <div className="flex items-center p-2 border-b border-cb dark:border-none shrink-0">
             <MenuTrigger className="pr-2">
               <div className="mt-6 px-4">
                 <div className="text-sm font-medium text-ctext2 dark:text-dtext2 mb-2">
@@ -660,16 +661,16 @@ function DashboardEditor () {
             </div>
           </div>
 
-          <div className="flex-grow">
+          <div className="flex-grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
               content={editorQuery}
             />
           </div>
-        </div>
+        </ResizableEditorPane>
 
-        <DashboardWrapper className="flex-grow overflow-y-auto relative">
+        <DashboardWrapper className="flex-grow min-h-0 overflow-y-auto relative">
           {previewError && <PreviewError>{previewError}</PreviewError>}
           <Dashboard
             id={previewId}
