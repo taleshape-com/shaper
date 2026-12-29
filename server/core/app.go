@@ -38,18 +38,18 @@ type App struct {
 	AllowedDuckDBExtensions     []string
 	NoDuckDBCommunityExtensions bool
 	// BlockedDuckDBFunctions are additional functions dashboards may not call.
-	BlockedDuckDBFunctions []string
+	BlockedDuckDBFunctions  []string
 	InitSQL                 string
 	InitSQLUsesLegacySyntax bool
 	Logger                  *slog.Logger
-	LoginRequired          bool
-	BasePath               string
-	SSOLoginURL            string
-	AdminEmail             string
-	AdminPassword          string
-	JWTSecret              []byte
-	JWTSecretStatic        bool
-	APIToken               string
+	LoginRequired           bool
+	BasePath                string
+	SSOLoginURL             string
+	AdminEmail              string
+	AdminPassword           string
+	JWTSecret               []byte
+	JWTSecretStatic         bool
+	APIToken                string
 
 	JWTExp                     time.Duration
 	SessionExp                 time.Duration

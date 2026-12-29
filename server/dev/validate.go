@@ -228,7 +228,7 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 	}
 
 	if warningsCount > 0 {
-		fmt.Printf("\nAll dashboards are valid (%d deprecation warning(s)).\n", warningsCount)
+		fmt.Printf("\nAll dashboards are valid (%d warning(s)).\n", warningsCount)
 	} else {
 		fmt.Println("\nAll dashboards are valid!")
 	}

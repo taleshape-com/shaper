@@ -37,9 +37,11 @@ func resolveAPIKeyFromEnv() string {
 }
 
 type SystemConfig struct {
-	LoginRequired    bool  `json:"loginRequired"`
-	EditEnabled      *bool `json:"editEnabled"`
-	CustomSQLEnabled *bool `json:"customSqlEnabled"`
+	LoginRequired        bool  `json:"loginRequired"`
+	EditEnabled          *bool `json:"editEnabled"`
+	CustomSQLEnabled     *bool `json:"customSqlEnabled"`
+	TasksEnabled         *bool `json:"tasksEnabled"`
+	TypeTagSyntaxEnabled *bool `json:"typeTagSyntaxEnabled"`
 }
 
 func (c SystemConfig) NoEdit() bool {
@@ -48,6 +50,14 @@ func (c SystemConfig) NoEdit() bool {
 
 func (c SystemConfig) NoCustomSQL() bool {
 	return c.CustomSQLEnabled != nil && !*c.CustomSQLEnabled
+}
+
+func (c SystemConfig) TasksAllowed() bool {
+	return c.TasksEnabled == nil || *c.TasksEnabled
+}
+
+func (c SystemConfig) TypeTagSyntaxAllowed() bool {
+	return c.TypeTagSyntaxEnabled == nil || *c.TypeTagSyntaxEnabled
 }
 
 var errSystemConfigBlocked = errors.New("system config blocked by auth or proxy")

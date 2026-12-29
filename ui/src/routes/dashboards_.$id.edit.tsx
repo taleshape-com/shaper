@@ -106,6 +106,7 @@ function DashboardEditor () {
   });
   const [runningQuery, setRunningQuery] = useState(editorQuery);
   const [prevParamsId, setPrevParamsId] = useState(params.id);
+  const [previewLegacyQuery, setPreviewLegacyQuery] = useState<string | null>(null);
 
   // Sync state with editorStorage when route ID changes in render phase
   if (params.id !== prevParamsId) {
@@ -114,6 +115,7 @@ function DashboardEditor () {
     const initialContent = (savedContent && savedContent !== dashboard.content) ? savedContent : dashboard.content;
     setEditorQuery(initialContent);
     setRunningQuery(initialContent);
+    setPreviewLegacyQuery(null);
   }
   const [saving, setSaving] = useState(false);
   const [editingName, setEditingName] = useState(false);
@@ -134,7 +136,6 @@ function DashboardEditor () {
     dashboard.visibility || "private",
   );
   const [unsetVariables, setUnsetVariables] = useState<string[]>([]);
-  const [previewUsesLegacySyntax, setPreviewUsesLegacySyntax] = useState(false);
   const [password, setPassword] = useState<string>("");
   const [showPassword, setShowPassword] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
@@ -162,6 +163,7 @@ function DashboardEditor () {
     previewAbortRef.current = abortController;
 
     setPreviewError(null);
+    setPreviewLegacyQuery(null);
     setIsPreviewLoading(true);
     setLoadStartTime(Date.now());
     setLoadEndTime(null);
@@ -429,12 +431,14 @@ function DashboardEditor () {
     editorStorage.clearChanges(params.id);
     setEditorQuery(dashboard.content);
     setRunningQuery(dashboard.content);
+    setPreviewLegacyQuery(null);
     setShowDiscardDialog(false);
   };
 
   const handleError = useCallback((err: Error) => {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
+    setPreviewLegacyQuery(null);
     if (isRedirect(err)) {
       navigate(err.options);
     }
@@ -444,15 +448,15 @@ function DashboardEditor () {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
     setUnsetVariables(data.unsetVariables || []);
-    setPreviewUsesLegacySyntax(Boolean(data.usesLegacySyntax));
-  }, [setIsPreviewLoading, setLoadEndTime]);
+    setPreviewLegacyQuery(data.usesLegacySyntax ? runningQuery : null);
+  }, [runningQuery, setIsPreviewLoading, setLoadEndTime]);
 
   const showLegacySyntaxWarning = useMemo(
     () =>
-      systemConfig.typeTagSyntaxEnabled !== false &&
+      systemConfig.typeTagSyntaxEnabled &&
       (containsLegacyTypeTagSyntax(editorQuery) ||
-        (editorQuery === runningQuery && previewUsesLegacySyntax)),
-    [systemConfig.typeTagSyntaxEnabled, editorQuery, runningQuery, previewUsesLegacySyntax],
+        (previewLegacyQuery !== null && editorQuery === previewLegacyQuery)),
+    [systemConfig.typeTagSyntaxEnabled, editorQuery, previewLegacyQuery],
   );
 
   const loadDuration = useMemo(() => {

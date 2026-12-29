@@ -77,11 +77,21 @@ function TaskEdit () {
   });
   const [prevId, setPrevId] = useState(id);
   const [prevTaskContent, setPrevTaskContent] = useState(task.content);
+  const [saving, setSaving] = useState(false);
+  const [taskData, setTaskData] = useState<TaskResult | undefined>(undefined);
+  const [lastRunQuery, setLastRunQuery] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   // Sync state with editorStorage when id or task content changes in render phase
   if (id !== prevId || task.content !== prevTaskContent) {
+    const idChanged = id !== prevId;
     setPrevId(id);
     setPrevTaskContent(task.content);
+    if (idChanged) {
+      setTaskData(undefined);
+      setLastRunQuery(null);
+      setPreviewError(null);
+    }
     if (!systemConfig.editEnabled) {
       setEditorQuery(task.content);
     } else {
@@ -90,10 +100,6 @@ function TaskEdit () {
       setEditorQuery(initialContent);
     }
   }
-  const [saving, setSaving] = useState(false);
-  const [taskData, setTaskData] = useState<TaskResult | undefined>(undefined);
-  const [lastRunQuery, setLastRunQuery] = useState<string | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
@@ -112,6 +118,7 @@ function TaskEdit () {
       return;
     }
     setPreviewError(null);
+    setLastRunQuery(null);
     setIsPreviewLoading(true);
     try {
       const data = await queryApi("run/task", {
@@ -234,12 +241,13 @@ function TaskEdit () {
   const handleDiscardChanges = () => {
     editorStorage.clearChanges(id, "task");
     setEditorQuery(task.content);
+    setLastRunQuery(null);
     setShowDiscardDialog(false);
   };
 
   const showLegacySyntaxWarning = useMemo(
     () =>
-      systemConfig.typeTagSyntaxEnabled !== false &&
+      systemConfig.typeTagSyntaxEnabled &&
       (containsLegacyTypeTagSyntax(editorQuery) ||
         (lastRunQuery !== null &&
           editorQuery === lastRunQuery &&

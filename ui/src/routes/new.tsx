@@ -168,7 +168,7 @@ function NewDashboard () {
   const [loadStartTime, setLoadStartTime] = useState<number | null>(null);
   const [loadEndTime, setLoadEndTime] = useState<number | null>(null);
   const [unsetVariables, setUnsetVariables] = useState<string[]>([]);
-  const [previewUsesLegacySyntax, setPreviewUsesLegacySyntax] = useState(false);
+  const [previewLegacyQuery, setPreviewLegacyQuery] = useState<string | null>(null);
   const [lastRunTaskQuery, setLastRunTaskQuery] = useState<string | null>(null);
   const { toast } = useToast();
 
@@ -177,6 +177,7 @@ function NewDashboard () {
       return;
     }
     setPreviewError(null);
+    setPreviewLegacyQuery(null);
     setIsPreviewLoading(true);
     setLoadStartTime(Date.now());
     setLoadEndTime(null);
@@ -201,6 +202,7 @@ function NewDashboard () {
 
   const runTask = useCallback(async () => {
     setPreviewError(null);
+    setLastRunTaskQuery(null);
     setIsPreviewLoading(true);
     try {
       const data = await queryApi("run/task", {
@@ -261,7 +263,7 @@ function NewDashboard () {
       setTaskData(undefined);
       setPreviewError(null);
       setUnsetVariables([]);
-      setPreviewUsesLegacySyntax(false);
+      setPreviewLegacyQuery(null);
       setLastRunTaskQuery(null);
 
       // Auto-run dashboard when switching to it
@@ -373,6 +375,8 @@ function NewDashboard () {
     setTaskData(undefined);
     setPreviewError(null);
     setUnsetVariables([]);
+    setPreviewLegacyQuery(null);
+    setLastRunTaskQuery(null);
   }, [appType, setEditorQuery, setRunningQuery, setShowDiscardDialog, setPreviewId, setTaskData, setPreviewError, setUnsetVariables]);
 
   // Helper to check if content has been modified
@@ -385,6 +389,7 @@ function NewDashboard () {
   const handleError = useCallback((err: Error) => {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
+    setPreviewLegacyQuery(null);
     if (isRedirect(err)) {
       navigate(err.options);
     }
@@ -394,18 +399,18 @@ function NewDashboard () {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
     setUnsetVariables(data.unsetVariables || []);
-    setPreviewUsesLegacySyntax(Boolean(data.usesLegacySyntax));
-  }, [setIsPreviewLoading, setLoadEndTime]);
+    setPreviewLegacyQuery(data.usesLegacySyntax ? runningQuery : null);
+  }, [runningQuery, setIsPreviewLoading, setLoadEndTime]);
 
   const showLegacySyntaxWarning = useMemo(() => {
-    if (systemConfig.typeTagSyntaxEnabled === false) {
+    if (!systemConfig.typeTagSyntaxEnabled) {
       return false;
     }
     if (containsLegacyTypeTagSyntax(editorQuery)) {
       return true;
     }
     if (appType === "dashboard") {
-      return editorQuery === runningQuery && previewUsesLegacySyntax;
+      return previewLegacyQuery !== null && editorQuery === previewLegacyQuery;
     }
     return (
       lastRunTaskQuery !== null &&
@@ -416,8 +421,7 @@ function NewDashboard () {
     systemConfig.typeTagSyntaxEnabled,
     editorQuery,
     appType,
-    runningQuery,
-    previewUsesLegacySyntax,
+    previewLegacyQuery,
     lastRunTaskQuery,
     taskData?.usesLegacySyntax,
   ]);

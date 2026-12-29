@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"shaper/server/api"
 	"shaper/server/core"
 	"testing"
 	"time"
@@ -81,11 +82,10 @@ func TestValidateDeprecationWarnings(t *testing.T) {
 		assert.Empty(t, resp.Warnings)
 	})
 
-	t.Run("no warning when type-tag syntax is disabled", func(t *testing.T) {
+	t.Run("no warning when type-tag syntax is disabled even for legacy SQL", func(t *testing.T) {
 		app.NoTypeTagSyntax = true
 		defer func() { app.NoTypeTagSyntax = false }()
-		resp := doValidate(`SELECT 'Hello' AS "#section";`)
-		assert.True(t, resp.Valid)
+		resp := doValidate(`SELECT 'Hello'::SECTION;`)
 		assert.Empty(t, resp.Warnings)
 	})
 }
@@ -146,4 +146,54 @@ func TestGetDashboardHidesUsesLegacySyntaxOnScopedTokens(t *testing.T) {
 	// Embedded / public-share / PDF export (dashboard-scoped JWT) never sees usesLegacySyntax
 	scopedRes := callGet(jwt.MapClaims{"dashboardId": "dash-legacy"})
 	assert.False(t, scopedRes.UsesLegacySyntax)
+
+	// Non-interactive renderMode (e.g. PDF export) never sees usesLegacySyntax
+	pdfRes := callGet(jwt.MapClaims{"userId": "user-1", "renderMode": "pdf"})
+	assert.False(t, pdfRes.UsesLegacySyntax)
+}
+
+func TestListAppsHandlerGatesDeprecatedSummary(t *testing.T) {
+	e := echo.New()
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer func() { _ = sdb.Close() }()
+	require.NoError(t, core.InitSQLite(sdb))
+
+	now := time.Now().UTC()
+	_, err = sdb.Exec(`INSERT INTO apps (id, name, content, created_at, updated_at, type) VALUES ('dash-legacy', 'Legacy', 'SELECT ''A''::SECTION;', ?, ?, 'dashboard')`, now, now)
+	require.NoError(t, err)
+
+	app := &core.App{
+		Sqlite:                  sdb,
+		InitSQLUsesLegacySyntax: true,
+	}
+
+	callList := func(rawURL string, actor *core.Actor) api.AppsResponse {
+		req := httptest.NewRequest(http.MethodGet, rawURL, nil)
+		if actor != nil {
+			req = req.WithContext(core.ContextWithActor(req.Context(), actor))
+		}
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+		require.NoError(t, ListApps(app)(c))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp api.AppsResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		return resp
+	}
+
+	// Default without include_deprecated_summary omits summary
+	defaultResp := callList("/api/apps", &core.Actor{Type: core.ActorUser, ID: "u1"})
+	assert.Nil(t, defaultResp.DeprecatedSyntax)
+
+	// Unscoped user with include_deprecated_summary=true receives summary
+	userResp := callList("/api/apps?include_deprecated_summary=true", &core.Actor{Type: core.ActorUser, ID: "u1"})
+	require.NotNil(t, userResp.DeprecatedSyntax)
+	assert.Equal(t, 1, userResp.DeprecatedSyntax.Dashboards)
+	assert.True(t, userResp.DeprecatedSyntax.InitSQL)
+
+	// Scoped API key does NOT receive instance-wide summary (including initSql)
+	apiKeyResp := callList("/api/apps?include_deprecated_summary=true", &core.Actor{Type: core.ActorAPIKey, ID: "k1"})
+	assert.Nil(t, apiKeyResp.DeprecatedSyntax)
 }

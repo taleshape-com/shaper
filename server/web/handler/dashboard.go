@@ -441,8 +441,8 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 			}{Error: errMsg}, "  ")
 		}
 		// Do not expose internal syntax-deprecation metadata on embedded,
-		// public/password-protected shared views, or PDF export tokens.
-		if hasId && !strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
+		// public/password-protected shared views, or PDF/PNG export tokens.
+		if hasId || (renderMode != "" && renderMode != core.RenderModeInteractive) {
 			result.UsesLegacySyntax = false
 		}
 		return c.JSONPretty(http.StatusOK, result, "  ")

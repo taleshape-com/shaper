@@ -13,7 +13,7 @@ export interface ISystemConfig {
   passwordProtectedSharingEnabled: boolean;
   ssoLoginUrl?: string;
   jwtSecretStatic?: boolean;
-  typeTagSyntaxEnabled?: boolean;
+  typeTagSyntaxEnabled: boolean;
 }
 
 export const localStorageSystemConfigKey = "shaper-system-config";
@@ -33,7 +33,8 @@ const isValidSystemConfig = (data: unknown): data is ISystemConfig => {
     typeof c.apiKeysEnabled === "boolean" &&
     typeof c.ingestEnabled === "boolean" &&
     typeof c.publicSharingEnabled === "boolean" &&
-    typeof c.passwordProtectedSharingEnabled === "boolean"
+    typeof c.passwordProtectedSharingEnabled === "boolean" &&
+    typeof c.typeTagSyntaxEnabled === "boolean"
   );
 };
 

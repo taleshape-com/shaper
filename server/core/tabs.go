@@ -40,87 +40,23 @@ func stripSQLQuotes(s string, keepDoubleQuotes bool) string {
 	b.Grow(len(s))
 	n := len(s)
 	for i := 0; i < n; i++ {
-		c := s[i]
-		// Single-quoted string (including E'...' escape strings)
-		if c == '\'' {
-			isEscape := i > 0 && (s[i-1] == 'E' || s[i-1] == 'e') &&
-				(i == 1 || !(isIdentChar(s[i-2])))
+		kind, end, _ := util.SQLQuotedSpan(s, i)
+		switch kind {
+		case util.SQLQuoteSingle, util.SQLQuoteDollar:
 			b.WriteString("''")
-			i++
-			for i < n {
-				if isEscape && s[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if s[i] == '\'' {
-					if i+1 < n && s[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					break
-				}
-				i++
-			}
-			continue
-		}
-		// Double-quoted identifier
-		if c == '"' {
+			i = end - 1
+		case util.SQLQuoteDouble:
 			if keepDoubleQuotes {
-				b.WriteByte('"')
-				i++
-				for i < n {
-					b.WriteByte(s[i])
-					if s[i] == '"' {
-						if i+1 < n && s[i+1] == '"' {
-							i++
-							b.WriteByte(s[i])
-							i++
-							continue
-						}
-						break
-					}
-					i++
-				}
+				b.WriteString(s[i:end])
 			} else {
 				b.WriteString(`""`)
-				i++
-				for i < n {
-					if s[i] == '"' {
-						if i+1 < n && s[i+1] == '"' {
-							i += 2
-							continue
-						}
-						break
-					}
-					i++
-				}
 			}
-			continue
+			i = end - 1
+		default:
+			b.WriteByte(s[i])
 		}
-		// Dollar-quoted string ($tag$...$tag$)
-		if c == '$' {
-			tagEnd := i + 1
-			for tagEnd < n && isIdentChar(s[tagEnd]) {
-				tagEnd++
-			}
-			if tagEnd < n && s[tagEnd] == '$' {
-				tag := s[i : tagEnd+1]
-				b.WriteString("''")
-				closeIdx := strings.Index(s[tagEnd+1:], tag)
-				if closeIdx == -1 {
-					break
-				}
-				i = tagEnd + 1 + closeIdx + len(tag) - 1
-				continue
-			}
-		}
-		b.WriteByte(c)
 	}
 	return b.String()
-}
-
-func isIdentChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
 func isTabQuery(sqlString string, allowTypeTags bool) bool {

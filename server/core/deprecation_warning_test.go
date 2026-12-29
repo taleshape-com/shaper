@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,19 +37,38 @@ func TestContainsLegacyTypeTagSyntax(t *testing.T) {
 		{name: "legacy colon cast", sql: `SELECT 'Title'::SECTION`, want: true},
 		{name: "legacy colon cast with space and lowercase", sql: `SELECT y:: barchart FROM t`, want: true},
 		{name: "legacy multi-word type", sql: `SELECT y::BARCHART_STACKED_PERCENT FROM t`, want: true},
+		{name: "legacy schema-qualified colon cast", sql: `SELECT 'Hi'::main.SECTION`, want: true},
+		{name: "legacy catalog-qualified colon cast", sql: `SELECT x::memory.main.BARCHART FROM t`, want: true},
+		{name: "legacy double-quoted colon cast", sql: `SELECT 'Hi'::"SECTION"`, want: true},
+		{name: "legacy array colon cast", sql: `SELECT [1]::LABEL[]`, want: true},
 		{name: "legacy schedule cast", sql: `SELECT INTERVAL '1h'::SCHEDULE;`, want: true},
 		{name: "legacy schedule_all cast", sql: `SELECT 'init'::SCHEDULE_ALL;`, want: true},
 		{name: "legacy CAST syntax", sql: `SELECT CAST(x AS LABEL) FROM t`, want: true},
+		{name: "legacy schema-qualified CAST", sql: `SELECT CAST(x AS main.LABEL) FROM t`, want: true},
+		{name: "legacy double-quoted CAST", sql: `SELECT CAST(x AS "LABEL") FROM t`, want: true},
+		{name: "legacy array CAST", sql: `SELECT CAST(x AS LABEL[]) FROM t`, want: true},
 		{name: "legacy TRY_CAST with nested parens", sql: `SELECT TRY_CAST(COALESCE(x, '2026-01-01') AS DATEPICKER_FROM) FROM t`, want: true},
 		{name: "legacy BOXPLOT macro call", sql: `SELECT cat::XAXIS, BOXPLOT(val) FROM t GROUP BY cat`, want: true},
 		{name: "legacy lowercase boxplot call", sql: `SELECT boxplot(val, {'id': id}) FROM t`, want: true},
+		{name: "dollar inside identifier does not swallow rest", sql: `SELECT foo$a$bar, x::BARCHART FROM t`, want: true},
+		{name: "double dollar inside identifier does not swallow rest", sql: `SELECT a$$, x::BARCHART FROM t`, want: true},
+		{name: "positional dollar param does not swallow rest", sql: `SELECT $1$, x::BARCHART FROM t`, want: true},
+		{name: "digit dollar in identifier does not swallow rest", sql: `SELECT col$1$2, x::BARCHART FROM t`, want: true},
 		{name: "ignored in line comment", sql: "-- SELECT x::BARCHART, BOXPLOT(val)\nSELECT x AS \"#barchart\" FROM t", want: false},
 		{name: "ignored in block comment", sql: "/* SELECT CAST(x AS LABEL), x::SECTION */\nSELECT x AS \"#label\" FROM t", want: false},
 		{name: "ignored in single-quoted string", sql: `SELECT 'use x::BARCHART or CAST(x AS LABEL) or BOXPLOT(x)' AS "#label"`, want: false},
-		{name: "ignored in double-quoted identifier", sql: `SELECT x AS "foo::BARCHART" FROM t`, want: false},
+		{name: "ignored in escape string", sql: `SELECT E'escaped \' x::BARCHART' AS "#label"`, want: false},
+		{name: "ignored in double-quoted alias", sql: `SELECT x AS "foo::BARCHART" FROM t`, want: false},
 		{name: "ignored in dollar-quoted string", sql: `SELECT $$ x::BARCHART BOXPLOT(v) $$ AS "#text.small"`, want: false},
 		{name: "non-legacy CAST followed by unrelated AS LABEL", sql: `SELECT CAST(a AS VARCHAR), (SELECT 1 AS LABEL) FROM t`, want: false},
+		{name: "non-legacy CAST wrapping subquery with AS LABEL", sql: `SELECT CAST((SELECT 1 AS LABEL) AS VARCHAR) FROM t`, want: false},
 		{name: "column named boxplot without call parens", sql: `SELECT boxplot AS "#barchart" FROM t`, want: false},
+		{name: "CREATE TABLE boxplot is not macro call", sql: `CREATE TABLE boxplot (a INT, b DOUBLE);`, want: false},
+		{name: "CREATE TEMP TABLE IF NOT EXISTS boxplot is not macro call", sql: `CREATE TEMP TABLE IF NOT EXISTS boxplot (a INT);`, want: false},
+		{name: "INSERT INTO boxplot is not macro call", sql: `INSERT INTO boxplot (a, b) VALUES (1, 2);`, want: false},
+		{name: "CTE named boxplot is not macro call", sql: `WITH boxplot (min, q1, q2, q3, max) AS (SELECT 1, 2, 3, 4, 5) SELECT * FROM boxplot`, want: false},
+		{name: "table alias boxplot is not macro call", sql: `SELECT * FROM (VALUES (1)) AS boxplot(x)`, want: false},
+		{name: "external schema boxplot call is not legacy macro", sql: `SELECT other_schema.boxplot(x) FROM t`, want: false},
 	}
 
 	for _, tc := range tests {
@@ -56,6 +76,18 @@ func TestContainsLegacyTypeTagSyntax(t *testing.T) {
 			assert.Equal(t, tc.want, ContainsLegacyTypeTagSyntax(tc.sql))
 		})
 	}
+}
+
+func TestContainsLegacyTypeTagSyntaxLinearTimeOnAdversarialCast(t *testing.T) {
+	unclosed := strings.Repeat("CAST(", 50000)
+	start := time.Now()
+	assert.False(t, ContainsLegacyTypeTagSyntax(unclosed))
+	assert.Less(t, time.Since(start), time.Second, "unclosed nested CAST scanning must be linear")
+
+	balanced := strings.Repeat("CAST(", 20000) + "1" + strings.Repeat(" AS INT)", 20000)
+	start = time.Now()
+	assert.False(t, ContainsLegacyTypeTagSyntax(balanced))
+	assert.Less(t, time.Since(start), time.Second, "balanced nested CAST scanning must be linear")
 }
 
 func TestInitSQLUsesLegacySyntaxDetection(t *testing.T) {
@@ -72,12 +104,12 @@ func TestInitSQLUsesLegacySyntaxDetection(t *testing.T) {
 		return sdb, ddb, duckdbPath
 	}
 
-	newTestApp := func(t *testing.T, sdb, ddb *sqlx.DB, duckdbPath, initSQL string, noTypeTagSyntax bool, logBuf *bytes.Buffer) *App {
+	newTestApp := func(t *testing.T, sdb, ddb *sqlx.DB, duckdbDSN, initSQL string, noTypeTagSyntax bool, logBuf *bytes.Buffer) *App {
 		t.Helper()
 		logger := slog.New(slog.NewTextHandler(logBuf, nil))
 		app, err := New(
 			"test", "node-1", "dev",
-			sdb, ddb, duckdbPath,
+			sdb, ddb, duckdbDSN,
 			"", "", "", false,
 			initSQL, "_shaper", logger, "/",
 			15*time.Minute, 24*time.Hour, 7*24*time.Hour,
@@ -110,10 +142,17 @@ func TestInitSQLUsesLegacySyntaxDetection(t *testing.T) {
 		assert.NotContains(t, logBuf.String(), "Deprecated SQL type-tag syntax")
 	})
 
-	t.Run("suppressed when noTypeTagSyntax is enabled", func(t *testing.T) {
-		sdb, ddb, duckdbPath := openPair(t)
+	t.Run("suppressed when noTypeTagSyntax is enabled even with legacy SQL text", func(t *testing.T) {
+		sdb, err := sqlx.Open("sqlite", fmt.Sprintf("file:%s?mode=memory&cache=shared", cuid2.Generate()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sdb.Close() })
+
+		ddb, err := sqlx.Open("duckdb", ":memory:")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ddb.Close() })
+
 		var logBuf bytes.Buffer
-		app := newTestApp(t, sdb, ddb, duckdbPath, `CREATE VIEW clean_v AS SELECT 1 AS v;`, true, &logBuf)
+		app := newTestApp(t, sdb, ddb, ":memory:", "CREATE VIEW legacy_v AS SELECT 1::BARCHART AS v;", true, &logBuf)
 		assert.False(t, app.InitSQLUsesLegacySyntax)
 		assert.NotContains(t, logBuf.String(), "Deprecated SQL type-tag syntax")
 	})
@@ -141,23 +180,44 @@ func TestListAppsDeprecatedSyntax(t *testing.T) {
 
 	app.InitSQLUsesLegacySyntax = true
 
-	// Non-recursive listing at "/" should include per-row LegacySyntax and cross-folder summary
-	resp, err := ListApps(app, ctx, ListAppsOptions{Path: "/", Sort: "name", Order: "asc"})
+	// By default (IncludeDeprecatedSummary: false), DeprecatedSyntax is omitted while per-row LegacySyntax is populated
+	defaultResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/", Sort: "name", Order: "asc"})
+	require.NoError(t, err)
+	assert.Nil(t, defaultResp.DeprecatedSyntax)
+
+	byID := make(map[string]bool)
+	for _, a := range defaultResp.Apps {
+		byID[a.ID] = a.LegacySyntax
+	}
+	assert.True(t, byID["dash-root"])
+	assert.False(t, byID["task-clean"])
+
+	// With IncludeDeprecatedSummary: true, non-recursive listing at "/" returns full cross-folder summary
+	resp, err := ListApps(app, ctx, ListAppsOptions{Path: "/", Sort: "name", Order: "asc", IncludeDeprecatedSummary: true})
 	require.NoError(t, err)
 	require.NotNil(t, resp.DeprecatedSyntax)
 	assert.Equal(t, 2, resp.DeprecatedSyntax.Dashboards)
 	assert.Equal(t, 1, resp.DeprecatedSyntax.Tasks)
 	assert.True(t, resp.DeprecatedSyntax.InitSQL)
 
-	byID := make(map[string]bool)
-	for _, a := range resp.Apps {
-		byID[a.ID] = a.LegacySyntax
-	}
-	assert.True(t, byID["dash-root"])
-	assert.False(t, byID["task-clean"])
+	// Subfolder listing with pagination still returns full instance-wide summary when requested
+	subResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/FolderA/", Limit: 1, Offset: 0, IncludeDeprecatedSummary: true})
+	require.NoError(t, err)
+	require.NotNil(t, subResp.DeprecatedSyntax)
+	assert.Equal(t, 2, subResp.DeprecatedSyntax.Dashboards)
+	assert.Equal(t, 1, subResp.DeprecatedSyntax.Tasks)
+	assert.True(t, subResp.DeprecatedSyntax.InitSQL)
 
-	// Search path also populates LegacySyntax and DeprecatedSyntax
-	searchResp, err := ListApps(app, ctx, ListAppsOptions{Query: "Legacy"})
+	// Recursive root unpaginated listing reuses in-memory app flags cleanly
+	recResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/", IncludeSubfolders: true, IncludeDeprecatedSummary: true})
+	require.NoError(t, err)
+	require.NotNil(t, recResp.DeprecatedSyntax)
+	assert.Equal(t, 2, recResp.DeprecatedSyntax.Dashboards)
+	assert.Equal(t, 1, recResp.DeprecatedSyntax.Tasks)
+	assert.True(t, recResp.DeprecatedSyntax.InitSQL)
+
+	// Search path populates LegacySyntax and respects IncludeDeprecatedSummary
+	searchResp, err := ListApps(app, ctx, ListAppsOptions{Query: "Legacy", IncludeDeprecatedSummary: true})
 	require.NoError(t, err)
 	require.Len(t, searchResp.Apps, 1)
 	assert.Equal(t, "task-legacy", searchResp.Apps[0].ID)
@@ -168,7 +228,7 @@ func TestListAppsDeprecatedSyntax(t *testing.T) {
 
 	// NoTasks excludes tasks from summary
 	app.NoTasks = true
-	noTasksResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/"})
+	noTasksResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/", IncludeDeprecatedSummary: true})
 	require.NoError(t, err)
 	require.NotNil(t, noTasksResp.DeprecatedSyntax)
 	assert.Equal(t, 2, noTasksResp.DeprecatedSyntax.Dashboards)
@@ -177,7 +237,7 @@ func TestListAppsDeprecatedSyntax(t *testing.T) {
 
 	// NoTypeTagSyntax suppresses both per-row flags and summary
 	app.NoTypeTagSyntax = true
-	disabledResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/"})
+	disabledResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/", IncludeDeprecatedSummary: true})
 	require.NoError(t, err)
 	assert.Nil(t, disabledResp.DeprecatedSyntax)
 	for _, a := range disabledResp.Apps {
@@ -189,7 +249,7 @@ func TestListAppsDeprecatedSyntax(t *testing.T) {
 	app.InitSQLUsesLegacySyntax = false
 	_, err = app.Sqlite.Exec(`UPDATE apps SET content = 'SELECT 1 AS "#barchart";'`)
 	require.NoError(t, err)
-	cleanResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/"})
+	cleanResp, err := ListApps(app, ctx, ListAppsOptions{Path: "/", IncludeDeprecatedSummary: true})
 	require.NoError(t, err)
 	assert.Nil(t, cleanResp.DeprecatedSyntax)
 }

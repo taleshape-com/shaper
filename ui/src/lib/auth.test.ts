@@ -30,6 +30,7 @@ describe("auth", () => {
     ingestEnabled: true,
     publicSharingEnabled: true,
     passwordProtectedSharingEnabled: true,
+    typeTagSyntaxEnabled: true,
   };
 
   beforeEach(() => {

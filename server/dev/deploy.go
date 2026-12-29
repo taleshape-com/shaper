@@ -60,7 +60,7 @@ func DeployOnStartup(ctx context.Context, app *core.App, deployDir string) error
 	}
 
 	if !app.NoTypeTagSyntax {
-		warnLegacySyntaxWithLogger(logger, localApps)
+		warnLegacySyntaxWithLogger(logger, localApps, !app.NoTasks)
 	}
 
 	actorStr := actor.String()
@@ -148,7 +148,9 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, credentialsF
 		return err
 	}
 	fmt.Printf("Found %d local apps.\n", len(localApps))
-	warnLegacySyntaxCLI(localApps)
+	if systemCfg.TypeTagSyntaxAllowed() {
+		warnLegacySyntaxCLI(localApps, systemCfg.TasksAllowed())
+	}
 
 	remoteAppsByID := make(map[string]api.App, len(remoteApps))
 	for _, app := range remoteApps {
@@ -197,9 +199,12 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, credentialsF
 	return nil
 }
 
-func findLegacySyntaxApps(local map[string]LocalApp) []LocalApp {
+func findLegacySyntaxApps(local map[string]LocalApp, includeTasks bool) []LocalApp {
 	var legacy []LocalApp
 	for _, a := range local {
+		if a.Type == "task" && !includeTasks {
+			continue
+		}
 		if core.ContainsLegacyTypeTagSyntax(stripAppMetadata(a.Content)) {
 			legacy = append(legacy, a)
 		}
@@ -221,8 +226,8 @@ func formatLocalAppPath(a LocalApp) string {
 	return a.Path + a.Name + suffix
 }
 
-func warnLegacySyntaxCLI(local map[string]LocalApp) {
-	legacy := findLegacySyntaxApps(local)
+func warnLegacySyntaxCLI(local map[string]LocalApp, includeTasks bool) {
+	legacy := findLegacySyntaxApps(local, includeTasks)
 	if len(legacy) == 0 {
 		return
 	}
@@ -233,8 +238,8 @@ func warnLegacySyntaxCLI(local map[string]LocalApp) {
 	}
 }
 
-func warnLegacySyntaxWithLogger(logger *slog.Logger, local map[string]LocalApp) {
-	legacy := findLegacySyntaxApps(local)
+func warnLegacySyntaxWithLogger(logger *slog.Logger, local map[string]LocalApp, includeTasks bool) {
+	legacy := findLegacySyntaxApps(local, includeTasks)
 	if len(legacy) == 0 {
 		return
 	}

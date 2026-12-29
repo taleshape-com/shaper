@@ -3,32 +3,18 @@
 import { useState } from "react";
 import { RiAlertLine, RiCloseLine } from "@remixicon/react";
 import { Callout } from "./tremor/Callout";
-import { formatDeprecatedSyntaxSummary } from "../lib/legacySyntax";
+import {
+  dismissLegacySyntaxBanner,
+  formatDeprecatedSyntaxSummary,
+  isLegacySyntaxBannerDismissed,
+} from "../lib/legacySyntax";
+import { cx, focusRing } from "../lib/utils";
 import type { DeprecatedSyntaxSummary } from "../lib/types";
-
-export const LEGACY_SYNTAX_DISMISS_STORAGE_KEY =
-  "shaper-dismiss-legacy-syntax-warning";
 
 const DASHBOARD_DOCS_URL =
   "https://taleshape.com/shaper/docs/dashboard-sql-reference/";
 const TASK_DOCS_URL =
   "https://taleshape.com/shaper/docs/tasks-and-scheduling/";
-
-function isBannerDismissed (): boolean {
-  try {
-    return localStorage.getItem(LEGACY_SYNTAX_DISMISS_STORAGE_KEY) === "true";
-  } catch {
-    return false;
-  }
-}
-
-function dismissBanner (): void {
-  try {
-    localStorage.setItem(LEGACY_SYNTAX_DISMISS_STORAGE_KEY, "true");
-  } catch {
-    // Ignore localStorage errors
-  }
-}
 
 export function EditorLegacySyntaxBanner ({
   type,
@@ -71,7 +57,9 @@ export function AppsLegacySyntaxBanner ({
 }: {
   summary: DeprecatedSyntaxSummary;
 }) {
-  const [dismissed, setDismissed] = useState<boolean>(() => isBannerDismissed());
+  const [dismissedCount, setDismissedCount] = useState(0);
+  const dismissed =
+    dismissedCount >= 0 && isLegacySyntaxBannerDismissed(summary);
 
   const subject = formatDeprecatedSyntaxSummary(summary);
   if (dismissed || !subject) {
@@ -83,8 +71,8 @@ export function AppsLegacySyntaxBanner ({
   const verb = totalItems === 1 ? "uses" : "use";
 
   const handleDismiss = () => {
-    dismissBanner();
-    setDismissed(true);
+    dismissLegacySyntaxBanner(summary);
+    setDismissedCount((c) => c + 1);
   };
 
   return (
@@ -99,7 +87,10 @@ export function AppsLegacySyntaxBanner ({
           type="button"
           onClick={handleDismiss}
           aria-label="Dismiss deprecation warning"
-          className="absolute top-2.5 right-2.5 p-1 rounded hover:bg-yellow-200/60 dark:hover:bg-yellow-900/50 transition-colors"
+          className={cx(
+            "absolute top-2.5 right-2.5 p-1 rounded hover:bg-yellow-200/60 dark:hover:bg-yellow-900/50 transition-colors",
+            focusRing,
+          )}
         >
           <RiCloseLine className="size-4" aria-hidden="true" />
         </button>

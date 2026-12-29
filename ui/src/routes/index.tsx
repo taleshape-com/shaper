@@ -43,7 +43,7 @@ import { MenuTrigger } from "../components/MenuTrigger";
 import { Button } from "../components/tremor/Button";
 import { Tooltip } from "../components/tremor/Tooltip";
 import { Input } from "../components/tremor/Input";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -57,6 +57,7 @@ import { RelativeDate } from "../components/RelativeDate";
 import { cx } from "../lib/utils";
 import { getSystemConfig } from "../lib/system";
 import { AppsLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
+import { clearLegacySyntaxBannerDismissal } from "../lib/legacySyntax";
 
 type DashboardListResponse = {
   apps: IApp[];
@@ -82,6 +83,7 @@ export const Route = createFileRoute("/")({
     if (sort) params.set("sort", sort);
     if (order) params.set("order", order);
     if (path) params.set("path", path);
+    params.set("include_deprecated_summary", "true");
 
     return queryApi(`apps?${params.toString()}`).then(
       (fetchedData: DashboardListResponse) => {
@@ -111,6 +113,12 @@ function Index () {
   const [renameName, setRenameName] = useState("");
   const [draggedItem, setDraggedItem] = useState<IApp | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (data && !data.deprecatedSyntax) {
+      clearLegacySyntaxBannerDismissal();
+    }
+  }, [data]);
 
   const handleSort = (field: "name" | "created" | "updated") => {
     const newOrder =
@@ -571,7 +579,7 @@ function Index () {
       </Helmet>
 
       <div className="pb-3 h-dvh flex flex-col">
-        <div className="flex pl-1 pr-1 md:px-2">
+        <div className="flex pl-1 pr-1 md:px-2 shrink-0">
           <MenuTrigger className="pr-1.5 py-3 ml-1" />
           <div className="flex-grow flex pb-3 pt-2.5 gap-2 overflow-x-auto">
             <nav className="flex items-center gap-1 font-semibold font-display">
@@ -874,7 +882,7 @@ function Index () {
                             {app.legacySyntax && (
                               <Tooltip
                                 showArrow={false}
-                                content="Uses deprecated ::TYPE / ::SCHEDULE syntax. Migrate to #tag syntax before v1.0."
+                                content="Uses deprecated ::TYPE / ::SCHEDULE / BOXPLOT() syntax. Migrate to #tag syntax before v1.0."
                               >
                                 <RiAlertLine
                                   className="size-4 inline-block ml-2 -mt-0.5 text-yellow-600 dark:text-yellow-500"

@@ -139,35 +139,43 @@ var knownBaseTags map[string]bool
 var knownModifiers map[string]bool
 
 var (
-	tagSegmentRegex         = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:[a-z0-9])?$`)
-	arrayTypeSizeRegex      = regexp.MustCompile(`^(.+)\[\d*\]$`)
-	matchDecimalFull        = regexp.MustCompile(`^DECIMAL\(\d+,\s*\d+\)$`)
-	legacyColonTypeRegex    *regexp.Regexp
-	legacyCastOpenRegex     = regexp.MustCompile(`(?i)\b(?:TRY_)?CAST\s*\(`)
-	legacyCastAsSuffixRegex *regexp.Regexp
-	legacyBoxplotCallRegex  = regexp.MustCompile(`(?i)\bBOXPLOT\s*\(`)
+	tagSegmentRegex    = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:[a-z0-9])?$`)
+	arrayTypeSizeRegex = regexp.MustCompile(`^(.+)\[\d*\]$`)
+	matchDecimalFull   = regexp.MustCompile(`^DECIMAL\(\d+,\s*\d+\)$`)
+	legacyTypeNameSet  map[string]bool
 )
+
+var boxplotNonCallPrevKeywords = map[string]bool{
+	"TABLE":     true,
+	"VIEW":      true,
+	"INTO":      true,
+	"WITH":      true,
+	"AS":        true,
+	"MACRO":     true,
+	"FUNCTION":  true,
+	"EXISTS":    true,
+	"FROM":      true,
+	"JOIN":      true,
+	"CREATE":    true,
+	"REPLACE":   true,
+	"DROP":      true,
+	"ALTER":     true,
+	"TEMP":      true,
+	"TEMPORARY": true,
+	"RECURSIVE": true,
+}
 
 func init() {
 	dbTypeByDefinition = make(map[string]string, len(dbTypes))
-	legacyNames := make([]string, 0, len(dbTypes))
+	legacyTypeNameSet = make(map[string]bool, len(dbTypes))
 	for _, t := range dbTypes {
 		// BARCHART_PERCENT_STACKED shares the same UNION definition as BARCHART_STACKED_PERCENT;
 		// keep the canonical name (first occurrence).
 		if _, exists := dbTypeByDefinition[t.Definition]; !exists {
 			dbTypeByDefinition[t.Definition] = t.Name
 		}
-		legacyNames = append(legacyNames, t.Name)
+		legacyTypeNameSet[strings.ToUpper(t.Name)] = true
 	}
-	sort.Slice(legacyNames, func(i, j int) bool {
-		if len(legacyNames[i]) != len(legacyNames[j]) {
-			return len(legacyNames[i]) > len(legacyNames[j])
-		}
-		return legacyNames[i] < legacyNames[j]
-	})
-	joinedNames := strings.Join(legacyNames, "|")
-	legacyColonTypeRegex = regexp.MustCompile(`(?i)::\s*(?:` + joinedNames + `)\b`)
-	legacyCastAsSuffixRegex = regexp.MustCompile(`(?i)\bAS\s+(?:` + joinedNames + `)\s*$`)
 
 	knownBaseTags = make(map[string]bool)
 	knownModifiers = make(map[string]bool)
@@ -180,39 +188,265 @@ func init() {
 	}
 }
 
+type legacyScanTokKind int
+
+const (
+	legacyTokNone legacyScanTokKind = iota
+	legacyTokWord
+	legacyTokQuotedIdent
+	legacyTokColonColon
+	legacyTokLParen
+	legacyTokRParen
+	legacyTokDot
+	legacyTokLBracket
+	legacyTokRBracket
+	legacyTokOther
+)
+
+type legacyCastState int
+
+const (
+	castStateNone legacyCastState = iota
+	castStateAfterAs
+	castStateHasType
+	castStateInArrayBracket
+)
+
+type legacyParenFrame struct {
+	isCast   bool
+	state    legacyCastState
+	typeName string
+}
+
 // ContainsLegacyTypeTagSyntax reports whether sqlString uses any deprecated Shaper
 // SQL type-tag syntax (::TYPE, CAST(... AS TYPE), TRY_CAST(... AS TYPE), or BOXPLOT(...)).
-// SQL comments and quoted string/identifier literals are ignored.
+// Uses a single-pass O(n) tokenizer so adversarial nested/unclosed expressions cannot
+// cause quadratic CPU usage. SQL comments and string literals are ignored.
 func ContainsLegacyTypeTagSyntax(sqlString string) bool {
 	if strings.TrimSpace(sqlString) == "" {
 		return false
 	}
-	stripped := stripSQLQuotes(util.StripSQLComments(sqlString), false)
-	if legacyColonTypeRegex.MatchString(stripped) {
-		return true
-	}
-	if legacyBoxplotCallRegex.MatchString(stripped) {
-		return true
-	}
-	for _, loc := range legacyCastOpenRegex.FindAllStringIndex(stripped, -1) {
-		openIdx := loc[1] - 1
-		depth := 1
-		for i := openIdx + 1; i < len(stripped); i++ {
-			switch stripped[i] {
-			case '(':
-				depth++
-			case ')':
-				depth--
-				if depth == 0 {
-					if legacyCastAsSuffixRegex.MatchString(stripped[openIdx+1 : i]) {
-						return true
-					}
-					i = len(stripped)
+	clean := util.StripSQLComments(sqlString)
+	n := len(clean)
+
+	var (
+		prevKind     legacyScanTokKind
+		prevVal      string
+		prevPrevKind legacyScanTokKind
+		prevPrevVal  string
+
+		afterColonColon bool
+		colonTypeName   string
+
+		parenStack []legacyParenFrame
+	)
+
+	updateTopCastFrame := func(kind legacyScanTokKind, val string) {
+		if len(parenStack) == 0 {
+			return
+		}
+		top := &parenStack[len(parenStack)-1]
+		if !top.isCast {
+			return
+		}
+		switch top.state {
+		case castStateNone:
+			if kind == legacyTokWord && val == "AS" {
+				top.state = castStateAfterAs
+				top.typeName = ""
+			}
+		case castStateAfterAs:
+			if kind == legacyTokWord || kind == legacyTokQuotedIdent {
+				top.state = castStateHasType
+				top.typeName = val
+			} else {
+				top.state = castStateNone
+				top.typeName = ""
+			}
+		case castStateHasType:
+			switch kind {
+			case legacyTokDot:
+				// Schema/catalog qualifier (e.g. CAST(x AS main.BARCHART))
+				top.state = castStateAfterAs
+				top.typeName = ""
+			case legacyTokLBracket:
+				// Array suffix (e.g. CAST(x AS LABEL[]))
+				top.state = castStateInArrayBracket
+			default:
+				if kind == legacyTokWord && val == "AS" {
+					top.state = castStateAfterAs
+					top.typeName = ""
+				} else {
+					top.state = castStateNone
+					top.typeName = ""
 				}
+			}
+		case castStateInArrayBracket:
+			if kind == legacyTokRBracket {
+				top.state = castStateHasType
+			} else if kind != legacyTokOther || !isAllDigits(val) {
+				top.state = castStateNone
+				top.typeName = ""
 			}
 		}
 	}
+
+	i := 0
+	for i < n {
+		c := clean[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			i++
+			continue
+		}
+
+		var kind legacyScanTokKind
+		var val string
+
+		if qKind, end, _ := util.SQLQuotedSpan(clean, i); qKind != util.SQLQuoteNone {
+			if qKind == util.SQLQuoteDouble {
+				kind = legacyTokQuotedIdent
+				if unescaped, ok := unescapeSQLQuoteSpan(clean, qKind, i, end); ok {
+					val = strings.ToUpper(unescaped)
+				}
+			} else {
+				kind = legacyTokOther
+			}
+			i = end
+		} else if c == ':' && i+1 < n && clean[i+1] == ':' {
+			kind = legacyTokColonColon
+			i += 2
+		} else if c == '(' {
+			kind = legacyTokLParen
+			i++
+		} else if c == ')' {
+			kind = legacyTokRParen
+			i++
+		} else if c == '.' {
+			kind = legacyTokDot
+			i++
+		} else if c == '[' {
+			kind = legacyTokLBracket
+			i++
+		} else if c == ']' {
+			kind = legacyTokRBracket
+			i++
+		} else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			start := i
+			i++
+			for i < n && ((clean[i] >= 'a' && clean[i] <= 'z') || (clean[i] >= 'A' && clean[i] <= 'Z') || (clean[i] >= '0' && clean[i] <= '9') || clean[i] == '_' || clean[i] == '$') {
+				i++
+			}
+			// Skip E'...' prefix so E'foo' is read as a single string token on next iteration
+			if (i-start == 1) && (clean[start] == 'E' || clean[start] == 'e') && i < n && clean[i] == '\'' {
+				if _, end, _ := util.SQLQuotedSpan(clean, i); end > i {
+					kind = legacyTokOther
+					i = end
+				} else {
+					kind = legacyTokWord
+					val = "E"
+				}
+			} else {
+				kind = legacyTokWord
+				val = strings.ToUpper(clean[start:i])
+			}
+		} else if c >= '0' && c <= '9' {
+			start := i
+			i++
+			for i < n && clean[i] >= '0' && clean[i] <= '9' {
+				i++
+			}
+			kind = legacyTokOther
+			val = clean[start:i]
+		} else {
+			kind = legacyTokOther
+			i++
+		}
+
+		// Handle ::TYPE / ::main.TYPE / ::"TYPE"
+		if afterColonColon {
+			if colonTypeName == "" {
+				if kind == legacyTokWord || kind == legacyTokQuotedIdent {
+					colonTypeName = val
+				} else {
+					afterColonColon = false
+				}
+			} else if kind == legacyTokDot {
+				// Qualified type name (e.g. ::main.SECTION): wait for next identifier
+				colonTypeName = ""
+			} else {
+				if legacyTypeNameSet[colonTypeName] {
+					return true
+				}
+				afterColonColon = false
+				colonTypeName = ""
+			}
+		}
+		if kind == legacyTokColonColon {
+			afterColonColon = true
+			colonTypeName = ""
+		}
+
+		// Handle BOXPLOT(...) macro calls (excluding DDL/DML/CTE/alias/other-schema calls)
+		if kind == legacyTokLParen && prevKind == legacyTokWord && prevVal == "BOXPLOT" {
+			isNonCall := false
+			if prevPrevKind == legacyTokWord && boxplotNonCallPrevKeywords[prevPrevVal] {
+				isNonCall = true
+			} else if prevPrevKind == legacyTokDot {
+				// Only treat schema.boxplot(...) as legacy if it is not another schema;
+				// skip qualified calls to avoid false positives on external schemas.
+				isNonCall = true
+			}
+			if !isNonCall {
+				return true
+			}
+		}
+
+		// Handle CAST(... AS TYPE) / TRY_CAST(... AS TYPE) via O(n) paren stack
+		if kind == legacyTokLParen {
+			if len(parenStack) > 0 && parenStack[len(parenStack)-1].isCast {
+				parenStack[len(parenStack)-1].state = castStateNone
+				parenStack[len(parenStack)-1].typeName = ""
+			}
+			isCast := prevKind == legacyTokWord && (prevVal == "CAST" || prevVal == "TRY_CAST") && prevPrevKind != legacyTokDot
+			parenStack = append(parenStack, legacyParenFrame{isCast: isCast})
+		} else if kind == legacyTokRParen {
+			if len(parenStack) > 0 {
+				top := parenStack[len(parenStack)-1]
+				parenStack = parenStack[:len(parenStack)-1]
+				if top.isCast && top.state == castStateHasType && legacyTypeNameSet[top.typeName] {
+					return true
+				}
+				if len(parenStack) > 0 && parenStack[len(parenStack)-1].isCast {
+					parenStack[len(parenStack)-1].state = castStateNone
+					parenStack[len(parenStack)-1].typeName = ""
+				}
+			}
+		} else {
+			updateTopCastFrame(kind, val)
+		}
+
+		prevPrevKind = prevKind
+		prevPrevVal = prevVal
+		prevKind = kind
+		prevVal = val
+	}
+
+	if afterColonColon && colonTypeName != "" && legacyTypeNameSet[colonTypeName] {
+		return true
+	}
 	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func hasLegacyTypeTagColumns(cols []parsedColumn) bool {

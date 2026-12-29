@@ -80,7 +80,7 @@ func Validate(app *core.App) echo.HandlerFunc {
 		}
 
 		var warnings []string
-		if !app.NoTypeTagSyntax && core.ContainsLegacyTypeTagSyntax(req.SQL) {
+		if ctx.Err() == nil && !app.NoTypeTagSyntax && core.ContainsLegacyTypeTagSyntax(req.SQL) {
 			warnings = append(warnings, "Deprecated SQL type-tag syntax (::TYPE / BOXPLOT) detected. Migrate to #tag column-name syntax before v1.0 (https://taleshape.com/shaper/docs/dashboard-sql-reference/).")
 		}
 

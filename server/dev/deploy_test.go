@@ -1265,4 +1265,3 @@ func TestDeployOnStartup_WaitsForNATSStateReplayIntoFreshSQLite(t *testing.T) {
 		t.Errorf("expected %d apps after deploy, got %d", extraDashboards+2, len(after))
 	}
 }
-

@@ -29,16 +29,16 @@ type AppDbRecord struct {
 	NextRunType     *string    `db:"next_run_type"`
 }
 
-
 type ListAppsOptions struct {
-	Sort              string
-	Order             string
-	Path              string
-	Query             string
-	IncludeSubfolders bool
-	IncludeContent    bool
-	Limit             int
-	Offset            int
+	Sort                     string
+	Order                    string
+	Path                     string
+	Query                    string
+	IncludeSubfolders        bool
+	IncludeContent           bool
+	IncludeDeprecatedSummary bool
+	Limit                    int
+	Offset                   int
 }
 
 type FolderListItem struct {
@@ -279,9 +279,12 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			page = (opts.Offset / pageSize) + 1
 		}
 
-		deprecatedSyntax, err := computeDeprecatedSyntaxSummary(app, ctx)
-		if err != nil {
-			return api.AppsResponse{}, fmt.Errorf("error checking deprecated syntax: %w", err)
+		var deprecatedSyntax *api.DeprecatedSyntaxSummary
+		if opts.IncludeDeprecatedSummary {
+			deprecatedSyntax, err = computeDeprecatedSyntaxSummary(app, ctx)
+			if err != nil {
+				return api.AppsResponse{}, fmt.Errorf("error checking deprecated syntax: %w", err)
+			}
 		}
 
 		return api.AppsResponse{
@@ -426,7 +429,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		FROM folders f
 		LEFT JOIN folder_path fp ON f.parent_folder_id = fp.id
 		WHERE %s
-		ORDER BY type, %s %s%s`, folderIDFilter, 
+		ORDER BY type, %s %s%s`, folderIDFilter,
 		func() string {
 			// Build folder filter for recursive mode
 			if path == "/" || path == "" {
@@ -518,10 +521,14 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 	}
 
 	var deprecatedSyntax *api.DeprecatedSyntaxSummary
-	if err == nil {
-		deprecatedSyntax, err = computeDeprecatedSyntaxSummary(app, ctx)
-		if err != nil {
-			err = fmt.Errorf("error checking deprecated syntax: %w", err)
+	if err == nil && opts.IncludeDeprecatedSummary {
+		if opts.IncludeSubfolders && (path == "/" || path == "") && opts.Limit == 0 && opts.Offset == 0 {
+			deprecatedSyntax = summarizeDeprecatedSyntaxFromApps(app, apps)
+		} else {
+			deprecatedSyntax, err = computeDeprecatedSyntaxSummary(app, ctx)
+			if err != nil {
+				err = fmt.Errorf("error checking deprecated syntax: %w", err)
+			}
 		}
 	}
 
@@ -533,37 +540,67 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 	}, err
 }
 
+func summarizeDeprecatedSyntaxFromApps(app *App, apps []api.App) *api.DeprecatedSyntaxSummary {
+	if !app.allowTypeTagSyntax() {
+		return nil
+	}
+	summary := &api.DeprecatedSyntaxSummary{
+		InitSQL: app.InitSQLUsesLegacySyntax,
+	}
+	for _, a := range apps {
+		if !a.LegacySyntax {
+			continue
+		}
+		switch a.Type {
+		case "dashboard":
+			summary.Dashboards++
+		case "task":
+			if !app.NoTasks {
+				summary.Tasks++
+			}
+		}
+	}
+	if summary.Dashboards == 0 && summary.Tasks == 0 && !summary.InitSQL {
+		return nil
+	}
+	return summary
+}
+
 func computeDeprecatedSyntaxSummary(app *App, ctx context.Context) (*api.DeprecatedSyntaxSummary, error) {
 	if !app.allowTypeTagSyntax() {
 		return nil, nil
 	}
 
-	type appContentRow struct {
-		Type    string `db:"type"`
-		Content string `db:"content"`
-	}
 	query := "SELECT type, content FROM apps WHERE type IN ('dashboard', 'task')"
 	if app.NoTasks {
 		query = "SELECT type, content FROM apps WHERE type = 'dashboard'"
 	}
-	var rows []appContentRow
-	if err := app.Sqlite.SelectContext(ctx, &rows, query); err != nil {
+	rows, err := app.Sqlite.QueryContext(ctx, query)
+	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 
 	summary := &api.DeprecatedSyntaxSummary{
 		InitSQL: app.InitSQLUsesLegacySyntax,
 	}
-	for _, r := range rows {
-		if !ContainsLegacyTypeTagSyntax(r.Content) {
+	for rows.Next() {
+		var appType, content string
+		if err := rows.Scan(&appType, &content); err != nil {
+			return nil, err
+		}
+		if !ContainsLegacyTypeTagSyntax(content) {
 			continue
 		}
-		switch r.Type {
+		switch appType {
 		case "dashboard":
 			summary.Dashboards++
 		case "task":
 			summary.Tasks++
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if summary.Dashboards == 0 && summary.Tasks == 0 && !summary.InitSQL {
 		return nil, nil

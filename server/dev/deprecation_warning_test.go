@@ -42,10 +42,29 @@ func TestFindLegacySyntaxApps(t *testing.T) {
 		},
 	}
 
-	legacy := findLegacySyntaxApps(local)
+	legacy := findLegacySyntaxApps(local, true)
 	require.Len(t, legacy, 2)
 	assert.Equal(t, "/Hourly.task.sql", formatLocalAppPath(legacy[0]))
 	assert.Equal(t, "/metrics/Sales.dashboard.sql", formatLocalAppPath(legacy[1]))
+
+	dashboardsOnly := findLegacySyntaxApps(local, false)
+	require.Len(t, dashboardsOnly, 1)
+	assert.Equal(t, "/metrics/Sales.dashboard.sql", formatLocalAppPath(dashboardsOnly[0]))
+}
+
+func TestSystemConfigLegacySyntaxHelpers(t *testing.T) {
+	// Default (older server omitting fields) defaults to allowed
+	var empty SystemConfig
+	assert.True(t, empty.TypeTagSyntaxAllowed())
+	assert.True(t, empty.TasksAllowed())
+
+	f := false
+	disabled := SystemConfig{
+		TypeTagSyntaxEnabled: &f,
+		TasksEnabled:         &f,
+	}
+	assert.False(t, disabled.TypeTagSyntaxAllowed())
+	assert.False(t, disabled.TasksAllowed())
 }
 
 func TestValidateResponseWarningsUnmarshal(t *testing.T) {
