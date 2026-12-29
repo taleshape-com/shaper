@@ -122,7 +122,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 
 	var postCommit func() error
 	recordAudit := true
-	auditTS := time.Now().UTC()
+	var auditTS time.Time
 
 	switch action {
 	case "create_dashboard":
