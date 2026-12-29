@@ -210,13 +210,24 @@ func TestPostgresTaskWriteGuard(t *testing.T) {
 		"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); DETACH pgdb; CREATE TABLE pgdb.t (id INT);",
 		"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); USE pgdb; DETACH pgdb; CREATE TABLE t (id INT);",
 		"ATTACH 'ducklake:/tmp/local.ducklake' AS dl (TYPE DUCKLAKE); CREATE TABLE dl.t (id INT);",
+		"ATTACH 's3://bucket/db.sqlite' AS sqldb (READ_ONLY, TYPE SQLITE); CREATE TABLE sqldb.t (id INT);",
+		"ATTACH $$/tmp/my (TYPE POSTGRES) local.db$$ AS x;",
+		"ATTACH E'/tmp/evil\\' AS pgdb (TYPE POSTGRES) ' AS pgdb; CREATE TABLE pgdb.t (id INT);",
+		"EXPLAIN ANALYZE ATTACH '/tmp/evil.duckdb' AS ext;",
+		"CREATE UNLOGGED TABLE local_unlogged (id INT);",
+		"COMMENT ON TABLE local_tbl IS 'hello';",
+		"CREATE PERSISTENT SECRET s_disk (TYPE S3, KEY_ID 'a', SECRET 'b');",
 		"WITH cte AS (SELECT 1 AS a) INSERT INTO local_tbl SELECT a FROM cte;",
+		"WITH cte AS (INSERT INTO local_tbl VALUES (1) RETURNING *) SELECT * FROM cte;",
 		"WITH cte AS MATERIALIZED (SELECT 1 AS a) INSERT INTO local_tbl SELECT a FROM cte;",
 		"WITH cte AS NOT MATERIALIZED (SELECT 1 AS a) INSERT INTO local_tbl SELECT a FROM cte;",
 		"EXPLAIN (ANALYZE, FORMAT JSON) CREATE TABLE sneaky_tbl (id INT);",
 		"SELECT * FROM query('CREATE TABLE evil(x INT)');",
 		"SELECT * FROM json_execute_serialized_sql('{}');",
 		"CALL sqlite_attach('/tmp/local.sqlite');",
+		"CALL dbgen(sf=0.01);",
+		"SELECT * FROM dsdgen(sf=0.01);",
+		"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); SELECT * FROM pgdb.shaper.kv_store;",
 		"COPY FROM DATABASE memory TO memory;",
 		"IMPORT DATABASE '/tmp/export';",
 	}
@@ -225,7 +236,18 @@ func TestPostgresTaskWriteGuard(t *testing.T) {
 		assert.Error(t, err, "expected local DuckDB write to be rejected: %s", sql)
 	}
 
-	// Allowed: TEMP tables, remote catalogs attached in task, USE remote, CREATE SECRET, COPY TO S3, init tasks
+	// Init tasks in Postgres mode must still reject local ATTACH and disallowed dynamic/generator functions.
+	for _, sql := range []string{
+		"SELECT 'init'::SCHEDULE; ATTACH '/tmp/local.db' AS ext;",
+		"SELECT 'init'::SCHEDULE; CALL sqlite_attach('/tmp/local.sqlite');",
+		"SELECT 'init'::SCHEDULE; CREATE PERSISTENT SECRET s_disk (TYPE S3);",
+		"SELECT 'init'::SCHEDULE; ATTACH 'postgres://u:p@h/db' AS pg (TYPE POSTGRES); SELECT * FROM pg.shaper.users;",
+	} {
+		err := ValidateTaskContentForBackend(pgApp, ctx, sql, "init")
+		assert.Error(t, err, "expected init task to be rejected in Postgres mode: %s", sql)
+	}
+
+	// Allowed: TEMP tables, remote catalogs attached in task (including multi-option & TYPE=), USE remote, CREATE SECRET, COPY TO S3, init tasks
 	allowed := []struct {
 		sql          string
 		scheduleType string
@@ -233,6 +255,9 @@ func TestPostgresTaskWriteGuard(t *testing.T) {
 		{"CREATE TEMP TABLE staging AS SELECT 1 AS a; SELECT * FROM staging;", "single"},
 		{"CREATE TEMPORARY VIEW tmp_v AS SELECT 1;", "single"},
 		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); INSERT INTO pgdb.summary SELECT 1;", "single"},
+		{"ATTACH IF NOT EXISTS '' AS my_postgres (TYPE postgres, SECRET pg_secret, READ_ONLY); INSERT INTO my_postgres.summary SELECT 1;", "single"},
+		{"ATTACH IF NOT EXISTS '' AS my_postgres (SECRET pg_secret, TYPE postgres); INSERT INTO my_postgres.summary SELECT 1;", "single"},
+		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE=postgres, READ_ONLY); INSERT INTO pgdb.summary SELECT 1;", "single"},
 		{"ATTACH OR REPLACE DATABASE 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); INSERT INTO pgdb.summary SELECT 1;", "single"},
 		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); CREATE TABLE pgdb.public.summary (id INT);", "single"},
 		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); USE pgdb; CREATE TABLE summary (id INT); INSERT INTO summary VALUES (1);", "single"},
@@ -464,4 +489,63 @@ func TestPublishEventsDirectRejectsOversizedBatchEarly(t *testing.T) {
 	assert.True(t, IsClientSafeError(err))
 	assert.Contains(t, err.Error(), "too many records")
 	assert.False(t, called, "DirectIngest must not be called for oversized batches")
+}
+
+func TestExtensionValidationDollarAndEscapeQuotes(t *testing.T) {
+	restrictedApp := &App{
+		NoDuckDBCommunityExtensions: true,
+		AllowedDuckDBExtensions:     []string{"postgres"},
+	}
+	assert.Error(t, ValidateTaskStatement(restrictedApp, "INSTALL evil_ext FROM $$community$$"))
+	assert.Error(t, ValidateTaskStatement(restrictedApp, "INSTALL evil_ext FROM E'community'"))
+	assert.Error(t, ValidateTaskStatement(restrictedApp, "LOAD $$/dir/postgres /../unapproved.duckdb_extension$$"))
+	assert.NoError(t, ValidateTaskStatement(restrictedApp, "LOAD 'postgres'"))
+
+	// Dashboard validation blocks dbgen/dsdgen and DuckLake maintenance functions
+	assert.Error(t, ValidateDashboardStatement(restrictedApp, "CALL dbgen(sf=0.01)"))
+	assert.Error(t, ValidateDashboardStatement(restrictedApp, "SELECT * FROM dsdgen(sf=0.01)"))
+	assert.Error(t, ValidateDashboardStatement(restrictedApp, "CALL ducklake_expire_snapshots('dl')"))
+	assert.Error(t, ValidateDashboardStatement(restrictedApp, "CALL ducklake_cleanup_old_files('dl')"))
+}
+
+func TestCheckTasksForPostgresLocalWrites(t *testing.T) {
+	ctx := context.Background()
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, InitStateDB(sdb))
+
+	now := time.Now().UTC()
+	// Remote write referencing catalog attached in init.sql should pass
+	_, err = sdb.ExecContext(ctx, `
+		INSERT INTO apps (id, name, content, type, created_at, updated_at)
+		VALUES ('t-remote', 'Remote Sync', 'INSERT INTO warehouse.summary SELECT 1;', 'task', $1, $1)`, now)
+	require.NoError(t, err)
+
+	initSQL := "ATTACH IF NOT EXISTS '' AS warehouse (TYPE postgres, SECRET pg_sec);"
+	require.NoError(t, CheckTasksForPostgresLocalWrites(ctx, sdb, ":memory:", initSQL))
+
+	// Adding a local write task must fail migration check
+	_, err = sdb.ExecContext(ctx, `
+		INSERT INTO apps (id, name, content, type, created_at, updated_at)
+		VALUES ('t-local', 'Local Build', 'CREATE TABLE local_summary (id INT);', 'task', $1, $1)`, now)
+	require.NoError(t, err)
+
+	err = CheckTasksForPostgresLocalWrites(ctx, sdb, ":memory:", initSQL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Local Build")
+}
+
+func TestScheduleProbeInitToSingleDesyncRejected(t *testing.T) {
+	app := setupDirectSQLiteApp(t)
+	ctx := ContextWithActor(context.Background(), &Actor{Type: ActorTask})
+
+	// Probed as 'init' because getNextTaskRun skips SET VARIABLE, then tries to switch to a timestamp schedule at runtime.
+	content := `
+		SET VARIABLE dyn_sched = 'single';
+		SELECT CASE WHEN getvariable('dyn_sched') IS NULL THEN 'init'::SCHEDULE ELSE '2099-01-01 00:00:00'::TIMESTAMP::SCHEDULE END;
+	`
+	res, err := RunTask(app, ctx, content)
+	require.NoError(t, err)
+	assert.False(t, res.Success, "runtime switch from init to non-init schedule must fail execution")
 }

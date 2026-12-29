@@ -45,6 +45,54 @@ func (app *App) recordInitTaskSeen(taskID string, content string) {
 	rt.initTasksSeen[taskID] = hash
 }
 
+func (app *App) recordInitTaskSeenWithRollback(taskID string, content string) func() {
+	if app == nil {
+		return func() {}
+	}
+	hash := sha256.Sum256([]byte(content))
+	rt := app.rt()
+	rt.initTasksMu.Lock()
+	if rt.initTasksSeen == nil {
+		rt.initTasksSeen = make(map[string][32]byte)
+	}
+	prev, hadPrev := rt.initTasksSeen[taskID]
+	rt.initTasksSeen[taskID] = hash
+	rt.initTasksMu.Unlock()
+	return func() {
+		rt.initTasksMu.Lock()
+		defer rt.initTasksMu.Unlock()
+		if cur, ok := rt.initTasksSeen[taskID]; ok && cur == hash {
+			if hadPrev {
+				rt.initTasksSeen[taskID] = prev
+			} else {
+				delete(rt.initTasksSeen, taskID)
+			}
+		}
+	}
+}
+
+func (app *App) recordInitTaskSeenIfUnchanged(taskID string, content string, hadPrev bool, expectedPrev [32]byte) {
+	if app == nil {
+		return
+	}
+	hash := sha256.Sum256([]byte(content))
+	rt := app.rt()
+	rt.initTasksMu.Lock()
+	defer rt.initTasksMu.Unlock()
+	if rt.initTasksSeen == nil {
+		rt.initTasksSeen = make(map[string][32]byte)
+	}
+	cur, ok := rt.initTasksSeen[taskID]
+	if hadPrev {
+		if !ok || cur != expectedPrev {
+			return
+		}
+	} else if ok {
+		return
+	}
+	rt.initTasksSeen[taskID] = hash
+}
+
 func (app *App) forgetInitTaskSeen(taskID string) {
 	if app == nil {
 		return
@@ -328,7 +376,7 @@ func (app *App) startDirectBackgroundWorkers() {
 	}()
 
 	// Optional Postgres LISTEN/NOTIFY loop for low-latency wakeups (polling remains the baseline).
-	if app.IsPostgres() && rt.pgConnCfg != nil {
+	if app.IsPostgres() && !app.NoPostgresListen && rt.pgConnCfg != nil {
 		rt.bgWG.Add(1)
 		go func() {
 			defer rt.bgWG.Done()
@@ -373,6 +421,8 @@ func (app *App) runPeriodicCleanup(ctx context.Context) {
 	}
 }
 
+var errPostgresListenUnsupported = errors.New("postgres LISTEN is not persisted on this connection (transaction-mode pooler detected)")
+
 func (app *App) runPostgresListener(ctx context.Context, wakeCh chan<- string) {
 	for {
 		if ctx.Err() != nil {
@@ -380,6 +430,12 @@ func (app *App) runPostgresListener(ctx context.Context, wakeCh chan<- string) {
 		}
 		err := app.listenOnce(ctx, wakeCh)
 		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errPostgresListenUnsupported) {
+			if app.Logger != nil {
+				app.Logger.Info("Disabling Postgres LISTEN/NOTIFY (transaction-mode connection pooler detected); using polling instead. Pass --no-postgres-listen to skip this probe.")
+			}
 			return
 		}
 		if err != nil && app.Logger != nil {
@@ -412,6 +468,12 @@ func (app *App) listenOnce(ctx context.Context, wakeCh chan<- string) error {
 	channel := pgNotifyChannelForSchema(app.PostgresSchema)
 	if _, err := conn.Exec(ctx, `LISTEN `+channel); err != nil {
 		return err
+	}
+	// Verify session-scoped LISTEN persists across round-trips; behind transaction-mode poolers
+	// that rotate backend connections, stop using LISTEN and rely on polling instead.
+	var listening bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_listening_channels() WHERE pg_listening_channels = $1)`, channel).Scan(&listening); err == nil && !listening {
+		return errPostgresListenUnsupported
 	}
 
 	for {
@@ -482,8 +544,13 @@ func (app *App) syncUpdatedInitTasks(ctx context.Context) {
 		return
 	}
 
+	type pendingInitTask struct {
+		meta     initTaskWithMeta
+		hadPrev  bool
+		prevHash [32]byte
+	}
 	currentIDs := make(map[string]bool, len(tasks))
-	var toRun []initTaskWithMeta
+	var toRun []pendingInitTask
 
 	rt := app.rt()
 	rt.initTasksMu.Lock()
@@ -495,7 +562,7 @@ func (app *App) syncUpdatedInitTasks(ctx context.Context) {
 		contentHash := sha256.Sum256([]byte(t.Content))
 		seenHash, ok := rt.initTasksSeen[t.TaskID]
 		if !ok || seenHash != contentHash {
-			toRun = append(toRun, t)
+			toRun = append(toRun, pendingInitTask{meta: t, hadPrev: ok, prevHash: seenHash})
 		}
 	}
 	for id := range rt.initTasksSeen {
@@ -510,12 +577,19 @@ func (app *App) syncUpdatedInitTasks(ctx context.Context) {
 	}
 
 	taskCtx := ContextWithActor(ctx, &Actor{Type: ActorTask})
-	for _, t := range toRun {
+	for _, item := range toRun {
+		if taskCtx.Err() != nil {
+			return
+		}
+		t := item.meta
 		// Re-verify the updated content is still an init task before running it so a task
 		// concurrently edited from init -> non-init cannot run with non-init SQL during the
 		// brief window before task_runs.next_run_type is updated.
 		_, schedType, err := getNextTaskRun(app, taskCtx, t.Content)
 		if err != nil {
+			if taskCtx.Err() != nil {
+				return
+			}
 			if app.Logger != nil {
 				app.Logger.WithGroup("tasks").Warn("Failed to verify updated init task schedule", slog.String("task", t.TaskID), slog.Any("error", err))
 			}
@@ -529,12 +603,16 @@ func (app *App) syncUpdatedInitTasks(ctx context.Context) {
 			app.Logger.WithGroup("tasks").Info("Running updated init task", slog.String("task", t.TaskID), slog.String("path", t.FolderPath+"/"+t.TaskName))
 		}
 		runResult, err := RunTask(app, taskCtx, t.Content)
+		if taskCtx.Err() != nil {
+			// Do not mark as seen when cancelled or timed out so a subsequent tick retries it.
+			return
+		}
 		if err != nil && app.Logger != nil {
 			app.Logger.WithGroup("tasks").Error("Error running updated init task", slog.String("task", t.TaskID), slog.Any("error", err))
 		} else if !runResult.Success && app.Logger != nil {
 			app.Logger.WithGroup("tasks").Error("Updated init task failed", slog.String("task", t.TaskID))
 		}
-		app.recordInitTaskSeen(t.TaskID, t.Content)
+		app.recordInitTaskSeenIfUnchanged(t.TaskID, t.Content, item.hadPrev, item.prevHash)
 	}
 }
 

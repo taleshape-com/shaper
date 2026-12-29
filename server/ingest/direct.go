@@ -58,7 +58,8 @@ type DirectWriter struct {
 	logger                  *slog.Logger
 	rejectLocalDuckDB       bool
 	protectedPostgresSchema string
-	ddlMu                   sync.RWMutex
+	tableMusGuard           sync.Mutex
+	tableMus                map[string]*sync.RWMutex
 }
 
 func NewDirectWriter(dbConnector *duckdb.Connector, duckDbx *sqlx.DB, logger *slog.Logger, rejectLocalDuckDB bool) *DirectWriter {
@@ -67,14 +68,34 @@ func NewDirectWriter(dbConnector *duckdb.Connector, duckDbx *sqlx.DB, logger *sl
 		duckDbx:           duckDbx,
 		logger:            logger,
 		rejectLocalDuckDB: rejectLocalDuckDB,
+		tableMus:          make(map[string]*sync.RWMutex),
 	}
+}
+
+func (w *DirectWriter) tableLock(tableKey string) *sync.RWMutex {
+	key := strings.ToLower(tableKey)
+	w.tableMusGuard.Lock()
+	defer w.tableMusGuard.Unlock()
+	if w.tableMus == nil {
+		w.tableMus = make(map[string]*sync.RWMutex)
+	}
+	mu, ok := w.tableMus[key]
+	if !ok {
+		mu = &sync.RWMutex{}
+		w.tableMus[key] = mu
+	}
+	return mu
 }
 
 // SetProtectedPostgresSchema configures Shaper's own PostgreSQL state schema so direct HTTP ingest
 // cannot write tables or rows into Shaper's state tables even if the same Postgres database is
-// attached to DuckDB.
+// attached to DuckDB. An empty schema defaults to "shaper".
 func (w *DirectWriter) SetProtectedPostgresSchema(schema string) {
-	w.protectedPostgresSchema = strings.TrimSpace(schema)
+	s := strings.TrimSpace(schema)
+	if s == "" {
+		s = "shaper"
+	}
+	w.protectedPostgresSchema = s
 }
 
 type targetCatalogInfo struct {
@@ -138,36 +159,43 @@ func (w *DirectWriter) resolveTargetCatalogInfo(ctx context.Context, catalog str
 	}
 }
 
-func (w *DirectWriter) resolveDefaultSchema(ctx context.Context, info targetCatalogInfo) (string, error) {
-	if info.catalog == "" {
+func (w *DirectWriter) resolveDefaultSchema(ctx context.Context, info targetCatalogInfo, explicitCatalog bool) (string, error) {
+	if !explicitCatalog {
 		var cur string
 		if err := w.duckDbx.GetContext(ctx, &cur, `SELECT current_schema()`); err == nil && cur != "" {
 			return cur, nil
 		}
 	}
+	preferredName := "main"
+	if info.dbType == "postgres" {
+		preferredName = "public"
+	}
 	var preferred string
 	err := w.duckDbx.GetContext(ctx, &preferred, `
 		SELECT schema_name FROM duckdb_schemas()
 		WHERE lower(database_name) = lower($1)
-		  AND lower(schema_name) IN ('main', 'public')
-		ORDER BY CASE WHEN lower(schema_name) = 'public' THEN 0 ELSE 1 END
-		LIMIT 1`, info.catalog)
+		  AND lower(schema_name) = $2
+		LIMIT 1`, info.catalog, preferredName)
 	if err == nil && preferred != "" {
 		return preferred, nil
+	}
+	excludeSchema := ""
+	if info.dbType == "postgres" {
+		excludeSchema = w.protectedPostgresSchema
 	}
 	var anySchema string
 	err = w.duckDbx.GetContext(ctx, &anySchema, `
 		SELECT schema_name FROM duckdb_schemas()
-		WHERE lower(database_name) = lower($1) AND NOT internal
+		WHERE lower(database_name) = lower($1)
+		  AND NOT internal
+		  AND lower(schema_name) NOT IN ('information_schema', 'pg_catalog', 'pg_toast')
+		  AND ($2 = '' OR lower(schema_name) != lower($2))
 		ORDER BY schema_name ASC
-		LIMIT 1`, info.catalog)
+		LIMIT 1`, info.catalog, excludeSchema)
 	if err == nil && anySchema != "" {
 		return anySchema, nil
 	}
-	if info.dbType == "postgres" {
-		return "public", nil
-	}
-	return "main", nil
+	return preferredName, nil
 }
 
 // WriteBatch ingests a batch of records for a single table directly into DuckDB or an attached remote DB.
@@ -197,7 +225,7 @@ func (w *DirectWriter) WriteBatch(ctx context.Context, tableName string, records
 
 	effectiveSchema := schema
 	if effectiveSchema == "" {
-		effectiveSchema, err = w.resolveDefaultSchema(ctx, catInfo)
+		effectiveSchema, err = w.resolveDefaultSchema(ctx, catInfo, catalog != "")
 		if err != nil {
 			return err
 		}
@@ -206,11 +234,14 @@ func (w *DirectWriter) WriteBatch(ctx context.Context, tableName string, records
 		return newClientError("ingesting into Shaper's Postgres state schema %q is not allowed", w.protectedPostgresSchema)
 	}
 
-	// Always use an explicit 3-part name when a catalog was specified so a same-named local schema
-	// cannot hijack a 2-part catalog.table reference in DuckDB DDL/DML resolution.
-	qualifiedTableName := tableName
-	if catalog != "" && schema == "" && effectiveSchema != "" {
+	// Always qualify the target consistently with effectiveSchema so DDL, metadata inspection,
+	// Appender, and multi-row INSERT target the exact same catalog and schema, and so a same-named
+	// local schema can never hijack a 2-part remote catalog.table reference.
+	qualifiedTableName := table
+	if catalog != "" && effectiveSchema != "" {
 		qualifiedTableName = catalog + "." + effectiveSchema + "." + table
+	} else if effectiveSchema != "" {
+		qualifiedTableName = effectiveSchema + "." + table
 	}
 
 	columnTypes, columnOrder, err := detectSchemaFromDirectRecords(records)
@@ -218,11 +249,15 @@ func (w *DirectWriter) WriteBatch(ctx context.Context, tableName string, records
 		return err
 	}
 
-	// Ensure table/columns exist, then hold RLock across appender writes so concurrent ALTER TABLE
-	// DDL cannot race with DuckDB's Appender column layout.
+	// Ensure table/columns exist, then hold per-table RLock across appender writes so concurrent
+	// ALTER TABLE DDL cannot race with DuckDB's Appender column layout.
 	columns, releaseReadLock, err := w.acquireSchemaForWrite(ctx, qualifiedTableName, columnTypes, columnOrder)
 	if err != nil {
-		// Retry once in case another node concurrently created the table or added a column on a remote DB.
+		// On attached Postgres catalogs, clear DuckDB's cached Postgres metadata before retrying in
+		// case another node concurrently created the table or added a column.
+		if catInfo.dbType == "postgres" {
+			_, _ = w.duckDbx.ExecContext(ctx, `CALL pg_clear_cache()`)
+		}
 		columns, releaseReadLock, err = w.acquireSchemaForWrite(ctx, qualifiedTableName, columnTypes, columnOrder)
 		if err != nil {
 			return err
@@ -253,31 +288,37 @@ func schemaCoversColumns(existing []ColInfo, needed []string) bool {
 }
 
 // acquireSchemaForWrite ensures the target table and all required columns exist, returning the
-// current column metadata along with an active RLock release function.
+// current column metadata along with an active per-table RLock release function.
 func (w *DirectWriter) acquireSchemaForWrite(ctx context.Context, tableName string, columnTypes map[string]string, columnOrder []string) ([]ColInfo, func(), error) {
+	mu := w.tableLock(tableName)
+
 	// Fast path under RLock when table already exists with all needed columns.
-	w.ddlMu.RLock()
+	mu.RLock()
 	columns, err := getTableColumns(ctx, w.duckDbx, tableName)
 	if err == nil && schemaCoversColumns(columns, columnOrder) {
-		return columns, w.ddlMu.RUnlock, nil
+		return columns, mu.RUnlock, nil
 	}
-	w.ddlMu.RUnlock()
+	mu.RUnlock()
 
 	// Slow path under exclusive Lock to create table or add missing columns.
-	w.ddlMu.Lock()
+	mu.Lock()
 	if err := w.ensureTableSchemaLocked(ctx, tableName, columnTypes, columnOrder); err != nil {
-		w.ddlMu.Unlock()
+		mu.Unlock()
 		return nil, nil, err
 	}
-	w.ddlMu.Unlock()
+	mu.Unlock()
 
-	w.ddlMu.RLock()
+	mu.RLock()
 	columns, err = getTableColumns(ctx, w.duckDbx, tableName)
 	if err != nil {
-		w.ddlMu.RUnlock()
+		mu.RUnlock()
 		return nil, nil, fmt.Errorf("failed to get table columns: %w", err)
 	}
-	return columns, w.ddlMu.RUnlock, nil
+	if !schemaCoversColumns(columns, columnOrder) {
+		mu.RUnlock()
+		return nil, nil, fmt.Errorf("table %s is missing expected columns after schema update", tableName)
+	}
+	return columns, mu.RUnlock, nil
 }
 
 func (w *DirectWriter) ensureTableSchemaLocked(ctx context.Context, tableName string, columnTypes map[string]string, columnOrder []string) error {
@@ -289,7 +330,12 @@ func (w *DirectWriter) ensureTableSchemaLocked(ctx context.Context, tableName st
 		if err := createTable(ctx, w.duckDbx, tableName, columnTypes, columnOrder); err != nil {
 			return fmt.Errorf("failed to create table %s: %w", tableName, err)
 		}
-		return nil
+		// Re-read columns rather than returning early: if another node concurrently created the table
+		// with a subset of columns, CREATE TABLE IF NOT EXISTS was a no-op and we still need ALTER TABLE.
+		columns, err = getTableColumns(ctx, w.duckDbx, tableName)
+		if err != nil {
+			return fmt.Errorf("failed to inspect created table %s: %w", tableName, err)
+		}
 	}
 
 	existingColumns := make(map[string]bool, len(columns))
@@ -306,7 +352,7 @@ func (w *DirectWriter) ensureTableSchemaLocked(ctx context.Context, tableName st
 		if w.logger != nil {
 			w.logger.Info("Adding new column", slog.String("table", tableName), slog.String("column", column), slog.String("type", dataType))
 		}
-		alterSQL := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", escapedTableName, escapedColumnName, dataType)
+		alterSQL := fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s", escapedTableName, escapedColumnName, dataType)
 		if _, err := w.duckDbx.ExecContext(ctx, alterSQL); err != nil {
 			return fmt.Errorf("failed to add new column %s: %w", column, err)
 		}
@@ -687,6 +733,12 @@ func (w *DirectWriter) insertWithSQL(ctx context.Context, tableName string, colu
 // DrainPendingNATS drains any unacknowledged messages from an existing NATS ingest consumer
 // into DuckDB (or an attached remote DB via DirectWriter) during one-shot migration out of NATS.
 func DrainPendingNATS(ctx context.Context, nc *nats.Conn, subjectPrefix, streamName, consumerName string, dbConnector *duckdb.Connector, duckDbx *sqlx.DB, logger *slog.Logger) error {
+	return DrainPendingNATSWithOptions(ctx, nc, subjectPrefix, streamName, consumerName, dbConnector, duckDbx, logger, false, "")
+}
+
+// DrainPendingNATSWithOptions drains both never-delivered (NumPending) and delivered-but-unacked
+// (NumAckPending) messages from an existing NATS ingest consumer during one-shot migration.
+func DrainPendingNATSWithOptions(ctx context.Context, nc *nats.Conn, subjectPrefix, streamName, consumerName string, dbConnector *duckdb.Connector, duckDbx *sqlx.DB, logger *slog.Logger, rejectLocalDuckDB bool, protectedPostgresSchema string) error {
 	if nc == nil || duckDbx == nil {
 		return nil
 	}
@@ -712,14 +764,33 @@ func DrainPendingNATS(ctx context.Context, nc *nats.Conn, subjectPrefix, streamN
 	if err != nil {
 		return fmt.Errorf("failed to inspect NATS ingest consumer %q: %w", consumerName, err)
 	}
-	if info.NumPending == 0 {
+	if info.NumPending == 0 && info.NumAckPending == 0 {
 		return nil
 	}
 	if logger != nil {
-		logger.Info("Draining pending NATS ingest messages before migration", slog.Uint64("pending", info.NumPending))
+		logger.Info("Draining pending NATS ingest messages before migration",
+			slog.Uint64("pending", info.NumPending),
+			slog.Int("ack_pending", info.NumAckPending),
+		)
 	}
 
-	writer := NewDirectWriter(dbConnector, duckDbx, logger, false)
+	ackWait := info.Config.AckWait
+	if ackWait <= 0 {
+		ackWait = 30 * time.Second
+	}
+	waitDeadline := time.Now().Add(ackWait + 5*time.Second)
+
+	writer := NewDirectWriter(dbConnector, duckDbx, logger, rejectLocalDuckDB)
+	if protectedPostgresSchema != "" {
+		writer.SetProtectedPostgresSchema(protectedPostgresSchema)
+	}
+
+	nakMessages := func(msgs []jetstream.Msg) {
+		for _, m := range msgs {
+			_ = m.Nak()
+		}
+	}
+
 	for {
 		batch, err := consumer.FetchNoWait(BATCH_SIZE)
 		if err != nil {
@@ -730,10 +801,34 @@ func DrainPendingNATS(ctx context.Context, nc *nats.Conn, subjectPrefix, streamN
 			msgs = append(msgs, msg)
 		}
 		if err := batch.Error(); err != nil && !errors.Is(err, jetstream.ErrNoMessages) {
+			nakMessages(msgs)
 			return fmt.Errorf("error fetching NATS ingest batch: %w", err)
 		}
 		if len(msgs) == 0 {
-			return nil
+			curInfo, infoErr := consumer.Info(ctx)
+			if infoErr != nil {
+				return fmt.Errorf("failed to re-inspect NATS ingest consumer %q: %w", consumerName, infoErr)
+			}
+			if curInfo.NumPending == 0 && curInfo.NumAckPending == 0 {
+				return nil
+			}
+			if time.Now().After(waitDeadline) {
+				return fmt.Errorf("timed out waiting for %d unacknowledged NATS ingest messages to redeliver", curInfo.NumAckPending)
+			}
+			// Wait briefly for in-flight NumAckPending messages to redeliver after AckWait.
+			waitBatch, fetchErr := consumer.Fetch(BATCH_SIZE, jetstream.FetchMaxWait(2*time.Second))
+			if fetchErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				continue
+			}
+			for msg := range waitBatch.Messages() {
+				msgs = append(msgs, msg)
+			}
+			if len(msgs) == 0 {
+				continue
+			}
 		}
 		// Group messages by table name so DirectWriter handles both local DuckDB and attached remote DBs.
 		byTable := make(map[string][]jetstream.Msg)
@@ -749,7 +844,7 @@ func DrainPendingNATS(ctx context.Context, nc *nats.Conn, subjectPrefix, streamN
 			}
 			byTable[tbl] = append(byTable[tbl], msg)
 		}
-		for _, tbl := range tableOrder {
+		for tIdx, tbl := range tableOrder {
 			tblMsgs := byTable[tbl]
 			records := make([]DirectRecord, 0, len(tblMsgs))
 			for _, msg := range tblMsgs {
@@ -766,10 +861,23 @@ func DrainPendingNATS(ctx context.Context, nc *nats.Conn, subjectPrefix, streamN
 			}
 			if err := writer.WriteBatch(ctx, tbl, records); err != nil {
 				if ctx.Err() != nil {
+					for _, remTbl := range tableOrder[tIdx:] {
+						nakMessages(byTable[remTbl])
+					}
 					return ctx.Err()
+				}
+				// In Postgres mode, never silently drop messages rejected because they target local DuckDB.
+				if rejectLocalDuckDB && strings.Contains(err.Error(), "ingesting into local DuckDB is not supported") {
+					for _, remTbl := range tableOrder[tIdx:] {
+						nakMessages(byTable[remTbl])
+					}
+					return fmt.Errorf("cannot migrate to Postgres with pending NATS ingest messages targeting local DuckDB table %s: %w", tbl, err)
 				}
 				// Retry one record at a time so a single malformed message cannot block the migration forever.
 				if err := drainRecordsIndividually(ctx, writer, tbl, tblMsgs, records, logger); err != nil {
+					for _, remTbl := range tableOrder[tIdx+1:] {
+						nakMessages(byTable[remTbl])
+					}
 					return fmt.Errorf("failed to drain NATS ingest records for table %s: %w", tbl, err)
 				}
 				continue
@@ -795,6 +903,9 @@ func drainRecordsIndividually(ctx context.Context, writer *DirectWriter, tbl str
 	for i, rec := range records {
 		if err := writer.WriteBatch(ctx, tbl, []DirectRecord{rec}); err != nil {
 			if ctx.Err() != nil {
+				for j := i; j < len(msgs); j++ {
+					_ = msgs[j].Nak()
+				}
 				return ctx.Err()
 			}
 			var cse *clientSafeError
@@ -809,6 +920,9 @@ func drainRecordsIndividually(ctx context.Context, writer *DirectWriter, tbl str
 		_ = msgs[i].Ack()
 	}
 	if len(failures) == len(records) && clientFailures == 0 && lastSystemicErr != nil {
+		for _, f := range failures {
+			_ = msgs[f.idx].Nak()
+		}
 		return lastSystemicErr
 	}
 	for _, f := range failures {

@@ -69,7 +69,8 @@ func sanitizeAuditPayload(action string, raw []byte) (sanitized string, actor st
 	if cleaned == nil {
 		cleaned = map[string]any{}
 	}
-	if action == "create_task" || action == "update_task_content" {
+	if action == "create_task" || action == "update_task_content" ||
+		strings.HasSuffix(action, ".create_task") || strings.HasSuffix(action, ".update_task_content") {
 		if content, ok := cleaned["content"].(string); ok {
 			sum := sha256.Sum256([]byte(content))
 			delete(cleaned, "content")

@@ -500,40 +500,7 @@ func scheduleAndTrackNextTaskRun(app *App, ctx context.Context, taskID string, c
 			app.Logger.WithGroup("tasks").Error("Error inserting init task into DB", slog.Any("error", err), slog.String("task", taskID))
 		}
 
-		rt := app.rt()
-		runCtx := ContextWithActor(app.backgroundContext(), ActorFromContext(ctx))
-		rt.bgWG.Add(1)
-		go func() {
-			defer rt.bgWG.Done()
-			runResult, err := RunTask(app, runCtx, content)
-			if err != nil {
-				app.Logger.WithGroup("tasks").Error("Error running init task", slog.String("task", taskID), slog.Any("error", err))
-			}
-			var totalDuration time.Duration
-			for _, queryResult := range runResult.Queries {
-				totalDuration += time.Duration(queryResult.Duration) * time.Millisecond
-			}
-			// Conditional UPDATE so a deleted task is not resurrected and a task switched away from init is not clobbered.
-			updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if !IsPostgresDB(app.Sqlite) {
-				rt.sqliteWriteMu.Lock()
-				defer rt.sqliteWriteMu.Unlock()
-			}
-			_, execErr := app.Sqlite.ExecContext(
-				updateCtx,
-				`UPDATE task_runs
-				 SET last_run_at = $1, last_run_success = $2, last_run_duration = $3
-				 WHERE task_id = $4 AND next_run_type = 'init'`,
-				time.UnixMilli(runResult.StartedAt).UTC(),
-				runResult.Success,
-				totalDuration.Milliseconds(),
-				taskID,
-			)
-			if execErr != nil {
-				app.Logger.WithGroup("tasks").Error("Error saving init task run", slog.Any("error", execErr), slog.String("task", taskID))
-			}
-		}()
+		runInitTaskAsync(app, ctx, taskID, content)
 		return
 	}
 
@@ -543,14 +510,18 @@ func scheduleAndTrackNextTaskRun(app *App, ctx context.Context, taskID string, c
 			rt.sqliteWriteMu.Lock()
 			_, err = app.Sqlite.ExecContext(
 				ctx,
-				`UPDATE task_runs SET next_run_at = NULL, next_run_type = 'single', locked_until = NULL, locked_by = NULL WHERE task_id = $1`,
+				`INSERT INTO task_runs (task_id, next_run_at, next_run_type, locked_until, locked_by)
+				 VALUES ($1, NULL, 'single', NULL, NULL)
+				 ON CONFLICT(task_id) DO UPDATE SET next_run_at = NULL, next_run_type = 'single', locked_until = NULL, locked_by = NULL`,
 				taskID,
 			)
 			rt.sqliteWriteMu.Unlock()
 		} else {
 			_, err = app.Sqlite.ExecContext(
 				ctx,
-				`UPDATE task_runs SET next_run_at = NULL, next_run_type = 'single', locked_until = NULL, locked_by = NULL WHERE task_id = $1`,
+				`INSERT INTO task_runs (task_id, next_run_at, next_run_type, locked_until, locked_by)
+				 VALUES ($1, NULL, 'single', NULL, NULL)
+				 ON CONFLICT(task_id) DO UPDATE SET next_run_at = NULL, next_run_type = 'single', locked_until = NULL, locked_by = NULL`,
 				taskID,
 			)
 		}
@@ -595,6 +566,43 @@ func scheduleAndTrackNextTaskRun(app *App, ctx context.Context, taskID string, c
 		return
 	}
 	app.Logger.WithGroup("tasks").Debug("Scheduled task", slog.String("task", taskID), slog.Time("next", *nextRunAt))
+}
+
+func runInitTaskAsync(app *App, ctx context.Context, taskID string, content string) {
+	rt := app.rt()
+	runCtx := ContextWithActor(app.backgroundContext(), ActorFromContext(ctx))
+	rt.bgWG.Add(1)
+	go func() {
+		defer rt.bgWG.Done()
+		runResult, err := RunTask(app, runCtx, content)
+		if err != nil {
+			app.Logger.WithGroup("tasks").Error("Error running init task", slog.String("task", taskID), slog.Any("error", err))
+		}
+		var totalDuration time.Duration
+		for _, queryResult := range runResult.Queries {
+			totalDuration += time.Duration(queryResult.Duration) * time.Millisecond
+		}
+		// Conditional UPDATE so a deleted task is not resurrected and a task switched away from init is not clobbered.
+		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if !IsPostgresDB(app.Sqlite) {
+			rt.sqliteWriteMu.Lock()
+			defer rt.sqliteWriteMu.Unlock()
+		}
+		_, execErr := app.Sqlite.ExecContext(
+			updateCtx,
+			`UPDATE task_runs
+			 SET last_run_at = $1, last_run_success = $2, last_run_duration = $3
+			 WHERE task_id = $4 AND next_run_type = 'init'`,
+			time.UnixMilli(runResult.StartedAt).UTC(),
+			runResult.Success,
+			totalDuration.Milliseconds(),
+			taskID,
+		)
+		if execErr != nil {
+			app.Logger.WithGroup("tasks").Error("Error saving init task run", slog.Any("error", execErr), slog.String("task", taskID))
+		}
+	}()
 }
 
 // Schedule a timer, then publish task to NATS.
@@ -923,7 +931,7 @@ func ManualTaskRun(app *App, ctx context.Context, content string) (TaskResult, e
 	if err == nil && app.IsNATSMode() && (scheduleType == "all" || scheduleType == "init") {
 		broadcastManualTask(app, content)
 	}
-	return runTaskValidated(app, ctx, content)
+	return runTaskValidated(app, ctx, content, scheduleType)
 }
 
 func broadcastManualTask(app *App, content string) {

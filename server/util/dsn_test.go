@@ -72,4 +72,14 @@ func TestRedactDSN(t *testing.T) {
 	if strings.Contains(errMsg, "top_secret_tok") {
 		t.Errorf("RedactDSNInError leaked token: %q", errMsg)
 	}
+	wrappedErr := RedactDSNInError(
+		errors.New("connect failed: dbname=lake host=pg password=inner_secret"),
+		"ducklake:postgres:dbname=lake host=pg password=inner_secret",
+	)
+	if strings.Contains(wrappedErr, "inner_secret") {
+		t.Errorf("RedactDSNInError leaked stripped wrapper libpq password: %q", wrappedErr)
+	}
+	if !IsMemoryDuckDBDSN(":memory:") || !IsMemoryDuckDBDSN(":memory:?threads=4") || IsMemoryDuckDBDSN("shaper.duckdb") {
+		t.Errorf("unexpected IsMemoryDuckDBDSN results")
+	}
 }

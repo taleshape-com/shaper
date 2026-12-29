@@ -72,8 +72,13 @@ func restoreSQLiteSnapshot(ctx context.Context, localPath string, config Config)
 	startTime := time.Now()
 	config.Logger.Info("Downloading SQLite snapshot", slog.String("snapshot", latestSnapshot))
 
-	// Create temporary file for safe restore
-	tempFile := filepath.Join(os.TempDir(), fmt.Sprintf("shaper-sqlite-restore-%s.db", cuid2.Generate()))
+	// Create temporary file inside target directory with restrictive permissions (0600)
+	// so restored state credentials are never world-readable in /tmp and rename stays atomic on the same filesystem.
+	targetDir := filepath.Dir(localPath)
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		return fmt.Errorf("failed to ensure SQLite target directory: %w", err)
+	}
+	tempFile := filepath.Join(targetDir, fmt.Sprintf(".shaper-sqlite-restore-%s.db", cuid2.Generate()))
 	defer os.Remove(tempFile) // Cleanup temp file on exit
 
 	// Download snapshot from S3
@@ -83,8 +88,8 @@ func restoreSQLiteSnapshot(ctx context.Context, localPath string, config Config)
 	}
 	defer obj.Close()
 
-	// Create temporary file
-	file, err := os.Create(tempFile)
+	// Create temporary file with 0600 permissions
+	file, err := os.OpenFile(tempFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create temporary SQLite file: %w", err)
 	}
@@ -97,7 +102,9 @@ func restoreSQLiteSnapshot(ctx context.Context, localPath string, config Config)
 	}
 
 	// Close the file before moving
-	file.Close()
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close temporary SQLite file: %w", err)
+	}
 
 	// Atomically move temp file to final location
 	err = os.Rename(tempFile, localPath)
@@ -167,6 +174,9 @@ func restoreDuckDBSnapshot(ctx context.Context, duckdbPath string, config Config
 	if config.AllowedDuckDBExtensions != "" {
 		if _, err := tempDB.Exec("SET autoinstall_known_extensions = false"); err != nil {
 			return fmt.Errorf("failed to disable DuckDB extension autoinstall: %w", err)
+		}
+		if _, err := tempDB.Exec("SET autoload_known_extensions = false"); err != nil {
+			return fmt.Errorf("failed to disable DuckDB extension autoload: %w", err)
 		}
 	}
 

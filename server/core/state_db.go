@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"hash/fnv"
 	"regexp"
+	"shaper/server/util"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -30,6 +32,7 @@ const (
 	pgLockNameAuthMutation    = "auth_mutation"
 	pgLockNameFolderMutation  = "folder_mutation"
 	pgLockNameNATSMigration   = "nats_migration"
+	pgLockNameStartupDeploy   = "startup_deploy"
 )
 
 // Restrict to lowercase unquoted PostgreSQL identifiers (max 63 bytes) so search_path
@@ -116,7 +119,7 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 	// still succeed when a DBA has pre-created the schema.
 	initConn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to connect to postgres: %w", err)
+		return nil, nil, fmt.Errorf("failed to connect to postgres: %s", util.RedactDSNInError(err, dsn))
 	}
 	var schemaExists bool
 	checkErr := initConn.QueryRow(ctx,
@@ -126,6 +129,11 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 	var execErr error
 	if checkErr == nil && !schemaExists {
 		_, execErr = initConn.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS "%s"`, validSchema))
+		if execErr == nil {
+			// Restrict Shaper's state schema (which may hold dynamic JWT secrets in kv_store) from PUBLIC
+			// so least-privilege roles attached to DuckDB on the same database cannot read it by default.
+			_, _ = initConn.Exec(ctx, fmt.Sprintf(`REVOKE ALL ON SCHEMA "%s" FROM PUBLIC`, validSchema))
+		}
 	}
 	// If the default search_path already resolves to the target schema, avoid sending search_path
 	// as a startup parameter (poolers like PgBouncer reject unknown startup parameters by default).
@@ -160,12 +168,13 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 	dbx := sqlx.NewDb(sqlDB, "pgx")
 	if err := dbx.PingContext(ctx); err != nil {
 		_ = dbx.Close()
-		if needsSearchPathParam && strings.Contains(strings.ToLower(err.Error()), "unsupported startup parameter") {
+		safeErr := util.RedactDSNInError(err, dsn)
+		if needsSearchPathParam && strings.Contains(strings.ToLower(safeErr), "unsupported startup parameter") {
 			return nil, nil, fmt.Errorf("failed to connect to postgres: the server or connection pooler rejected the search_path startup parameter. "+
 				"For PgBouncer, add search_path to track_extra_parameters (PgBouncer >= 1.20), or set the role's default schema with "+
-				"ALTER ROLE <user> SET search_path = %s: %w", validSchema, err)
+				"ALTER ROLE <user> SET search_path = %s: %s", validSchema, safeErr)
 		}
-		return nil, nil, fmt.Errorf("failed to ping postgres: %w", err)
+		return nil, nil, fmt.Errorf("failed to ping postgres: %s", safeErr)
 	}
 	// Verify the effective schema so a pooler that silently ignores search_path cannot cause
 	// state tables to be created in the wrong schema.
@@ -185,6 +194,27 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 			"(use track_extra_parameters instead) or set ALTER ROLE <user> SET search_path = %s", got, validSchema, validSchema)
 	}
 	return dbx, poolCfg, nil
+}
+
+// AcquirePostgresAdvisoryLock acquires a schema-scoped transaction advisory lock on Postgres
+// (compatible with both direct Postgres and PgBouncer transaction pooling) and returns a release
+// function that unlocks and closes the holding transaction. It is a no-op on SQLite.
+func AcquirePostgresAdvisoryLock(ctx context.Context, db *sqlx.DB, schema string, lockName string) (func(), error) {
+	if !IsPostgresDB(db) {
+		return func() {}, nil
+	}
+	tx, err := beginWriteTx(ctx, db, pgLockKeyForSchema(schema, lockName))
+	if err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			// Rollback releases pg_advisory_xact_lock cleanly.
+			_ = tx.Rollback()
+		})
+	}
+	return release, nil
 }
 
 // beginWriteTx begins a write transaction with appropriate locking for SQLite or Postgres.

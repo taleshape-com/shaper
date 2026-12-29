@@ -131,6 +131,24 @@ func TestDirectWriterLocalDuckDBAndPostgresGuard(t *testing.T) {
 		assert.Equal(t, "VARCHAR", typeMap["ts_col"])
 		assert.Equal(t, "VARCHAR", typeMap["date_col"])
 	})
+
+	t.Run("1-part ingest targets current_schema even when a public schema exists in local DuckDB", func(t *testing.T) {
+		_, err := dbx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS public`)
+		require.NoError(t, err)
+
+		w := NewDirectWriter(connector, dbx, logger, false)
+		w.SetProtectedPostgresSchema("")
+		assert.Equal(t, "shaper", w.protectedPostgresSchema)
+
+		err = w.WriteBatch(ctx, "main_events", []DirectRecord{
+			{ID: "p1", Timestamp: time.Now().UTC(), Data: []byte(`{"x":42}`)},
+		})
+		require.NoError(t, err)
+
+		var x float64
+		require.NoError(t, dbx.GetContext(ctx, &x, `SELECT x FROM main.main_events WHERE _id = 'p1'`))
+		assert.Equal(t, float64(42), x)
+	})
 }
 
 func TestDirectWriterStoresReturnedID(t *testing.T) {

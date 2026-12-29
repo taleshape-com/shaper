@@ -150,6 +150,7 @@ type App struct {
 	Version                     string
 	StateBackend                StateBackend
 	PostgresSchema              string
+	NoPostgresListen            bool
 	AuditLogRetention           time.Duration
 	AuditLogRetentionSet        bool
 	Sqlite                      *sqlx.DB
@@ -315,7 +316,7 @@ func New(
 	internalDBName := ""
 	if duckDbx != nil {
 		logger.Info("Setting up DuckDB")
-		if duckDBDSN == ":memory:" {
+		if util.IsMemoryDuckDBDSN(duckDBDSN) || IsPostgresDB(sqliteDbx) {
 			if _, err := duckDbx.Exec("SET allow_persistent_secrets = false"); err != nil {
 				return nil, fmt.Errorf("failed to disable persistent secrets: %w", err)
 			}
@@ -326,7 +327,7 @@ func New(
 			return nil, err
 		}
 
-		if duckDBDSN != ":memory:" && !IsPostgresDB(sqliteDbx) {
+		if !util.IsMemoryDuckDBDSN(duckDBDSN) && !IsPostgresDB(sqliteDbx) {
 			// TODO: Remove this once data is migrated for all active users
 			logger.Info("Migrating data")
 			if err := migrateSystemData(sqliteDbx, duckDbx, deprecatedSchema, logger); err != nil {
@@ -530,7 +531,7 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 	if app.DuckDB != nil {
 		return app.DuckDB, func() {}, nil
 	}
-	if app.DuckDBDSN != ":memory:" {
+	if !util.IsMemoryDuckDBDSN(app.DuckDBDSN) {
 		return nil, nil, fmt.Errorf("DuckDB is not initialized")
 	}
 
@@ -570,6 +571,10 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 		if _, err := dbx.Exec("SET autoinstall_known_extensions = false"); err != nil {
 			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to disable DuckDB extension autoinstall: %w", err)
+		}
+		if _, err := dbx.Exec("SET autoload_known_extensions = false"); err != nil {
+			_ = dbx.Close()
+			return nil, nil, fmt.Errorf("failed to disable DuckDB extension autoload: %w", err)
 		}
 	}
 	dbName, err := initDuckDB(dbx)

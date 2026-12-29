@@ -64,7 +64,7 @@ func needsNoTransaction(sql string) bool {
 	return false
 }
 
-func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string) (TaskResult, error) {
+func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string, validatedScheduleType string) (TaskResult, error) {
 	result := TaskResult{
 		StartedAt: time.Now().UnixMilli(),
 		Queries:   []TaskQueryResult{},
@@ -212,6 +212,15 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 					result.Queries = append(result.Queries, queryResult)
 					break
 				}
+				// Prevent schedule-probe desync: a task validated under the permissive "init" schedule
+				// cannot dynamically resolve to a non-init schedule at runtime (e.g. via SET VARIABLE).
+				if !app.IsNATSMode() && validatedScheduleType == "init" && timeVal != -1 {
+					errMsg := "task validated as init cannot change to a non-init schedule at runtime"
+					queryResult.Error = &errMsg
+					success = false
+					result.Queries = append(result.Queries, queryResult)
+					break
+				}
 				if timeVal == -1 {
 					scheduleType = "all"
 				}
@@ -256,6 +265,7 @@ func RunTask(app *App, ctx context.Context, content string) (TaskResult, error) 
 	if app.NoTasks {
 		return TaskResult{}, fmt.Errorf("tasks are disabled")
 	}
+	validatedScheduleType := ""
 	if !app.IsNATSMode() {
 		_, scheduleType, err := getNextTaskRun(app, ctx, content)
 		if err != nil {
@@ -264,11 +274,12 @@ func RunTask(app *App, ctx context.Context, content string) (TaskResult, error) 
 		if err := ValidateTaskContentForBackend(app, ctx, content, scheduleType); err != nil {
 			return TaskResult{}, err
 		}
+		validatedScheduleType = scheduleType
 	}
-	return runTaskValidated(app, ctx, content)
+	return runTaskValidated(app, ctx, content, validatedScheduleType)
 }
 
-func runTaskValidated(app *App, ctx context.Context, content string) (TaskResult, error) {
+func runTaskValidated(app *App, ctx context.Context, content string, validatedScheduleType string) (TaskResult, error) {
 	ctx = context.WithValue(ctx, skipInitTasksKey, true)
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
@@ -276,5 +287,5 @@ func runTaskValidated(app *App, ctx context.Context, content string) (TaskResult
 	}
 	defer cleanup()
 
-	return executeTaskOnDB(app, ctx, db, content)
+	return executeTaskOnDB(app, ctx, db, content, validatedScheduleType)
 }

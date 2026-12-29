@@ -116,7 +116,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 				JOIN folder_path fp ON f.parent_folder_id = fp.id
 				WHERE fp.depth < 100
 			)
-			SELECT id FROM folder_path WHERE path = ?
+			SELECT id FROM folder_path WHERE path = ? LIMIT 1
 		)`
 			folderIDArgs = append(folderIDArgs, path)
 		}
@@ -365,7 +365,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 						JOIN folder_path fp ON f.parent_folder_id = fp.id
 						WHERE fp.depth < 100
 					)
-					SELECT id FROM folder_path WHERE path = ?
+					SELECT id FROM folder_path WHERE path = ? LIMIT 1
 				)`
 		}(), orderColumn, order, paginationClause)
 

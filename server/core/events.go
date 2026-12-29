@@ -45,7 +45,15 @@ const (
 	// MaxDirectIngestRecords mirrors ingest.MaxDirectIngestRecords so oversized direct batches are
 	// rejected before allocating/marshaling payloads or generating IDs.
 	MaxDirectIngestRecords = 3000
+	directIngestTimeout    = 30 * time.Second
 )
+
+func withDirectIngestTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, directIngestTimeout)
+}
 
 // DirectIngestRecord represents a single JSON payload for direct (non-NATS) ingestion.
 type DirectIngestRecord struct {
@@ -100,7 +108,9 @@ func PublishEvent(ctx context.Context, app *App, tableName string, payload any) 
 		if app.DirectIngest == nil {
 			return "", fmt.Errorf("direct ingest is not configured")
 		}
-		if err := app.DirectIngest(ctx, tableName, []DirectIngestRecord{{
+		ingestCtx, cancel := withDirectIngestTimeout(ctx)
+		defer cancel()
+		if err := app.DirectIngest(ingestCtx, tableName, []DirectIngestRecord{{
 			ID:        id,
 			Timestamp: time.Now().UTC(),
 			Data:      jsonBytes,
@@ -153,7 +163,9 @@ func PublishEvents(ctx context.Context, app *App, tableName string, payloads []m
 				Data:      jsonBytes,
 			})
 		}
-		if err := app.DirectIngest(ctx, tableName, records); err != nil {
+		ingestCtx, cancel := withDirectIngestTimeout(ctx)
+		defer cancel()
+		if err := app.DirectIngest(ingestCtx, tableName, records); err != nil {
 			return nil, fmt.Errorf("failed to ingest events: %w", err)
 		}
 		return ids, nil

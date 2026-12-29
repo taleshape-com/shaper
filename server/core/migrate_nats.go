@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"shaper/server/util"
 	"strings"
 	"time"
 
@@ -253,8 +254,9 @@ func DrainNATSToSQLite(ctx context.Context, nc *nats.Conn, sqliteDbx *sqlx.DB, c
 	return configKV, nil
 }
 
-// NormalizeSQLiteTaskRunsTimestamps converts any legacy local-timezone task_runs timestamps in
-// SQLite into canonical UTC format so string-based SQLite timestamp comparisons are accurate.
+// NormalizeSQLiteTaskRunsTimestamps converts any legacy local-timezone task_runs, apps, and
+// folders timestamps in SQLite into canonical UTC format so string-based SQLite timestamp
+// comparisons and ORDER BY updated_at sorting are accurate on non-UTC hosts.
 func NormalizeSQLiteTaskRunsTimestamps(ctx context.Context, sqliteDbx *sqlx.DB) error {
 	type trTS struct {
 		TaskID    string     `db:"task_id"`
@@ -280,6 +282,34 @@ func NormalizeSQLiteTaskRunsTimestamps(ctx context.Context, sqliteDbx *sqlx.DB) 
 			lastUTC, nextUTC, r.TaskID,
 		); err != nil {
 			return err
+		}
+	}
+
+	type entityTS struct {
+		ID        string    `db:"id"`
+		CreatedAt time.Time `db:"created_at"`
+		UpdatedAt time.Time `db:"updated_at"`
+	}
+	var appRows []entityTS
+	if err := sqliteDbx.SelectContext(ctx, &appRows, `SELECT id, created_at, updated_at FROM apps`); err == nil {
+		for _, r := range appRows {
+			if _, err := sqliteDbx.ExecContext(ctx,
+				`UPDATE apps SET created_at = $1, updated_at = $2 WHERE id = $3`,
+				r.CreatedAt.UTC(), r.UpdatedAt.UTC(), r.ID,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	var folderRows []entityTS
+	if err := sqliteDbx.SelectContext(ctx, &folderRows, `SELECT id, created_at, updated_at FROM folders`); err == nil {
+		for _, r := range folderRows {
+			if _, err := sqliteDbx.ExecContext(ctx,
+				`UPDATE folders SET created_at = $1, updated_at = $2 WHERE id = $3`,
+				r.CreatedAt.UTC(), r.UpdatedAt.UTC(), r.ID,
+			); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -427,6 +457,20 @@ func IsDBMigratedFromNATS(ctx context.Context, db *sqlx.DB) bool {
 	return err == nil
 }
 
+// SQLiteHasExistingData reports whether the SQLite state database contains any existing
+// application data (users, apps, folders, api_keys, or a persisted dynamic JWT secret).
+func SQLiteHasExistingData(ctx context.Context, sqliteDbx *sqlx.DB) (bool, error) {
+	var hasData bool
+	err := sqliteDbx.GetContext(ctx, &hasData, `
+		SELECT EXISTS(SELECT 1 FROM users)
+		    OR EXISTS(SELECT 1 FROM apps)
+		    OR EXISTS(SELECT 1 FROM folders)
+		    OR EXISTS(SELECT 1 FROM api_keys)
+		    OR EXISTS(SELECT 1 FROM kv_store WHERE bucket = 'config' AND key = 'jwt-secret')
+	`)
+	return hasData, err
+}
+
 // PostgresHasDataOrMigrated reports whether the Postgres state database already has a migration
 // marker or any existing application data (users, apps, folders, api_keys).
 func PostgresHasDataOrMigrated(ctx context.Context, pgDbx *sqlx.DB) (bool, error) {
@@ -471,6 +515,147 @@ func CheckTasksForDirectMigration(ctx context.Context, sqliteDbx *sqlx.DB, targe
 	}
 	if len(offending) > 0 {
 		return fmt.Errorf("cannot migrate to %s because the following tasks use SCHEDULE_ALL (which is not supported without NATS). Change or delete these tasks before migrating: %s", target, strings.Join(offending, ", "))
+	}
+	return nil
+}
+
+// CheckTasksForPostgresLocalWrites verifies that no existing non-init tasks in sqliteDbx write to
+// local DuckDB when migrating to Postgres with a local/:memory: DuckDB DSN. Remote catalogs
+// attached in initSQL or in existing init tasks are recognized as remote targets.
+func CheckTasksForPostgresLocalWrites(ctx context.Context, sqliteDbx *sqlx.DB, duckDBDSN string, initSQL string) error {
+	if IsRemoteDuckDBDSN(duckDBDSN) {
+		return nil
+	}
+	type taskCheckRow struct {
+		ID          string `db:"id"`
+		Name        string `db:"name"`
+		Content     string `db:"content"`
+		NextRunType string `db:"next_run_type"`
+	}
+	var rows []taskCheckRow
+	err := sqliteDbx.SelectContext(ctx, &rows, `
+		SELECT a.id, a.name, a.content, COALESCE(t.next_run_type, '') AS next_run_type
+		FROM apps a
+		LEFT JOIN task_runs t ON t.task_id = a.id
+		WHERE a.type = 'task'
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to inspect existing tasks for Postgres migration: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+
+	localCatalog := "memory"
+	localCatalogs := map[string]bool{"memory": true, "system": true, "main": true}
+	baseRemote := make(map[string]bool)
+
+	collectRemoteAliases := func(sqlText string) {
+		if strings.TrimSpace(sqlText) == "" {
+			return
+		}
+		clean := util.StripSQLComments(sqlText)
+		stmts, err := util.SplitSQLQueries(clean)
+		if err != nil {
+			return
+		}
+		for _, s := range stmts {
+			trimmed := strings.TrimSpace(s)
+			if matchesPrefix(strings.ToUpper(trimmed), []string{"ATTACH"}) {
+				if alias, _, aErr := validateTaskAttachForPostgres(trimmed, localCatalogs); aErr == nil && alias != "" {
+					baseRemote[strings.ToLower(alias)] = true
+				}
+			}
+		}
+	}
+
+	collectRemoteAliases(initSQL)
+	isInitRow := func(r taskCheckRow) bool {
+		if r.NextRunType == "init" {
+			return true
+		}
+		stripped := strings.ToUpper(stripStringsAndComments(r.Content))
+		return strings.Contains(stripped, "'INIT'::SCHEDULE") || strings.Contains(r.Content, "'init'::SCHEDULE") || strings.Contains(strings.ToLower(r.Content), "'init'::schedule")
+	}
+	for _, r := range rows {
+		if isInitRow(r) {
+			collectRemoteAliases(r.Content)
+		}
+	}
+
+	var offending []string
+	for _, r := range rows {
+		if isInitRow(r) {
+			continue
+		}
+		clean := util.StripSQLComments(r.Content)
+		stmts, err := util.SplitSQLQueries(clean)
+		if err != nil {
+			continue
+		}
+		remoteCatalogs := make(map[string]bool, len(baseRemote))
+		for k, v := range baseRemote {
+			remoteCatalogs[k] = v
+		}
+		currentCatalog := localCatalog
+		writesLocal := false
+		for _, s := range stmts {
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				continue
+			}
+			upper := strings.ToUpper(trimmed)
+			if matchesPrefix(upper, []string{"ATTACH"}) {
+				alias, _, aErr := validateTaskAttachForPostgres(trimmed, localCatalogs)
+				if aErr != nil {
+					writesLocal = true
+					break
+				}
+				if alias != "" {
+					remoteCatalogs[strings.ToLower(alias)] = true
+				}
+				continue
+			}
+			if matchesPrefix(upper, []string{"DETACH"}) {
+				if alias := parseDetachAlias(trimmed); alias != "" {
+					la := strings.ToLower(alias)
+					delete(remoteCatalogs, la)
+					if currentCatalog == la {
+						currentCatalog = localCatalog
+					}
+				}
+				continue
+			}
+			if matchesPrefix(upper, []string{"USE"}) {
+				rest := strings.TrimSpace(trimmed[len("USE"):])
+				if tok, _, uErr := readQualifiedIdentifier(rest); uErr == nil && len(tok) > 0 {
+					cand := strings.ToLower(tok[0])
+					if cand == "temp" {
+						currentCatalog = "temp"
+					} else if remoteCatalogs[cand] && !localCatalogs[cand] {
+						currentCatalog = cand
+					} else {
+						currentCatalog = localCatalog
+					}
+				}
+				continue
+			}
+			target, isWrite := extractWriteTarget(trimmed)
+			if !isWrite {
+				continue
+			}
+			targetCatalog := resolveWriteTargetCatalog(target, currentCatalog, localCatalog, remoteCatalogs, localCatalogs)
+			if targetCatalog != "temp" && (targetCatalog == "" || localCatalogs[targetCatalog] || !remoteCatalogs[targetCatalog]) {
+				writesLocal = true
+				break
+			}
+		}
+		if writesLocal {
+			offending = append(offending, fmt.Sprintf("%s (%s)", r.Name, r.ID))
+		}
+	}
+	if len(offending) > 0 {
+		return fmt.Errorf("cannot migrate to Postgres because the following tasks write to local DuckDB (which is not supported in multi-node Postgres mode). Update them to target a remote database or delete them before migrating: %s", strings.Join(offending, ", "))
 	}
 	return nil
 }

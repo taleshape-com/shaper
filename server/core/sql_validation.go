@@ -216,6 +216,24 @@ var disallowedDashboardFunctions = []string{
 	"add_parquet_key",
 	"checkpoint",
 	"force_checkpoint",
+	// TPC-H / TPC-DS data generators overwrite persistent tables and can exhaust shared :memory: RAM.
+	"dbgen",
+	"dsdgen",
+	// DuckLake destructive / mutating maintenance functions.
+	"ducklake_expire_snapshots",
+	"expire_snapshots",
+	"ducklake_cleanup_old_files",
+	"cleanup_old_files",
+	"ducklake_delete_orphaned_files",
+	"delete_orphaned_files",
+	"ducklake_merge_adjacent_files",
+	"merge_adjacent_files",
+	"ducklake_rewrite_data_files",
+	"rewrite_data_files",
+	"ducklake_flush_inlined_data",
+	"flush_inlined_data",
+	"ducklake_set_option",
+	"set_option",
 }
 
 // pgSessionVarsDisallowedFunctions lists PostgreSQL read/pushdown functions
@@ -445,6 +463,9 @@ func ValidateDashboardStatement(app *App, sql string) error {
 	if err := checkDisallowedFunctions(app, sql); err != nil {
 		return &disallowedStatementError{reason: err.Error()}
 	}
+	if err := checkPostgresStateSchemaAccess(app, context.Background(), sql, nil); err != nil {
+		return &disallowedStatementError{reason: err.Error()}
+	}
 	if err := validateAllowedStatementStructure(app, sql); err != nil {
 		return &disallowedStatementError{reason: err.Error()}
 	}
@@ -614,38 +635,89 @@ func parseExtensionStatement(sql string) (*extensionStatementInfo, bool) {
 	return info, true
 }
 
-func readToken(s string) (token string, remaining string, err error) {
+func unquoteSQLToken(raw string, kind util.SQLQuoteKind) string {
+	switch kind {
+	case util.SQLQuoteDouble:
+		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+			return strings.ReplaceAll(raw[1:len(raw)-1], `""`, `"`)
+		}
+	case util.SQLQuoteSingle:
+		isEscape := len(raw) >= 3 && (raw[0] == 'E' || raw[0] == 'e') && raw[1] == '\'' && raw[len(raw)-1] == '\''
+		body := raw
+		if isEscape {
+			body = raw[2 : len(raw)-1]
+			var sb strings.Builder
+			sb.Grow(len(body))
+			for i := 0; i < len(body); i++ {
+				if body[i] == '\\' && i+1 < len(body) {
+					i++
+					sb.WriteByte(body[i])
+					continue
+				}
+				if body[i] == '\'' && i+1 < len(body) && body[i+1] == '\'' {
+					sb.WriteByte('\'')
+					i++
+					continue
+				}
+				sb.WriteByte(body[i])
+			}
+			return sb.String()
+		}
+		if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+			return strings.ReplaceAll(raw[1:len(raw)-1], "''", "'")
+		}
+	case util.SQLQuoteDollar:
+		firstEnd := strings.IndexByte(raw[1:], '$')
+		if firstEnd >= 0 {
+			tagLen := firstEnd + 2
+			if len(raw) >= 2*tagLen && raw[len(raw)-tagLen:] == raw[:tagLen] {
+				return raw[tagLen : len(raw)-tagLen]
+			}
+		}
+	}
+	return raw
+}
+
+func readTokenWithDelims(s string, extraDelims string) (token string, remaining string, err error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", "", nil
 	}
 
-	if s[0] == '\'' || s[0] == '"' {
-		quote := s[0]
-		var sb strings.Builder
-		i := 1
-		for i < len(s) {
-			if s[i] == quote {
-				if i+1 < len(s) && s[i+1] == quote {
-					sb.WriteByte(quote)
-					i += 2
-					continue
-				}
-				return sb.String(), s[i+1:], nil
+	// Handle E'...' / e'...' escape string literals using util.SQLQuotedSpan.
+	if len(s) >= 2 && (s[0] == 'E' || s[0] == 'e') && s[1] == '\'' {
+		kind, end, closed := util.SQLQuotedSpan(s, 1)
+		if kind != util.SQLQuoteNone {
+			if !closed {
+				return "", "", fmt.Errorf("unclosed quote")
 			}
-			sb.WriteByte(s[i])
-			i++
+			return unquoteSQLToken(s[:end], kind), s[end:], nil
 		}
-		return "", "", fmt.Errorf("unclosed quote")
+	}
+
+	// Handle '...', "...", and $tag$...$tag$ literals consistently with DuckDB's lexer.
+	if kind, end, closed := util.SQLQuotedSpan(s, 0); kind != util.SQLQuoteNone {
+		if !closed {
+			return "", "", fmt.Errorf("unclosed quote")
+		}
+		return unquoteSQLToken(s[:end], kind), s[end:], nil
 	}
 
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if isSpace(c) || c == ';' || c == '(' || c == ')' {
+		if isSpace(c) || c == ';' || c == '(' || c == ')' || strings.IndexByte(extraDelims, c) >= 0 {
 			return s[:i], s[i:], nil
 		}
 	}
 	return s, "", nil
+}
+
+func readToken(s string) (token string, remaining string, err error) {
+	return readTokenWithDelims(s, "")
+}
+
+func readAttachOptionToken(s string) (token string, remaining string, err error) {
+	return readTokenWithDelims(s, ",=")
 }
 
 func ValidateTaskStatement(app *App, sql string) error {
@@ -777,7 +849,9 @@ func IsAllowedTaskStatement(app *App, sql string) bool {
 
 // ValidateTaskContentForBackend validates task content against backend-specific rules:
 // - Rejects SCHEDULE_ALL when running without NATS.
-// - Rejects non-init tasks that write to local/in-memory DuckDB when running in Postgres mode.
+// - In Postgres mode, blocks access to Shaper's own Postgres state schema via attached catalogs.
+// - In Postgres mode with local/:memory: DuckDB, blocks dynamic SQL / local attach functions,
+//   local-file ATTACH, CREATE PERSISTENT SECRET, and (for non-init tasks) writes to local DuckDB.
 func ValidateTaskContentForBackend(app *App, ctx context.Context, content string, scheduleType string) error {
 	if app == nil {
 		return nil
@@ -788,7 +862,7 @@ func ValidateTaskContentForBackend(app *App, ctx context.Context, content string
 	if !app.IsNATSMode() && containsScheduleAllToken(content) {
 		return fmt.Errorf("SCHEDULE_ALL is not supported without NATS")
 	}
-	if !app.IsPostgres() || IsRemoteDuckDBDSN(app.DuckDBDSN) || scheduleType == "init" {
+	if !app.IsPostgres() {
 		return nil
 	}
 
@@ -804,7 +878,9 @@ func ValidateTaskContentForBackend(app *App, ctx context.Context, content string
 	}
 	currentCatalog := localCatalog
 
-	remoteCatalogs, localCatalogs := getDuckDBCatalogClassification(ctx, app, localCatalog)
+	remoteCatalogs, localCatalogs, pgCatalogs := getDuckDBCatalogClassification(ctx, app, localCatalog)
+	enforceLocalWriteGuard := !IsRemoteDuckDBDSN(app.DuckDBDSN)
+	isInitTask := scheduleType == "init"
 
 	for _, stmt := range sqls {
 		trimmed := strings.TrimSpace(stmt)
@@ -813,68 +889,224 @@ func ValidateTaskContentForBackend(app *App, ctx context.Context, content string
 		}
 		upper := strings.ToUpper(trimmed)
 
-		// Block dynamic SQL and local attachment functions that could bypass static write validation.
-		strippedLower := strings.ToLower(stripStringsAndComments(trimmed))
-		for _, fn := range postgresDisallowedTaskFunctions {
-			if matchesFunctionCall(strippedLower, fn) {
-				return fmt.Errorf("function %q is not allowed in non-init tasks in Postgres mode", fn)
-			}
+		// Unwrap EXPLAIN [ANALYZE] [(options...)] so EXPLAIN ANALYZE ATTACH/DETACH/USE cannot bypass checks.
+		unwrapped := trimmed
+		wasExplain := false
+		if matchesPrefix(upper, []string{"EXPLAIN"}) {
+			wasExplain = true
+			unwrapped = unwrapExplainStatement(trimmed)
+		}
+		unwrappedUpper := strings.ToUpper(unwrapped)
+
+		// Block references to Shaper's own Postgres state schema via attached Postgres catalogs.
+		if err := checkPostgresStateSchemaAccess(app, ctx, trimmed, pgCatalogs); err != nil {
+			return err
 		}
 
-		// Validate ATTACH statements: reject attaching local files, :memory:, or SQLite in Postgres non-init tasks,
-		// and record aliases of attached remote databases so subsequent writes to them are allowed.
-		if matchesPrefix(upper, []string{"ATTACH"}) {
-			alias, err := validateTaskAttachForPostgres(trimmed, localCatalogs)
+		if enforceLocalWriteGuard {
+			// Block dynamic SQL, local attach, and data-generator functions in both init and non-init tasks.
+			strippedLower := strings.ToLower(stripStringsAndComments(trimmed))
+			for _, fn := range postgresDisallowedTaskFunctions {
+				if matchesFunctionCall(strippedLower, fn) {
+					return fmt.Errorf("function %q is not allowed in tasks in Postgres mode", fn)
+				}
+			}
+
+			// Reject persistent secrets written to local container disk in Postgres mode.
+			if matchesPrefix(unwrappedUpper, []string{"CREATE", "PERSISTENT", "SECRET"}) ||
+				matchesPrefix(unwrappedUpper, []string{"CREATE", "OR", "REPLACE", "PERSISTENT", "SECRET"}) {
+				return fmt.Errorf("CREATE PERSISTENT SECRET is not supported in Postgres mode; use CREATE SECRET (in-memory) instead")
+			}
+
+			// Validate ATTACH statements: reject attaching local files, :memory:, or SQLite in Postgres tasks,
+			// and record aliases of attached remote databases so subsequent writes to them are allowed.
+			if matchesPrefix(unwrappedUpper, []string{"ATTACH"}) {
+				if wasExplain {
+					return fmt.Errorf("EXPLAIN with ATTACH is not allowed in Postgres mode tasks")
+				}
+				alias, attachType, err := validateTaskAttachForPostgres(trimmed, localCatalogs)
+				if err != nil {
+					return err
+				}
+				if alias != "" {
+					lowerAlias := strings.ToLower(alias)
+					remoteCatalogs[lowerAlias] = true
+					if attachType == "postgres" || attachType == "postgresql" || attachType == "postgres_scanner" {
+						pgCatalogs[lowerAlias] = true
+					}
+				}
+				continue
+			}
+
+			// Track DETACH [DATABASE] [IF EXISTS] <alias> so detached aliases cannot be reused to bypass local checks.
+			if matchesPrefix(unwrappedUpper, []string{"DETACH"}) {
+				if wasExplain {
+					return fmt.Errorf("EXPLAIN with DETACH is not allowed in Postgres mode tasks")
+				}
+				if alias := parseDetachAlias(trimmed); alias != "" {
+					lowerAlias := strings.ToLower(alias)
+					delete(remoteCatalogs, lowerAlias)
+					delete(pgCatalogs, lowerAlias)
+					if currentCatalog == lowerAlias {
+						currentCatalog = localCatalog
+					}
+				}
+				continue
+			}
+
+			// Track USE <catalog>[.<schema>]
+			if matchesPrefix(unwrappedUpper, []string{"USE"}) {
+				if wasExplain {
+					return fmt.Errorf("EXPLAIN with USE is not allowed in Postgres mode tasks")
+				}
+				rest := strings.TrimSpace(trimmed[len("USE"):])
+				tok, _, err := readQualifiedIdentifier(rest)
+				if err == nil && len(tok) > 0 {
+					cand := strings.ToLower(tok[0])
+					if cand == "temp" {
+						currentCatalog = "temp"
+					} else if remoteCatalogs[cand] && !localCatalogs[cand] {
+						currentCatalog = cand
+					} else {
+						// Fail closed on USE main, USE memory, USE local_db, or unknown schemas/catalogs.
+						currentCatalog = localCatalog
+					}
+				}
+				continue
+			}
+
+			if isInitTask {
+				continue
+			}
+
+			// Check whether non-init statement writes to local DuckDB
+			target, isWrite := extractWriteTarget(trimmed)
+			if !isWrite {
+				continue
+			}
+			targetCatalog := resolveWriteTargetCatalog(target, currentCatalog, localCatalog, remoteCatalogs, localCatalogs)
+			if targetCatalog == "temp" {
+				continue
+			}
+			if targetCatalog == "" || localCatalogs[targetCatalog] || !remoteCatalogs[targetCatalog] {
+				return fmt.Errorf("writing to local DuckDB is not supported in Postgres mode; target an attached remote database or use a TEMP table")
+			}
+		} else if matchesPrefix(unwrappedUpper, []string{"ATTACH"}) && !wasExplain {
+			if alias, attachType, err := validateTaskAttachForPostgres(trimmed, localCatalogs); err == nil && alias != "" {
+				if attachType == "postgres" || attachType == "postgresql" || attachType == "postgres_scanner" {
+					pgCatalogs[strings.ToLower(alias)] = true
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func unwrapExplainStatement(stmt string) string {
+	rest := strings.TrimSpace(stmt[len("EXPLAIN"):])
+	for {
+		if matchesPrefix(strings.ToUpper(rest), []string{"ANALYZE"}) {
+			rest = strings.TrimSpace(rest[len("ANALYZE"):])
+			continue
+		}
+		if strings.HasPrefix(rest, "(") {
+			endParen, err := findClosingParen(rest, 0)
 			if err != nil {
-				return err
+				return rest
 			}
-			if alias != "" {
-				remoteCatalogs[strings.ToLower(alias)] = true
-			}
+			rest = strings.TrimSpace(rest[endParen+1:])
 			continue
 		}
+		break
+	}
+	return rest
+}
 
-		// Track DETACH [DATABASE] [IF EXISTS] <alias> so detached aliases cannot be reused to bypass local checks.
-		if matchesPrefix(upper, []string{"DETACH"}) {
-			if alias := parseDetachAlias(trimmed); alias != "" {
-				lowerAlias := strings.ToLower(alias)
-				delete(remoteCatalogs, lowerAlias)
-				if currentCatalog == lowerAlias {
-					currentCatalog = localCatalog
+// checkPostgresStateSchemaAccess blocks DuckDB SQL from referencing Shaper's own PostgreSQL state
+// schema (e.g. `pgdb.shaper.kv_store`) via an attached PostgreSQL catalog in Postgres mode.
+func checkPostgresStateSchemaAccess(app *App, ctx context.Context, sql string, extraPGCatalogs map[string]bool) error {
+	if app == nil || !app.IsPostgres() {
+		return nil
+	}
+	protectedSchema := strings.ToLower(strings.TrimSpace(app.PostgresSchema))
+	if protectedSchema == "" {
+		protectedSchema = DefaultPostgresSchema
+	}
+	pgCatalogs := make(map[string]bool)
+	for k, v := range extraPGCatalogs {
+		if v {
+			pgCatalogs[strings.ToLower(k)] = true
+		}
+	}
+	if len(pgCatalogs) == 0 {
+		_, _, livePG := getDuckDBCatalogClassification(ctx, app, "")
+		for k, v := range livePG {
+			if v {
+				pgCatalogs[k] = true
+			}
+		}
+	}
+	if len(pgCatalogs) == 0 {
+		return nil
+	}
+
+	stripped := stripStringsAndComments(sql)
+	for i := 0; i < len(stripped); i++ {
+		if stripped[i] != '.' {
+			continue
+		}
+		// Extract identifier immediately before '.'
+		leftEnd := i
+		for leftEnd > 0 && isSpace(stripped[leftEnd-1]) {
+			leftEnd--
+		}
+		if leftEnd == 0 {
+			continue
+		}
+		var leftIdent string
+		if stripped[leftEnd-1] == '"' {
+			// Scan backwards to opening quote
+			qStart := leftEnd - 2
+			for qStart >= 0 {
+				if stripped[qStart] == '"' {
+					if qStart > 0 && stripped[qStart-1] == '"' {
+						qStart -= 2
+						continue
+					}
+					break
 				}
+				qStart--
 			}
-			continue
-		}
-
-		// Track USE <catalog>[.<schema>]
-		if matchesPrefix(upper, []string{"USE"}) {
-			rest := strings.TrimSpace(trimmed[len("USE"):])
-			tok, _, err := readQualifiedIdentifier(rest)
-			if err == nil && len(tok) > 0 {
-				cand := strings.ToLower(tok[0])
-				if cand == "temp" {
-					currentCatalog = "temp"
-				} else if remoteCatalogs[cand] && !localCatalogs[cand] {
-					currentCatalog = cand
+			if qStart < 0 {
+				continue
+			}
+			leftIdent = strings.ToLower(strings.ReplaceAll(stripped[qStart+1:leftEnd-1], `""`, `"`))
+		} else {
+			lStart := leftEnd
+			for lStart > 0 {
+				c := stripped[lStart-1]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+					lStart--
 				} else {
-					// Fail closed on USE main, USE memory, USE local_db, or unknown schemas/catalogs.
-					currentCatalog = localCatalog
+					break
 				}
 			}
+			leftIdent = strings.ToLower(stripped[lStart:leftEnd])
+		}
+		if !pgCatalogs[leftIdent] {
 			continue
 		}
-
-		// Check whether statement writes to local DuckDB
-		target, isWrite := extractWriteTarget(trimmed)
-		if !isWrite {
+		// Extract identifier immediately after '.'
+		rightStart := i + 1
+		for rightStart < len(stripped) && isSpace(stripped[rightStart]) {
+			rightStart++
+		}
+		if rightStart >= len(stripped) {
 			continue
 		}
-		targetCatalog := resolveWriteTargetCatalog(target, currentCatalog, localCatalog, remoteCatalogs, localCatalogs)
-		if targetCatalog == "temp" {
-			continue
-		}
-		if targetCatalog == "" || localCatalogs[targetCatalog] || !remoteCatalogs[targetCatalog] {
-			return fmt.Errorf("writing to local DuckDB is not supported in Postgres mode; target an attached remote database or use a TEMP table")
+		tok, _, err := readQualifiedIdentifier(stripped[rightStart:])
+		if err == nil && len(tok) > 0 && strings.EqualFold(tok[0], protectedSchema) {
+			return fmt.Errorf("accessing Shaper's Postgres state schema %q via DuckDB SQL is not allowed", protectedSchema)
 		}
 	}
 	return nil
@@ -886,6 +1118,8 @@ var (
 		"query",
 		"json_execute_serialized_sql",
 		"sqlite_attach",
+		"dbgen",
+		"dsdgen",
 	}
 	remoteAttachTypes = map[string]bool{
 		"postgres":         true,
@@ -933,6 +1167,38 @@ func parseDetachAlias(stmt string) string {
 	return tok
 }
 
+// advancePastTopLevelComma returns the substring after the next top-level ',' in s,
+// ignoring commas inside string/identifier literals or nested parentheses/brackets.
+func advancePastTopLevelComma(s string) (string, bool) {
+	depthParen := 0
+	depthBracket := 0
+	for i := 0; i < len(s); i++ {
+		if kind, end, _ := util.SQLQuotedSpan(s, i); kind != util.SQLQuoteNone {
+			i = end - 1
+			continue
+		}
+		switch s[i] {
+		case '(':
+			depthParen++
+		case ')':
+			if depthParen > 0 {
+				depthParen--
+			}
+		case '[':
+			depthBracket++
+		case ']':
+			if depthBracket > 0 {
+				depthBracket--
+			}
+		case ',':
+			if depthParen == 0 && depthBracket == 0 {
+				return strings.TrimSpace(s[i+1:]), true
+			}
+		}
+	}
+	return "", false
+}
+
 // extractAttachTypeOption parses only the parenthesized options block `(...)` of an ATTACH statement
 // and returns the normalized lowercase TYPE value (or "" if TYPE was not specified).
 func extractAttachTypeOption(afterAlias string) (string, error) {
@@ -946,8 +1212,8 @@ func extractAttachTypeOption(afterAlias string) (string, error) {
 	}
 	opts := strings.TrimSpace(rest[1:endParen])
 	for opts != "" {
-		// Read option key
-		key, rem, err := readToken(opts)
+		// Read option key (stopping on whitespace, ',', '=', ';', '(', ')')
+		key, rem, err := readAttachOptionToken(opts)
 		if err != nil {
 			return "", fmt.Errorf("invalid ATTACH option: %w", err)
 		}
@@ -963,7 +1229,7 @@ func extractAttachTypeOption(afterAlias string) (string, error) {
 		// Read option value (if present before comma)
 		var val string
 		if rem != "" && !strings.HasPrefix(rem, ",") {
-			val, rem, err = readToken(rem)
+			val, rem, err = readAttachOptionToken(rem)
 			if err != nil {
 				return "", fmt.Errorf("invalid ATTACH option value: %w", err)
 			}
@@ -972,9 +1238,8 @@ func extractAttachTypeOption(afterAlias string) (string, error) {
 		if strings.EqualFold(key, "TYPE") {
 			return strings.ToLower(strings.TrimSpace(val)), nil
 		}
-		// Advance past comma if present
-		if commaIdx := strings.IndexByte(rem, ','); commaIdx >= 0 {
-			opts = strings.TrimSpace(rem[commaIdx+1:])
+		if next, ok := advancePastTopLevelComma(rem); ok {
+			opts = next
 		} else {
 			break
 		}
@@ -983,8 +1248,8 @@ func extractAttachTypeOption(afterAlias string) (string, error) {
 }
 
 // validateTaskAttachForPostgres rejects ATTACH statements that target local files, :memory:,
-// or SQLite in Postgres mode non-init tasks, and returns the attached alias (if any) when remote.
-func validateTaskAttachForPostgres(stmt string, localCatalogs map[string]bool) (string, error) {
+// or SQLite in Postgres mode tasks, and returns the attached alias and normalized TYPE when remote.
+func validateTaskAttachForPostgres(stmt string, localCatalogs map[string]bool) (string, string, error) {
 	rest := strings.TrimSpace(stmt[len("ATTACH"):])
 	// Accept OR REPLACE, DATABASE, IF NOT EXISTS in any order per DuckDB grammar.
 	for {
@@ -1005,7 +1270,7 @@ func validateTaskAttachForPostgres(stmt string, localCatalogs map[string]bool) (
 	}
 	targetDSN, afterTarget, err := readToken(rest)
 	if err != nil {
-		return "", fmt.Errorf("invalid ATTACH statement: %w", err)
+		return "", "", fmt.Errorf("invalid ATTACH statement: %w", err)
 	}
 
 	alias := ""
@@ -1014,7 +1279,7 @@ func validateTaskAttachForPostgres(stmt string, localCatalogs map[string]bool) (
 		afterAs := skipPrefixTokens(afterAlias, 1)
 		a, rem, aErr := readToken(afterAs)
 		if aErr != nil {
-			return "", fmt.Errorf("invalid ATTACH alias: %w", aErr)
+			return "", "", fmt.Errorf("invalid ATTACH alias: %w", aErr)
 		}
 		alias = a
 		afterAlias = strings.TrimSpace(rem)
@@ -1023,46 +1288,49 @@ func validateTaskAttachForPostgres(stmt string, localCatalogs map[string]bool) (
 	if alias != "" {
 		lowerAlias := strings.ToLower(alias)
 		if lowerAlias == "main" || lowerAlias == "temp" || localCatalogs[lowerAlias] {
-			return "", fmt.Errorf("cannot attach database using reserved catalog name %q in Postgres mode", alias)
+			return "", "", fmt.Errorf("cannot attach database using reserved catalog name %q in Postgres mode", alias)
 		}
 	}
 
 	attachType, err := extractAttachTypeOption(afterAlias)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	if localAttachTypes[attachType] {
 		if attachType == "duckdb" && util.IsRemoteDuckDBDSN(targetDSN) {
-			return alias, nil
+			return alias, attachType, nil
 		}
-		return "", fmt.Errorf("attaching local DuckDB or SQLite databases is not supported in Postgres mode tasks")
+		return "", "", fmt.Errorf("attaching local DuckDB or SQLite databases is not supported in Postgres mode tasks")
 	}
 	if remoteAttachTypes[attachType] {
-		return alias, nil
+		return alias, attachType, nil
 	}
 	if attachType == "ducklake" {
 		if util.IsRemoteDuckDBDSN(targetDSN) || util.IsRemoteDuckDBDSN("ducklake:"+targetDSN) {
-			return alias, nil
+			return alias, attachType, nil
 		}
-		return "", fmt.Errorf("attaching local DuckLake databases is not supported in Postgres mode tasks")
+		return "", "", fmt.Errorf("attaching local DuckLake databases is not supported in Postgres mode tasks")
 	}
 	if attachType == "" && util.IsRemoteDuckDBDSN(targetDSN) {
-		return alias, nil
+		return alias, attachType, nil
 	}
-	return "", fmt.Errorf("attaching local DuckDB databases is not supported in Postgres mode tasks; attach a remote database instead")
+	return "", "", fmt.Errorf("attaching local DuckDB databases is not supported in Postgres mode tasks; attach a remote database instead")
 }
 
-func getDuckDBCatalogClassification(ctx context.Context, app *App, localCatalog string) (remote map[string]bool, local map[string]bool) {
+func getDuckDBCatalogClassification(ctx context.Context, app *App, localCatalog string) (remote map[string]bool, local map[string]bool, pgCatalogs map[string]bool) {
 	remote = make(map[string]bool)
+	pgCatalogs = make(map[string]bool)
 	local = map[string]bool{
-		"memory":     true,
-		"system":     true,
-		"main":       true,
-		localCatalog: true,
+		"memory": true,
+		"system": true,
+		"main":   true,
+	}
+	if localCatalog != "" {
+		local[localCatalog] = true
 	}
 	if app == nil {
-		return remote, local
+		return remote, local, pgCatalogs
 	}
 	ddb := app.DuckDB
 	if ddb == nil {
@@ -1072,7 +1340,7 @@ func getDuckDBCatalogClassification(ctx context.Context, app *App, localCatalog 
 		rt.duckDBInitMu.Unlock()
 	}
 	if ddb == nil {
-		return remote, local
+		return remote, local, pgCatalogs
 	}
 	type dbRow struct {
 		Name     string  `db:"database_name"`
@@ -1082,7 +1350,7 @@ func getDuckDBCatalogClassification(ctx context.Context, app *App, localCatalog 
 	}
 	var rows []dbRow
 	if err := ddb.SelectContext(ctx, &rows, `SELECT database_name, type, path, internal FROM duckdb_databases()`); err != nil {
-		return remote, local
+		return remote, local, pgCatalogs
 	}
 	for _, r := range rows {
 		name := strings.ToLower(r.Name)
@@ -1112,11 +1380,14 @@ func getDuckDBCatalogClassification(ctx context.Context, app *App, localCatalog 
 			} else {
 				local[name] = true
 			}
+		case "postgres", "postgresql", "postgres_scanner":
+			remote[name] = true
+			pgCatalogs[name] = true
 		default:
 			remote[name] = true
 		}
 	}
-	return remote, local
+	return remote, local, pgCatalogs
 }
 
 func resolveWriteTargetCatalog(parts []string, currentCatalog, localCatalog string, remoteCatalogs, localCatalogs map[string]bool) string {
@@ -1180,17 +1451,33 @@ func extractWriteTarget(stmt string) ([]string, bool) {
 		}
 	}
 
-	// Unwrap leading WITH ... <main>; fail closed if WITH cannot be parsed.
-	if matchesPrefix(upper, []string{"WITH"}) {
-		rem, _, err := splitWithStatement(s)
+	// Unwrap parenthesized statements like (INSERT INTO ...)
+	if strings.HasPrefix(s, "(") {
+		inner, _, err := splitParenthesized(s)
 		if err != nil {
 			return nil, true
+		}
+		if target, isWrite := extractWriteTarget(inner); isWrite {
+			return target, true
+		}
+	}
+
+	// Unwrap leading WITH ... <main>; inspect CTE bodies too (data-modifying CTEs) and fail closed on parse error.
+	if matchesPrefix(upper, []string{"WITH"}) {
+		rem, ctes, err := splitWithStatement(s)
+		if err != nil {
+			return nil, true
+		}
+		for _, cte := range ctes {
+			if target, isWrite := extractWriteTarget(cte); isWrite {
+				return target, true
+			}
 		}
 		s = strings.TrimSpace(rem)
 		upper = strings.ToUpper(s)
 	}
 
-	// CREATE [OR REPLACE] [TEMP|TEMPORARY] [UNIQUE] [RECURSIVE] [TABLE|VIEW|SEQUENCE|INDEX|MACRO|FUNCTION|TYPE|SCHEMA] [IF NOT EXISTS] <target>
+	// CREATE [OR REPLACE] [TEMP|TEMPORARY] [UNLOGGED] [UNIQUE] [RECURSIVE] [TABLE|VIEW|SEQUENCE|INDEX|MACRO|FUNCTION|TYPE|SCHEMA] [IF NOT EXISTS] <target>
 	if matchesPrefix(upper, []string{"CREATE"}) {
 		rest := strings.TrimSpace(s[len("CREATE"):])
 		restUpper := strings.ToUpper(rest)
@@ -1202,17 +1489,19 @@ func extractWriteTarget(stmt string) ([]string, bool) {
 		if matchesPrefix(restUpper, []string{"TEMP"}) || matchesPrefix(restUpper, []string{"TEMPORARY"}) {
 			return nil, false
 		}
-		// CREATE [PERSISTENT] SECRET is allowed
+		// CREATE [PERSISTENT] SECRET is allowed (PERSISTENT SECRET is separately rejected in Postgres mode)
 		if matchesPrefix(restUpper, []string{"SECRET"}) || matchesPrefix(restUpper, []string{"PERSISTENT", "SECRET"}) {
 			return nil, false
 		}
-		if matchesPrefix(restUpper, []string{"UNIQUE"}) {
-			rest = skipPrefixTokens(rest, 1)
-			restUpper = strings.ToUpper(rest)
-		}
-		if matchesPrefix(restUpper, []string{"RECURSIVE"}) {
-			rest = skipPrefixTokens(rest, 1)
-			restUpper = strings.ToUpper(rest)
+		for {
+			if matchesPrefix(restUpper, []string{"UNLOGGED"}) ||
+				matchesPrefix(restUpper, []string{"UNIQUE"}) ||
+				matchesPrefix(restUpper, []string{"RECURSIVE"}) {
+				rest = skipPrefixTokens(rest, 1)
+				restUpper = strings.ToUpper(rest)
+				continue
+			}
+			break
 		}
 		objTypes := [][]string{
 			{"TABLE"},
@@ -1234,7 +1523,8 @@ func extractWriteTarget(stmt string) ([]string, bool) {
 			}
 		}
 		if matchedObj == "" {
-			return nil, false
+			// Fail closed on any unrecognized CREATE statement modifier or object type.
+			return nil, true
 		}
 		if matchesPrefix(restUpper, []string{"IF", "NOT", "EXISTS"}) {
 			rest = skipPrefixTokens(rest, 3)
@@ -1394,6 +1684,23 @@ func extractWriteTarget(stmt string) ([]string, bool) {
 			rest = skipPrefixTokens(rest, 2)
 		}
 		parts, _, _ := readQualifiedIdentifier(rest)
+		return parts, true
+	}
+
+	// COMMENT ON [TABLE|VIEW|COLUMN|INDEX|SEQUENCE|MACRO|FUNCTION|TYPE|SCHEMA] <target> IS ...
+	if matchesPrefix(upper, []string{"COMMENT", "ON"}) {
+		rest := skipPrefixTokens(s, 2)
+		restUpper := strings.ToUpper(rest)
+		for _, ot := range []string{"TABLE", "VIEW", "COLUMN", "INDEX", "SEQUENCE", "MACRO", "FUNCTION", "TYPE", "SCHEMA"} {
+			if matchesPrefix(restUpper, []string{ot}) {
+				rest = skipPrefixTokens(rest, 1)
+				break
+			}
+		}
+		parts, _, err := readQualifiedIdentifier(rest)
+		if err != nil {
+			return nil, true
+		}
 		return parts, true
 	}
 

@@ -770,6 +770,30 @@ func ResetJWTSecret(app *App, ctx context.Context) ([]byte, error) {
 	}
 	app.SetJWTSecret(b)
 	if app.IsDirectDB() {
+		if app.Sqlite != nil {
+			actorStr := ""
+			if actor := ActorFromContext(ctx); actor != nil {
+				actorStr = actor.String()
+			}
+			now := time.Now().UTC()
+			auditPayload, _ := json.Marshal(map[string]any{"timestamp": now})
+			var unlock func()
+			if !IsPostgresDB(app.Sqlite) {
+				rt := app.rt()
+				rt.sqliteWriteMu.Lock()
+				unlock = rt.sqliteWriteMu.Unlock
+			}
+			if tx, txErr := app.Sqlite.BeginTxx(ctx, nil); txErr == nil {
+				if err := insertAuditLogTx(ctx, tx, "reset_jwt_secret", actorStr, auditPayload, now); err == nil {
+					_ = tx.Commit()
+				} else {
+					_ = tx.Rollback()
+				}
+			}
+			if unlock != nil {
+				unlock()
+			}
+		}
 		app.notifyPostgres(ctx, pgNotifyJWTSecret)
 	}
 	return b, nil

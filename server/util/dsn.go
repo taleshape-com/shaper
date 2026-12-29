@@ -8,12 +8,19 @@ import (
 	"strings"
 )
 
+// IsMemoryDuckDBDSN reports whether dsn refers to an in-memory DuckDB instance
+// (either ":memory:" or ":memory:?...").
+func IsMemoryDuckDBDSN(dsn string) bool {
+	s := strings.ToLower(strings.TrimSpace(dsn))
+	return s == ":memory:" || strings.HasPrefix(s, ":memory:?")
+}
+
 // IsRemoteDuckDBDSN reports whether dsn points to a remote DuckDB service (such as MotherDuck,
 // remote HTTP/HTTPS, object storage, or a remote-backed DuckLake catalog) rather than a local
 // file or :memory:. Explicitly excludes local file:// URIs and local DuckLake files.
 func IsRemoteDuckDBDSN(dsn string) bool {
 	s := strings.TrimSpace(dsn)
-	if s == "" || s == ":memory:" {
+	if s == "" || IsMemoryDuckDBDSN(s) {
 		return false
 	}
 	lower := strings.ToLower(s)
@@ -57,6 +64,7 @@ var (
 	}
 	urlUserPassRegex = regexp.MustCompile(`(://[^/\s@:]+):([^/\s@]+)@`)
 	urlQuerySecRegex = regexp.MustCompile(`(?i)([?&][^=&\s]*(?:token|pass|secret|key|cred)[^=&\s]*=)([^&\s]*)`)
+	libpqSecErrRegex = regexp.MustCompile(`(?i)\b([a-z0-9_:]*(?:password|pass|secret|token|key|cred)[a-z0-9_]*)=('(?:\\.|[^'])*'|[^\s,;'"()]+)`)
 )
 
 func isSensitiveDSNKey(k string) bool {
@@ -132,7 +140,7 @@ func redactLibpqDSN(s string) (string, bool) {
 // from a DSN or URI so it is safe to log.
 func RedactDSN(dsn string) string {
 	s := strings.TrimSpace(dsn)
-	if s == "" || s == ":memory:" {
+	if s == "" || IsMemoryDuckDBDSN(s) {
 		return s
 	}
 
@@ -188,20 +196,32 @@ func RedactDSN(dsn string) string {
 	return s
 }
 
-// RedactDSNInError replaces any raw occurrence of rawDSN inside an error message with RedactDSN(rawDSN)
-// and also scrubs any embedded ://user:pass@ or sensitive query tokens.
+// RedactDSNInError replaces any raw occurrence of rawDSN (including unwrapped nested DSN forms
+// after stripping ducklake:/postgres:/etc. prefixes) inside an error message with RedactDSN(...)
+// and also scrubs any embedded ://user:pass@, sensitive query tokens, or libpq key=value secrets.
 func RedactDSNInError(err error, rawDSN string) string {
 	if err == nil {
 		return ""
 	}
 	msg := err.Error()
-	if rawDSN != "" {
-		redacted := RedactDSN(rawDSN)
-		if redacted != rawDSN {
-			msg = strings.ReplaceAll(msg, rawDSN, redacted)
+	cur := strings.TrimSpace(rawDSN)
+	for cur != "" {
+		redacted := RedactDSN(cur)
+		if redacted != cur {
+			msg = strings.ReplaceAll(msg, cur, redacted)
 		}
+		lower := strings.ToLower(cur)
+		stripped := ""
+		for _, p := range dsnWrapperPrefixes {
+			if strings.HasPrefix(lower, p) && !strings.HasPrefix(lower, p+"//") {
+				stripped = strings.TrimSpace(cur[len(p):])
+				break
+			}
+		}
+		cur = stripped
 	}
 	msg = urlUserPassRegex.ReplaceAllString(msg, "$1:REDACTED@")
 	msg = urlQuerySecRegex.ReplaceAllString(msg, "${1}REDACTED")
+	msg = libpqSecErrRegex.ReplaceAllString(msg, "$1=REDACTED")
 	return msg
 }

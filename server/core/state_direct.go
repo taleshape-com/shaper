@@ -98,6 +98,39 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		lockKey = pgLockKeyForSchema(app.PostgresSchema, lockName)
 	}
 
+	// Pre-compute task schedule before acquiring DB locks/transactions so apps and task_runs
+	// can be updated atomically in the same transaction without holding sqliteWriteMu across DuckDB probes.
+	var preTaskNextRunAt *time.Time
+	preTaskScheduleType := "single"
+	preTaskScheduleReady := false
+	if !app.NoTasks && (action == "create_task" || action == "update_task_content") {
+		var content string
+		if action == "create_task" {
+			var p CreateTaskPayload
+			if err := json.Unmarshal(rawPayload, &p); err == nil {
+				content = p.Content
+			}
+		} else {
+			var p UpdateTaskContentPayload
+			if err := json.Unmarshal(rawPayload, &p); err == nil {
+				content = p.Content
+			}
+		}
+		nextRunAt, schedType, schedErr := getNextTaskRun(app, ctx, content)
+		if schedErr != nil && app.Logger != nil {
+			app.Logger.WithGroup("tasks").Error("Error getting next task run", slog.Any("error", schedErr))
+		}
+		if schedType == "" {
+			schedType = "single"
+		}
+		preTaskScheduleType = schedType
+		if schedType != "init" && nextRunAt != nil {
+			u := nextRunAt.UTC()
+			preTaskNextRunAt = &u
+		}
+		preTaskScheduleReady = true
+	}
+
 	// Serialize SQLite direct writes at the Go level in addition to _txlock=immediate so
 	// concurrent pooled writes (and :memory: SQLite databases) never hit SQLITE_BUSY_SNAPSHOT.
 	var unlockSQLite func()
@@ -121,6 +154,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 	defer func() { _ = tx.Rollback() }()
 
 	var postCommit func() error
+	var beforeCommit func() func()
 	recordAudit := true
 	var auditTS time.Time
 
@@ -185,7 +219,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE apps SET visibility = $1, updated_at = $2, updated_by = $3, share_updated_at = $2 WHERE id = $4 AND type = 'dashboard'`,
-			visibility, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+			visibility, payload.TimeStamp.UTC(), payload.UpdatedBy, payload.ID,
 		); err != nil {
 			return fmt.Errorf("failed to update dashboard visibility: %w", err)
 		}
@@ -198,7 +232,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		auditTS = payload.TimeStamp
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE apps SET password_hash = $1, updated_at = $2, updated_by = $3, share_updated_at = $2 WHERE id = $4 AND type = 'dashboard'`,
-			payload.PasswordHash, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+			payload.PasswordHash, payload.TimeStamp.UTC(), payload.UpdatedBy, payload.ID,
 		); err != nil {
 			return fmt.Errorf("failed to update dashboard password: %w", err)
 		}
@@ -234,11 +268,30 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		); err != nil {
 			return fmt.Errorf("failed to insert task: %w", err)
 		}
+		if preTaskScheduleReady {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO task_runs (task_id, next_run_at, next_run_type, locked_until, locked_by)
+				 VALUES ($1, $2, $3, NULL, NULL)
+				 ON CONFLICT(task_id) DO UPDATE SET next_run_at = $2, next_run_type = $3, locked_until = NULL, locked_by = NULL`,
+				payload.ID, preTaskNextRunAt, preTaskScheduleType,
+			); err != nil {
+				return fmt.Errorf("failed to upsert task schedule: %w", err)
+			}
+			if preTaskScheduleType == "init" {
+				taskID, taskContent := payload.ID, payload.Content
+				beforeCommit = func() func() {
+					return app.recordInitTaskSeenWithRollback(taskID, taskContent)
+				}
+			}
+		}
 		postCommit = func() error {
 			if !app.NoTasks {
-				taskCtx := ContextWithActor(context.Background(), ActorFromString(payload.CreatedBy))
-				app.recordInitTaskSeen(payload.ID, payload.Content)
-				scheduleAndTrackNextTaskRun(app, taskCtx, payload.ID, payload.Content)
+				if preTaskScheduleReady && preTaskScheduleType == "init" {
+					taskCtx := ContextWithActor(context.Background(), ActorFromString(payload.CreatedBy))
+					runInitTaskAsync(app, taskCtx, payload.ID, payload.Content)
+				} else {
+					app.forgetInitTaskSeen(payload.ID)
+				}
 				app.notifyPostgres(ctx, pgNotifyTask)
 			}
 			return nil
@@ -256,11 +309,30 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		); err != nil {
 			return fmt.Errorf("failed to update task content: %w", err)
 		}
+		if preTaskScheduleReady {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO task_runs (task_id, next_run_at, next_run_type, locked_until, locked_by)
+				 VALUES ($1, $2, $3, NULL, NULL)
+				 ON CONFLICT(task_id) DO UPDATE SET next_run_at = $2, next_run_type = $3, locked_until = NULL, locked_by = NULL`,
+				payload.ID, preTaskNextRunAt, preTaskScheduleType,
+			); err != nil {
+				return fmt.Errorf("failed to update task schedule: %w", err)
+			}
+			if preTaskScheduleType == "init" {
+				taskID, taskContent := payload.ID, payload.Content
+				beforeCommit = func() func() {
+					return app.recordInitTaskSeenWithRollback(taskID, taskContent)
+				}
+			}
+		}
 		postCommit = func() error {
 			if !app.NoTasks {
-				taskCtx := ContextWithActor(context.Background(), ActorFromString(payload.UpdatedBy))
-				app.recordInitTaskSeen(payload.ID, payload.Content)
-				scheduleAndTrackNextTaskRun(app, taskCtx, payload.ID, payload.Content)
+				if preTaskScheduleReady && preTaskScheduleType == "init" {
+					taskCtx := ContextWithActor(context.Background(), ActorFromString(payload.UpdatedBy))
+					runInitTaskAsync(app, taskCtx, payload.ID, payload.Content)
+				} else {
+					app.forgetInitTaskSeen(payload.ID)
+				}
 				app.notifyPostgres(ctx, pgNotifyTask)
 			}
 			return nil
@@ -339,7 +411,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE api_keys SET permissions = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
-			string(perms), payload.Timestamp, payload.UpdatedBy, payload.ID,
+			string(perms), payload.Timestamp.UTC(), payload.UpdatedBy, payload.ID,
 		); err != nil {
 			return fmt.Errorf("failed to update api key permissions: %w", err)
 		}
@@ -455,7 +527,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		if !alreadyDeleted {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE users SET deleted_at = $1, deleted_by = $2 WHERE id = $3 AND deleted_at IS NULL`,
-				payload.Timestamp, payload.DeletedBy, payload.ID,
+				payload.Timestamp.UTC(), payload.DeletedBy, payload.ID,
 			); err != nil {
 				return fmt.Errorf("failed to soft delete user: %w", err)
 			}
@@ -469,7 +541,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		auditTS = payload.Timestamp
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE users SET password_hash = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
-			payload.PasswordHash, payload.Timestamp, payload.UpdatedBy, payload.UserID,
+			payload.PasswordHash, payload.Timestamp.UTC(), payload.UpdatedBy, payload.UserID,
 		); err != nil {
 			return fmt.Errorf("failed to update user password: %w", err)
 		}
@@ -491,7 +563,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		auditTS = payload.Timestamp
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE users SET name = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
-			payload.Name, payload.Timestamp, payload.UpdatedBy, payload.UserID,
+			payload.Name, payload.Timestamp.UTC(), payload.UpdatedBy, payload.UserID,
 		); err != nil {
 			return fmt.Errorf("failed to update user name: %w", err)
 		}
@@ -625,6 +697,16 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to unmarshal create_folder payload: %w", err)
 		}
 		auditTS = payload.Timestamp
+		var dupExists bool
+		if err := tx.GetContext(ctx, &dupExists,
+			`SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3)`,
+			payload.ParentFolderID, payload.Name, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to check duplicate folder: %w", err)
+		}
+		if dupExists {
+			return fmt.Errorf("folder %q already exists", payload.Name)
+		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at, created_by, updated_by)
 			 VALUES ($1, $2, $3, $4, $4, $5, $5) ON CONFLICT DO NOTHING`,
@@ -699,7 +781,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			}
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE apps SET folder_id = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
-				payload.ToFolderID, payload.Timestamp, payload.MovedBy, appID,
+				payload.ToFolderID, payload.Timestamp.UTC(), payload.MovedBy, appID,
 			); err != nil {
 				return fmt.Errorf("failed to move app %s: %w", appID, err)
 			}
@@ -729,9 +811,26 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 					return fmt.Errorf("cannot move folder into its own subtree")
 				}
 			}
+			var folderName string
+			if err := tx.GetContext(ctx, &folderName, `SELECT name FROM folders WHERE id = $1`, folderID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return fmt.Errorf("failed to look up folder %s: %w", folderID, err)
+			}
+			var dupExists bool
+			if err := tx.GetContext(ctx, &dupExists,
+				`SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3)`,
+				payload.ToFolderID, folderName, folderID,
+			); err != nil {
+				return fmt.Errorf("failed to check duplicate folder name for %s: %w", folderID, err)
+			}
+			if dupExists {
+				return fmt.Errorf("folder %q already exists in target folder", folderName)
+			}
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE folders SET parent_folder_id = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
-				payload.ToFolderID, payload.Timestamp, payload.MovedBy, folderID,
+				payload.ToFolderID, payload.Timestamp.UTC(), payload.MovedBy, folderID,
 			); err != nil {
 				return fmt.Errorf("failed to move folder %s: %w", folderID, err)
 			}
@@ -743,9 +842,26 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to unmarshal rename_folder payload: %w", err)
 		}
 		auditTS = payload.Timestamp
+		var parentID *string
+		if err := tx.GetContext(ctx, &parentID, `SELECT parent_folder_id FROM folders WHERE id = $1`, payload.ID); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("failed to look up folder parent: %w", err)
+			}
+		} else {
+			var dupExists bool
+			if err := tx.GetContext(ctx, &dupExists,
+				`SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3)`,
+				parentID, payload.Name, payload.ID,
+			); err != nil {
+				return fmt.Errorf("failed to check duplicate folder name: %w", err)
+			}
+			if dupExists {
+				return fmt.Errorf("folder %q already exists", payload.Name)
+			}
+		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE folders SET name = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
-			payload.Name, payload.Timestamp, payload.RenamedBy, payload.ID,
+			payload.Name, payload.Timestamp.UTC(), payload.RenamedBy, payload.ID,
 		); err != nil {
 			return fmt.Errorf("failed to rename folder: %w", err)
 		}
@@ -760,7 +876,15 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		}
 	}
 
+	var revertBeforeCommit func()
+	if beforeCommit != nil {
+		revertBeforeCommit = beforeCommit()
+	}
+
 	if err := tx.Commit(); err != nil {
+		if revertBeforeCommit != nil {
+			revertBeforeCommit()
+		}
 		return fmt.Errorf("failed to commit state transaction for %s: %w", action, err)
 	}
 	// Release SQLite write mutex before running postCommit hooks (which may execute DB reads/writes).
