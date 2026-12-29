@@ -364,7 +364,7 @@ export const areChartFontsReady = (target?: Element | string | null): boolean =>
   return descriptors.every((desc) => settledFontDescriptors.has(desc));
 };
 
-// Waits for pending stylesheets (custom.css, @import in dashboard CSS) and loads
+// Waits for pending stylesheets (such as global custom.css) and loads
 // all font weights used by ECharts for the resolved --shaper-font and --shaper-display-font
 // CSS variables. Bounded by timeoutMs so broken/slow font URLs never block rendering.
 export const waitForChartFonts = async (

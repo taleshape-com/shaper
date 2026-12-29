@@ -218,7 +218,9 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 				for _, colIdx := range cssIndices {
 					if colIdx < len(row) {
 						if str := getUnionOrString(row[colIdx]); str != "" {
-							customCSS = append(customCSS, sanitizeCSS(str))
+							if sanitized := sanitizeCSS(str); sanitized != "" {
+								customCSS = append(customCSS, sanitized)
+							}
 						}
 					}
 				}
@@ -2627,14 +2629,6 @@ func isCSS(columns []*sql.ColumnType) bool {
 
 func isCSSQuery(sqlString string) bool {
 	return isCSSRegex.MatchString(stripSQLQuotes(sqlString, false))
-}
-
-// sanitizeCSS escapes closing style tags to prevent HTML parser breakout / XSS
-// (e.g., "</style><script>..."). In modern browsers, content within an inline <style>
-// tag cannot execute JavaScript unless the tag is terminated early. Escaping "</style"
-// to "<\/style" neutralizes tag breakout while preserving valid CSS syntax.
-func sanitizeCSS(css string) string {
-	return closeStyleTagRegex.ReplaceAllString(css, `<\/style`)
 }
 
 func getUnionOrString(v any) string {

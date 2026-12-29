@@ -435,8 +435,7 @@ const DataView = ({
   //    preventing style hijacking or layout distortion in embedding host applications.
   const safeCSS = useMemo(() => {
     if (!data.css) return null;
-    const sanitized = data.css.replace(/<\s*\/\s*style/gi, "<\\/style");
-    return scopeDashboardCSS(sanitized, scopeClass);
+    return scopeDashboardCSS(data.css, scopeClass);
   }, [data.css, scopeClass]);
 
   const supportsAdoptedStyleSheets =
