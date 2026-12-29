@@ -15,8 +15,8 @@ export default defineConfig({
     modulePreload: false,
     outDir: path.join(import.meta.dirname, "../dist"),
     emptyOutDir: true,
-    // Skip gzipping every output file just to print sizes
-    reportCompressedSize: false,
+    // Gzipping every output file to print sizes is slow; only do it when analyzing
+    reportCompressedSize: process.env.ANALYZE === "1",
   },
   plugins: [
     tanstackRouter({

@@ -38,8 +38,8 @@ export default defineConfig({
       fileName: () => "shaper.js",
     },
     sourcemap: false,
-    // Skip gzipping every output file just to print sizes
-    reportCompressedSize: false,
+    // Gzipping every output file to print sizes is slow; only do it when analyzing
+    reportCompressedSize: process.env.ANALYZE === "1",
   },
   define: {
     "process.env.NODE_ENV": JSON.stringify("production"),
