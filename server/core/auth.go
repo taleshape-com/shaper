@@ -760,13 +760,16 @@ func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
 }
 
 func ResetJWTSecret(app *App, ctx context.Context) ([]byte, error) {
+	if app.JWTSecretStatic {
+		return nil, errors.New("cannot reset JWT secret: a static JWT secret is configured")
+	}
 	secret := util.GenerateRandomString(64)
 	b := []byte(secret)
 	if err := app.KVPut(ctx, KVBucketConfig, CONFIG_KEY_JWT_SECRET, b); err != nil {
 		return nil, err
 	}
+	app.SetJWTSecret(b)
 	if app.IsDirectDB() {
-		app.SetJWTSecret(b)
 		app.notifyPostgres(ctx, pgNotifyJWTSecret)
 	}
 	return b, nil

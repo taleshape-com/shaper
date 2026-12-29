@@ -16,14 +16,17 @@ import (
 )
 
 const (
-	dbSchedulerPollInterval  = 1 * time.Second
-	dbTaskLeaseDuration      = 60 * time.Second
-	dbTaskLeaseRenewEvery    = 20 * time.Second
-	dbCleanupInterval        = 10 * time.Minute
-	pgListenRetryInterval    = 15 * time.Second
-	dbMaxConcurrentTasks     = 4
-	pgNotifyMinInterval      = 100 * time.Millisecond
-	pgListenerCloseTimeout   = 2 * time.Second
+	dbSchedulerPollInterval = 1 * time.Second
+	dbTaskLeaseDuration     = 60 * time.Second
+	dbTaskLeaseRenewEvery   = 20 * time.Second
+	dbCleanupInterval       = 10 * time.Minute
+	pgListenRetryInterval   = 15 * time.Second
+	dbMaxConcurrentTasks    = 4
+	pgNotifyMinInterval     = 100 * time.Millisecond
+	pgListenerCloseTimeout  = 2 * time.Second
+	// dbTaskErrorRetryDelay is how long to wait before retrying a task whose run failed with an error
+	// before a schedule could be determined (e.g. backend validation or DB errors).
+	dbTaskErrorRetryDelay = 5 * time.Minute
 )
 
 func (app *App) recordInitTaskSeen(taskID string, content string) {
@@ -138,11 +141,58 @@ func (app *App) InitDirect() error {
 		if err := runStartupInitTasksDirect(app, ctx); err != nil {
 			return fmt.Errorf("failed to run startup init tasks: %w", err)
 		}
+		scheduleUntrackedTasksDirect(app, ctx)
 		app.Logger.Info("Loaded scheduled tasks")
 	}
 
 	app.startDirectBackgroundWorkers()
 	return nil
+}
+
+// scheduleUntrackedTasksDirect computes and stores the schedule for tasks that have no task_runs row yet.
+// This happens for tasks whose create/update events were replayed during a NATS migration drain
+// (replay runs with NoTasks, so no schedule is computed). Tasks without a schedule get a placeholder
+// row so they are not re-probed on every startup.
+func scheduleUntrackedTasksDirect(app *App, ctx context.Context) {
+	type untrackedTask struct {
+		ID      string `db:"id"`
+		Content string `db:"content"`
+	}
+	var tasks []untrackedTask
+	err := app.Sqlite.SelectContext(ctx, &tasks, `
+		SELECT a.id, a.content
+		FROM apps a
+		LEFT JOIN task_runs t ON t.task_id = a.id
+		WHERE a.type = 'task' AND t.task_id IS NULL`)
+	if err != nil {
+		app.Logger.WithGroup("tasks").Error("Failed to query untracked tasks", slog.Any("error", err))
+		return
+	}
+	for _, t := range tasks {
+		nextRunAt, scheduleType, err := getNextTaskRun(app, ctx, t.Content)
+		if err != nil {
+			app.Logger.WithGroup("tasks").Error("Error getting next run for untracked task", slog.String("task", t.ID), slog.Any("error", err))
+			continue
+		}
+		if nextRunAt != nil || scheduleType == "init" {
+			app.Logger.WithGroup("tasks").Info("Scheduling previously untracked task", slog.String("task", t.ID))
+			scheduleAndTrackNextTaskRun(app, ctx, t.ID, t.Content)
+			continue
+		}
+		if !IsPostgresDB(app.Sqlite) {
+			app.rt().sqliteWriteMu.Lock()
+		}
+		_, err = app.Sqlite.ExecContext(ctx,
+			`INSERT INTO task_runs (task_id, next_run_type, locked_until, locked_by)
+			 VALUES ($1, 'single', NULL, NULL)
+			 ON CONFLICT(task_id) DO NOTHING`, t.ID)
+		if !IsPostgresDB(app.Sqlite) {
+			app.rt().sqliteWriteMu.Unlock()
+		}
+		if err != nil {
+			app.Logger.WithGroup("tasks").Error("Error tracking unscheduled task", slog.String("task", t.ID), slog.Any("error", err))
+		}
+	}
 }
 
 type initTaskWithMeta struct {
@@ -587,6 +637,24 @@ func (app *App) claimNextDueTaskSQLite(ctx context.Context) (string, bool, error
 	return taskID, true, nil
 }
 
+// releaseTaskLease clears this node's lease on a task without touching its schedule.
+func (app *App) releaseTaskLease(taskID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		defer rt.sqliteWriteMu.Unlock()
+	}
+	_, err := app.Sqlite.ExecContext(ctx,
+		`UPDATE task_runs SET locked_until = NULL, locked_by = NULL WHERE task_id = $1 AND locked_by = $2`,
+		taskID, app.NodeID,
+	)
+	if err != nil && app.Logger != nil {
+		app.Logger.WithGroup("tasks").Warn("Failed to release task lease", slog.String("task", taskID), slog.Any("error", err))
+	}
+}
+
 func (app *App) renewTaskLease(ctx context.Context, taskID string) error {
 	if IsPostgresDB(app.Sqlite) {
 		leaseSeconds := int(dbTaskLeaseDuration.Seconds())
@@ -648,6 +716,13 @@ func (app *App) executeClaimedTask(ctx context.Context, taskID string) {
 	cancelRenew()
 	renewWG.Wait()
 
+	// Run was interrupted (e.g. shutdown): keep the existing schedule and only release the lease,
+	// so the task is picked up again after restart instead of being de-scheduled.
+	if ctx.Err() != nil {
+		app.releaseTaskLease(taskID)
+		return
+	}
+
 	if err != nil && app.Logger != nil {
 		app.Logger.WithGroup("tasks").Error("Error running task", slog.String("task", taskID), slog.Any("error", err))
 	}
@@ -662,6 +737,13 @@ func (app *App) executeClaimedTask(ctx context.Context, taskID string) {
 	} else if runResult.NextRunAt > 0 {
 		t := time.UnixMilli(runResult.NextRunAt).UTC()
 		nextRunAt = &t
+	} else if err != nil {
+		// RunTask failed before a schedule was determined. Retry later instead of silently de-scheduling.
+		t := time.Now().UTC().Add(dbTaskErrorRetryDelay)
+		nextRunAt = &t
+	}
+	if runResult.StartedAt == 0 {
+		runResult.StartedAt = time.Now().UnixMilli()
 	}
 	var totalDuration time.Duration
 	for _, qr := range runResult.Queries {

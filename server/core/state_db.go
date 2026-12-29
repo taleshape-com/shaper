@@ -89,9 +89,13 @@ func IsPostgresDB(db *sqlx.DB) bool {
 }
 
 // OpenPostgres connects to PostgreSQL using pgx/v5, verifies or creates the target schema,
-// and configures search_path and simple protocol (PgBouncer transaction-pooling compatible)
-// on every pooled connection. It returns the *sqlx.DB and parsed *pgx.ConnConfig (so callers
-// do not need to retain raw DSN strings).
+// and configures search_path and the simple query protocol on every pooled connection.
+// It returns the *sqlx.DB and parsed *pgx.ConnConfig (so callers do not need to retain raw DSN strings).
+//
+// PgBouncer (transaction pooling): if the connection's default search_path already resolves to the
+// schema (e.g. via ALTER ROLE ... SET search_path, or search_path in the DSN), no startup parameter
+// is sent. Otherwise search_path is sent as a startup parameter, which PgBouncer only accepts when
+// it is listed in track_extra_parameters (PgBouncer >= 1.20).
 func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pgx.ConnConfig, error) {
 	validSchema, err := ValidatePostgresSchema(schema)
 	if err != nil {
@@ -120,6 +124,16 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 	if checkErr == nil && !schemaExists {
 		_, execErr = initConn.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS "%s"`, validSchema))
 	}
+	// If the default search_path already resolves to the target schema, avoid sending search_path
+	// as a startup parameter (poolers like PgBouncer reject unknown startup parameters by default).
+	var defaultSchema *string
+	needsSearchPathParam := true
+	if checkErr == nil && execErr == nil {
+		if err := initConn.QueryRow(ctx, `SELECT current_schema()`).Scan(&defaultSchema); err == nil &&
+			defaultSchema != nil && *defaultSchema == validSchema {
+			needsSearchPathParam = false
+		}
+	}
 	_ = initConn.Close(ctx)
 	if checkErr != nil {
 		return nil, nil, fmt.Errorf("failed to inspect postgres schema %q: %w", validSchema, checkErr)
@@ -129,10 +143,12 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 	}
 
 	poolCfg := cfg.Copy()
-	if poolCfg.RuntimeParams == nil {
-		poolCfg.RuntimeParams = make(map[string]string)
+	if needsSearchPathParam {
+		if poolCfg.RuntimeParams == nil {
+			poolCfg.RuntimeParams = make(map[string]string)
+		}
+		poolCfg.RuntimeParams["search_path"] = validSchema
 	}
-	poolCfg.RuntimeParams["search_path"] = validSchema
 	// Use simple query protocol so PgBouncer transaction pooling works without prepared-statement errors.
 	poolCfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 
@@ -143,7 +159,29 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 	dbx := sqlx.NewDb(sqlDB, "pgx")
 	if err := dbx.PingContext(ctx); err != nil {
 		_ = dbx.Close()
+		if needsSearchPathParam && strings.Contains(strings.ToLower(err.Error()), "unsupported startup parameter") {
+			return nil, nil, fmt.Errorf("failed to connect to postgres: the server or connection pooler rejected the search_path startup parameter. "+
+				"For PgBouncer, add search_path to track_extra_parameters (PgBouncer >= 1.20), or set the role's default schema with "+
+				"ALTER ROLE <user> SET search_path = %s: %w", validSchema, err)
+		}
 		return nil, nil, fmt.Errorf("failed to ping postgres: %w", err)
+	}
+	// Verify the effective schema so a pooler that silently ignores search_path cannot cause
+	// state tables to be created in the wrong schema.
+	var effectiveSchema *string
+	if err := dbx.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&effectiveSchema); err != nil {
+		_ = dbx.Close()
+		return nil, nil, fmt.Errorf("failed to verify postgres schema: %w", err)
+	}
+	if effectiveSchema == nil || *effectiveSchema != validSchema {
+		_ = dbx.Close()
+		got := "<none>"
+		if effectiveSchema != nil {
+			got = *effectiveSchema
+		}
+		return nil, nil, fmt.Errorf("postgres search_path resolves to schema %q instead of %q. "+
+			"If you use a connection pooler such as PgBouncer, make sure search_path is not in ignore_startup_parameters "+
+			"(use track_extra_parameters instead) or set ALTER ROLE <user> SET search_path = %s", got, validSchema, validSchema)
 	}
 	return dbx, poolCfg, nil
 }

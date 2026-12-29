@@ -415,8 +415,9 @@ func PostgresHasDataOrMigrated(ctx context.Context, pgDbx *sqlx.DB) (bool, error
 	return pgHasData, err
 }
 
-// CheckSQLiteTasksForPostgresMigration verifies that no existing tasks use SCHEDULE_ALL.
-func CheckSQLiteTasksForPostgresMigration(ctx context.Context, sqliteDbx *sqlx.DB) error {
+// CheckTasksForDirectMigration verifies that no existing tasks use SCHEDULE_ALL, which is not supported
+// by the direct DB backends. target is a human-readable name of the migration target (e.g. "Postgres").
+func CheckTasksForDirectMigration(ctx context.Context, sqliteDbx *sqlx.DB, target string) error {
 	type taskCheckRow struct {
 		ID          string `db:"id"`
 		Name        string `db:"name"`
@@ -441,7 +442,7 @@ func CheckSQLiteTasksForPostgresMigration(ctx context.Context, sqliteDbx *sqlx.D
 		}
 	}
 	if len(offending) > 0 {
-		return fmt.Errorf("cannot migrate to Postgres because the following tasks use SCHEDULE_ALL (which is not supported without NATS): %s", strings.Join(offending, ", "))
+		return fmt.Errorf("cannot migrate to %s because the following tasks use SCHEDULE_ALL (which is not supported without NATS). Change or delete these tasks before migrating: %s", target, strings.Join(offending, ", "))
 	}
 	return nil
 }
@@ -591,7 +592,7 @@ func MigrateSQLiteToPostgres(ctx context.Context, pgDbx *sqlx.DB, sqliteDbx *sql
 	}
 
 	// Pre-flight check: reject SCHEDULE_ALL tasks before copying anything
-	if err := CheckSQLiteTasksForPostgresMigration(ctx, sqliteDbx); err != nil {
+	if err := CheckTasksForDirectMigration(ctx, sqliteDbx, "Postgres"); err != nil {
 		return false, err
 	}
 

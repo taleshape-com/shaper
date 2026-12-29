@@ -107,6 +107,29 @@ func TestDirectWriterLocalDuckDBAndPostgresGuard(t *testing.T) {
 	})
 }
 
+func TestDirectWriterStoresReturnedID(t *testing.T) {
+	ctx := context.Background()
+	connector, err := duckdb.NewConnector(":memory:", nil)
+	require.NoError(t, err)
+	sqlDB := sql.OpenDB(connector)
+	defer sqlDB.Close()
+	dbx := sqlx.NewDb(sqlDB, "duckdb")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := NewDirectWriter(connector, dbx, logger, false)
+
+	// rec.ID is what the API returns to the client; non-string or empty payload _id values must not override it.
+	err = w.WriteBatch(ctx, "id_events", []DirectRecord{
+		{ID: "gen-empty", Timestamp: time.Now().UTC(), Data: []byte(`{"_id":"","v":1}`)},
+		{ID: "gen-num", Timestamp: time.Now().UTC(), Data: []byte(`{"_id":42,"v":2}`)},
+		{ID: "custom", Timestamp: time.Now().UTC(), Data: []byte(`{"_id":"custom","v":3}`)},
+	})
+	require.NoError(t, err)
+
+	var ids []string
+	require.NoError(t, dbx.SelectContext(ctx, &ids, `SELECT _id FROM id_events ORDER BY v`))
+	assert.Equal(t, []string{"gen-empty", "gen-num", "custom"}, ids)
+}
+
 func TestDirectWriterAttachedPostgresIntegration(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")

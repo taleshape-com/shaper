@@ -1603,6 +1603,10 @@ func startAutoMigrateNATSToSQLite(
 	logger *slog.Logger,
 ) (*pendingNATSToSQLiteMigration, error) {
 	logger.Info("Existing NATS data detected; running one-shot migration to direct SQLite (--no-nats)")
+	// Pre-flight: SCHEDULE_ALL is not supported without NATS. Fail before draining anything.
+	if err := core.CheckTasksForDirectMigration(ctx, sqliteDbx, "direct SQLite (--no-nats)"); err != nil {
+		return nil, err
+	}
 	c, err := comms.New(comms.Config{
 		Logger:              logger.WithGroup("nats"),
 		Servers:             cfg.NatsServers,
@@ -1636,6 +1640,12 @@ func startAutoMigrateNATSToSQLite(
 		JWTSecretStatic:          cfg.JWTSecret != "",
 	})
 	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	// Re-check after draining in case pending NATS state messages introduced SCHEDULE_ALL tasks.
+	// The migration marker has not been written yet, so the next start retries cleanly.
+	if err := core.CheckTasksForDirectMigration(ctx, sqliteDbx, "direct SQLite (--no-nats)"); err != nil {
 		c.Close()
 		return nil, err
 	}

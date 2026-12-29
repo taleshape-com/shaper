@@ -392,10 +392,12 @@ func extractRecordValues(rec DirectRecord, columns []ColInfo, encodeComplexAsJSO
 	values := make([]driver.Value, len(columns))
 	for j, col := range columns {
 		if col.ColumnName == ID_COLUMN {
-			if id, exists := jsonData[ID_COLUMN]; exists && id != nil {
-				values[j] = id
-			} else if rec.ID != "" {
+			// rec.ID is the ID returned to the client (a non-empty string _id from the payload, or a
+			// generated one), so prefer it to keep the stored _id consistent with the response.
+			if rec.ID != "" {
 				values[j] = rec.ID
+			} else if id, ok := jsonData[ID_COLUMN].(string); ok && id != "" {
+				values[j] = id
 			} else {
 				values[j] = cuid2.Generate()
 			}
@@ -674,11 +676,61 @@ func DrainPendingNATS(ctx context.Context, nc *nats.Conn, subjectPrefix, streamN
 				})
 			}
 			if err := writer.WriteBatch(ctx, tbl, records); err != nil {
-				return fmt.Errorf("failed to drain NATS ingest records for table %s: %w", tbl, err)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				// Retry one record at a time so a single malformed message cannot block the migration forever.
+				if err := drainRecordsIndividually(ctx, writer, tbl, tblMsgs, records, logger); err != nil {
+					return fmt.Errorf("failed to drain NATS ingest records for table %s: %w", tbl, err)
+				}
+				continue
 			}
 			for _, msg := range tblMsgs {
 				_ = msg.Ack()
 			}
 		}
 	}
+}
+
+// drainRecordsIndividually writes records one by one after a batch write failed. Records that fail are
+// logged and dropped (terminated in NATS). If every record fails and none of the failures are
+// client-safe validation errors, the failure is treated as systemic (e.g. DB unavailable) and returned.
+func drainRecordsIndividually(ctx context.Context, writer *DirectWriter, tbl string, msgs []jetstream.Msg, records []DirectRecord, logger *slog.Logger) error {
+	type failure struct {
+		idx int
+		err error
+	}
+	var failures []failure
+	var lastSystemicErr error
+	clientFailures := 0
+	for i, rec := range records {
+		if err := writer.WriteBatch(ctx, tbl, []DirectRecord{rec}); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			var cse *clientSafeError
+			if errors.As(err, &cse) {
+				clientFailures++
+			} else {
+				lastSystemicErr = err
+			}
+			failures = append(failures, failure{idx: i, err: err})
+			continue
+		}
+		_ = msgs[i].Ack()
+	}
+	if len(failures) == len(records) && clientFailures == 0 && lastSystemicErr != nil {
+		return lastSystemicErr
+	}
+	for _, f := range failures {
+		if logger != nil {
+			logger.Warn("Dropping NATS ingest message that cannot be written during migration",
+				slog.String("table", tbl),
+				slog.String("id", records[f.idx].ID),
+				slog.Any("error", f.err),
+			)
+		}
+		_ = msgs[f.idx].Term()
+	}
+	return nil
 }
