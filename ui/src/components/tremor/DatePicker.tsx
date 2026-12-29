@@ -19,7 +19,7 @@ import {
 } from "@react-stately/datepicker";
 import { RiCalendar2Fill, RiSubtractFill } from "@remixicon/react";
 import { formatDate } from "../../lib/dateUtils";
-import { tv, VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "tailwind-variants/lite";
 
 import { cx, focusInput, focusRing, getUTCDate, hasErrorInput } from "../../lib/utils";
 

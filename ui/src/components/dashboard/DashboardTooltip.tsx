@@ -126,7 +126,7 @@ export const DashboardTooltip: React.FC<DashboardTooltipProps> = ({
           onKeyDown={handleKeyDown}
           className={cx(
             "shaper-tooltip-anchor shaper-tooltip-trigger inline-flex items-center justify-center shrink-0 cursor-pointer rounded-sm text-ctext2 dark:text-dtext2 hover:text-ctext hover:dark:text-dtext transition-colors",
-            "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-cring focus-visible:dark:ring-dring",
+            "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-cprimary focus-visible:dark:ring-dprimary",
             "print:hidden",
             className,
           )}
