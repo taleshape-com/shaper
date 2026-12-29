@@ -151,6 +151,19 @@ func isScheduleQueryCandidate(sqlString string) bool {
 	return isScheduleQueryStart(trimmed)
 }
 
+func execTxStatement(ctx context.Context, tx *sqlx.Tx, sqlString string) error {
+	// Use QueryxContext consistently with executeTaskOnDB (tasks intentionally
+	// execute validated user-authored DuckDB SQL).
+	rows, err := tx.QueryxContext(ctx, sqlString)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+	}
+	return rows.Err()
+}
+
 func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, string, error) {
 	cleanContent := util.StripSQLComments(content)
 	sqls, err := util.SplitSQLQueries(cleanContent)
@@ -214,7 +227,7 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			return err
 		}
 		for _, setupSQL := range appliedSetups {
-			if _, err := tx.ExecContext(ctx, setupSQL); err != nil {
+			if err := execTxStatement(ctx, tx, setupSQL); err != nil {
 				return fmt.Errorf("failed to replay setup statement during schedule detection: %w", err)
 			}
 		}
@@ -263,7 +276,7 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		}
 
 		if isSetup {
-			if _, err := tx.ExecContext(ctx, sqlString); err != nil {
+			if err := execTxStatement(ctx, tx, sqlString); err != nil {
 				if app.Logger != nil {
 					app.Logger.WithGroup("tasks").Debug("Setup statement failed during schedule detection", slog.Any("error", err))
 				}
