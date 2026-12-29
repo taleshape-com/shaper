@@ -10,9 +10,10 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 
@@ -135,7 +136,7 @@ func StreamDashboardPdf(
 		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
 			h, err := header(ctx, headerImage)
 			if err != nil {
-				logger.Warn("failed to load header image for pdf", slog.String("image", headerImage), slog.String("dashboard", dashboardId), slog.Any("error", err))
+				logger.Warn("failed to load header image for pdf", slog.String("image", redactImageURLForLog(headerImage)), slog.String("dashboard", dashboardId), slog.Any("error", err))
 			}
 			res, err := cdp.Call(ctx, t, page.PrintToPDF, page.PrintToPDFParams{
 				PrintBackground:     ptr(true),
@@ -296,7 +297,197 @@ func header(ctx context.Context, imageURL string) (string, error) {
 		return "<span></span>", err
 	}
 
-	return `<img src="` + base64Image + `" style="max-height: 40px; margin-left: 35px; object-fit: contain;" />`, nil
+	return `<img src="` + html.EscapeString(base64Image) + `" style="max-height: 40px; margin-left: 35px; object-fit: contain;" />`, nil
+}
+
+const (
+	maxHeaderImageSize        = 10 << 20 // 10 MB decoded image limit
+	maxHeaderDataURLRawLength = 16 << 20 // 16 MB raw data URL cap before decoding
+)
+
+var allowedHeaderImageMIMETypes = map[string]bool{
+	"image/png":                true,
+	"image/jpeg":               true,
+	"image/gif":                true,
+	"image/webp":               true,
+	"image/svg+xml":            true,
+	"image/avif":               true,
+	"image/bmp":                true,
+	"image/x-icon":             true,
+	"image/vnd.microsoft.icon": true,
+}
+
+func redactImageURLForLog(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= len("data:") && strings.EqualFold(trimmed[:len("data:")], "data:") {
+		if meta, _, ok := strings.Cut(trimmed, ","); ok {
+			if len(meta) > 128 {
+				meta = meta[:128] + "..."
+			}
+			return meta + ",<redacted>"
+		}
+	}
+	if len(trimmed) > 256 {
+		return trimmed[:256] + "..."
+	}
+	return trimmed
+}
+
+func isSafeCharsetToken(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' && c != '.' && c != '+' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeHeaderImageMIMEType(raw string) (string, bool) {
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "", false
+	}
+	return canonicalHeaderImageMIMEType(mediaType)
+}
+
+func canonicalHeaderImageMIMEType(mediaType string) (string, bool) {
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if mediaType == "image/jpg" {
+		mediaType = "image/jpeg"
+	}
+	if !allowedHeaderImageMIMETypes[mediaType] {
+		return "", false
+	}
+	return mediaType, true
+}
+
+// validateImageDataURL validates that raw is a safe base64-encoded image data URL
+// (data:<allowed-image-mime>[;charset=...];base64,<valid-base64>) and returns a canonical
+// re-encoded data URL that cannot break out of an HTML attribute.
+func validateImageDataURL(raw string) (string, error) {
+	if len(raw) > maxHeaderDataURLRawLength {
+		return "", fmt.Errorf("data URL exceeds maximum size")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < len("data:") || !strings.EqualFold(trimmed[:len("data:")], "data:") {
+		return "", fmt.Errorf("invalid data URL prefix")
+	}
+	rest := trimmed[len("data:"):]
+	meta, payload, ok := strings.Cut(rest, ",")
+	if !ok {
+		return "", fmt.Errorf("malformed data URL: missing comma")
+	}
+
+	// Require ;base64 as the final metadata parameter.
+	lastSemi := strings.LastIndex(meta, ";")
+	if lastSemi < 0 || !strings.EqualFold(strings.TrimSpace(meta[lastSemi+1:]), "base64") {
+		return "", fmt.Errorf("data URL must be base64-encoded")
+	}
+	rawMediaType := meta[:lastSemi]
+	parsedType, params, parseErr := mime.ParseMediaType(rawMediaType)
+	if parseErr != nil {
+		return "", fmt.Errorf("invalid media type in data URL")
+	}
+	for k, v := range params {
+		if !strings.EqualFold(k, "charset") {
+			return "", fmt.Errorf("unsupported parameter %q in data URL", k)
+		}
+		if !isSafeCharsetToken(v) {
+			return "", fmt.Errorf("invalid charset parameter in data URL")
+		}
+	}
+	mediaType, ok := canonicalHeaderImageMIMEType(parsedType)
+	if !ok {
+		return "", fmt.Errorf("unsupported image MIME type in data URL")
+	}
+
+	// Strip ASCII whitespace allowed in base64 payloads, reject any other characters via strict decoding.
+	cleanPayload := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, payload)
+	if cleanPayload == "" {
+		return "", fmt.Errorf("empty data URL payload")
+	}
+	// Reject oversized payloads before allocating a full decode buffer.
+	if base64.StdEncoding.DecodedLen(len(cleanPayload)) > maxHeaderImageSize+3 {
+		return "", fmt.Errorf("data URL image exceeds maximum size of %d bytes", maxHeaderImageSize)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(cleanPayload)
+	if err != nil {
+		// Accept unpadded base64 only if strictly valid under RawStdEncoding.
+		if !strings.Contains(cleanPayload, "=") {
+			decoded, err = base64.RawStdEncoding.DecodeString(cleanPayload)
+		}
+		if err != nil {
+			return "", fmt.Errorf("invalid base64 payload in data URL: %w", err)
+		}
+	}
+	if len(decoded) == 0 {
+		return "", fmt.Errorf("empty data URL payload")
+	}
+	if len(decoded) > maxHeaderImageSize {
+		return "", fmt.Errorf("data URL image exceeds maximum size of %d bytes", maxHeaderImageSize)
+	}
+
+	return fmt.Sprintf("data:%s;base64,%s", mediaType, base64.StdEncoding.EncodeToString(decoded)), nil
+}
+
+func resolveFetchedImageMIMEType(headerContentType string, imageURL string, imageData []byte) (string, error) {
+	if strings.TrimSpace(headerContentType) != "" {
+		if mt, ok := normalizeHeaderImageMIMEType(headerContentType); ok {
+			return mt, nil
+		}
+		// Allow generic octet-stream to fall back to sniffing/extension check;
+		// reject explicitly non-image types (e.g. text/html) or malformed headers.
+		mediaType, _, err := mime.ParseMediaType(headerContentType)
+		if err != nil || !strings.EqualFold(mediaType, "application/octet-stream") {
+			return "", fmt.Errorf("unsupported image Content-Type")
+		}
+	}
+
+	detected := http.DetectContentType(imageData)
+	if sniffed, ok := normalizeHeaderImageMIMEType(detected); ok {
+		return sniffed, nil
+	}
+
+	// Only fall back to URL extension when sniffing returned a generic/ambiguous type
+	// (e.g. SVG/AVIF sniffed as text/plain, text/xml, or application/octet-stream),
+	// never for explicitly non-image sniffed payloads like text/html.
+	detectedBase, _, _ := mime.ParseMediaType(detected)
+	switch strings.ToLower(detectedBase) {
+	case "application/octet-stream", "text/plain", "text/xml":
+		if parsed, err := url.Parse(imageURL); err == nil {
+			switch strings.ToLower(path.Ext(parsed.Path)) {
+			case ".jpg", ".jpeg":
+				return "image/jpeg", nil
+			case ".png":
+				return "image/png", nil
+			case ".gif":
+				return "image/gif", nil
+			case ".webp":
+				return "image/webp", nil
+			case ".svg":
+				return "image/svg+xml", nil
+			case ".avif":
+				return "image/avif", nil
+			case ".bmp":
+				return "image/bmp", nil
+			case ".ico":
+				return "image/x-icon", nil
+			}
+		}
+	}
+
+	return "", fmt.Errorf("could not determine supported image Content-Type")
 }
 
 func downloadImageAsBase64(imageURL string) (string, error) {
@@ -304,11 +495,12 @@ func downloadImageAsBase64(imageURL string) (string, error) {
 }
 
 func downloadImageAsBase64WithContext(ctx context.Context, imageURL string) (string, error) {
-	if strings.HasPrefix(imageURL, "data:") {
-		return imageURL, nil
+	trimmedURL := strings.TrimSpace(imageURL)
+	if len(trimmedURL) >= len("data:") && strings.EqualFold(trimmedURL[:len("data:")], "data:") {
+		return validateImageDataURL(trimmedURL)
 	}
 
-	parsed, err := url.Parse(imageURL)
+	parsed, err := url.Parse(trimmedURL)
 	if err != nil {
 		return "", fmt.Errorf("invalid image URL: %w", err)
 	}
@@ -321,7 +513,7 @@ func downloadImageAsBase64WithContext(ctx context.Context, imageURL string) (str
 	client := newSafeHTTPClient(10*time.Second, defaultIPLookup)
 	defer client.CloseIdleConnections()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmedURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to create image request: %w", err)
 	}
@@ -335,29 +527,20 @@ func downloadImageAsBase64WithContext(ctx context.Context, imageURL string) (str
 		return "", fmt.Errorf("failed to fetch image: status %d", resp.StatusCode)
 	}
 
-	const maxImageSize = 10 << 20 // 10 MB
-	imageData, err := io.ReadAll(io.LimitReader(resp.Body, maxImageSize))
+	imageData, err := io.ReadAll(io.LimitReader(resp.Body, maxHeaderImageSize+1))
 	if err != nil {
 		return "", fmt.Errorf("failed to read image data: %w", err)
 	}
+	if len(imageData) == 0 {
+		return "", fmt.Errorf("empty image response")
+	}
+	if len(imageData) > maxHeaderImageSize {
+		return "", fmt.Errorf("image exceeds maximum size of %d bytes", maxHeaderImageSize)
+	}
 
-	// Determine content type from URL extension or response header
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		// Fallback to guessing from file extension
-		ext := strings.ToLower(filepath.Ext(imageURL))
-		switch ext {
-		case ".jpg", ".jpeg":
-			contentType = "image/jpeg"
-		case ".png":
-			contentType = "image/png"
-		case ".gif":
-			contentType = "image/gif"
-		case ".webp":
-			contentType = "image/webp"
-		default:
-			contentType = "image/jpeg" // Default fallback
-		}
+	contentType, err := resolveFetchedImageMIMEType(resp.Header.Get("Content-Type"), trimmedURL, imageData)
+	if err != nil {
+		return "", err
 	}
 
 	// Convert to base64
@@ -387,7 +570,7 @@ func footer(formattedDate string, footerLink string, footerLinkText string) stri
 	}
 	return `
 <div style="font-family: var(--shaper-font), ui-sans-serif, system-ui, sans-serif; font-size:7px; width: 100%; margin: 0 35px; display: flex; justify-content: space-between;">
-	<span style="color: var(--shaper-text-color-secondary);">` + formattedDate + `</span>
+	<span style="color: var(--shaper-text-color-secondary);">` + html.EscapeString(formattedDate) + `</span>
 	` + content + `
 	<span style="color: var(--shaper-text-color-secondary);">
 		<span class="pageNumber"></span>
