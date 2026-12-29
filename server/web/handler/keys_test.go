@@ -163,4 +163,24 @@ func TestKeys_DashboardIDRestriction(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("NoCustomSQL rejects disabled API key permissions", func(t *testing.T) {
+		noSQLApp := *app
+		noSQLApp.NoCustomSQL = true
+		token := createUserToken()
+
+		for _, perm := range []string{"data:query", "dashboard:preview", "unknown:perm"} {
+			req := httptest.NewRequest(http.MethodPost, "/api/keys", bytes.NewReader([]byte(`{"name":"test","permissions":["`+perm+`"]}`)))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			c := newContextWithUser(e, req, rec, token)
+
+			if err := CreateAPIKey(&noSQLApp)(c); err != nil {
+				t.Fatalf("handler failed: %v", err)
+			}
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("expected 400 for permission %q under NoCustomSQL, got %d: %s", perm, rec.Code, rec.Body.String())
+			}
+		}
+	})
 }

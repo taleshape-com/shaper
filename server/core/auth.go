@@ -237,6 +237,9 @@ func ValidateAPIKeyActor(app *App, ctx context.Context, apiKeyID string, dashboa
 	}
 	actor := Actor{Type: ActorAPIKey, ID: apiKeyID}
 	if strings.HasPrefix(dashboardID, TMP_DASHBOARD_PREFIX) {
+		if app.NoCustomSQL {
+			return false
+		}
 		return actor.HasPermission(ctx, app.Sqlite, PermissionGenerateJWT) ||
 			actor.HasPermission(ctx, app.Sqlite, PermissionReadDashboard) ||
 			actor.HasPermission(ctx, app.Sqlite, PermissionQueryData)
@@ -350,6 +353,9 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 		}
 		dashboardID, _ := claims["dashboardId"].(string)
 		if dashboardID == "" {
+			return nil
+		}
+		if app.NoCustomSQL && strings.HasPrefix(dashboardID, TMP_DASHBOARD_PREFIX) {
 			return nil
 		}
 		tokenRev, _ := claims["tokenRev"].(string)

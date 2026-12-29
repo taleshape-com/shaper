@@ -4,7 +4,7 @@ import { z } from "zod";
 import { createFileRoute, isRedirect, Link } from "@tanstack/react-router";
 import { ErrorComponent } from "../components/ErrorComponent";
 import type { ErrorComponentProps } from "@tanstack/react-router";
-import { RiPencilLine, RiFileCopyLine } from "@remixicon/react";
+import { RiPencilLine, RiFileCopyLine, RiCodeSSlashFill } from "@remixicon/react";
 import { Dashboard } from "../components/dashboard";
 import { Helmet } from "react-helmet";
 import { useNavigate } from "@tanstack/react-router";
@@ -182,15 +182,24 @@ function DashboardViewComponent () {
     <MenuTrigger className="-ml-1 mt-0.5 py-[6px] xl:fixed xl:top-1 xl:left-2 xl:ml-0" title={menuTitle}>
       {!isPreview && (
         <>
-          {systemConfig.editEnabled && (
+          {(systemConfig.editEnabled || systemConfig.customSqlEnabled) && (
             <Link
               to="/dashboards/$id/edit"
               params={{ id: params.id }}
               search={() => ({ vars })}
               className="block px-4 py-3 hover:underline"
             >
-              <RiPencilLine className="size-4 inline mr-1.5 mb-1" />
-              Edit Dashboard
+              {systemConfig.editEnabled ? (
+                <>
+                  <RiPencilLine className="size-4 inline mr-1.5 mb-1" />
+                  Edit Dashboard
+                </>
+              ) : (
+                <>
+                  <RiCodeSSlashFill className="size-4 inline mr-1.5 mb-1" />
+                  Test SQL
+                </>
+              )}
             </Link>
           )}
           <div className="mt-6 px-4">

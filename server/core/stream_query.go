@@ -318,6 +318,9 @@ func StreamSQLToCSV(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
+	if app.NoCustomSQL {
+		return fmt.Errorf("custom SQL is disabled")
+	}
 	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
 		return err
 	}
@@ -389,6 +392,9 @@ func StreamSQLToJSON(
 	sqlQuery string,
 	writer io.Writer,
 ) error {
+	if app.NoCustomSQL {
+		return fmt.Errorf("custom SQL is disabled")
+	}
 	if err := ValidateDashboardStatement(app, sqlQuery); err != nil {
 		return err
 	}

@@ -25,6 +25,7 @@ import {
   DialogTitle,
 } from "../components/tremor/Dialog";
 import { SqlEditor } from "../components/SqlEditor";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
 import { PreviewError } from "../components/PreviewError";
 import { TaskResults, TaskResult } from "../components/TaskResults";
 import { RelativeDate } from "../components/RelativeDate";
@@ -59,12 +60,16 @@ export const Route = createFileRoute("/tasks/$id")({
 
 function TaskEdit () {
   const systemConfig = getSystemConfig();
+  const canRunTask = systemConfig.editEnabled && systemConfig.customSqlEnabled;
   const { id } = Route.useParams();
   const task = Route.useLoaderData();
   const queryApi = useQueryApi();
   const navigate = useNavigate();
   const router = useRouter();
   const [editorQuery, setEditorQuery] = useState(() => {
+    if (!systemConfig.editEnabled) {
+      return task.content;
+    }
     const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges(id, "task") : null;
     return (unsavedContent && unsavedContent !== task.content) ? unsavedContent : task.content;
   });
@@ -75,9 +80,13 @@ function TaskEdit () {
   if (id !== prevId || task.content !== prevTaskContent) {
     setPrevId(id);
     setPrevTaskContent(task.content);
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges(id, "task") : null;
-    const initialContent = (unsavedContent && unsavedContent !== task.content) ? unsavedContent : task.content;
-    setEditorQuery(initialContent);
+    if (!systemConfig.editEnabled) {
+      setEditorQuery(task.content);
+    } else {
+      const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges(id, "task") : null;
+      const initialContent = (unsavedContent && unsavedContent !== task.content) ? unsavedContent : task.content;
+      setEditorQuery(initialContent);
+    }
   }
   const [saving, setSaving] = useState(false);
   const [taskData, setTaskData] = useState<TaskResult | undefined>(undefined);
@@ -96,6 +105,9 @@ function TaskEdit () {
   }, [id, task.name, task.path, addRecentApp]);
 
   const handleRun = useCallback(async () => {
+    if (!canRunTask) {
+      return;
+    }
     setPreviewError(null);
     setIsPreviewLoading(true);
     try {
@@ -114,7 +126,7 @@ function TaskEdit () {
     } finally {
       setIsPreviewLoading(false);
     }
-  }, [queryApi, editorQuery, navigate]);
+  }, [queryApi, editorQuery, navigate, canRunTask]);
 
   const handleQueryChange = useCallback((value: string | undefined) => {
     const newQuery = value || "";
@@ -228,8 +240,8 @@ function TaskEdit () {
       </Helmet>
 
       <div className="h-dvh flex flex-col">
-        <div className="h-[42dvh] flex flex-col overflow-y-hidden max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none">
-          <div className="flex items-center p-2 border-b border-cb dark:border-none">
+        <ResizableEditorPane resizable={canRunTask}>
+          <div className="flex items-center p-2 border-b border-cb dark:border-none shrink-0">
             <MenuTrigger className="pr-2">
               <div className="px-4">
                 {task.nextRunType === "init" ? (
@@ -375,23 +387,25 @@ function TaskEdit () {
                   </Tooltip>
                 </>
               )}
-              <Tooltip
-                showArrow={false}
-                asChild
-                content={`Press ${isMac() ? "⌘" : "Ctrl"} + Enter to run`}
-              >
-                <Button
-                  onClick={handleRun}
-                  disabled={isPreviewLoading}
-                  isLoading={isPreviewLoading}
+              {canRunTask && (
+                <Tooltip
+                  showArrow={false}
+                  asChild
+                  content={`Press ${isMac() ? "⌘" : "Ctrl"} + Enter to run`}
                 >
-                  Run
-                </Button>
-              </Tooltip>
+                  <Button
+                    onClick={handleRun}
+                    disabled={isPreviewLoading}
+                    isLoading={isPreviewLoading}
+                  >
+                    Run
+                  </Button>
+                </Tooltip>
+              )}
             </div>
           </div>
 
-          <div className="flex-grow">
+          <div className="flex-grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
@@ -399,17 +413,19 @@ function TaskEdit () {
               readOnly={!systemConfig.editEnabled}
             />
           </div>
-        </div>
+        </ResizableEditorPane>
 
-        <div className="flex-grow overflow-y-auto relative">
-          {previewError && (
-            <PreviewError>{previewError}</PreviewError>
-          )}
-          <TaskResults
-            data={taskData}
-            loading={isPreviewLoading}
-          />
-        </div>
+        {canRunTask && (
+          <div className="flex-grow min-h-0 overflow-y-auto relative">
+            {previewError && (
+              <PreviewError>{previewError}</PreviewError>
+            )}
+            <TaskResults
+              data={taskData}
+              loading={isPreviewLoading}
+            />
+          </div>
+        )}
       </div>
 
       <Dialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog}>

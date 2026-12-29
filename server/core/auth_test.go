@@ -598,6 +598,24 @@ func TestStateAwareValidationGuards(t *testing.T) {
 			"dashboardId": "dash-1",
 			"tokenRev":    ComputeAPITokenRevision("rotated-different-token-value"),
 		}))
+
+		// Reject apiToken JWT for temporary dashboard when NoCustomSQL is enabled
+		appNoCustomSQL := &App{
+			LoginRequired: true,
+			APIToken:      tokenVal,
+			NoCustomSQL:   true,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(appNoCustomSQL, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": TMP_DASHBOARD_PREFIX + "123",
+			"tokenRev":    rev,
+		}))
+		assert.NotNil(t, ValidateJWTClaims(appNoCustomSQL, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    rev,
+		}))
 	})
 
 	t.Run("ActorAPIToken has all permissions without DB lookup", func(t *testing.T) {

@@ -422,3 +422,24 @@ func TestValidateScopedTokenBlocksBypassAndLeaks(t *testing.T) {
 		t.Fatalf("enable_profiling created path on filesystem: %v", err)
 	}
 }
+
+func TestValidate_NoCustomSQL(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+	app.NoCustomSQL = true
+
+	req := httptest.NewRequest(http.MethodPost, "/api/validate", bytes.NewReader([]byte(`{"type":"dashboard","sql":"SELECT 1"}`)))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	c := newContextWithUser(e, req, rec, createUserToken())
+
+	if err := Validate(app)(c); err != nil {
+		t.Fatalf("handler failed: %v", err)
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 when NoCustomSQL=true, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Custom SQL is disabled") {
+		t.Errorf("expected Custom SQL is disabled error, got: %s", rec.Body.String())
+	}
+}

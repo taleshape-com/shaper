@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -45,13 +44,13 @@ func StreamDashboardPdf(
 	jwtToken *jwt.Token,
 	noChromeSandbox bool,
 ) error {
-	opts := append(
-		chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.WindowSize(int(BROWSER_WIDTH), int(BROWSER_HEIGHT)),
-	)
-	if noChromeSandbox {
-		opts = append(opts, chromedp.NoSandbox)
+	proxy, err := startSSRFProxy(ctx, baseUrl, logger)
+	if err != nil {
+		return fmt.Errorf("failed to start pdf export proxy: %w", err)
 	}
+	defer proxy.Close()
+
+	opts := chromeAllocOptions(int(BROWSER_WIDTH), int(BROWSER_HEIGHT), proxy.Addr(), noChromeSandbox)
 	allocCtx, cancel := chromedp.NewExecAllocator(ctx, opts...)
 	defer cancel()
 	ctx, cancel = chromedp.NewContext(allocCtx)
@@ -135,7 +134,7 @@ func StreamDashboardPdf(
 			});
 		`),
 		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
-			h, err := header(headerImage)
+			h, err := header(ctx, headerImage)
 			if err != nil {
 				logger.Warn("failed to load header image for pdf", slog.String("image", redactImageURLForLog(headerImage)), slog.String("dashboard", dashboardId), slog.Any("error", err))
 			}
@@ -179,13 +178,13 @@ func StreamDashboardPng(
 	jwtToken *jwt.Token,
 	noChromeSandbox bool,
 ) error {
-	opts := append(
-		chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.WindowSize(int(PNG_BROWSER_WIDTH), int(BROWSER_HEIGHT)),
-	)
-	if noChromeSandbox {
-		opts = append(opts, chromedp.NoSandbox)
+	proxy, err := startSSRFProxy(ctx, baseUrl, logger)
+	if err != nil {
+		return fmt.Errorf("failed to start png export proxy: %w", err)
 	}
+	defer proxy.Close()
+
+	opts := chromeAllocOptions(int(PNG_BROWSER_WIDTH), int(BROWSER_HEIGHT), proxy.Addr(), noChromeSandbox)
 	allocCtx, cancel := chromedp.NewExecAllocator(ctx, opts...)
 	defer cancel()
 	ctx, cancel = chromedp.NewContext(allocCtx)
@@ -287,88 +286,18 @@ func StreamDashboardPng(
 	return err
 }
 
-func header(imageURL string) (string, error) {
+func header(ctx context.Context, imageURL string) (string, error) {
 	if imageURL == "" {
 		return "<span></span>", nil
 	}
 
 	// Download and convert image to base64 data URL
-	base64Image, err := downloadImageAsBase64(imageURL)
+	base64Image, err := downloadImageAsBase64WithContext(ctx, imageURL)
 	if err != nil {
 		return "<span></span>", err
 	}
 
 	return `<img src="` + html.EscapeString(base64Image) + `" style="max-height: 40px; margin-left: 35px; object-fit: contain;" />`, nil
-}
-
-// isPrivateOrReservedIP checks if an IP address is in a private, loopback,
-// link-local, or other reserved range that should not be accessed via SSRF.
-func isPrivateOrReservedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	// Loopback (127.0.0.0/8, ::1)
-	if ip.IsLoopback() {
-		return true
-	}
-	// Link-local unicast (169.254.0.0/16, fe80::/10) - includes cloud metadata endpoints
-	if ip.IsLinkLocalUnicast() {
-		return true
-	}
-	// Link-local multicast
-	if ip.IsLinkLocalMulticast() {
-		return true
-	}
-	// Private networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7)
-	if ip.IsPrivate() {
-		return true
-	}
-	// Unspecified (0.0.0.0, ::)
-	if ip.IsUnspecified() {
-		return true
-	}
-	return false
-}
-
-// validateImageURLHost resolves the hostname and checks that none of the
-// resolved IPs are private or reserved. Returns an error if the URL is unsafe.
-func validateImageURLHost(imageURL string) error {
-	parsed, err := url.Parse(imageURL)
-	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
-	}
-
-	host := parsed.Hostname()
-	if host == "" {
-		return fmt.Errorf("missing hostname")
-	}
-
-	// Check if host is already an IP address
-	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateOrReservedIP(ip) {
-			return fmt.Errorf("private or reserved IP address not allowed: %s", ip)
-		}
-		return nil
-	}
-
-	// Resolve hostname to IP addresses
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return fmt.Errorf("failed to resolve hostname: %w", err)
-	}
-
-	if len(ips) == 0 {
-		return fmt.Errorf("hostname resolved to no addresses")
-	}
-
-	// Check all resolved IPs - reject if any are private/reserved
-	for _, ip := range ips {
-		if isPrivateOrReservedIP(ip) {
-			return fmt.Errorf("hostname resolves to private or reserved IP address: %s", ip)
-		}
-	}
-
-	return nil
 }
 
 const (
@@ -562,6 +491,10 @@ func resolveFetchedImageMIMEType(headerContentType string, imageURL string, imag
 }
 
 func downloadImageAsBase64(imageURL string) (string, error) {
+	return downloadImageAsBase64WithContext(context.Background(), imageURL)
+}
+
+func downloadImageAsBase64WithContext(ctx context.Context, imageURL string) (string, error) {
 	trimmedURL := strings.TrimSpace(imageURL)
 	if len(trimmedURL) >= len("data:") && strings.EqualFold(trimmedURL[:len("data:")], "data:") {
 		return validateImageDataURL(trimmedURL)
@@ -575,20 +508,16 @@ func downloadImageAsBase64(imageURL string) (string, error) {
 		return "", fmt.Errorf("unsupported image URL scheme: %s", parsed.Scheme)
 	}
 
-	// Validate that the URL doesn't point to a private/reserved IP (SSRF protection)
-	if err := validateImageURLHost(trimmedURL); err != nil {
-		return "", fmt.Errorf("URL validation failed: %w", err)
-	}
+	// Fetch through a DNS-pinning SSRF-safe HTTP client that validates all
+	// resolved IPs and dials the validated IP literal directly (preventing DNS rebinding).
+	client := newSafeHTTPClient(10*time.Second, defaultIPLookup)
+	defer client.CloseIdleConnections()
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		// Disable redirects to prevent SSRF via redirect to internal IPs
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmedURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to create image request: %w", err)
 	}
-
-	resp, err := client.Get(trimmedURL)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch image: %w", err)
 	}

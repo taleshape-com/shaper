@@ -3,6 +3,7 @@
 package pdf
 
 import (
+	"context"
 	"net"
 	"strings"
 	"testing"
@@ -135,7 +136,7 @@ func TestValidateImageDataURL_AndHeaderInjection(t *testing.T) {
 				assert.NoError(t, err)
 				assert.Equal(t, tc.want, got)
 
-				h, err := header(tc.in)
+				h, err := header(context.Background(), tc.in)
 				assert.NoError(t, err)
 				assert.Contains(t, h, `<img src="`+tc.want+`"`)
 			})
@@ -164,7 +165,7 @@ func TestValidateImageDataURL_AndHeaderInjection(t *testing.T) {
 		}
 		for _, tc := range malicious {
 			t.Run(tc.name, func(t *testing.T) {
-				h, err := header(tc.in)
+				h, err := header(context.Background(), tc.in)
 				assert.Error(t, err)
 				assert.Equal(t, "<span></span>", h)
 				assert.NotContains(t, h, "INJECTED")

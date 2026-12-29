@@ -60,7 +60,7 @@ func DeployOnStartup(ctx context.Context, app *core.App, deployDir string) error
 	}
 
 	actorStr := actor.String()
-	ops := buildStartupDeployOperations(localApps, remoteApps, actorStr, app.NoEdit, logger)
+	ops := buildStartupDeployOperations(localApps, remoteApps, actorStr, app.NoEdit || app.NoCustomSQL, logger)
 	if len(ops) == 0 {
 		logger.Info("Startup deploy: no changes detected; apps up to date", slog.String("dir", deployDir))
 		return nil
@@ -152,7 +152,7 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, credentialsF
 		}
 	}
 
-	if !systemCfg.NoEdit() {
+	if !systemCfg.NoEdit() && !systemCfg.NoCustomSQL() {
 		if err := ensureRemoteFreshness(remoteApps, localApps, client.Actor()); err != nil {
 			return err
 		}
