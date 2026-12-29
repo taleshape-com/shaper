@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+
+	_ "github.com/duckdb/duckdb-go/v2"
+	"github.com/jmoiron/sqlx"
+	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nrednav/cuid2"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	_ "modernc.org/sqlite"
+)
+
+func setupDirectSQLiteApp(t *testing.T) *App {
+	t.Helper()
+	dbName := cuid2.Generate()
+	sdb, err := sqlx.Open("sqlite", fmt.Sprintf("file:%s?mode=memory&cache=shared", dbName))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sdb.Close() })
+	require.NoError(t, InitStateDB(sdb))
+
+	ddb, err := sqlx.Open("duckdb", ":memory:")
+	require.NoError(t, err)
+	ddb.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = ddb.Close() })
+	internalDBName, err := initDuckDB(ddb)
+	require.NoError(t, err)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := &App{
+		Name:              "test",
+		NodeID:            "node-" + cuid2.Generate(),
+		StateBackend:      StateBackendSQLite,
+		Sqlite:            sdb,
+		DuckDB:            ddb,
+		DuckDBDSN:         ":memory:",
+		InternalDBName:    internalDBName,
+		Logger:            logger,
+		JWTExp:            15 * time.Minute,
+		SessionExp:        24 * time.Hour,
+		InviteExp:         7 * 24 * time.Hour,
+		TmpDashboardsTTL:  time.Hour,
+		DownloadsTTL:      10 * time.Minute,
+		AuditLogRetention: DefaultAuditLogRetention,
+		TaskTimers:        make(map[string]*time.Timer),
+	}
+	require.NoError(t, app.InitDirect())
+	t.Cleanup(func() { app.Close() })
+	return app
+}
+
+func TestDirectSQLiteFullLifecycleAndAuditRedaction(t *testing.T) {
+	app := setupDirectSQLiteApp(t)
+	ctx := context.Background()
+
+	// 1. Initial admin user setup + auto-generated JWT secret
+	adminID, err := CreateAdminUser(app, ctx, "admin@example.com", "super-secret-password", "Admin")
+	require.NoError(t, err)
+	assert.NotEmpty(t, adminID)
+	assert.True(t, app.IsLoginRequired())
+	assert.NotEmpty(t, app.GetJWTSecret())
+
+	// Second initial admin setup must fail
+	_, err = CreateAdminUser(app, ctx, "other@example.com", "other-pass", "Other")
+	assert.ErrorIs(t, err, ErrUserSetupCompleted)
+
+	// Login & session
+	sessionToken, err := Login(app, ctx, "admin@example.com", "super-secret-password")
+	require.NoError(t, err)
+	assert.NotEmpty(t, sessionToken)
+
+	actorCtx := ContextWithActor(ctx, &Actor{Type: ActorUser, ID: adminID})
+
+	// 2. Invite + claim + cannot delete last user -> then delete one
+	inv, err := CreateInvite(app, actorCtx, "user2@example.com")
+	require.NoError(t, err)
+	user2ID, err := ClaimInvite(app, ctx, inv.Code, "User Two", "second-secret-password")
+	require.NoError(t, err)
+	assert.NotEmpty(t, user2ID)
+
+	// Claiming same invite again fails
+	_, err = ClaimInvite(app, ctx, inv.Code, "Dup", "dup-pass")
+	assert.Error(t, err)
+
+	// 3. API keys
+	keyID, rawKey, err := CreateAPIKey(app, actorCtx, "ci-key", []string{PermissionDeploy, PermissionReadDashboard})
+	require.NoError(t, err)
+	ok, err := ValidateAPIKey(app.Sqlite, ctx, rawKey)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	require.NoError(t, UpdateAPIKeyPermissions(app, actorCtx, keyID, []string{PermissionReadDashboard}))
+	require.NoError(t, DeleteAPIKey(app, actorCtx, keyID))
+
+	// 4. Nested folders & dashboards
+	rootFolder, err := CreateFolder(app, actorCtx, CreateFolderRequest{Name: "Analytics", Path: "/"})
+	require.NoError(t, err)
+	subFolder, err := CreateFolder(app, actorCtx, CreateFolderRequest{Name: "Sales", Path: "/Analytics"})
+	require.NoError(t, err)
+
+	dashID, err := CreateDashboard(app, actorCtx, "Revenue", "SELECT 1 AS rev", "/Analytics/Sales", false, "")
+	require.NoError(t, err)
+	require.NoError(t, SaveDashboardVisibility(app, actorCtx, dashID, "password-protected"))
+	require.NoError(t, SaveDashboardPassword(app, actorCtx, dashID, "dash-secret-pw"))
+	verified, err := VerifyDashboardPassword(app, ctx, dashID, "dash-secret-pw")
+	require.NoError(t, err)
+	assert.True(t, verified)
+
+	// ListApps with Offset without Limit (SQLite LIMIT -1 OFFSET ?)
+	appsResp, err := ListApps(app, actorCtx, ListAppsOptions{IncludeSubfolders: true, Offset: 0})
+	require.NoError(t, err)
+	assert.NotEmpty(t, appsResp.Apps)
+
+	// Temporary dashboard KV + TTL
+	tmpID, err := CreateDashboard(app, actorCtx, "Tmp", "SELECT 42", "/", true, "")
+	require.NoError(t, err)
+	tmpDash, err := GetDashboardInfo(app, actorCtx, tmpID)
+	require.NoError(t, err)
+	assert.Equal(t, "SELECT 42", tmpDash.Content)
+
+	// Delete nested folder cascades dashboard
+	require.NoError(t, DeleteFolder(app, actorCtx, rootFolder.ID))
+	_ = subFolder
+	_, err = GetDashboardInfo(app, actorCtx, dashID)
+	assert.ErrorIs(t, err, ErrDashboardNotFound)
+
+	// 5. Verify audit_log captured events AND stripped all secrets
+	type auditRow struct {
+		Action  string `db:"action"`
+		Payload string `db:"payload"`
+	}
+	var auditRows []auditRow
+	require.NoError(t, app.Sqlite.SelectContext(ctx, &auditRows, `SELECT action, payload FROM audit_log ORDER BY id ASC`))
+	require.NotEmpty(t, auditRows)
+
+	for _, row := range auditRows {
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal([]byte(row.Payload), &parsed), "invalid json for %s", row.Action)
+		for _, forbidden := range []string{"passwordHash", "hash", "salt", "codeHash", "code", "password"} {
+			_, has := parsed[forbidden]
+			assert.False(t, has, "audit_log for %s must not contain sensitive field %q", row.Action, forbidden)
+		}
+	}
+
+	// 6. Verify SCHEDULE_ALL is rejected in --no-nats mode
+	_, err = CreateTask(app, actorCtx, "bad-all", "SELECT INTERVAL '1 minute'::SCHEDULE_ALL; SELECT 1;", "/", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "SCHEDULE_ALL")
+
+	// 7. Verify KV TTL expiration and cleanup
+	require.NoError(t, dbKVPut(ctx, app.Sqlite, KVBucketDownloads, "expired-key", []byte("val"), 5*time.Millisecond))
+	time.Sleep(15 * time.Millisecond)
+	_, err = app.KVGet(ctx, KVBucketDownloads, "expired-key")
+	assert.ErrorIs(t, err, ErrKVKeyNotFound)
+	deleted, err := CleanupExpiredKV(ctx, app.Sqlite)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted)
+}
+
+func TestPostgresTaskWriteGuard(t *testing.T) {
+	ddb, err := sqlx.Open("duckdb", ":memory:")
+	require.NoError(t, err)
+	defer ddb.Close()
+	ddb.SetMaxOpenConns(1)
+	dbName, err := initDuckDB(ddb)
+	require.NoError(t, err)
+
+	pgApp := &App{
+		StateBackend:   StateBackendPostgres,
+		DuckDB:         ddb,
+		DuckDBDSN:      ":memory:",
+		InternalDBName: dbName,
+	}
+	ctx := context.Background()
+
+	// Blocked: writing to local :memory: DuckDB in non-init tasks (including bypass attempts)
+	blocked := []string{
+		"CREATE TABLE local_tbl (id INT);",
+		"CREATE OR REPLACE VIEW local_view AS SELECT 1;",
+		"CREATE RECURSIVE VIEW rec_v(n) AS SELECT 1;",
+		"CREATE INDEX idx_local ON local_tbl(id);",
+		"INSERT INTO local_tbl VALUES (1);",
+		"UPDATE local_tbl SET id = 2;",
+		"DELETE FROM local_tbl WHERE id = 1;",
+		"DROP TABLE local_tbl;",
+		"ALTER TABLE local_tbl ADD COLUMN x INT;",
+		"TRUNCATE TABLE local_tbl;",
+		"COPY local_tbl FROM 's3://bucket/in.parquet';",
+		"EXPLAIN ANALYZE CREATE TABLE sneaky_tbl (id INT);",
+		"CREATE TABLE memory.main.local_tbl (id INT);",
+		"CREATE SCHEMA sneaky; CREATE TABLE sneaky.local_tbl (id INT);",
+		"USE main; CREATE TABLE sneaky_use (id INT);",
+		"USE unknown_schema; CREATE TABLE sneaky_use2 (id INT);",
+		"ATTACH '/tmp/evil.duckdb' AS local_ext; CREATE TABLE local_ext.main.t (id INT);",
+		"ATTACH ':memory:' AS mem2; CREATE TABLE mem2.t (id INT);",
+		"ATTACH '/tmp/evil.sqlite' AS sqldb (TYPE SQLITE);",
+		"WITH cte AS (SELECT 1 AS a) INSERT INTO local_tbl SELECT a FROM cte;",
+	}
+	for _, sql := range blocked {
+		err := ValidateTaskContentForBackend(pgApp, ctx, sql, "single")
+		assert.Error(t, err, "expected local DuckDB write to be rejected: %s", sql)
+	}
+
+	// Allowed: TEMP tables, remote catalogs attached in task, USE remote, CREATE SECRET, COPY TO S3, init tasks
+	allowed := []struct {
+		sql          string
+		scheduleType string
+	}{
+		{"CREATE TEMP TABLE staging AS SELECT 1 AS a; SELECT * FROM staging;", "single"},
+		{"CREATE TEMPORARY VIEW tmp_v AS SELECT 1;", "single"},
+		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); INSERT INTO pgdb.summary SELECT 1;", "single"},
+		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); CREATE TABLE pgdb.public.summary (id INT);", "single"},
+		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); USE pgdb; CREATE TABLE summary (id INT); INSERT INTO summary VALUES (1);", "single"},
+		{"CREATE OR REPLACE SECRET s3_sec (TYPE S3, KEY_ID 'a', SECRET 'b');", "single"},
+		{"COPY (SELECT 1) TO 's3://bucket/out.parquet' (FORMAT parquet);", "single"},
+		{"SELECT 'init'::SCHEDULE; CREATE OR REPLACE VIEW my_view AS SELECT 1;", "init"},
+	}
+	for _, tc := range allowed {
+		err := ValidateTaskContentForBackend(pgApp, ctx, tc.sql, tc.scheduleType)
+		assert.NoError(t, err, "expected statement to be allowed: %s", tc.sql)
+	}
+
+	// Remote DuckDB DSN (e.g. MotherDuck) allows unqualified writes
+	mdApp := &App{
+		StateBackend: StateBackendPostgres,
+		DuckDB:       ddb,
+		DuckDBDSN:    "md:my_analytics",
+	}
+	assert.NoError(t, ValidateTaskContentForBackend(mdApp, ctx, "CREATE TABLE md_tbl (id INT);", "single"))
+
+	// SCHEDULE_ALL is rejected in Postgres mode (both via scheduleType and via VALUES/FROM syntax)
+	err = ValidateTaskContentForBackend(pgApp, ctx, "SELECT 1;", "all")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "SCHEDULE_ALL")
+	err = ValidateTaskContentForBackend(pgApp, ctx, "VALUES (INTERVAL '1m'::SCHEDULE_ALL);", "single")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "SCHEDULE_ALL")
+	// Comment mentioning SCHEDULE_ALL must not false-positive
+	assert.NoError(t, ValidateTaskContentForBackend(pgApp, ctx, "-- do not use SCHEDULE_ALL\nSELECT 1;", "single"))
+}
+
+func TestNATSToSQLiteMigrationAndSplitBrainGuard(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	// Start an embedded NATS server with JetStream
+	ns, err := natsserver.NewServer(&natsserver.Options{
+		JetStream:              true,
+		DisableJetStreamBanner: true,
+		StoreDir:               tmpDir,
+		DontListen:             true,
+		NoSigs:                 true,
+	})
+	require.NoError(t, err)
+	ns.Start()
+	require.True(t, ns.ReadyForConnections(5*time.Second))
+	defer func() {
+		ns.Shutdown()
+		ns.WaitForShutdown()
+	}()
+
+	nc, err := nats.Connect(ns.ClientURL(), nats.InProcessServer(ns))
+	require.NoError(t, err)
+	defer nc.Close()
+
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+
+	// Populate NATS state stream + config KV (simulating a pre-migration NATS Shaper instance)
+	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:     "shaper-state",
+		Subjects: []string{"shaper.state.>"},
+		Storage:  jetstream.FileStorage,
+	})
+	require.NoError(t, err)
+
+	cfgKV, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: "shaper-config",
+	})
+	require.NoError(t, err)
+	_, err = cfgKV.Put(ctx, CONFIG_KEY_JWT_SECRET, []byte("original-nats-jwt-secret-1234567890"))
+	require.NoError(t, err)
+
+	// Publish a create_user and create_dashboard event to NATS that haven't been consumed by SQLite yet
+	userPayload, _ := json.Marshal(CreateUserPayload{
+		ID:           "u-migrated",
+		Email:        "migrated@example.com",
+		Name:         "Migrated Admin",
+		PasswordHash: "$2a$10$secretbcryptvalue",
+		Timestamp:    time.Now().UTC(),
+	})
+	_, err = js.Publish(ctx, "shaper.state.create_user", userPayload)
+	require.NoError(t, err)
+
+	dashPayload, _ := json.Marshal(CreateDashboardPayload{
+		ID:        "d-migrated",
+		Timestamp: time.Now().UTC(),
+		Path:      "/",
+		Name:      "Migrated Dashboard",
+		Content:   "SELECT 1;",
+		CreatedBy: "user:u-migrated",
+	})
+	_, err = js.Publish(ctx, "shaper.state.create_dashboard", dashPayload)
+	require.NoError(t, err)
+
+	// Open empty SQLite DB and run DrainNATSToSQLite
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	kvHandle, err := DrainNATSToSQLite(ctx, nc, sdb, NATSDrainConfig{
+		Logger:                   logger,
+		NodeID:                   "node-mig",
+		TargetBackend:            StateBackendSQLite,
+		StateStreamName:          "shaper-state",
+		StateSubjectPrefix:       "shaper.state.",
+		TaskResultsStreamName:    "shaper-task-results",
+		TaskResultsSubjectPrefix: "shaper.task-results.",
+		ConfigKVBucketName:       "shaper-config",
+		AuditLogRetention:        DefaultAuditLogRetention,
+	})
+	require.NoError(t, err)
+	require.NoError(t, MarkDBMigratedFromNATS(ctx, sdb, StateBackendSQLite, "node-mig"))
+	require.NoError(t, WriteNATSMigratedMarker(ctx, kvHandle, StateBackendSQLite, "node-mig", logger))
+
+	// Verify state was drained into SQLite
+	var userEmail string
+	require.NoError(t, sdb.Get(&userEmail, `SELECT email FROM users WHERE id = 'u-migrated'`))
+	assert.Equal(t, "migrated@example.com", userEmail)
+
+	var dashName string
+	require.NoError(t, sdb.Get(&dashName, `SELECT name FROM apps WHERE id = 'd-migrated'`))
+	assert.Equal(t, "Migrated Dashboard", dashName)
+
+	// Verify JWT secret was preserved
+	secretEntry, err := dbKVGet(ctx, sdb, KVBucketConfig, CONFIG_KEY_JWT_SECRET)
+	require.NoError(t, err)
+	assert.Equal(t, "original-nats-jwt-secret-1234567890", string(secretEntry.Value))
+
+	// Verify audit_log imported events with secrets stripped
+	var auditPayloads []string
+	require.NoError(t, sdb.Select(&auditPayloads, `SELECT payload FROM audit_log`))
+	assert.Len(t, auditPayloads, 2)
+	for _, p := range auditPayloads {
+		assert.NotContains(t, p, "secretbcryptvalue")
+	}
+
+	// Verify DB marker is set
+	assert.True(t, IsDBMigratedFromNATS(ctx, sdb))
+
+	// Verify NATS split-brain guard refuses NATS-mode startup now
+	err = CheckNATSMigrated(ctx, cfgKV)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already been migrated to sqlite")
+}

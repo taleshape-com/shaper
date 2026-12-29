@@ -3,6 +3,7 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"math"
@@ -104,7 +105,7 @@ func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 func SetAPIKeyActor(app *core.App, contextKey string) func(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			if !app.LoginRequired {
+			if !app.SyncLoginRequired(c.Request().Context()) {
 				actor := &core.Actor{
 					Type: core.ActorNoAuth,
 				}
@@ -383,7 +384,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 			}
 			token, err := jwt.Parse(
 				tokenString,
-				GetJWTKeyfunc(app),
+				getJWTKeyfuncWithContext(app, c.Request().Context()),
 				jwt.WithValidMethods([]string{echojwt.AlgorithmHS256}),
 				jwt.WithExpirationRequired(),
 			)
@@ -400,8 +401,8 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	)
 
 	keyAuthConfig := middleware.KeyAuthConfig{
-		Skipper: func(echo.Context) bool {
-			return !app.LoginRequired
+		Skipper: func(c echo.Context) bool {
+			return !app.SyncLoginRequired(c.Request().Context())
 		},
 		KeyLookup:  "header:" + echo.HeaderAuthorization,
 		AuthScheme: "Bearer",
@@ -564,7 +565,7 @@ func jwtOrAPIKeyMiddleware(app *core.App, jwtMiddleware echo.MiddlewareFunc, set
 		apiKeyChain := keyAuthMiddleware(apiKeyActorMid(next))
 		return func(c echo.Context) error {
 			token := extractAuthorizationToken(c)
-			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || core.ValidateAPIToken(app, token) || (!app.LoginRequired && token == "") {
+			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || core.ValidateAPIToken(app, token) || (!app.SyncLoginRequired(c.Request().Context()) && token == "") {
 				return apiKeyChain(c)
 			}
 			return jwtChain(c)
@@ -586,10 +587,18 @@ func extractAuthorizationToken(c echo.Context) string {
 
 // We overide the Keyfunc handler to handle if our JWT secret changes
 func GetJWTKeyfunc(app *core.App) jwt.Keyfunc {
+	return getJWTKeyfuncWithContext(app, context.Background())
+}
+
+func getJWTKeyfuncWithContext(app *core.App, ctx context.Context) jwt.Keyfunc {
 	return func(token *jwt.Token) (any, error) {
 		if token.Method.Alg() != echojwt.AlgorithmHS256 {
 			return nil, &echojwt.TokenError{Token: token, Err: fmt.Errorf("unexpected jwt signing method=%v", token.Header["alg"])}
 		}
-		return app.JWTSecret, nil
+		key, err := app.GetJWTSigningKey(ctx)
+		if err != nil {
+			return nil, &echojwt.TokenError{Token: token, Err: err}
+		}
+		return key, nil
 	}
 }

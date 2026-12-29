@@ -104,16 +104,17 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			folderIDFilter = "WHERE a.folder_id IS NULL"
 		} else {
 			folderIDFilter = `WHERE a.folder_id = (
-			WITH RECURSIVE folder_path(id, parent_folder_id, name, path) AS (
-				SELECT id, parent_folder_id, name, '/' || name || '/' as path
+			WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
+				SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
 				FROM folders
 				WHERE parent_folder_id IS NULL
 
 				UNION ALL
 
-				SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path
+				SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
 				FROM folders f
 				JOIN folder_path fp ON f.parent_folder_id = fp.id
+				WHERE fp.depth < 100
 			)
 			SELECT id FROM folder_path WHERE path = ?
 		)`
@@ -154,7 +155,11 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			paginationClause = " LIMIT ?"
 		}
 	} else if opts.Offset > 0 {
-		paginationClause = " LIMIT -1 OFFSET ?"
+		if IsPostgresDB(app.Sqlite) {
+			paginationClause = " OFFSET ?"
+		} else {
+			paginationClause = " LIMIT -1 OFFSET ?"
+		}
 	}
 
 	// Special handling for search queries - use simpler query with relevance ordering
@@ -165,16 +170,17 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			typeFilter = " AND a.type = 'dashboard'"
 		}
 		querySearch := fmt.Sprintf(`
-			WITH RECURSIVE folder_path(id, parent_folder_id, name, path) AS (
-				SELECT id, parent_folder_id, name, '/' || name || '/' as path
+			WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
+				SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
 				FROM folders
 				WHERE parent_folder_id IS NULL
 
 				UNION ALL
 
-				SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path
+				SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
 				FROM folders f
 				JOIN folder_path fp ON f.parent_folder_id = fp.id
+				WHERE fp.depth < 100
 			),
 			ranked AS (
 				SELECT
@@ -224,7 +230,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			searchArgs = append(searchArgs, opts.Offset)
 		}
 
-		err := app.Sqlite.SelectContext(ctx, &dbApps, querySearch, searchArgs...)
+		err := app.Sqlite.SelectContext(ctx, &dbApps, app.Sqlite.Rebind(querySearch), searchArgs...)
 		if err != nil {
 			return api.AppsResponse{}, fmt.Errorf("error listing apps: %w", err)
 		}
@@ -285,16 +291,17 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 
 	// Build the query with recursive CTE for folder paths
 	queryWithFolders := fmt.Sprintf(`
-		WITH RECURSIVE folder_path(id, parent_folder_id, name, path) AS (
-			SELECT id, parent_folder_id, name, '/' || name || '/' as path
+		WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
+			SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
 			FROM folders
 			WHERE parent_folder_id IS NULL
 
 			UNION ALL
 
-			SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path
+			SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
 			FROM folders f
 			JOIN folder_path fp ON f.parent_folder_id = fp.id
+			WHERE fp.depth < 100
 		)
 		SELECT
 			a.id,
@@ -346,32 +353,34 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 				return "IS NULL"
 			}
 			return `= (
-					WITH RECURSIVE folder_path(id, parent_folder_id, name, path) AS (
-						SELECT id, parent_folder_id, name, '/' || name || '/' as path
+					WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
+						SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
 						FROM folders
 						WHERE parent_folder_id IS NULL
 
 						UNION ALL
 
-						SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path
+						SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
 						FROM folders f
 						JOIN folder_path fp ON f.parent_folder_id = fp.id
+						WHERE fp.depth < 100
 					)
 					SELECT id FROM folder_path WHERE path = ?
 				)`
 		}(), orderColumn, order, paginationClause)
 
 	queryAppsOnly := fmt.Sprintf(`
-		WITH RECURSIVE folder_path(id, parent_folder_id, name, path) AS (
-			SELECT id, parent_folder_id, name, '/' || name || '/' as path
+		WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
+			SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
 			FROM folders
 			WHERE parent_folder_id IS NULL
 
 			UNION ALL
 
-			SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path
+			SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
 			FROM folders f
 			JOIN folder_path fp ON f.parent_folder_id = fp.id
+			WHERE fp.depth < 100
 		)
 		SELECT
 			a.id,
@@ -453,7 +462,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		query = queryWithFolders
 	}
 
-	err := app.Sqlite.SelectContext(ctx, &dbApps, query, args...)
+	err := app.Sqlite.SelectContext(ctx, &dbApps, app.Sqlite.Rebind(query), args...)
 	if err != nil {
 		err = fmt.Errorf("error listing apps: %w", err)
 	}

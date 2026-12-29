@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
+	"path"
+	"shaper/server/core"
 	"strings"
 	"testing"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/peterbourgon/ff/v4"
 )
 
@@ -354,6 +357,100 @@ func TestAPITokenFlagValidation(t *testing.T) {
 			})
 			if err == nil {
 				t.Fatalf("expected error for --api-token %q, got nil", bad)
+			}
+		}
+	})
+}
+
+func TestPostgresAndNoNATSFlagsValidation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("flags are registered with expected defaults", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		pgFlag, ok := rootCmd.Flags.GetFlag("postgres")
+		if !ok || pgFlag.GetDefault() != "" {
+			t.Fatalf("expected --postgres flag with empty default")
+		}
+		schemaFlag, ok := rootCmd.Flags.GetFlag("postgres-schema")
+		if !ok || schemaFlag.GetDefault() != "shaper" {
+			t.Fatalf("expected --postgres-schema flag with default 'shaper', got %q", schemaFlag.GetDefault())
+		}
+		if _, ok := rootCmd.Flags.GetFlag("no-nats"); !ok {
+			t.Fatalf("expected --no-nats flag to be registered")
+		}
+		retFlag, ok := rootCmd.Flags.GetFlag("audit-log-retention")
+		if !ok || retFlag.GetDefault() != "720h0m0s" {
+			t.Fatalf("expected --audit-log-retention flag with default 720h0m0s, got %q", retFlag.GetDefault())
+		}
+	})
+
+	t.Run("isSQLiteFileMigratedFromNATS detects migrated vs unmigrated SQLite files", func(t *testing.T) {
+		dir := t.TempDir()
+		unmigPath := path.Join(dir, "unmig.sqlite")
+		sdb, err := sqlx.Open("sqlite", core.SQLiteDSN(unmigPath))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		if err := core.InitStateDB(sdb); err != nil {
+			t.Fatalf("init sqlite: %v", err)
+		}
+		_ = sdb.Close()
+		if isSQLiteFileMigratedFromNATS(ctx, unmigPath) {
+			t.Fatalf("expected unmigrated SQLite file to return false")
+		}
+
+		migPath := path.Join(dir, "mig.sqlite")
+		sdb2, err := sqlx.Open("sqlite", core.SQLiteDSN(migPath))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		if err := core.InitStateDB(sdb2); err != nil {
+			t.Fatalf("init sqlite: %v", err)
+		}
+		if err := core.MarkDBMigratedFromNATS(ctx, sdb2, core.StateBackendSQLite, "node-1"); err != nil {
+			t.Fatalf("mark migrated: %v", err)
+		}
+		_ = sdb2.Close()
+		if !isSQLiteFileMigratedFromNATS(ctx, migPath) {
+			t.Fatalf("expected migrated SQLite file to return true")
+		}
+	})
+
+	t.Run("snapshot flags error with --postgres", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{"--postgres", "postgres://localhost/db", "--snapshot-s3-bucket", "my-bucket"})
+		if err == nil || !strings.Contains(err.Error(), "snapshot") {
+			t.Fatalf("expected snapshot error with --postgres, got %v", err)
+		}
+	})
+
+	t.Run("nats-port errors with --no-nats and --postgres", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"--no-nats", "--nats-port", "4222", "--nats-token", "tok"},
+			{"--postgres", "postgres://localhost/db", "--nats-port", "4222", "--nats-token", "tok"},
+		} {
+			rootCmd := buildRootCommand(ctx)
+			err := rootCmd.ParseAndRun(ctx, args)
+			if err == nil || !strings.Contains(err.Error(), "nats-port") {
+				t.Fatalf("expected nats-port error for %v, got %v", args, err)
+			}
+		}
+	})
+
+	t.Run("local DuckDB file errors with --postgres", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{"--postgres", "postgres://localhost/db", "--duckdb", "/tmp/local.duckdb"})
+		if err == nil || !strings.Contains(err.Error(), "local DuckDB files are not supported") {
+			t.Fatalf("expected local DuckDB error with --postgres, got %v", err)
+		}
+	})
+
+	t.Run("invalid postgres-schema errors", func(t *testing.T) {
+		for _, bad := range []string{"bad-schema", "1bad", "MySchema", "pg_catalog", "pg_temp", "information_schema", "shaper; DROP TABLE x"} {
+			rootCmd := buildRootCommand(ctx)
+			err := rootCmd.ParseAndRun(ctx, []string{"--postgres", "postgres://localhost/db", "--postgres-schema", bad})
+			if err == nil || !strings.Contains(err.Error(), "postgres-schema") {
+				t.Fatalf("expected postgres-schema error for %q, got %v", bad, err)
 			}
 		}
 	})

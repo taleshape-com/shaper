@@ -105,6 +105,17 @@ func CreateTask(app *App, ctx context.Context, name string, content string, path
 		return "", fmt.Errorf("task name cannot be empty")
 	}
 
+	// Validate task content against backend rules (e.g., SCHEDULE_ALL / Postgres local-write restrictions)
+	if !app.IsNATSMode() {
+		_, scheduleType, err := getNextTaskRun(app, ctx, content)
+		if err != nil {
+			return "", fmt.Errorf("failed to validate task schedule: %w", err)
+		}
+		if err := ValidateTaskContentForBackend(app, ctx, content, scheduleType); err != nil {
+			return "", err
+		}
+	}
+
 	id := cuid2.Generate()
 	if requestedID != "" {
 		id = requestedID
@@ -139,9 +150,9 @@ func HandleCreateTask(app *App, data []byte) bool {
 	// Insert into DB
 	_, err = app.Sqlite.ExecContext(
 		ctx,
-		`INSERT OR IGNORE INTO apps (
+		`INSERT INTO apps (
 			id, folder_id, name, content, created_at, updated_at, created_by, updated_by, type
-		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'task')`,
+		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'task') ON CONFLICT DO NOTHING`,
 		payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {
@@ -169,6 +180,15 @@ func SaveTaskContent(app *App, ctx context.Context, id string, content string) e
 	}
 	if count == 0 {
 		return fmt.Errorf("task not found")
+	}
+	if !app.IsNATSMode() {
+		_, scheduleType, err := getNextTaskRun(app, ctx, content)
+		if err != nil {
+			return fmt.Errorf("failed to validate task schedule: %w", err)
+		}
+		if err := ValidateTaskContentForBackend(app, ctx, content, scheduleType); err != nil {
+			return err
+		}
 	}
 	err = app.SubmitState(ctx, "update_task_content", UpdateTaskContentPayload{
 		ID:        id,

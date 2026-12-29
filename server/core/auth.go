@@ -3,6 +3,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -18,7 +19,6 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nrednav/cuid2"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -444,7 +444,7 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 		}
 	}
 
-	if !app.LoginRequired {
+	if !app.SyncLoginRequired(ctx) {
 		return &Actor{
 			Type:        ActorNoAuth,
 			Permissions: tokenPermissions,
@@ -503,9 +503,9 @@ func HandleCreateSession(app *App, data []byte) bool {
 	}
 
 	_, err = app.Sqlite.Exec(
-		`INSERT OR IGNORE INTO sessions (
+		`INSERT INTO sessions (
 			id, user_id, hash, salt, created_at
-		) VALUES ($1, $2, $3, $4, $5)`,
+		) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
 		payload.ID, payload.UserID, payload.Hash, payload.Salt, payload.Timestamp,
 	)
 	if err != nil {
@@ -690,7 +690,7 @@ func ValidateAPIToken(app *App, token string) bool {
 }
 
 func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
-	if !app.LoginRequired && (token == "" || strings.HasPrefix(token, SESSION_TOKEN_PREFIX)) {
+	if !app.SyncLoginRequired(ctx) && (token == "" || strings.HasPrefix(token, SESSION_TOKEN_PREFIX)) {
 		return AuthInfo{Valid: true}, nil
 	}
 
@@ -762,34 +762,92 @@ func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
 func ResetJWTSecret(app *App, ctx context.Context) ([]byte, error) {
 	secret := util.GenerateRandomString(64)
 	b := []byte(secret)
-	_, err := app.ConfigKV.Put(ctx, CONFIG_KEY_JWT_SECRET, b)
-	return b, err
+	if err := app.KVPut(ctx, KVBucketConfig, CONFIG_KEY_JWT_SECRET, b); err != nil {
+		return nil, err
+	}
+	if app.IsDirectDB() {
+		app.SetJWTSecret(b)
+		app.notifyPostgres(ctx, pgNotifyJWTSecret)
+	}
+	return b, nil
 }
 
 func LoadJWTSecret(app *App) error {
 	// If a static JWT secret is configured, use it directly
-	if len(app.JWTSecret) > 0 {
+	if len(app.GetJWTSecret()) > 0 {
 		return nil
 	}
 	// Empty secret until login is required
-	if !app.LoginRequired {
-		app.JWTSecret = []byte{}
+	if !app.IsLoginRequired() {
+		app.SetJWTSecret([]byte{})
 		return nil
 	}
-	if app.ConfigKV == nil {
+	return loadJWTSecretForce(app)
+}
+
+func loadJWTSecretForce(app *App) error {
+	if len(app.GetJWTSecret()) > 0 {
 		return nil
 	}
-	entry, err := app.ConfigKV.Get(context.Background(), CONFIG_KEY_JWT_SECRET)
-	if err == jetstream.ErrKeyNotFound {
-		secret, err := ResetJWTSecret(app, context.Background())
-		if err != nil {
-			return fmt.Errorf("failed to reset JWT secret: %w", err)
+	if app.IsNATSMode() {
+		if app.ConfigKV == nil {
+			return nil
 		}
-		app.JWTSecret = secret
-	} else if err != nil {
-		return fmt.Errorf("failed to get JWT secret from config KV: %w", err)
-	} else {
-		app.JWTSecret = entry.Value()
+		entry, err := app.KVGet(context.Background(), KVBucketConfig, CONFIG_KEY_JWT_SECRET)
+		if errors.Is(err, ErrKVKeyNotFound) {
+			secret, err := ResetJWTSecret(app, context.Background())
+			if err != nil {
+				return fmt.Errorf("failed to reset JWT secret: %w", err)
+			}
+			app.SetJWTSecret(secret)
+		} else if err != nil {
+			return fmt.Errorf("failed to get JWT secret from config KV: %w", err)
+		} else {
+			app.SetJWTSecret(entry.Value)
+		}
+		return nil
+	}
+
+	if app.Sqlite == nil {
+		return nil
+	}
+	ctx := context.Background()
+	// Atomically insert a generated secret if none exists yet so concurrent multi-node startups agree on one secret.
+	candidate := []byte(util.GenerateRandomString(64))
+	_, err := app.Sqlite.ExecContext(ctx,
+		`INSERT INTO kv_store (bucket, key, value, created_at, expires_at)
+		 VALUES ($1, $2, $3, $4, NULL)
+		 ON CONFLICT(bucket, key) DO NOTHING`,
+		KVBucketConfig, CONFIG_KEY_JWT_SECRET, candidate, time.Now().UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to ensure JWT secret in kv_store: %w", err)
+	}
+	entry, err := dbKVGet(ctx, app.Sqlite, KVBucketConfig, CONFIG_KEY_JWT_SECRET)
+	if err != nil {
+		return fmt.Errorf("failed to load JWT secret from kv_store: %w", err)
+	}
+	app.SetJWTSecret(entry.Value)
+	if app.IsPostgres() && !app.JWTSecretStatic && app.Logger != nil {
+		app.Logger.Warn("Using auto-generated JWT secret stored in Postgres. Setting SHAPER_JWT_SECRET (--jwt-secret) is recommended for production deployments.")
+	}
+	return nil
+}
+
+// ReloadJWTSecretFromDB reloads the dynamic JWT secret from kv_store (used in Postgres mode after ResetJWTSecret).
+func ReloadJWTSecretFromDB(app *App, ctx context.Context) error {
+	if app == nil || app.JWTSecretStatic || !app.IsDirectDB() || app.Sqlite == nil {
+		return nil
+	}
+	entry, err := dbKVGet(ctx, app.Sqlite, KVBucketConfig, CONFIG_KEY_JWT_SECRET)
+	if err != nil {
+		if errors.Is(err, ErrKVKeyNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !bytes.Equal(app.GetJWTSecret(), entry.Value) {
+		app.SetJWTSecret(entry.Value)
 	}
 	return nil
 }

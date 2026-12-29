@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -65,22 +64,22 @@ func GetDashboardInfo(app *App, ctx context.Context, id string) (Dashboard, erro
 		if app.NoCustomSQL {
 			return Dashboard{}, fmt.Errorf("custom SQL is disabled")
 		}
-		entry, err := app.TmpDashboardsKv.Get(ctx, id)
+		entry, err := app.KVGet(ctx, KVBucketTmpDashboards, id)
 		if err != nil {
-			if errors.Is(err, jetstream.ErrKeyNotFound) {
+			if errors.Is(err, ErrKVKeyNotFound) {
 				return Dashboard{}, ErrDashboardNotFound
 			}
 			return Dashboard{}, fmt.Errorf("failed to get dashboard: %w", err)
 		}
 		var d TmpDashboard
-		if err := json.Unmarshal(entry.Value(), &d); err != nil {
+		if err := json.Unmarshal(entry.Value, &d); err != nil {
 			return Dashboard{}, fmt.Errorf("failed to unmarshal temporary dashboard: %w", err)
 		}
 		visibility := "private"
 		dashboard := Dashboard{
 			ID:         id,
-			CreatedAt:  entry.Created(),
-			UpdatedAt:  entry.Created(),
+			CreatedAt:  entry.CreatedAt,
+			UpdatedAt:  entry.CreatedAt,
 			Visibility: &visibility,
 			Name:       d.Name,
 			Path:       d.Path,
@@ -240,15 +239,15 @@ func SaveDashboardQuery(app *App, ctx context.Context, id string, content string
 		if app.NoCustomSQL {
 			return fmt.Errorf("custom SQL is disabled")
 		}
-		entry, err := app.TmpDashboardsKv.Get(ctx, id)
+		entry, err := app.KVGet(ctx, KVBucketTmpDashboards, id)
 		if err != nil {
-			if errors.Is(err, jetstream.ErrKeyNotFound) {
+			if errors.Is(err, ErrKVKeyNotFound) {
 				return ErrDashboardNotFound
 			}
 			return fmt.Errorf("failed to get dashboard: %w", err)
 		}
 		var d TmpDashboard
-		if err := json.Unmarshal(entry.Value(), &d); err != nil {
+		if err := json.Unmarshal(entry.Value, &d); err != nil {
 			return fmt.Errorf("failed to unmarshal temporary dashboard: %w", err)
 		}
 		d.Content = content
@@ -256,8 +255,7 @@ func SaveDashboardQuery(app *App, ctx context.Context, id string, content string
 		if err != nil {
 			return err
 		}
-		_, err = app.TmpDashboardsKv.Put(ctx, id, j)
-		return err
+		return app.KVPut(ctx, KVBucketTmpDashboards, id, j)
 	}
 
 	var count int

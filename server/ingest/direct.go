@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package ingest
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"shaper/server/util"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/duckdb/duckdb-go/v2"
+	"github.com/jmoiron/sqlx"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nrednav/cuid2"
+)
+
+const (
+	// MaxDirectIngestRecords caps the number of records accepted in a single direct ingest batch.
+	MaxDirectIngestRecords = 3000
+	// MaxDirectIngestColumns caps the number of distinct columns accepted in a single direct ingest batch.
+	MaxDirectIngestColumns = 500
+	// MaxDirectIngestColumnNameLen caps the length of a JSON column name.
+	MaxDirectIngestColumnNameLen = 128
+)
+
+// clientSafeError wraps validation errors whose message is safe to return to HTTP callers.
+type clientSafeError struct {
+	msg string
+}
+
+func (e *clientSafeError) Error() string      { return e.msg }
+func (e *clientSafeError) IsClientSafe() bool { return true }
+
+func newClientError(format string, args ...any) error {
+	return &clientSafeError{msg: fmt.Sprintf(format, args...)}
+}
+
+// DirectRecord represents a single JSON event to ingest directly without NATS.
+type DirectRecord struct {
+	ID        string
+	Timestamp time.Time
+	Data      []byte
+}
+
+// DirectWriter writes HTTP ingest records directly into DuckDB or an attached remote database.
+type DirectWriter struct {
+	dbConnector       *duckdb.Connector
+	duckDbx           *sqlx.DB
+	logger            *slog.Logger
+	rejectLocalDuckDB bool
+	ddlMu             sync.RWMutex
+}
+
+func NewDirectWriter(dbConnector *duckdb.Connector, duckDbx *sqlx.DB, logger *slog.Logger, rejectLocalDuckDB bool) *DirectWriter {
+	return &DirectWriter{
+		dbConnector:       dbConnector,
+		duckDbx:           duckDbx,
+		logger:            logger,
+		rejectLocalDuckDB: rejectLocalDuckDB,
+	}
+}
+
+// resolveTargetCatalogInfo returns whether the target catalog is a local DuckDB/SQLite catalog
+// and whether DuckDB's native Appender API is supported for it.
+func (w *DirectWriter) resolveTargetCatalogInfo(ctx context.Context, catalog string) (isLocalDuckDB bool, supportsAppender bool, err error) {
+	effectiveCatalog := catalog
+	if effectiveCatalog == "" {
+		if err := w.duckDbx.GetContext(ctx, &effectiveCatalog, `SELECT current_database()`); err != nil {
+			return true, true, fmt.Errorf("failed to resolve current database: %w", err)
+		}
+	}
+
+	var row struct {
+		Type string  `db:"type"`
+		Path *string `db:"path"`
+	}
+	err = w.duckDbx.GetContext(ctx, &row,
+		`SELECT type, path FROM duckdb_databases() WHERE lower(database_name) = lower($1) LIMIT 1`,
+		effectiveCatalog,
+	)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, false, ctx.Err()
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return true, false, fmt.Errorf("failed to inspect target catalog %q: %w", effectiveCatalog, err)
+		}
+		// Unresolved catalog name defaults to local DuckDB (fail closed for rejectLocalDuckDB).
+		return true, true, nil
+	}
+
+	dbType := strings.ToLower(row.Type)
+	dbPath := ""
+	if row.Path != nil {
+		dbPath = *row.Path
+	}
+
+	switch dbType {
+	case "motherduck":
+		return false, true, nil
+	case "sqlite", "sqlite3":
+		return true, false, nil
+	case "duckdb":
+		if util.IsRemoteDuckDBDSN(dbPath) {
+			return false, true, nil
+		}
+		return true, true, nil
+	default:
+		// Attached non-DuckDB remote database (Postgres, MySQL, DuckLake, Iceberg, etc.)
+		return false, false, nil
+	}
+}
+
+// WriteBatch ingests a batch of records for a single table directly into DuckDB or an attached remote DB.
+func (w *DirectWriter) WriteBatch(ctx context.Context, tableName string, records []DirectRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	if len(records) > MaxDirectIngestRecords {
+		return newClientError("too many records in batch: maximum is %d", MaxDirectIngestRecords)
+	}
+	if w.duckDbx == nil {
+		return fmt.Errorf("DuckDB is not initialized")
+	}
+
+	catalog, schema, table, err := resolveTableParts(ctx, w.duckDbx, tableName)
+	if err != nil {
+		return err
+	}
+
+	isLocalDuckDB, supportsAppender, err := w.resolveTargetCatalogInfo(ctx, catalog)
+	if err != nil {
+		return err
+	}
+	if w.rejectLocalDuckDB && isLocalDuckDB {
+		return newClientError("ingesting into local DuckDB is not supported in Postgres mode; target a remote database")
+	}
+
+	columnTypes, columnOrder, err := detectSchemaFromDirectRecords(records)
+	if err != nil {
+		return err
+	}
+
+	// Ensure table/columns exist, then hold RLock across appender writes so concurrent ALTER TABLE
+	// DDL cannot race with DuckDB's Appender column layout.
+	columns, releaseReadLock, err := w.acquireSchemaForWrite(ctx, tableName, columnTypes, columnOrder)
+	if err != nil {
+		// Retry once in case another node concurrently created the table or added a column on a remote DB.
+		columns, releaseReadLock, err = w.acquireSchemaForWrite(ctx, tableName, columnTypes, columnOrder)
+		if err != nil {
+			return err
+		}
+	}
+	defer releaseReadLock()
+
+	if supportsAppender && w.dbConnector != nil {
+		return w.insertWithAppender(ctx, catalog, schema, table, columns, records)
+	}
+	return w.insertWithSQL(ctx, tableName, columns, records)
+}
+
+func schemaCoversColumns(existing []ColInfo, needed []string) bool {
+	if len(existing) == 0 {
+		return false
+	}
+	have := make(map[string]bool, len(existing))
+	for _, c := range existing {
+		have[c.ColumnName] = true
+	}
+	for _, col := range needed {
+		if !have[col] {
+			return false
+		}
+	}
+	return true
+}
+
+// acquireSchemaForWrite ensures the target table and all required columns exist, returning the
+// current column metadata along with an active RLock release function.
+func (w *DirectWriter) acquireSchemaForWrite(ctx context.Context, tableName string, columnTypes map[string]string, columnOrder []string) ([]ColInfo, func(), error) {
+	// Fast path under RLock when table already exists with all needed columns.
+	w.ddlMu.RLock()
+	columns, err := getTableColumns(ctx, w.duckDbx, tableName)
+	if err == nil && schemaCoversColumns(columns, columnOrder) {
+		return columns, w.ddlMu.RUnlock, nil
+	}
+	w.ddlMu.RUnlock()
+
+	// Slow path under exclusive Lock to create table or add missing columns.
+	w.ddlMu.Lock()
+	if err := w.ensureTableSchemaLocked(ctx, tableName, columnTypes, columnOrder); err != nil {
+		w.ddlMu.Unlock()
+		return nil, nil, err
+	}
+	w.ddlMu.Unlock()
+
+	w.ddlMu.RLock()
+	columns, err = getTableColumns(ctx, w.duckDbx, tableName)
+	if err != nil {
+		w.ddlMu.RUnlock()
+		return nil, nil, fmt.Errorf("failed to get table columns: %w", err)
+	}
+	return columns, w.ddlMu.RUnlock, nil
+}
+
+func (w *DirectWriter) ensureTableSchemaLocked(ctx context.Context, tableName string, columnTypes map[string]string, columnOrder []string) error {
+	columns, err := getTableColumns(ctx, w.duckDbx, tableName)
+	if err != nil {
+		if w.logger != nil {
+			w.logger.Info("Creating table", slog.String("table", tableName), slog.Any("order", columnOrder), slog.Any("types", columnTypes))
+		}
+		if err := createTable(ctx, w.duckDbx, tableName, columnTypes, columnOrder); err != nil {
+			return fmt.Errorf("failed to create table %s: %w", tableName, err)
+		}
+		return nil
+	}
+
+	existingColumns := make(map[string]bool, len(columns))
+	for _, col := range columns {
+		existingColumns[col.ColumnName] = true
+	}
+	for _, column := range columnOrder {
+		dataType, exists := columnTypes[column]
+		if !exists || existingColumns[column] {
+			continue
+		}
+		escapedTableName := escapeTableName(tableName)
+		escapedColumnName := fmt.Sprintf("\"%s\"", util.EscapeSQLIdentifier(column))
+		if w.logger != nil {
+			w.logger.Info("Adding new column", slog.String("table", tableName), slog.String("column", column), slog.String("type", dataType))
+		}
+		alterSQL := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", escapedTableName, escapedColumnName, dataType)
+		if _, err := w.duckDbx.ExecContext(ctx, alterSQL); err != nil {
+			return fmt.Errorf("failed to add new column %s: %w", column, err)
+		}
+	}
+	return nil
+}
+
+// colTypeTracker tracks observed JSON value kinds in O(1) memory per column (avoiding O(N*M) slice allocation).
+type colTypeTracker struct {
+	hasAny     bool
+	hasBool    bool
+	hasNum     bool
+	hasStr     bool
+	hasTS      bool
+	hasDate    bool
+	hasComplex bool
+}
+
+func (t *colTypeTracker) observe(sample any) {
+	if sample == nil {
+		return
+	}
+	t.hasAny = true
+	val := reflect.ValueOf(sample)
+	switch val.Kind() {
+	case reflect.Bool:
+		t.hasBool = true
+	case reflect.Float64,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		t.hasNum = true
+	case reflect.String:
+		t.hasStr = true
+		strVal := sample.(string)
+		if isTimestamp(strVal) {
+			t.hasTS = true
+		} else if isDate(strVal) {
+			t.hasDate = true
+		}
+	case reflect.Map, reflect.Slice:
+		t.hasComplex = true
+	}
+}
+
+func (t *colTypeTracker) sqlType() string {
+	if !t.hasAny {
+		return SQL_TYPE_JSON
+	}
+	if t.hasBool && !t.hasStr && !t.hasNum && !t.hasComplex {
+		return SQL_TYPE_BOOLEAN
+	}
+	if t.hasNum && !t.hasStr && !t.hasBool && !t.hasComplex {
+		return SQL_TYPE_DOUBLE
+	}
+	if t.hasStr && !t.hasNum && !t.hasBool && !t.hasComplex {
+		if t.hasTS && !t.hasDate {
+			return SQL_TYPE_TIMESTAMP
+		}
+		if t.hasDate && !t.hasTS {
+			return SQL_TYPE_DATE
+		}
+		return SQL_TYPE_VARCHAR
+	}
+	return SQL_TYPE_JSON
+}
+
+func validateColumnName(name string) error {
+	if name == "" {
+		return newClientError("column name cannot be empty")
+	}
+	if len(name) > MaxDirectIngestColumnNameLen {
+		return newClientError("column name exceeds maximum length of %d characters", MaxDirectIngestColumnNameLen)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 0x20 || c == 0x7f {
+			return newClientError("column name contains invalid control characters")
+		}
+	}
+	return nil
+}
+
+func detectSchemaFromDirectRecords(records []DirectRecord) (map[string]string, []string, error) {
+	if len(records) == 0 {
+		return nil, nil, newClientError("cannot ingest empty batch")
+	}
+
+	trackers := make(map[string]*colTypeTracker)
+	orderedColumns := []string{ID_COLUMN, TIMESTAMP_COLUMN}
+	// Map lowercase column name -> canonical name to reject case-insensitive duplicates / collisions with _id/_ts.
+	seenLower := map[string]string{
+		strings.ToLower(ID_COLUMN):        ID_COLUMN,
+		strings.ToLower(TIMESTAMP_COLUMN): TIMESTAMP_COLUMN,
+	}
+
+	for _, rec := range records {
+		var jsonObj OrderedJSON
+		if err := json.Unmarshal(rec.Data, &jsonObj); err != nil {
+			return nil, nil, newClientError("invalid JSON payload")
+		}
+
+		for _, field := range jsonObj.Order {
+			if field == ID_COLUMN || field == TIMESTAMP_COLUMN {
+				continue
+			}
+			if err := validateColumnName(field); err != nil {
+				return nil, nil, err
+			}
+			lowerField := strings.ToLower(field)
+			if existing, ok := seenLower[lowerField]; ok {
+				if existing != field {
+					return nil, nil, newClientError("conflicting column name %q (collides case-insensitively with %q)", field, existing)
+				}
+			} else {
+				if len(orderedColumns) >= MaxDirectIngestColumns {
+					return nil, nil, newClientError("too many columns in batch: maximum is %d", MaxDirectIngestColumns)
+				}
+				seenLower[lowerField] = field
+				orderedColumns = append(orderedColumns, field)
+			}
+
+			tr, exists := trackers[field]
+			if !exists {
+				tr = &colTypeTracker{}
+				trackers[field] = tr
+			}
+			tr.observe(jsonObj.Data[field])
+		}
+	}
+
+	columnTypes := make(map[string]string, len(orderedColumns))
+	columnTypes[ID_COLUMN] = SQL_TYPE_VARCHAR
+	columnTypes[TIMESTAMP_COLUMN] = SQL_TYPE_TIMESTAMP
+	for field, tr := range trackers {
+		columnTypes[field] = tr.sqlType()
+	}
+	return columnTypes, orderedColumns, nil
+}
+
+func extractRecordValues(rec DirectRecord, columns []ColInfo, encodeComplexAsJSON bool) ([]driver.Value, error) {
+	var jsonData map[string]any
+	if err := json.Unmarshal(rec.Data, &jsonData); err != nil {
+		return nil, newClientError("invalid JSON payload")
+	}
+
+	fallbackTS := rec.Timestamp
+	if fallbackTS.IsZero() {
+		fallbackTS = time.Now().UTC()
+	}
+
+	values := make([]driver.Value, len(columns))
+	for j, col := range columns {
+		if col.ColumnName == ID_COLUMN {
+			if id, exists := jsonData[ID_COLUMN]; exists && id != nil {
+				values[j] = id
+			} else if rec.ID != "" {
+				values[j] = rec.ID
+			} else {
+				values[j] = cuid2.Generate()
+			}
+			continue
+		}
+
+		if col.ColumnName == TIMESTAMP_COLUMN {
+			if ts, exists := jsonData[TIMESTAMP_COLUMN]; exists && ts != nil {
+				switch v := ts.(type) {
+				case string:
+					parsed, err := parseTimestamp(v)
+					if err != nil {
+						return nil, newClientError("invalid _ts timestamp value")
+					}
+					values[j] = parsed
+				case float64:
+					values[j] = parseUnixTimestamp(v)
+				case time.Time:
+					values[j] = v
+				default:
+					values[j] = fallbackTS
+				}
+			} else {
+				values[j] = fallbackTS
+			}
+			continue
+		}
+
+		value, exists := jsonData[col.ColumnName]
+		if !exists || value == nil {
+			if col.Null == "YES" {
+				values[j] = nil
+			} else {
+				return nil, newClientError("missing required column %s", col.ColumnName)
+			}
+			continue
+		}
+
+		upperType := strings.ToUpper(col.Type)
+		if strings.Contains(upperType, "TIMESTAMP") {
+			switch v := value.(type) {
+			case string:
+				ts, err := parseTimestamp(v)
+				if err != nil {
+					return nil, newClientError("invalid timestamp value for column %s", col.ColumnName)
+				}
+				values[j] = ts
+			case float64:
+				values[j] = parseUnixTimestamp(v)
+			default:
+				return nil, newClientError("unsupported timestamp format for column %s", col.ColumnName)
+			}
+		} else if strings.Contains(upperType, "DATE") {
+			switch v := value.(type) {
+			case string:
+				d, err := parseDate(v)
+				if err != nil {
+					return nil, newClientError("invalid date value for column %s", col.ColumnName)
+				}
+				values[j] = d
+			default:
+				return nil, newClientError("unsupported date format for column %s", col.ColumnName)
+			}
+		} else if encodeComplexAsJSON {
+			// When writing via SQL INSERT into a JSON/JSONB column (e.g. attached Postgres),
+			// ALL non-nil JSON values (including scalar strings, numbers, bools) must be JSON-encoded
+			// so valid JSON text is sent to PostgreSQL's JSON parser.
+			if strings.Contains(upperType, "JSON") {
+				b, err := json.Marshal(value)
+				if err != nil {
+					return nil, newClientError("failed to encode JSON value for column %s", col.ColumnName)
+				}
+				values[j] = string(b)
+			} else {
+				switch value.(type) {
+				case map[string]any, []any:
+					b, err := json.Marshal(value)
+					if err != nil {
+						return nil, newClientError("failed to encode JSON value for column %s", col.ColumnName)
+					}
+					values[j] = string(b)
+				default:
+					values[j] = value
+				}
+			}
+		} else {
+			values[j] = value
+		}
+	}
+	return values, nil
+}
+
+func (w *DirectWriter) insertWithAppender(ctx context.Context, catalog, schema, table string, columns []ColInfo, records []DirectRecord) error {
+	// Pre-extract and validate ALL rows before opening the Appender so a mid-batch validation error
+	// never flushes partial rows when closing the Appender.
+	extracted := make([][]driver.Value, len(records))
+	for i, rec := range records {
+		values, err := extractRecordValues(rec, columns, false)
+		if err != nil {
+			return err
+		}
+		extracted[i] = values
+	}
+
+	conn, err := w.dbConnector.Connect(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to connect to database: %w", err)
+	}
+	defer conn.Close()
+
+	appender, err := duckdb.NewAppender(conn, catalog, schema, table)
+	if err != nil {
+		return fmt.Errorf("failed to create appender: %w", err)
+	}
+
+	for _, values := range extracted {
+		if err := appender.AppendRow(values...); err != nil {
+			_ = appender.Close()
+			return fmt.Errorf("failed to append row: %w", err)
+		}
+	}
+
+	if err := appender.Close(); err != nil {
+		return fmt.Errorf("failed to close appender: %w", err)
+	}
+	return nil
+}
+
+func (w *DirectWriter) insertWithSQL(ctx context.Context, tableName string, columns []ColInfo, records []DirectRecord) error {
+	escapedTable := escapeTableName(tableName)
+	colNames := make([]string, len(columns))
+	for i, c := range columns {
+		colNames[i] = fmt.Sprintf("\"%s\"", util.EscapeSQLIdentifier(c.ColumnName))
+	}
+
+	tx, err := w.duckDbx.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin ingest transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Insert in chunks to stay well under SQL parameter limits.
+	const maxParamsPerStmt = 1000
+	colsPerRow := len(columns)
+	if colsPerRow == 0 {
+		return fmt.Errorf("table %s has no columns", tableName)
+	}
+	chunkSize := maxParamsPerStmt / colsPerRow
+	if chunkSize < 1 {
+		chunkSize = 1
+	}
+
+	for start := 0; start < len(records); start += chunkSize {
+		end := start + chunkSize
+		if end > len(records) {
+			end = len(records)
+		}
+		chunk := records[start:end]
+
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO ")
+		sb.WriteString(escapedTable)
+		sb.WriteString(" (")
+		sb.WriteString(strings.Join(colNames, ", "))
+		sb.WriteString(") VALUES ")
+
+		args := make([]any, 0, len(chunk)*colsPerRow)
+		for rIdx, rec := range chunk {
+			if rIdx > 0 {
+				sb.WriteString(", ")
+			}
+			values, err := extractRecordValues(rec, columns, true)
+			if err != nil {
+				return err
+			}
+			sb.WriteByte('(')
+			for cIdx, v := range values {
+				if cIdx > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteByte('?')
+				args = append(args, v)
+			}
+			sb.WriteByte(')')
+		}
+
+		if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
+			return fmt.Errorf("failed to insert rows into %s: %w", tableName, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit ingest transaction: %w", err)
+	}
+	return nil
+}
+
+// DrainPendingNATS drains any unacknowledged messages from an existing NATS ingest consumer
+// into DuckDB (or an attached remote DB via DirectWriter) during one-shot migration out of NATS.
+func DrainPendingNATS(ctx context.Context, nc *nats.Conn, subjectPrefix, streamName, consumerName string, dbConnector *duckdb.Connector, duckDbx *sqlx.DB, logger *slog.Logger) error {
+	if nc == nil || duckDbx == nil {
+		return nil
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	stream, err := js.Stream(ctx, streamName)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrStreamNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to look up NATS ingest stream %q: %w", streamName, err)
+	}
+	consumer, err := stream.Consumer(ctx, consumerName)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrConsumerNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to look up NATS ingest consumer %q: %w", consumerName, err)
+	}
+	info, err := consumer.Info(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to inspect NATS ingest consumer %q: %w", consumerName, err)
+	}
+	if info.NumPending == 0 {
+		return nil
+	}
+	if logger != nil {
+		logger.Info("Draining pending NATS ingest messages before migration", slog.Uint64("pending", info.NumPending))
+	}
+
+	writer := NewDirectWriter(dbConnector, duckDbx, logger, false)
+	for {
+		batch, err := consumer.FetchNoWait(BATCH_SIZE)
+		if err != nil {
+			return err
+		}
+		var msgs []jetstream.Msg
+		for msg := range batch.Messages() {
+			msgs = append(msgs, msg)
+		}
+		if err := batch.Error(); err != nil && !errors.Is(err, jetstream.ErrNoMessages) {
+			return fmt.Errorf("error fetching NATS ingest batch: %w", err)
+		}
+		if len(msgs) == 0 {
+			return nil
+		}
+		// Group messages by table name so DirectWriter handles both local DuckDB and attached remote DBs.
+		byTable := make(map[string][]jetstream.Msg)
+		var tableOrder []string
+		for _, msg := range msgs {
+			tbl := strings.TrimPrefix(msg.Subject(), subjectPrefix)
+			if tbl == "" {
+				_ = msg.Ack()
+				continue
+			}
+			if _, ok := byTable[tbl]; !ok {
+				tableOrder = append(tableOrder, tbl)
+			}
+			byTable[tbl] = append(byTable[tbl], msg)
+		}
+		for _, tbl := range tableOrder {
+			tblMsgs := byTable[tbl]
+			records := make([]DirectRecord, 0, len(tblMsgs))
+			for _, msg := range tblMsgs {
+				id := msg.Headers().Get("Nats-Msg-Id")
+				ts := time.Now().UTC()
+				if meta, mErr := msg.Metadata(); mErr == nil {
+					ts = meta.Timestamp.UTC()
+				}
+				records = append(records, DirectRecord{
+					ID:        id,
+					Timestamp: ts,
+					Data:      msg.Data(),
+				})
+			}
+			if err := writer.WriteBatch(ctx, tbl, records); err != nil {
+				return fmt.Errorf("failed to drain NATS ingest records for table %s: %w", tbl, err)
+			}
+			for _, msg := range tblMsgs {
+				_ = msg.Ack()
+			}
+		}
+	}
+}

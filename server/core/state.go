@@ -27,12 +27,16 @@ const (
 // The function here handles the messages from NATS.
 // All handler functions are immutable. You can apply them multiple times and the end result looks the same. This gives us end-to-end consistency.
 func (app *App) HandleState(msg jetstream.Msg) {
+	_ = app.handleStateChecked(msg)
+}
+
+func (app *App) handleStateChecked(msg jetstream.Msg) error {
 	event := strings.TrimPrefix(msg.Subject(), app.StateSubjectPrefix)
 	data := msg.Data()
 	meta, err := msg.Metadata()
 	if err != nil {
 		app.Logger.Error("Error getting message metadata", slog.Any("error", err))
-		return
+		return fmt.Errorf("error getting message metadata for %s: %w", event, err)
 	}
 	handler := func(app *App, data []byte) bool {
 		app.Logger.Error("Unknown state message subject", slog.String("event", event))
@@ -94,17 +98,17 @@ func (app *App) HandleState(msg jetstream.Msg) {
 	}
 	app.Logger.Debug("Handling shaper state change", slog.String("event", event))
 	ok := handler(app, data)
-	if ok {
-		err := trackConsumerState(app, INTERNAL_STATE_CONSUMER_NAME, meta.Sequence.Stream)
-		if err != nil {
-			app.Logger.Error("Error tracking consumer state", slog.Any("error", err))
-			return
-		}
-		err = msg.Ack()
-		if err != nil {
-			app.Logger.Error("Error acking message", slog.Any("error", err))
-		}
+	if !ok {
+		return fmt.Errorf("state handler failed for %s (seq %d)", event, meta.Sequence.Stream)
 	}
+	if err := trackConsumerState(app, INTERNAL_STATE_CONSUMER_NAME, meta.Sequence.Stream); err != nil {
+		app.Logger.Error("Error tracking consumer state", slog.Any("error", err))
+		return fmt.Errorf("error tracking consumer state for %s: %w", event, err)
+	}
+	if err := msg.Ack(); err != nil {
+		app.Logger.Error("Error acking message", slog.Any("error", err))
+	}
+	return nil
 }
 
 func trackConsumerState(app *App, consumerName string, seq uint64) error {
@@ -127,12 +131,15 @@ func getConsumerStartSeq(ctx context.Context, app *App, consumerName string) (ui
 }
 
 // All changes to the internal state go through this function.
-// SubmitState writes changes to NATS and waits until they have been processed successfully by the stream consumer.
-// This is to make sure you can read your own writes.
+// In NATS mode, SubmitState writes changes to NATS and waits until they have been processed successfully by the stream consumer.
+// In direct DB mode (--no-nats / --postgres), SubmitState applies the change directly in a transaction with an audit log entry.
 func (app *App) SubmitState(ctx context.Context, action string, data any) error {
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("failed to marshal state data: %w", err)
+	}
+	if app.IsDirectDB() {
+		return app.submitStateDirect(ctx, action, payload)
 	}
 	// We listen on the ACK subject for the consumer to know when the message has been processed
 	// We need to subscribe before publishing the message to avoid missing the ACK

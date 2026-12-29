@@ -51,7 +51,7 @@ func CreateDashboard(app *App, ctx context.Context, name string, content string,
 		if err != nil {
 			return "", err
 		}
-		_, err = app.TmpDashboardsKv.Put(ctx, key, j)
+		err = app.KVPut(ctx, KVBucketTmpDashboards, key, j)
 		return key, err
 	}
 	// Validate name
@@ -115,9 +115,9 @@ func HandleCreateDashboard(app *App, data []byte) bool {
 	}
 
 	_, err = app.Sqlite.Exec(
-		`INSERT OR IGNORE INTO apps (
+		`INSERT INTO apps (
 			id, folder_id, name, content, created_at, updated_at, created_by, updated_by, type
-		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'dashboard')`,
+		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'dashboard') ON CONFLICT DO NOTHING`,
 		payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {

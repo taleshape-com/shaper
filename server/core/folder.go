@@ -65,7 +65,7 @@ func ResolveFolderPath(app *App, ctx context.Context, path string) (*string, err
 	for _, folderName := range components {
 		var folderID string
 		err := app.Sqlite.GetContext(ctx, &folderID, `
-			SELECT id FROM folders WHERE parent_folder_id IS ? AND name = ?
+			SELECT id FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2
 		`, currentFolderID, folderName)
 		if err != nil {
 			return nil, fmt.Errorf("folder not found in path '%s': %w", path, err)
@@ -88,14 +88,17 @@ func ResolveFolderIDToPath(app *App, ctx context.Context, folderID *string) (str
 	var pathComponents []string
 	currentFolderID := folderID
 
-	for currentFolderID != nil {
+	for depth := 0; currentFolderID != nil; depth++ {
+		if depth >= 100 {
+			return "", fmt.Errorf("folder hierarchy depth limit exceeded")
+		}
 		var folderInfo struct {
 			Name           string  `db:"name"`
 			ParentFolderID *string `db:"parent_folder_id"`
 		}
 
 		err := app.Sqlite.GetContext(ctx, &folderInfo, `
-			SELECT name, parent_folder_id FROM folders WHERE id = ?
+			SELECT name, parent_folder_id FROM folders WHERE id = $1
 		`, *currentFolderID)
 
 		if err != nil {
@@ -133,7 +136,7 @@ func CreateFolder(app *App, ctx context.Context, req CreateFolderRequest) (Folde
 	// Check if a folder with the same parent folder and name already exists
 	var count int
 	err = app.Sqlite.GetContext(ctx, &count, `
-		SELECT COUNT(*) FROM folders WHERE parent_folder_id IS ? AND name = ?
+		SELECT COUNT(*) FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2
 	`, parentFolderID, req.Name)
 	if err != nil {
 		return FolderListItem{}, fmt.Errorf("error checking for duplicate folder: %w", err)
@@ -184,7 +187,7 @@ func DeleteFolder(app *App, ctx context.Context, id string) error {
 
 	// Check if folder exists before submitting the event
 	var exists bool
-	err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, id)
+	err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, id)
 	if err != nil {
 		return fmt.Errorf("error checking folder existence: %w", err)
 	}
@@ -230,7 +233,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			continue
 		}
 		var exists bool
-		err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM apps WHERE id = ?)`, appID)
+		err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM apps WHERE id = $1)`, appID)
 		if err != nil {
 			return fmt.Errorf("error checking app existence: %w", err)
 		}
@@ -244,7 +247,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			continue
 		}
 		var exists bool
-		err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, folderID)
+		err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, folderID)
 		if err != nil {
 			return fmt.Errorf("error checking folder existence: %w", err)
 		}
@@ -252,18 +255,21 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			return fmt.Errorf("folder %s not found", folderID)
 		}
 
-		// Check for circular references - prevent moving a folder into its own subtree
+		// Check for circular references - prevent moving a folder into itself or its own subtree
 		if toFolderID != nil {
+			if *toFolderID == folderID {
+				return fmt.Errorf("cannot move folder into itself")
+			}
 			var isCircular bool
 			err := app.Sqlite.GetContext(ctx, &isCircular, `
-				WITH RECURSIVE folder_ancestors(id) AS (
-					SELECT parent_folder_id FROM folders WHERE id = ?
+				WITH RECURSIVE folder_ancestors(id, depth) AS (
+					SELECT parent_folder_id, 0 FROM folders WHERE id = $1
 					UNION
-					SELECT f.parent_folder_id FROM folders f
+					SELECT f.parent_folder_id, fa.depth + 1 FROM folders f
 					JOIN folder_ancestors fa ON f.id = fa.id
-					WHERE f.parent_folder_id IS NOT NULL
+					WHERE f.parent_folder_id IS NOT NULL AND fa.depth < 100
 				)
-				SELECT COUNT(*) > 0 FROM folder_ancestors WHERE id = ?
+				SELECT COUNT(*) > 0 FROM folder_ancestors WHERE id = $2
 			`, *toFolderID, folderID)
 			if err != nil {
 				return fmt.Errorf("error checking for circular reference for folder %s: %w", folderID, err)
@@ -275,7 +281,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 
 		// Check for duplicate folder names in destination
 		var folderName string
-		err = app.Sqlite.GetContext(ctx, &folderName, `SELECT name FROM folders WHERE id = ?`, folderID)
+		err = app.Sqlite.GetContext(ctx, &folderName, `SELECT name FROM folders WHERE id = $1`, folderID)
 		if err != nil {
 			return fmt.Errorf("error getting folder name: %w", err)
 		}
@@ -283,7 +289,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 		var duplicateCount int
 		err = app.Sqlite.GetContext(ctx, &duplicateCount, `
 			SELECT COUNT(*) FROM folders
-			WHERE parent_folder_id IS ? AND name = ? AND id != ?
+			WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3
 		`, toFolderID, folderName, folderID)
 		if err != nil {
 			return fmt.Errorf("error checking for duplicate folder name: %w", err)
@@ -332,7 +338,7 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 
 	// Check if folder exists
 	var exists bool
-	err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, id)
+	err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, id)
 	if err != nil {
 		return fmt.Errorf("error checking folder existence: %w", err)
 	}
@@ -342,7 +348,7 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 
 	// Get the folder's parent to check for duplicate names
 	var parentFolderID *string
-	err = app.Sqlite.GetContext(ctx, &parentFolderID, `SELECT parent_folder_id FROM folders WHERE id = ?`, id)
+	err = app.Sqlite.GetContext(ctx, &parentFolderID, `SELECT parent_folder_id FROM folders WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("error getting folder parent: %w", err)
 	}
@@ -350,7 +356,7 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 	// Check if a folder with the same parent folder and name already exists
 	var count int
 	err = app.Sqlite.GetContext(ctx, &count, `
-		SELECT COUNT(*) FROM folders WHERE parent_folder_id IS ? AND name = ? AND id != ?
+		SELECT COUNT(*) FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3
 	`, parentFolderID, req.Name, id)
 	if err != nil {
 		return fmt.Errorf("error checking for duplicate folder name: %w", err)
@@ -420,9 +426,9 @@ func HandleCreateFolder(app *App, data []byte) bool {
 	}
 
 	_, err = app.Sqlite.Exec(
-		`INSERT OR IGNORE INTO folders (
+		`INSERT INTO folders (
 			id, parent_folder_id, name, created_at, updated_at, created_by, updated_by
-		) VALUES ($1, $2, $3, $4, $4, $5, $5)`,
+		) VALUES ($1, $2, $3, $4, $4, $5, $5) ON CONFLICT DO NOTHING`,
 		payload.ID, payload.ParentFolderID, payload.Name, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {
@@ -567,16 +573,20 @@ func HandleMoveItems(app *App, data []byte) bool {
 			continue
 		}
 
-		// Check for circular references - prevent moving a folder into its own subtree
+		// Check for circular references - prevent moving a folder into itself or its own subtree
 		if payload.ToFolderID != nil {
+			if *payload.ToFolderID == folderID {
+				app.Logger.Error("cannot move folder into itself", slog.String("folderId", folderID))
+				return false
+			}
 			var isCircular bool
 			err := tx.Get(&isCircular, `
-				WITH RECURSIVE folder_ancestors(id) AS (
-					SELECT parent_folder_id FROM folders WHERE id = $1
-					UNION ALL
-					SELECT f.parent_folder_id FROM folders f
+				WITH RECURSIVE folder_ancestors(id, depth) AS (
+					SELECT parent_folder_id, 0 FROM folders WHERE id = $1
+					UNION
+					SELECT f.parent_folder_id, fa.depth + 1 FROM folders f
 					JOIN folder_ancestors fa ON f.id = fa.id
-					WHERE f.parent_folder_id IS NOT NULL
+					WHERE f.parent_folder_id IS NOT NULL AND fa.depth < 100
 				)
 				SELECT COUNT(*) > 0 FROM folder_ancestors WHERE id = $2
 			`, *payload.ToFolderID, folderID)

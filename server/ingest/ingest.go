@@ -512,15 +512,14 @@ func resolveTableParts(ctx context.Context, duckDbx *sqlx.DB, tableName string) 
 		return "", "", parts[0], nil
 	case 2:
 		var dbExists bool
-		err := duckDbx.GetContext(ctx, &dbExists, "SELECT EXISTS (SELECT 1 FROM duckdb_databases() WHERE database_name = $1)", parts[0])
+		err := duckDbx.GetContext(ctx, &dbExists, "SELECT EXISTS (SELECT 1 FROM duckdb_databases() WHERE lower(database_name) = lower($1))", parts[0])
 		if err != nil {
-			return "", parts[0], parts[1], nil
+			return "", "", "", fmt.Errorf("failed to resolve catalog %q: %w", parts[0], err)
 		}
 		if dbExists {
 			return parts[0], "", parts[1], nil
-		} else {
-			return "", parts[0], parts[1], nil
 		}
+		return "", parts[0], parts[1], nil
 	case 3:
 		return parts[0], parts[1], parts[2], nil
 	default:

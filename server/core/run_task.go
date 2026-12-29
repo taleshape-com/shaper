@@ -205,6 +205,13 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 				result.Queries = append(result.Queries, queryResult)
 			} else {
 				timeVal := getScheduleTime(queryResult.ResultRows)
+				if !app.IsNATSMode() && scheduleType == "all" {
+					errMsg := "SCHEDULE_ALL is not supported without NATS"
+					queryResult.Error = &errMsg
+					success = false
+					result.Queries = append(result.Queries, queryResult)
+					break
+				}
 				if timeVal == -1 {
 					scheduleType = "all"
 				}
@@ -249,6 +256,19 @@ func RunTask(app *App, ctx context.Context, content string) (TaskResult, error) 
 	if app.NoTasks {
 		return TaskResult{}, fmt.Errorf("tasks are disabled")
 	}
+	if !app.IsNATSMode() {
+		_, scheduleType, err := getNextTaskRun(app, ctx, content)
+		if err != nil {
+			return TaskResult{}, fmt.Errorf("failed to validate task schedule: %w", err)
+		}
+		if err := ValidateTaskContentForBackend(app, ctx, content, scheduleType); err != nil {
+			return TaskResult{}, err
+		}
+	}
+	return runTaskValidated(app, ctx, content)
+}
+
+func runTaskValidated(app *App, ctx context.Context, content string) (TaskResult, error) {
 	ctx = context.WithValue(ctx, skipInitTasksKey, true)
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {

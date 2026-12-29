@@ -590,8 +590,15 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		newClaims["exp"] = time.Now().Add(app.JWTExp).Unix()
 		newClaims["dashboardId"] = idParam
 		newClaims["renderMode"] = fileType
+		signingKey, err := app.GetJWTSigningKey(c.Request().Context())
+		if err != nil {
+			c.Logger().Error("failed to get download JWT signing key:", slog.Any("error", err))
+			return c.JSONPretty(http.StatusInternalServerError, struct {
+				Error string `json:"error"`
+			}{Error: "Internal server error"}, "  ")
+		}
 		downloadJWT := jwt.NewWithClaims(jwt.SigningMethodHS256, newClaims)
-		downloadJWTStr, err := downloadJWT.SignedString(app.JWTSecret)
+		downloadJWTStr, err := downloadJWT.SignedString(signingKey)
 		if err != nil {
 			c.Logger().Error("failed to sign download JWT token:", slog.Any("error", err))
 			errMsg := "Internal server error"
@@ -641,7 +648,7 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 				Error string `json:"error"`
 			}{Error: errMsg}, "  ")
 		}
-		_, err = app.DownloadsKv.Put(c.Request().Context(), token, j)
+		err = app.KVPut(c.Request().Context(), core.KVBucketDownloads, token, j)
 		if err != nil {
 			c.Logger().Error("failed to put download intent into KV:", slog.Any("error", err))
 			errMsg := "Internal server error"
@@ -669,7 +676,7 @@ func DownloadFileByKey(app *core.App, internalUrl string, pdfDateFormat string) 
 		key := c.Param("key")
 		filename := c.Param("filename")
 
-		entry, err := app.DownloadsKv.Get(c.Request().Context(), key)
+		entry, err := app.KVGet(c.Request().Context(), core.KVBucketDownloads, key)
 		if err != nil {
 			return c.JSONPretty(http.StatusNotFound, struct {
 				Error string `json:"error"`
@@ -677,7 +684,7 @@ func DownloadFileByKey(app *core.App, internalUrl string, pdfDateFormat string) 
 		}
 
 		var intent DownloadIntent
-		if err := json.Unmarshal(entry.Value(), &intent); err != nil {
+		if err := json.Unmarshal(entry.Value, &intent); err != nil {
 			c.Logger().Error("failed to unmarshal download intent:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusInternalServerError, struct {
 				Error string `json:"error"`
@@ -762,8 +769,15 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 		claims["exp"] = time.Now().Add(app.JWTExp).Unix()
 		claims["dashboardId"] = id
 		claims["renderMode"] = fileType
+		signingKey, err := app.GetJWTSigningKey(c.Request().Context())
+		if err != nil {
+			c.Logger().Error("failed to get download JWT signing key:", slog.Any("error", err))
+			return c.JSONPretty(http.StatusInternalServerError, struct {
+				Error string `json:"error"`
+			}{Error: "Internal server error"}, "  ")
+		}
 		downloadJWT := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-		downloadJWTStr, err := downloadJWT.SignedString(app.JWTSecret)
+		downloadJWTStr, err := downloadJWT.SignedString(signingKey)
 		if err != nil {
 			c.Logger().Error("failed to sign download JWT token:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusInternalServerError, struct {
@@ -802,7 +816,7 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 				Error string `json:"error"`
 			}{Error: err.Error()}, "  ")
 		}
-		_, err = app.DownloadsKv.Put(c.Request().Context(), token, j)
+		err = app.KVPut(c.Request().Context(), core.KVBucketDownloads, token, j)
 		if err != nil {
 			c.Logger().Error("failed to put download intent into KV:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusInternalServerError, struct {
@@ -828,7 +842,7 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 			if token.Method.Alg() != echojwt.AlgorithmHS256 {
 				return nil, &echojwt.TokenError{Token: token, Err: fmt.Errorf("unexpected jwt signing method=%v", token.Header["alg"])}
 			}
-			return app.JWTSecret, nil
+			return app.GetJWTSigningKey(c.Request().Context())
 		},
 		jwt.WithValidMethods([]string{echojwt.AlgorithmHS256}),
 		jwt.WithExpirationRequired(),

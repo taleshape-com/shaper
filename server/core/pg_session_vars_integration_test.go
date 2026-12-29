@@ -23,7 +23,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	_ "github.com/duckdb/duckdb-go/v2"
-	_ "github.com/lib/pq"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 func setupPostgresContainer(t *testing.T) (connStr string, cleanup func()) {
@@ -52,7 +52,7 @@ func setupPostgresContainer(t *testing.T) (connStr string, cleanup func()) {
 
 func setupRLSSchema(t *testing.T, connStr string) {
 	t.Helper()
-	db, err := sql.Open("postgres", connStr)
+	db, err := sql.Open("pgx", connStr)
 	require.NoError(t, err)
 	defer db.Close()
 
@@ -422,7 +422,7 @@ func TestPgSessionVarsIntegration(t *testing.T) {
 	})
 
 	t.Run("custom prefix", func(t *testing.T) {
-		db, err := sql.Open("postgres", connStr)
+		db, err := sql.Open("pgx", connStr)
 		require.NoError(t, err)
 		defer db.Close()
 

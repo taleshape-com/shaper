@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/jmoiron/sqlx"
+)
+
+const (
+	pgNotifyTask          = "task"
+	pgNotifyLoginRequired = "login_required"
+	pgNotifyJWTSecret     = "jwt_secret"
+)
+
+func (app *App) notifyPostgres(ctx context.Context, event string) {
+	if !app.IsPostgres() || app.Sqlite == nil {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+	}
+	// Best-effort notification: polling remains the baseline for PgBouncer / pooler compatibility.
+	channel := pgNotifyChannelForSchema(app.PostgresSchema)
+	if _, err := app.Sqlite.ExecContext(ctx, `SELECT pg_notify($1, $2)`, channel, event); err != nil {
+		if app.Logger != nil {
+			app.Logger.Debug("Failed to send postgres NOTIFY", slog.String("event", event), slog.Any("error", err))
+		}
+	}
+}
+
+func resolveFolderPathTx(ctx context.Context, tx *sqlx.Tx, path string) (*string, error) {
+	if path == "" || path == "/" {
+		return nil, nil
+	}
+	if path[0] == '/' {
+		path = path[1:]
+	}
+	if len(path) > 0 && path[len(path)-1] == '/' {
+		path = path[:len(path)-1]
+	}
+	if path == "" {
+		return nil, nil
+	}
+	var components []string
+	for _, component := range strings.Split(path, "/") {
+		if component != "" {
+			components = append(components, component)
+		}
+	}
+	if len(components) == 0 {
+		return nil, nil
+	}
+	var currentFolderID *string
+	for _, folderName := range components {
+		var folderID string
+		err := tx.GetContext(ctx, &folderID,
+			`SELECT id FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2`,
+			currentFolderID, folderName,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("folder not found in path '%s': %w", path, err)
+		}
+		currentFolderID = &folderID
+	}
+	return currentFolderID, nil
+}
+
+func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload []byte) error {
+	if app.Sqlite == nil {
+		return fmt.Errorf("state database is not initialized")
+	}
+
+	actorStr := ""
+	if actor := ActorFromContext(ctx); actor != nil {
+		actorStr = actor.String()
+	}
+
+	var lockName string
+	switch action {
+	case "create_user", "delete_user", "update_user_password", "create_session", "create_invite", "claim_invite", "delete_invite":
+		lockName = pgLockNameAuthMutation
+	case "create_folder", "delete_folder", "move_items", "rename_folder":
+		lockName = pgLockNameFolderMutation
+	}
+	var lockKey int64
+	if lockName != "" {
+		lockKey = pgLockKeyForSchema(app.PostgresSchema, lockName)
+	}
+
+	// Serialize SQLite direct writes at the Go level in addition to _txlock=immediate so
+	// concurrent pooled writes (and :memory: SQLite databases) never hit SQLITE_BUSY_SNAPSHOT.
+	var unlockSQLite func()
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		released := false
+		unlockSQLite = func() {
+			if !released {
+				released = true
+				rt.sqliteWriteMu.Unlock()
+			}
+		}
+		defer unlockSQLite()
+	}
+
+	tx, err := beginWriteTx(ctx, app.Sqlite, lockKey)
+	if err != nil {
+		return fmt.Errorf("failed to begin state transaction for %s: %w", action, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var postCommit func() error
+	recordAudit := true
+	auditTS := time.Now().UTC()
+
+	switch action {
+	case "create_dashboard":
+		var payload CreateDashboardPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal create_dashboard payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		folderID, err := resolveFolderPathTx(ctx, tx, payload.Path)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("failed to resolve folder path: %w", err)
+			}
+			folderID = nil
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO apps (
+				id, folder_id, name, content, created_at, updated_at, created_by, updated_by, type
+			) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'dashboard') ON CONFLICT DO NOTHING`,
+			payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp, payload.CreatedBy,
+		); err != nil {
+			return fmt.Errorf("failed to insert dashboard: %w", err)
+		}
+
+	case "update_dashboard_content":
+		var payload UpdateDashboardContentPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_dashboard_content payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE apps SET content = $1, updated_at = $2, updated_by = $3 WHERE id = $4 AND type = 'dashboard'`,
+			payload.Content, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to update dashboard content: %w", err)
+		}
+
+	case "update_dashboard_name":
+		var payload UpdateDashboardNamePayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_dashboard_name payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE apps SET name = $1, updated_at = $2, updated_by = $3 WHERE id = $4 AND type = 'dashboard'`,
+			payload.Name, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to update dashboard name: %w", err)
+		}
+
+	case "update_dashboard_visibility":
+		var payload UpdateDashboardVisibilityPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_dashboard_visibility payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		visibility := "private"
+		if payload.Visibility == "public" || payload.Visibility == "password-protected" {
+			visibility = payload.Visibility
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE apps SET visibility = $1, updated_at = $2, updated_by = $3, share_updated_at = $2 WHERE id = $4 AND type = 'dashboard'`,
+			visibility, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to update dashboard visibility: %w", err)
+		}
+
+	case "update_dashboard_password":
+		var payload UpdateDashboardPasswordPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_dashboard_password payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE apps SET password_hash = $1, updated_at = $2, updated_by = $3, share_updated_at = $2 WHERE id = $4 AND type = 'dashboard'`,
+			payload.PasswordHash, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to update dashboard password: %w", err)
+		}
+
+	case "delete_dashboard":
+		var payload DeleteDashboardPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal delete_dashboard payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		if _, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE id = $1 AND type = 'dashboard'`, payload.ID); err != nil {
+			return fmt.Errorf("failed to delete dashboard: %w", err)
+		}
+
+	case "create_task":
+		var payload CreateTaskPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal create_task payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		folderID, err := resolveFolderPathTx(ctx, tx, payload.Path)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("failed to resolve folder path: %w", err)
+			}
+			folderID = nil
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO apps (
+				id, folder_id, name, content, created_at, updated_at, created_by, updated_by, type
+			) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'task') ON CONFLICT DO NOTHING`,
+			payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp, payload.CreatedBy,
+		); err != nil {
+			return fmt.Errorf("failed to insert task: %w", err)
+		}
+		postCommit = func() error {
+			if !app.NoTasks {
+				taskCtx := ContextWithActor(context.Background(), ActorFromString(payload.CreatedBy))
+				app.recordInitTaskSeen(payload.ID, payload.Content)
+				scheduleAndTrackNextTaskRun(app, taskCtx, payload.ID, payload.Content)
+				app.notifyPostgres(ctx, pgNotifyTask)
+			}
+			return nil
+		}
+
+	case "update_task_content":
+		var payload UpdateTaskContentPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_task_content payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE apps SET content = $1, updated_at = $2, updated_by = $3 WHERE id = $4 AND type = 'task'`,
+			payload.Content, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to update task content: %w", err)
+		}
+		postCommit = func() error {
+			if !app.NoTasks {
+				taskCtx := ContextWithActor(context.Background(), ActorFromString(payload.UpdatedBy))
+				app.recordInitTaskSeen(payload.ID, payload.Content)
+				scheduleAndTrackNextTaskRun(app, taskCtx, payload.ID, payload.Content)
+				app.notifyPostgres(ctx, pgNotifyTask)
+			}
+			return nil
+		}
+
+	case "update_task_name":
+		var payload UpdateTaskNamePayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_task_name payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE apps SET name = $1, updated_at = $2, updated_by = $3 WHERE id = $4 AND type = 'task'`,
+			payload.Name, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to update task name: %w", err)
+		}
+
+	case "delete_task":
+		var payload DeleteTaskPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal delete_task payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		if _, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE id = $1 AND type = 'task'`, payload.ID); err != nil {
+			return fmt.Errorf("failed to delete task: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_runs WHERE task_id = $1`, payload.ID); err != nil {
+			return fmt.Errorf("failed to delete task_runs: %w", err)
+		}
+		postCommit = func() error {
+			unscheduleTask(app, payload.ID)
+			app.forgetInitTaskSeen(payload.ID)
+			app.notifyPostgres(ctx, pgNotifyTask)
+			return nil
+		}
+
+	case "create_api_key":
+		var payload CreateAPIKeyPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal create_api_key payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		perms, err := json.Marshal(payload.Permissions)
+		if err != nil {
+			return fmt.Errorf("failed to marshal api key permissions: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO api_keys (
+				id, hash, salt, name, permissions, created_at, updated_at, created_by, updated_by
+			) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $7) ON CONFLICT DO NOTHING`,
+			payload.ID, payload.Hash, payload.Salt, payload.Name, string(perms), payload.Timestamp, payload.CreatedBy,
+		); err != nil {
+			return fmt.Errorf("failed to insert api key: %w", err)
+		}
+
+	case "delete_api_key":
+		var payload DeleteAPIKeyPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal delete_api_key payload: %w", err)
+		}
+		auditTS = payload.TimeStamp
+		if _, err := tx.ExecContext(ctx, `DELETE FROM api_keys WHERE id = $1`, payload.ID); err != nil {
+			return fmt.Errorf("failed to delete api key: %w", err)
+		}
+
+	case "update_api_key_permissions":
+		var payload UpdateAPIKeyPermissionsPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_api_key_permissions payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		perms, err := json.Marshal(payload.Permissions)
+		if err != nil {
+			return fmt.Errorf("failed to marshal api key permissions: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE api_keys SET permissions = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
+			string(perms), payload.Timestamp, payload.UpdatedBy, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to update api key permissions: %w", err)
+		}
+
+	case "create_user":
+		var payload CreateUserPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal create_user payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		var existingCount int
+		if err := tx.GetContext(ctx, &existingCount, `SELECT COUNT(*) FROM users WHERE id != $1`, payload.ID); err != nil {
+			return fmt.Errorf("failed to check existing users: %w", err)
+		}
+		if existingCount > 0 {
+			recordAudit = false
+			break
+		}
+		email := strings.TrimSpace(strings.ToLower(payload.Email))
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO users (
+				id, email, name, password_hash, created_at, updated_at, created_by, updated_by
+			) VALUES ($1, $2, $3, $4, $5, $5, $6, $6) ON CONFLICT DO NOTHING`,
+			payload.ID, email, payload.Name, payload.PasswordHash, payload.Timestamp, payload.CreatedBy,
+		); err != nil {
+			return fmt.Errorf("failed to insert user: %w", err)
+		}
+		postCommit = func() error {
+			rt := app.rt()
+			rt.loginCheckMu.Lock()
+			if !app.IsLoginRequired() {
+				if err := loadJWTSecretForce(app); err != nil {
+					rt.loginCheckMu.Unlock()
+					return fmt.Errorf("failed to load JWT secret: %w", err)
+				}
+				app.SetLoginRequired(true)
+			}
+			rt.loginCheckMu.Unlock()
+			app.notifyPostgres(ctx, pgNotifyLoginRequired)
+			return nil
+		}
+
+	case "create_session":
+		var payload CreateSessionPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal create_session payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		var activeUser bool
+		if err := tx.GetContext(ctx, &activeUser, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL)`, payload.UserID); err != nil {
+			return fmt.Errorf("failed to verify active user for session: %w", err)
+		}
+		if !activeUser {
+			recordAudit = false
+			break
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM sessions WHERE user_id = $1 AND created_at < $2`,
+			payload.UserID, time.Now().UTC().Add(-app.SessionExp),
+		); err != nil {
+			return fmt.Errorf("failed to delete expired sessions: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+			payload.ID, payload.UserID, payload.Hash, payload.Salt, payload.Timestamp,
+		); err != nil {
+			return fmt.Errorf("failed to insert session: %w", err)
+		}
+
+	case "delete_session":
+		var payload DeleteSessionPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal delete_session payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = $1`, payload.ID); err != nil {
+			return fmt.Errorf("failed to delete session: %w", err)
+		}
+
+	case "delete_user":
+		var payload DeleteUserPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal delete_user payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		var alreadyDeleted bool
+		err := tx.GetContext(ctx, &alreadyDeleted, `SELECT deleted_at IS NOT NULL FROM users WHERE id = $1`, payload.ID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				recordAudit = false
+				break
+			}
+			return fmt.Errorf("failed to check target user: %w", err)
+		}
+		if !alreadyDeleted {
+			var otherActiveCount int
+			if err := tx.GetContext(ctx, &otherActiveCount, `SELECT COUNT(*) FROM users WHERE deleted_at IS NULL AND id != $1`, payload.ID); err != nil {
+				return fmt.Errorf("failed to count remaining active users: %w", err)
+			}
+			if otherActiveCount < 1 {
+				recordAudit = false
+				break
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = $1`, payload.ID); err != nil {
+			return fmt.Errorf("failed to delete user sessions: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM invites WHERE created_by = $1`, (&Actor{Type: ActorUser, ID: payload.ID}).String()); err != nil {
+			return fmt.Errorf("failed to delete user invites: %w", err)
+		}
+		if !alreadyDeleted {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE users SET deleted_at = $1, deleted_by = $2 WHERE id = $3 AND deleted_at IS NULL`,
+				payload.Timestamp, payload.DeletedBy, payload.ID,
+			); err != nil {
+				return fmt.Errorf("failed to soft delete user: %w", err)
+			}
+		}
+
+	case "update_user_password":
+		var payload UpdateUserPasswordPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_user_password payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE users SET password_hash = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
+			payload.PasswordHash, payload.Timestamp, payload.UpdatedBy, payload.UserID,
+		); err != nil {
+			return fmt.Errorf("failed to update user password: %w", err)
+		}
+		query := `DELETE FROM sessions WHERE user_id = $1`
+		args := []any{payload.UserID}
+		if payload.ExcludeSessionID != "" {
+			query += ` AND id != $2`
+			args = append(args, payload.ExcludeSessionID)
+		}
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("failed to delete user sessions: %w", err)
+		}
+
+	case "update_user_name":
+		var payload UpdateUserNamePayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal update_user_name payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE users SET name = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
+			payload.Name, payload.Timestamp, payload.UpdatedBy, payload.UserID,
+		); err != nil {
+			return fmt.Errorf("failed to update user name: %w", err)
+		}
+
+	case "create_invite":
+		var payload CreateInvitePayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal create_invite payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		codeHash := payload.CodeHash
+		if codeHash == "" {
+			codeHash = normalizeInviteCodeHash(payload.Code)
+		}
+		// Reject if the inviting user was concurrently soft-deleted.
+		if creator := ActorFromString(payload.CreatedBy); creator != nil && creator.Type == ActorUser && creator.ID != "" {
+			var creatorActive bool
+			if err := tx.GetContext(ctx, &creatorActive, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL)`, creator.ID); err != nil {
+				return fmt.Errorf("failed to verify invite creator: %w", err)
+			}
+			if !creatorActive {
+				recordAudit = false
+				break
+			}
+		}
+		email := strings.TrimSpace(strings.ToLower(payload.Email))
+		var sameCodeExists bool
+		if err := tx.GetContext(ctx, &sameCodeExists, `SELECT EXISTS(SELECT 1 FROM invites WHERE code_hash = $1)`, codeHash); err != nil {
+			return fmt.Errorf("failed to check invite code: %w", err)
+		}
+		if sameCodeExists {
+			recordAudit = false
+			break
+		}
+		var activeUserExists bool
+		if err := tx.GetContext(ctx, &activeUserExists, `SELECT EXISTS(SELECT 1 FROM users WHERE lower(trim(email)) = $1 AND deleted_at IS NULL)`, email); err != nil {
+			return fmt.Errorf("failed to check active user: %w", err)
+		}
+		if activeUserExists {
+			recordAudit = false
+			break
+		}
+		var pendingInviteExists bool
+		if err := tx.GetContext(ctx, &pendingInviteExists, `SELECT EXISTS(SELECT 1 FROM invites WHERE lower(trim(email)) = $1)`, email); err != nil {
+			return fmt.Errorf("failed to check pending invite: %w", err)
+		}
+		if pendingInviteExists {
+			recordAudit = false
+			break
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO invites (code_hash, email, created_at, created_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+			codeHash, email, payload.Timestamp, payload.CreatedBy,
+		); err != nil {
+			return fmt.Errorf("failed to insert invite: %w", err)
+		}
+
+	case "claim_invite":
+		var payload ClaimInvitePayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal claim_invite payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		codeHash := payload.CodeHash
+		if codeHash == "" {
+			codeHash = normalizeInviteCodeHash(payload.Code)
+		}
+		email := strings.TrimSpace(strings.ToLower(payload.Email))
+		var alreadyCreated bool
+		if err := tx.GetContext(ctx, &alreadyCreated, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, payload.UserId); err != nil {
+			return fmt.Errorf("failed to check existing user id: %w", err)
+		}
+		if alreadyCreated {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM invites WHERE code_hash = $1`, codeHash); err != nil {
+				return fmt.Errorf("failed to delete invite: %w", err)
+			}
+			recordAudit = false
+			break
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM invites WHERE code_hash = $1 AND lower(trim(email)) = $2`, codeHash, email)
+		if err != nil {
+			return fmt.Errorf("failed to delete invite: %w", err)
+		}
+		rowsDeleted, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to check deleted invite rows: %w", err)
+		}
+		if rowsDeleted == 0 {
+			recordAudit = false
+			break
+		}
+		var activeEmailExists bool
+		if err := tx.GetContext(ctx, &activeEmailExists, `SELECT EXISTS(SELECT 1 FROM users WHERE lower(trim(email)) = $1 AND deleted_at IS NULL)`, email); err != nil {
+			return fmt.Errorf("failed to check active email: %w", err)
+		}
+		if activeEmailExists {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM invites WHERE lower(trim(email)) = $1`, email); err != nil {
+				return fmt.Errorf("failed to clean up stale invites: %w", err)
+			}
+			recordAudit = false
+			break
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM invites WHERE lower(trim(email)) = $1`, email); err != nil {
+			return fmt.Errorf("failed to clean up duplicate invites: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)`,
+			payload.UserId, email, payload.Name, payload.PasswordHash, payload.Timestamp,
+		); err != nil {
+			return fmt.Errorf("failed to insert claimed user: %w", err)
+		}
+
+	case "delete_invite":
+		var payload DeleteInvitePayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal delete_invite payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		if payload.Email != "" {
+			_, err = tx.ExecContext(ctx, `DELETE FROM invites WHERE lower(trim(email)) = $1`, strings.TrimSpace(strings.ToLower(payload.Email)))
+		} else {
+			_, err = tx.ExecContext(ctx, `DELETE FROM invites WHERE code_hash = $1`, normalizeInviteCodeHash(payload.Code))
+		}
+		if err != nil {
+			return fmt.Errorf("failed to delete invite: %w", err)
+		}
+
+	case "create_folder":
+		var payload CreateFolderPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal create_folder payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at, created_by, updated_by)
+			 VALUES ($1, $2, $3, $4, $4, $5, $5) ON CONFLICT DO NOTHING`,
+			payload.ID, payload.ParentFolderID, payload.Name, payload.Timestamp, payload.CreatedBy,
+		); err != nil {
+			return fmt.Errorf("failed to insert folder: %w", err)
+		}
+
+	case "delete_folder":
+		var payload DeleteFolderPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal delete_folder payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		if _, err := tx.ExecContext(ctx, `
+			WITH RECURSIVE folder_tree(id, depth) AS (
+				SELECT id, 0 FROM folders WHERE id = $1
+				UNION
+				SELECT f.id, ft.depth + 1 FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
+				WHERE ft.depth < 100
+			)
+			DELETE FROM apps WHERE folder_id IN (SELECT id FROM folder_tree)
+		`, payload.ID); err != nil {
+			return fmt.Errorf("failed to delete apps in folder: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			WITH RECURSIVE folder_tree(id, depth) AS (
+				SELECT id, 0 FROM folders WHERE id = $1
+				UNION
+				SELECT f.id, ft.depth + 1 FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
+				WHERE ft.depth < 100
+			)
+			DELETE FROM folders WHERE id IN (SELECT id FROM folder_tree)
+		`, payload.ID); err != nil {
+			return fmt.Errorf("failed to delete folder: %w", err)
+		}
+		var orphanedTaskIDs []string
+		if err := tx.SelectContext(ctx, &orphanedTaskIDs, `
+			SELECT task_id FROM task_runs
+			WHERE task_id NOT IN (SELECT id FROM apps WHERE type = 'task')
+		`); err != nil {
+			return fmt.Errorf("failed to find orphaned task_runs: %w", err)
+		}
+		if len(orphanedTaskIDs) > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM task_runs
+				WHERE task_id NOT IN (SELECT id FROM apps WHERE type = 'task')
+			`); err != nil {
+				return fmt.Errorf("failed to clean up orphaned task_runs: %w", err)
+			}
+		}
+		postCommit = func() error {
+			for _, tid := range orphanedTaskIDs {
+				unscheduleTask(app, tid)
+				app.forgetInitTaskSeen(tid)
+			}
+			if len(orphanedTaskIDs) > 0 {
+				app.notifyPostgres(ctx, pgNotifyTask)
+			}
+			return nil
+		}
+
+	case "move_items":
+		var payload MoveItemsPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal move_items payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		for _, appID := range payload.Apps {
+			if appID == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE apps SET folder_id = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
+				payload.ToFolderID, payload.Timestamp, payload.MovedBy, appID,
+			); err != nil {
+				return fmt.Errorf("failed to move app %s: %w", appID, err)
+			}
+		}
+		for _, folderID := range payload.Folders {
+			if folderID == "" {
+				continue
+			}
+			if payload.ToFolderID != nil {
+				if *payload.ToFolderID == folderID {
+					return fmt.Errorf("cannot move folder into itself")
+				}
+				var isCircular bool
+				if err := tx.GetContext(ctx, &isCircular, `
+					WITH RECURSIVE folder_ancestors(id, depth) AS (
+						SELECT parent_folder_id, 0 FROM folders WHERE id = $1
+						UNION
+						SELECT f.parent_folder_id, fa.depth + 1 FROM folders f
+						JOIN folder_ancestors fa ON f.id = fa.id
+						WHERE f.parent_folder_id IS NOT NULL AND fa.depth < 100
+					)
+					SELECT COUNT(*) > 0 FROM folder_ancestors WHERE id = $2
+				`, *payload.ToFolderID, folderID); err != nil {
+					return fmt.Errorf("failed to check circular reference for folder %s: %w", folderID, err)
+				}
+				if isCircular {
+					return fmt.Errorf("cannot move folder into its own subtree")
+				}
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE folders SET parent_folder_id = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
+				payload.ToFolderID, payload.Timestamp, payload.MovedBy, folderID,
+			); err != nil {
+				return fmt.Errorf("failed to move folder %s: %w", folderID, err)
+			}
+		}
+
+	case "rename_folder":
+		var payload RenameFolderPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return fmt.Errorf("failed to unmarshal rename_folder payload: %w", err)
+		}
+		auditTS = payload.Timestamp
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE folders SET name = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
+			payload.Name, payload.Timestamp, payload.RenamedBy, payload.ID,
+		); err != nil {
+			return fmt.Errorf("failed to rename folder: %w", err)
+		}
+
+	default:
+		return fmt.Errorf("unknown state action: %s", action)
+	}
+
+	if recordAudit {
+		if err := insertAuditLogTx(ctx, tx, action, actorStr, rawPayload, auditTS); err != nil {
+			return fmt.Errorf("failed to write audit_log for %s: %w", action, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit state transaction for %s: %w", action, err)
+	}
+	// Release SQLite write mutex before running postCommit hooks (which may execute DB reads/writes).
+	if unlockSQLite != nil {
+		unlockSQLite()
+	}
+
+	if postCommit != nil {
+		if err := postCommit(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}

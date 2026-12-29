@@ -12,9 +12,11 @@ import (
 	"shaper/server/util"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
+	"github.com/jackc/pgx/v5"
 	"github.com/jmoiron/sqlx"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -25,11 +27,131 @@ const (
 	CONFIG_KEY_SETUP_CLAIM = "setup-claim"
 )
 
+type appRuntime struct {
+	duckDBInitMu       sync.Mutex
+	lazyDuckDB         *sqlx.DB
+	lazyInternalDBName string
+	taskTimersMu       sync.Mutex
+	sqliteWriteMu      sync.Mutex
+	jwtSecretMu        sync.RWMutex
+	jwtSecret          []byte
+	jwtSecretSet       bool
+	loginRequired      atomic.Bool
+	loginCheckMu       sync.Mutex
+	bgCtx              context.Context
+	bgCancel           context.CancelFunc
+	bgWG               sync.WaitGroup
+	initTasksMu        sync.Mutex
+	initTasksSeen      map[string][32]byte
+	jwtReloadMu        sync.Mutex
+	lastJWTReload      time.Time
+	pgConnCfg          *pgx.ConnConfig
+}
+
+// fallbackRuntimes provides race-free runtime state for App literals constructed directly in tests
+// without calling core.New(), while keeping App free of sync/atomic.noCopy fields so value copies pass go vet.
+var fallbackRuntimes sync.Map
+
+func (app *App) rt() *appRuntime {
+	if app.runtime != nil {
+		return app.runtime
+	}
+	if v, ok := fallbackRuntimes.Load(app); ok {
+		return v.(*appRuntime)
+	}
+	v, _ := fallbackRuntimes.LoadOrStore(app, &appRuntime{})
+	return v.(*appRuntime)
+}
+
+// GetJWTSecret returns an immutable copy of the current JWT signing secret in a race-free way.
+func (app *App) GetJWTSecret() []byte {
+	if app == nil {
+		return nil
+	}
+	rt := app.rt()
+	rt.jwtSecretMu.RLock()
+	if rt.jwtSecretSet {
+		s := rt.jwtSecret
+		rt.jwtSecretMu.RUnlock()
+		return s
+	}
+	rt.jwtSecretMu.RUnlock()
+	return app.JWTSecret
+}
+
+// SetJWTSecret atomically replaces the active JWT signing secret.
+func (app *App) SetJWTSecret(secret []byte) {
+	if app == nil {
+		return
+	}
+	cp := make([]byte, len(secret))
+	copy(cp, secret)
+	rt := app.rt()
+	rt.jwtSecretMu.Lock()
+	rt.jwtSecret = cp
+	rt.jwtSecretSet = true
+	rt.jwtSecretMu.Unlock()
+}
+
+// GetJWTSigningKey synchronizes login state (fail-closed) and returns the HS256 signing key.
+// It returns an error if authentication is required and no non-empty JWT secret is loaded.
+func (app *App) GetJWTSigningKey(ctx context.Context) ([]byte, error) {
+	loginRequired := app.SyncLoginRequired(ctx)
+	secret := app.GetJWTSecret()
+	if loginRequired && len(secret) == 0 {
+		return nil, fmt.Errorf("JWT signing secret is not available")
+	}
+	return secret, nil
+}
+
+// IsLoginRequired returns whether authentication is currently enabled (race-free).
+func (app *App) IsLoginRequired() bool {
+	if app == nil {
+		return false
+	}
+	return app.rt().loginRequired.Load() || app.LoginRequired
+}
+
+// SetLoginRequired records whether authentication is enabled (race-free).
+func (app *App) SetLoginRequired(v bool) {
+	if app == nil {
+		return
+	}
+	app.rt().loginRequired.Store(v)
+}
+
+// SetPostgresConnConfig stores the parsed pgx connection config (avoiding raw DSN retention on App).
+func (app *App) SetPostgresConnConfig(cfg *pgx.ConnConfig) {
+	if app == nil || cfg == nil {
+		return
+	}
+	app.rt().pgConnCfg = cfg.Copy()
+}
+
+// GetInternalDBName returns the DuckDB catalog name in a race-free way.
+func (app *App) GetInternalDBName() string {
+	if app == nil {
+		return ""
+	}
+	if app.InternalDBName != "" {
+		return app.InternalDBName
+	}
+	rt := app.rt()
+	rt.duckDBInitMu.Lock()
+	name := rt.lazyInternalDBName
+	rt.duckDBInitMu.Unlock()
+	return name
+}
+
 // TODO: Rename App struct + file to Core to not confuse with apps data type
 type App struct {
 	Name                        string
 	NodeID                      string
 	Version                     string
+	StateBackend                StateBackend
+	PostgresSchema              string
+	AuditLogRetention           time.Duration
+	AuditLogRetentionSet        bool
 	Sqlite                      *sqlx.DB
 	DuckDB                      *sqlx.DB
 	DuckDBDSN                   string
@@ -92,6 +214,7 @@ type App struct {
 	NoPgSessionVars            bool
 	PgSessionVarsPrefix        string
 	AllowedSQLFunctions        []string
+	DirectIngest               func(ctx context.Context, tableName string, records []DirectIngestRecord) error
 	QueryTimeout               time.Duration
 	QueryMaxRows               int
 	QueryMaxBytes              int64
@@ -99,6 +222,8 @@ type App struct {
 	DownloadTimeout            time.Duration
 	DownloadMaxRows            int
 	DownloadMaxBytes           int64
+
+	runtime *appRuntime
 }
 
 func New(
@@ -182,24 +307,31 @@ func New(
 		return nil, err
 	}
 
-	logger.Info("Setting up SQLite")
-	if err := InitSQLite(sqliteDbx); err != nil {
+	logger.Info("Setting up state database")
+	if err := InitStateDB(sqliteDbx); err != nil {
 		return nil, err
 	}
 
 	internalDBName := ""
-	if duckDBDSN != ":memory:" {
+	if duckDbx != nil {
 		logger.Info("Setting up DuckDB")
+		if duckDBDSN == ":memory:" {
+			if _, err := duckDbx.Exec("SET allow_persistent_secrets = false"); err != nil {
+				return nil, fmt.Errorf("failed to disable persistent secrets: %w", err)
+			}
+		}
 		var err error
 		internalDBName, err = initDuckDB(duckDbx)
 		if err != nil {
 			return nil, err
 		}
 
-		// TODO: Remove this once data is migrated for all active users
-		logger.Info("Migrating data")
-		if err := migrateSystemData(sqliteDbx, duckDbx, deprecatedSchema, logger); err != nil {
-			return nil, err
+		if duckDBDSN != ":memory:" && !IsPostgresDB(sqliteDbx) {
+			// TODO: Remove this once data is migrated for all active users
+			logger.Info("Migrating data")
+			if err := migrateSystemData(sqliteDbx, duckDbx, deprecatedSchema, logger); err != nil {
+				return nil, err
+			}
 		}
 
 		if initSQL != "" {
@@ -230,10 +362,6 @@ func New(
 			}
 		}
 
-		if _, err := duckDbx.Exec("SET lock_configuration = true"); err != nil {
-			return nil, fmt.Errorf("failed to lock DuckDB configuration: %w", err)
-		}
-	} else if duckDbx != nil {
 		if _, err := duckDbx.Exec("SET lock_configuration = true"); err != nil {
 			return nil, fmt.Errorf("failed to lock DuckDB configuration: %w", err)
 		}
@@ -368,17 +496,53 @@ func New(
 		PgSessionVarsPrefix:         validPgPrefix,
 		AllowedSQLFunctions:         allowedSQLFuncs,
 	}
+	rt := &appRuntime{}
+	rt.loginRequired.Store(loginRequired)
+	if jwtSecret != "" {
+		rt.jwtSecret = []byte(jwtSecret)
+		rt.jwtSecretSet = true
+	}
+	app.runtime = rt
 	return app, nil
 }
 
 const dashboardPathKey contextKey = "dashboardPath"
 
+func (app *App) IsNATSMode() bool {
+	return app == nil || app.StateBackend == "" || app.StateBackend == StateBackendNATS
+}
+
+func (app *App) IsPostgres() bool {
+	return app != nil && app.StateBackend == StateBackendPostgres
+}
+
+func (app *App) IsDirectDB() bool {
+	return app != nil && (app.StateBackend == StateBackendSQLite || app.StateBackend == StateBackendPostgres)
+}
+
+// IsRemoteDuckDBDSN reports whether dsn points to a remote DuckDB service (such as MotherDuck)
+// rather than a local file or :memory:. Explicitly excludes local file:// URIs and local DuckLake files.
+func IsRemoteDuckDBDSN(dsn string) bool {
+	return util.IsRemoteDuckDBDSN(dsn)
+}
+
 func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
-	if app.DuckDBDSN != ":memory:" {
+	if app.DuckDB != nil {
 		return app.DuckDB, func() {}, nil
 	}
+	if app.DuckDBDSN != ":memory:" {
+		return nil, nil, fmt.Errorf("DuckDB is not initialized")
+	}
 
-	connector, err := duckdb.NewConnector(app.DuckDBDSN, nil)
+	// Lazy single shared :memory: initialization for unit tests that construct App without calling New.
+	rt := app.rt()
+	rt.duckDBInitMu.Lock()
+	defer rt.duckDBInitMu.Unlock()
+	if rt.lazyDuckDB != nil {
+		return rt.lazyDuckDB, func() {}, nil
+	}
+
+	connector, err := duckdb.NewConnector(":memory:", nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create DuckDB connector: %w", err)
 	}
@@ -386,110 +550,71 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 	db.SetMaxIdleConns(0)
 	dbx := sqlx.NewDb(db, "duckdb")
 
-	cleanup := func() {
-		if err := dbx.Close(); err != nil {
-			app.Logger.Error("failed to close in-memory DuckDB", slog.Any("error", err))
-		}
-	}
-
-	// Always disable persistent secrets for in-memory mode to ensure isolation from central secret store
 	if _, err := dbx.Exec("SET allow_persistent_secrets = false"); err != nil {
-		cleanup()
+		_ = dbx.Close()
 		return nil, nil, fmt.Errorf("failed to disable persistent secrets: %w", err)
 	}
-
 	if app.DuckDBExtDir != "" {
-		_, err := dbx.Exec("SET extension_directory = ?", app.DuckDBExtDir)
-		if err != nil {
-			cleanup()
+		if _, err := dbx.Exec("SET extension_directory = ?", app.DuckDBExtDir); err != nil {
+			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to set DuckDB extension directory: %w", err)
 		}
 	}
-
 	if app.NoDuckDBCommunityExtensions {
 		if _, err := dbx.Exec("SET allow_community_extensions = false"); err != nil {
-			cleanup()
+			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to disable DuckDB community extensions: %w", err)
 		}
 	}
-
 	if len(app.AllowedDuckDBExtensions) > 0 {
 		if _, err := dbx.Exec("SET autoinstall_known_extensions = false"); err != nil {
-			cleanup()
+			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to disable DuckDB extension autoinstall: %w", err)
 		}
 	}
-
 	dbName, err := initDuckDB(dbx)
 	if err != nil {
-		cleanup()
+		_ = dbx.Close()
 		return nil, nil, fmt.Errorf("failed to initialize DuckDB: %w", err)
 	}
-	app.InternalDBName = dbName
+	rt.lazyInternalDBName = dbName
 
 	if app.InitSQL != "" {
-		varPrefix, _ := buildVarPrefix(app, nil, nil)
-
+		varPrefix, _ := buildVarPrefixWithDBName(dbName, nil, nil)
 		conn, err := dbx.Conn(ctx)
 		if err != nil {
-			cleanup()
+			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to get connection for init-sql: %w", err)
 		}
-		defer conn.Close()
-
 		getenv := &util.GetEnvFunc{}
 		getenv.Enable()
 		if err := duckdb.RegisterScalarUDF(conn, "getenv", getenv); err != nil {
-			cleanup()
+			_ = conn.Close()
+			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to register getenv UDF: %w", err)
 		}
-		defer getenv.Disable()
-
-		if _, err := conn.ExecContext(ctx, varPrefix+app.InitSQL); err != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("failed to execute init-sql: %w", err)
-		}
-	}
-
-	if !app.NoTasks && ctx.Value(skipInitTasksKey) == nil {
-		initTasks, err := GetInitTasks(app, ctx)
-		if err != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("failed to get init tasks: %w", err)
-		}
-		dashPath, hasDashPath := ctx.Value(dashboardPathKey).(string)
-		for _, task := range initTasks {
-			if hasDashPath {
-				taskPath := "/"
-				if task.Path != nil && *task.Path != "" {
-					taskPath = "/" + *task.Path + "/"
-				}
-				if !strings.HasPrefix(dashPath, taskPath) {
-					continue
-				}
-			}
-			res, err := executeTaskOnDB(app, ctx, dbx, task.Content)
-			if err != nil {
-				app.Logger.WithGroup("tasks").Error("Error running init task on memory db", slog.Any("error", err))
-			} else if !res.Success {
-				app.Logger.WithGroup("tasks").Error("Init task failed on memory db", slog.Any("errors", res.Queries))
-			}
+		_, execErr := conn.ExecContext(ctx, varPrefix+app.InitSQL)
+		getenv.Disable()
+		_ = conn.Close()
+		if execErr != nil {
+			_ = dbx.Close()
+			return nil, nil, fmt.Errorf("failed to execute init-sql: %w", execErr)
 		}
 	}
 
 	if !app.NoPgSessionVars {
 		if err := disablePgCtidScanIfAvailable(ctx, dbx); err != nil {
-			cleanup()
+			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to configure PostgreSQL session variables: %w", err)
 		}
 	}
-
 	if _, err := dbx.Exec("SET lock_configuration = true"); err != nil {
-		cleanup()
+		_ = dbx.Close()
 		return nil, nil, fmt.Errorf("failed to lock configuration: %w", err)
 	}
 
-	return dbx, cleanup, nil
+	rt.lazyDuckDB = dbx
+	return rt.lazyDuckDB, func() {}, nil
 }
 
 func (app *App) Init(nc *nats.Conn) error {
@@ -505,13 +630,14 @@ func (app *App) Init(nc *nats.Conn) error {
 		return fmt.Errorf("failed to setup streams and consumers: %w", err)
 	}
 
-	if !app.LoginRequired {
+	if !app.IsLoginRequired() {
 		loginRequired, err := isLoginRequired(app.Sqlite)
 		if err != nil {
 			return fmt.Errorf("failed to re-check login requirement after stream replay: %w", err)
 		}
-		app.LoginRequired = loginRequired
+		app.SetLoginRequired(loginRequired)
 	}
+	app.LoginRequired = app.IsLoginRequired()
 
 	if err := LoadJWTSecret(app); err != nil {
 		return fmt.Errorf("failed to load JWT secret: %w", err)
@@ -583,6 +709,9 @@ func (app *App) setupStreamAndConsumer() error {
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create or update config KV: %w", err)
+	}
+	if err := CheckNATSMigrated(initCtx, configKV); err != nil {
+		return err
 	}
 	app.ConfigKV = configKV
 
@@ -743,6 +872,24 @@ func (app *App) setupStreamAndConsumer() error {
 }
 
 func (app *App) Close() {
+	var rt *appRuntime
+	if app.runtime != nil {
+		rt = app.runtime
+	} else if v, ok := fallbackRuntimes.LoadAndDelete(app); ok {
+		rt = v.(*appRuntime)
+	}
+	if rt != nil {
+		if rt.bgCancel != nil {
+			rt.bgCancel()
+			rt.bgWG.Wait()
+		}
+		rt.duckDBInitMu.Lock()
+		if rt.lazyDuckDB != nil {
+			_ = rt.lazyDuckDB.Close()
+			rt.lazyDuckDB = nil
+		}
+		rt.duckDBInitMu.Unlock()
+	}
 	if app.StateConsumeCtx != nil {
 		app.StateConsumeCtx.Drain()
 		<-app.StateConsumeCtx.Closed()
@@ -761,8 +908,12 @@ func (app *App) Close() {
 }
 
 func isLoginRequired(sdb *sqlx.DB) (bool, error) {
+	return isLoginRequiredContext(context.Background(), sdb)
+}
+
+func isLoginRequiredContext(ctx context.Context, sdb *sqlx.DB) (bool, error) {
 	var count int
-	err := sdb.Get(&count, `
+	err := sdb.GetContext(ctx, &count, `
 		SELECT count(*)
 		FROM users
 	`)
@@ -791,7 +942,7 @@ func initDuckDB(duckDbx *sqlx.DB) (string, error) {
 func buildVarPrefix(app *App, singleVars map[string]string, multiVars map[string][]string) (string, string) {
 	dbName := ""
 	if app != nil {
-		dbName = app.InternalDBName
+		dbName = app.GetInternalDBName()
 	}
 	return buildVarPrefixWithDBName(dbName, singleVars, multiVars)
 }

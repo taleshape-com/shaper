@@ -228,9 +228,9 @@ func HandleCreateAPIKey(app *App, data []byte) bool {
 
 	// Insert into DB
 	_, err = app.Sqlite.Exec(
-		`INSERT OR IGNORE INTO api_keys (
+		`INSERT INTO api_keys (
 			id, hash, salt, name, permissions, created_at, updated_at, created_by, updated_by
-		) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $7)`,
+		) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $7) ON CONFLICT DO NOTHING`,
 		payload.ID, payload.Hash, payload.Salt, payload.Name, string(perms), payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {

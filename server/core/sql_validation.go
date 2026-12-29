@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -162,9 +163,6 @@ func isPostgresAttachStatement(sqlString string) bool {
 // We ignore case and extra whitespace when matching the statements
 func isSideEffect(app *App, sqlString string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(sqlString))
-	if app != nil && app.DuckDBDSN == ":memory:" && matchesPrefix(upper, []string{"ATTACH"}) {
-		return true
-	}
 	for _, stmt := range sideEffectSQLStatements {
 		if matchesPrefix(upper, stmt) {
 			return true
@@ -775,6 +773,497 @@ func validateTaskStatement(app *App, sql string) error {
 
 func IsAllowedTaskStatement(app *App, sql string) bool {
 	return ValidateTaskStatement(app, sql) == nil
+}
+
+// ValidateTaskContentForBackend validates task content against backend-specific rules:
+// - Rejects SCHEDULE_ALL when running without NATS.
+// - Rejects non-init tasks that write to local/in-memory DuckDB when running in Postgres mode.
+func ValidateTaskContentForBackend(app *App, ctx context.Context, content string, scheduleType string) error {
+	if app == nil {
+		return nil
+	}
+	if !app.IsNATSMode() && scheduleType == "all" {
+		return fmt.Errorf("SCHEDULE_ALL is not supported without NATS")
+	}
+	if !app.IsNATSMode() && containsScheduleAllToken(content) {
+		return fmt.Errorf("SCHEDULE_ALL is not supported without NATS")
+	}
+	if !app.IsPostgres() || IsRemoteDuckDBDSN(app.DuckDBDSN) || scheduleType == "init" {
+		return nil
+	}
+
+	cleanContent := util.StripSQLComments(content)
+	sqls, err := util.SplitSQLQueries(cleanContent)
+	if err != nil {
+		return fmt.Errorf("failed to parse task SQL: %w", err)
+	}
+
+	localCatalog := strings.ToLower(app.GetInternalDBName())
+	if localCatalog == "" {
+		localCatalog = "memory"
+	}
+	currentCatalog := localCatalog
+
+	remoteCatalogs, localCatalogs := getDuckDBCatalogClassification(ctx, app, localCatalog)
+
+	for _, stmt := range sqls {
+		trimmed := strings.TrimSpace(stmt)
+		if trimmed == "" {
+			continue
+		}
+		upper := strings.ToUpper(trimmed)
+
+		// Validate ATTACH statements: reject attaching local files, :memory:, or SQLite in Postgres non-init tasks,
+		// and record aliases of attached remote databases so subsequent writes to them are allowed.
+		if matchesPrefix(upper, []string{"ATTACH"}) {
+			alias, err := validateTaskAttachForPostgres(trimmed)
+			if err != nil {
+				return err
+			}
+			if alias != "" {
+				remoteCatalogs[strings.ToLower(alias)] = true
+			}
+			continue
+		}
+
+		// Track USE <catalog>[.<schema>]
+		if matchesPrefix(upper, []string{"USE"}) {
+			rest := strings.TrimSpace(trimmed[len("USE"):])
+			tok, _, err := readQualifiedIdentifier(rest)
+			if err == nil && len(tok) > 0 {
+				cand := strings.ToLower(tok[0])
+				if cand == "temp" {
+					currentCatalog = "temp"
+				} else if remoteCatalogs[cand] && !localCatalogs[cand] {
+					currentCatalog = cand
+				} else {
+					// Fail closed on USE main, USE memory, USE local_db, or unknown schemas/catalogs.
+					currentCatalog = localCatalog
+				}
+			}
+			continue
+		}
+
+		// Check whether statement writes to local DuckDB
+		target, isWrite := extractWriteTarget(trimmed)
+		if !isWrite {
+			continue
+		}
+		targetCatalog := resolveWriteTargetCatalog(target, currentCatalog, localCatalog, remoteCatalogs, localCatalogs)
+		if targetCatalog == "temp" {
+			continue
+		}
+		if targetCatalog == "" || localCatalogs[targetCatalog] || !remoteCatalogs[targetCatalog] {
+			return fmt.Errorf("writing to local DuckDB is not supported in Postgres mode; target an attached remote database or use a TEMP table")
+		}
+	}
+	return nil
+}
+
+var (
+	scheduleAllWordRegex    = regexp.MustCompile(`(?i)\bSCHEDULE_ALL\b`)
+	attachRemoteTypeRegex   = regexp.MustCompile(`(?i)\bTYPE(?:\s*=\s*|\s+)['"]?(postgres|postgresql|postgres_scanner|mysql|mysql_scanner|bigquery|snowflake|iceberg|unity_catalog|glue|motherduck)['"]?\b`)
+	attachLocalTypeRegex    = regexp.MustCompile(`(?i)\bTYPE(?:\s*=\s*|\s+)['"]?(sqlite|sqlite3|sqlite_scanner|duckdb)['"]?\b`)
+	attachDuckLakeTypeRegex = regexp.MustCompile(`(?i)\bTYPE(?:\s*=\s*|\s+)['"]?ducklake['"]?\b`)
+)
+
+func containsScheduleAllToken(sql string) bool {
+	return scheduleAllWordRegex.MatchString(stripStringsAndComments(sql))
+}
+
+// validateTaskAttachForPostgres rejects ATTACH statements that target local files, :memory:,
+// or SQLite in Postgres mode non-init tasks, and returns the attached alias (if any) when remote.
+func validateTaskAttachForPostgres(stmt string) (string, error) {
+	rest := strings.TrimSpace(stmt[len("ATTACH"):])
+	if matchesPrefix(strings.ToUpper(rest), []string{"OR", "REPLACE"}) {
+		rest = skipPrefixTokens(rest, 2)
+	}
+	if matchesPrefix(strings.ToUpper(rest), []string{"DATABASE"}) {
+		rest = skipPrefixTokens(rest, 1)
+	}
+	if matchesPrefix(strings.ToUpper(rest), []string{"IF", "NOT", "EXISTS"}) {
+		rest = skipPrefixTokens(rest, 3)
+	}
+	targetDSN, afterTarget, err := readToken(rest)
+	if err != nil {
+		return "", fmt.Errorf("invalid ATTACH statement: %w", err)
+	}
+
+	alias := ""
+	afterUpper := strings.ToUpper(strings.TrimSpace(afterTarget))
+	if matchesPrefix(afterUpper, []string{"AS"}) {
+		afterAs := skipPrefixTokens(afterTarget, 1)
+		if a, _, aErr := readToken(afterAs); aErr == nil && a != "" {
+			alias = a
+		}
+	}
+
+	// Explicitly reject SQLite attachments and local DuckDB file / :memory: attachments.
+	if attachLocalTypeRegex.MatchString(stmt) {
+		if !util.IsRemoteDuckDBDSN(targetDSN) {
+			return "", fmt.Errorf("attaching local DuckDB or SQLite databases is not supported in Postgres mode tasks")
+		}
+	}
+	if attachRemoteTypeRegex.MatchString(stmt) || util.IsRemoteDuckDBDSN(targetDSN) {
+		return alias, nil
+	}
+	if attachDuckLakeTypeRegex.MatchString(stmt) {
+		if util.IsRemoteDuckDBDSN("ducklake:" + targetDSN) {
+			return alias, nil
+		}
+		return "", fmt.Errorf("attaching local DuckLake databases is not supported in Postgres mode tasks")
+	}
+	return "", fmt.Errorf("attaching local DuckDB databases is not supported in Postgres mode tasks; attach a remote database instead")
+}
+
+func getDuckDBCatalogClassification(ctx context.Context, app *App, localCatalog string) (remote map[string]bool, local map[string]bool) {
+	remote = make(map[string]bool)
+	local = map[string]bool{
+		"memory":     true,
+		"system":     true,
+		localCatalog: true,
+	}
+	if app == nil {
+		return remote, local
+	}
+	ddb := app.DuckDB
+	if ddb == nil {
+		ddb = app.rt().lazyDuckDB
+	}
+	if ddb == nil {
+		return remote, local
+	}
+	type dbRow struct {
+		Name     string  `db:"database_name"`
+		Type     string  `db:"type"`
+		Path     *string `db:"path"`
+		Internal bool    `db:"internal"`
+	}
+	var rows []dbRow
+	if err := ddb.SelectContext(ctx, &rows, `SELECT database_name, type, path, internal FROM duckdb_databases()`); err != nil {
+		return remote, local
+	}
+	for _, r := range rows {
+		name := strings.ToLower(r.Name)
+		if r.Internal {
+			if name != "temp" {
+				local[name] = true
+			}
+			continue
+		}
+		t := strings.ToLower(r.Type)
+		p := ""
+		if r.Path != nil {
+			p = *r.Path
+		}
+		switch t {
+		case "sqlite", "sqlite3":
+			local[name] = true
+		case "duckdb":
+			if IsRemoteDuckDBDSN(p) {
+				remote[name] = true
+			} else {
+				local[name] = true
+			}
+		default:
+			remote[name] = true
+		}
+	}
+	return remote, local
+}
+
+func resolveWriteTargetCatalog(parts []string, currentCatalog, localCatalog string, remoteCatalogs, localCatalogs map[string]bool) string {
+	switch len(parts) {
+	case 0, 1:
+		return currentCatalog
+	case 2:
+		first := strings.ToLower(parts[0])
+		if first == "temp" {
+			return "temp"
+		}
+		if localCatalogs[first] {
+			return localCatalog
+		}
+		if remoteCatalogs[first] {
+			return first
+		}
+		// Any other 2-part name (e.g. main.t or custom_schema.t) is a schema-qualified table in currentCatalog.
+		return currentCatalog
+	default:
+		first := strings.ToLower(parts[0])
+		if first == "temp" {
+			return "temp"
+		}
+		if localCatalogs[first] {
+			return localCatalog
+		}
+		if remoteCatalogs[first] {
+			return first
+		}
+		return localCatalog
+	}
+}
+
+// extractWriteTarget parses DDL/DML write statements and returns the target identifier parts
+// ([catalog, schema, name]) and whether this statement mutates persistent database state.
+func extractWriteTarget(stmt string) ([]string, bool) {
+	s := strings.TrimSpace(stmt)
+	upper := strings.ToUpper(s)
+
+	// Unwrap EXPLAIN [ANALYZE] <stmt> (DuckDB executes DML/DDL under EXPLAIN ANALYZE).
+	if matchesPrefix(upper, []string{"EXPLAIN"}) {
+		rest := strings.TrimSpace(s[len("EXPLAIN"):])
+		if matchesPrefix(strings.ToUpper(rest), []string{"ANALYZE"}) {
+			rest = strings.TrimSpace(rest[len("ANALYZE"):])
+		}
+		if rest != "" {
+			return extractWriteTarget(rest)
+		}
+	}
+
+	// Unwrap leading WITH ... <main>
+	if matchesPrefix(upper, []string{"WITH"}) {
+		if rem, _, err := splitWithStatement(s); err == nil {
+			s = strings.TrimSpace(rem)
+			upper = strings.ToUpper(s)
+		}
+	}
+
+	// CREATE [OR REPLACE] [TEMP|TEMPORARY] [UNIQUE] [RECURSIVE] [TABLE|VIEW|SEQUENCE|INDEX|MACRO|FUNCTION|TYPE|SCHEMA] [IF NOT EXISTS] <target>
+	if matchesPrefix(upper, []string{"CREATE"}) {
+		rest := strings.TrimSpace(s[len("CREATE"):])
+		restUpper := strings.ToUpper(rest)
+		if matchesPrefix(restUpper, []string{"OR", "REPLACE"}) {
+			rest = skipPrefixTokens(rest, 2)
+			restUpper = strings.ToUpper(rest)
+		}
+		// TEMP / TEMPORARY objects are per-connection and allowed
+		if matchesPrefix(restUpper, []string{"TEMP"}) || matchesPrefix(restUpper, []string{"TEMPORARY"}) {
+			return nil, false
+		}
+		// CREATE [PERSISTENT] SECRET is allowed
+		if matchesPrefix(restUpper, []string{"SECRET"}) || matchesPrefix(restUpper, []string{"PERSISTENT", "SECRET"}) {
+			return nil, false
+		}
+		if matchesPrefix(restUpper, []string{"UNIQUE"}) {
+			rest = skipPrefixTokens(rest, 1)
+			restUpper = strings.ToUpper(rest)
+		}
+		if matchesPrefix(restUpper, []string{"RECURSIVE"}) {
+			rest = skipPrefixTokens(rest, 1)
+			restUpper = strings.ToUpper(rest)
+		}
+		objTypes := [][]string{
+			{"TABLE"},
+			{"VIEW"},
+			{"SEQUENCE"},
+			{"INDEX"},
+			{"MACRO"},
+			{"FUNCTION"},
+			{"TYPE"},
+			{"SCHEMA"},
+		}
+		matchedObj := ""
+		for _, ot := range objTypes {
+			if matchesPrefix(restUpper, ot) {
+				rest = skipPrefixTokens(rest, len(ot))
+				restUpper = strings.ToUpper(rest)
+				matchedObj = ot[0]
+				break
+			}
+		}
+		if matchedObj == "" {
+			return nil, false
+		}
+		if matchesPrefix(restUpper, []string{"IF", "NOT", "EXISTS"}) {
+			rest = skipPrefixTokens(rest, 3)
+			restUpper = strings.ToUpper(rest)
+		}
+		// CREATE [UNIQUE] INDEX [IF NOT EXISTS] [<index_name>] ON <table_target> (...)
+		if matchedObj == "INDEX" {
+			if !matchesPrefix(restUpper, []string{"ON"}) {
+				// Skip index name token
+				rest = skipPrefixTokens(rest, 1)
+				restUpper = strings.ToUpper(rest)
+			}
+			if matchesPrefix(restUpper, []string{"ON"}) {
+				rest = skipPrefixTokens(rest, 1)
+			}
+		}
+		parts, _, err := readQualifiedIdentifier(rest)
+		if err != nil {
+			return nil, true
+		}
+		return parts, true
+	}
+
+	// COPY <target> [(col1, ...)] FROM <source> writes into <target> table.
+	// COPY <source> TO <file> is an export and does not mutate DuckDB tables.
+	if matchesPrefix(upper, []string{"COPY"}) {
+		rest := strings.TrimSpace(s[len("COPY"):])
+		if strings.HasPrefix(rest, "(") {
+			return nil, false
+		}
+		parts, afterTarget, err := readQualifiedIdentifier(rest)
+		if err != nil || len(parts) == 0 {
+			return nil, false
+		}
+		after := strings.TrimSpace(afterTarget)
+		if strings.HasPrefix(after, "(") {
+			if endParen, pErr := findClosingParen(after, 0); pErr == nil {
+				after = strings.TrimSpace(after[endParen+1:])
+			}
+		}
+		if matchesPrefix(strings.ToUpper(after), []string{"FROM"}) {
+			return parts, true
+		}
+		return nil, false
+	}
+
+	// INSERT [OR REPLACE|OR IGNORE] INTO <target>
+	if matchesPrefix(upper, []string{"INSERT"}) {
+		rest := strings.TrimSpace(s[len("INSERT"):])
+		restUpper := strings.ToUpper(rest)
+		if matchesPrefix(restUpper, []string{"OR", "REPLACE"}) || matchesPrefix(restUpper, []string{"OR", "IGNORE"}) {
+			rest = skipPrefixTokens(rest, 2)
+			restUpper = strings.ToUpper(rest)
+		}
+		if matchesPrefix(restUpper, []string{"INTO"}) {
+			rest = skipPrefixTokens(rest, 1)
+		}
+		parts, _, _ := readQualifiedIdentifier(rest)
+		return parts, true
+	}
+
+	// UPDATE <target>
+	if matchesPrefix(upper, []string{"UPDATE"}) {
+		rest := strings.TrimSpace(s[len("UPDATE"):])
+		parts, _, _ := readQualifiedIdentifier(rest)
+		return parts, true
+	}
+
+	// DELETE FROM <target>
+	if matchesPrefix(upper, []string{"DELETE"}) {
+		rest := strings.TrimSpace(s[len("DELETE"):])
+		if matchesPrefix(strings.ToUpper(rest), []string{"FROM"}) {
+			rest = skipPrefixTokens(rest, 1)
+		}
+		parts, _, _ := readQualifiedIdentifier(rest)
+		return parts, true
+	}
+
+	// MERGE INTO <target>
+	if matchesPrefix(upper, []string{"MERGE"}) {
+		rest := strings.TrimSpace(s[len("MERGE"):])
+		if matchesPrefix(strings.ToUpper(rest), []string{"INTO"}) {
+			rest = skipPrefixTokens(rest, 1)
+		}
+		parts, _, _ := readQualifiedIdentifier(rest)
+		return parts, true
+	}
+
+	// TRUNCATE [TABLE] <target>
+	if matchesPrefix(upper, []string{"TRUNCATE"}) {
+		rest := strings.TrimSpace(s[len("TRUNCATE"):])
+		if matchesPrefix(strings.ToUpper(rest), []string{"TABLE"}) {
+			rest = skipPrefixTokens(rest, 1)
+		}
+		parts, _, _ := readQualifiedIdentifier(rest)
+		return parts, true
+	}
+
+	// ALTER [TABLE|VIEW|SEQUENCE] [IF EXISTS] <target>
+	if matchesPrefix(upper, []string{"ALTER"}) {
+		rest := strings.TrimSpace(s[len("ALTER"):])
+		restUpper := strings.ToUpper(rest)
+		for _, ot := range []string{"TABLE", "VIEW", "SEQUENCE"} {
+			if matchesPrefix(restUpper, []string{ot}) {
+				rest = skipPrefixTokens(rest, 1)
+				restUpper = strings.ToUpper(rest)
+				break
+			}
+		}
+		if matchesPrefix(restUpper, []string{"IF", "EXISTS"}) {
+			rest = skipPrefixTokens(rest, 2)
+		}
+		parts, _, _ := readQualifiedIdentifier(rest)
+		return parts, true
+	}
+
+	// DROP [TABLE|VIEW|SEQUENCE|INDEX|MACRO|FUNCTION|TYPE|SCHEMA] [IF EXISTS] <target>
+	if matchesPrefix(upper, []string{"DROP"}) {
+		rest := strings.TrimSpace(s[len("DROP"):])
+		restUpper := strings.ToUpper(rest)
+		if matchesPrefix(restUpper, []string{"SECRET"}) || matchesPrefix(restUpper, []string{"PERSISTENT", "SECRET"}) || matchesPrefix(restUpper, []string{"TEMPORARY", "SECRET"}) {
+			return nil, false
+		}
+		for _, ot := range []string{"TABLE", "VIEW", "SEQUENCE", "INDEX", "MACRO", "FUNCTION", "TYPE", "SCHEMA"} {
+			if matchesPrefix(restUpper, []string{ot}) {
+				rest = skipPrefixTokens(rest, 1)
+				restUpper = strings.ToUpper(rest)
+				break
+			}
+		}
+		if matchesPrefix(restUpper, []string{"IF", "EXISTS"}) {
+			rest = skipPrefixTokens(rest, 2)
+		}
+		parts, _, _ := readQualifiedIdentifier(rest)
+		return parts, true
+	}
+
+	return nil, false
+}
+
+func skipPrefixTokens(s string, count int) string {
+	cur := strings.TrimSpace(s)
+	for i := 0; i < count; i++ {
+		_, rem, err := readToken(cur)
+		if err != nil {
+			return ""
+		}
+		cur = strings.TrimSpace(rem)
+	}
+	return cur
+}
+
+func readQualifiedIdentifier(s string) ([]string, string, error) {
+	cur := strings.TrimSpace(s)
+	var parts []string
+	for {
+		if cur == "" {
+			break
+		}
+		var part string
+		if cur[0] == '"' {
+			tok, rem, err := readToken(cur)
+			if err != nil {
+				return nil, cur, err
+			}
+			part = tok
+			cur = strings.TrimSpace(rem)
+		} else {
+			i := 0
+			for i < len(cur) {
+				c := cur[i]
+				if isSpace(c) || c == '.' || c == '(' || c == ')' || c == ';' || c == ',' {
+					break
+				}
+				i++
+			}
+			if i == 0 {
+				break
+			}
+			part = cur[:i]
+			cur = strings.TrimSpace(cur[i:])
+		}
+		parts = append(parts, part)
+		if strings.HasPrefix(cur, ".") {
+			cur = strings.TrimSpace(cur[1:])
+			continue
+		}
+		break
+	}
+	return parts, cur, nil
 }
 
 func splitWithStatement(sql string) (string, []string, error) {
