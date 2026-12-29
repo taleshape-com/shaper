@@ -10,10 +10,10 @@
     "build:main": "vite build ui",
     "build:embed": "vite build -c ui/vite.embed.ts",
     "typecheck": "tsc -b ui",
-    "test": "vitest run --exclude '**/node_modules/**' --exclude '**/dist/**' --exclude '**/*.dist.test.ts'",
+    "test": "NODE_ENV=test vitest run --exclude '**/node_modules/**' --exclude '**/dist/**' --exclude '**/*.dist.test.ts'",
     "test:dist": "vitest run ui/src/build.dist.test.ts",
-    "lint": "eslint -c ui/eslint.config.js",
-    "format": "eslint -c ui/eslint.config.js --fix"
+    "lint": "eslint -c ui/eslint.config.js --concurrency auto --cache --cache-location node_modules/.cache/eslint ui",
+    "format": "eslint -c ui/eslint.config.js --concurrency auto --cache --cache-location node_modules/.cache/eslint --fix ui"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
