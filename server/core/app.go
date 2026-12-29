@@ -27,6 +27,10 @@ const (
 	DefaultPreviewTTL      = 24 * time.Hour
 )
 
+type previewInvalidator struct {
+	fn atomic.Pointer[func(string)]
+}
+
 // TODO: Rename App struct + file to Core to not confuse with apps data type
 type App struct {
 	Name                        string
@@ -101,9 +105,9 @@ type App struct {
 	DownloadTimeout              time.Duration
 	DownloadMaxRows              int
 	DownloadMaxBytes             int64
-	PreviewCacheDir              string
-	PreviewTTL                   time.Duration
-	onDashboardPreviewInvalidate atomic.Pointer[func(string)]
+	PreviewCacheDir    string
+	PreviewTTL         time.Duration
+	previewInvalidator *previewInvalidator
 }
 
 // SetOnDashboardPreviewInvalidate registers a thread-safe callback invoked when a dashboard's
@@ -112,19 +116,22 @@ func (app *App) SetOnDashboardPreviewInvalidate(fn func(dashboardID string)) {
 	if app == nil {
 		return
 	}
+	if app.previewInvalidator == nil {
+		app.previewInvalidator = &previewInvalidator{}
+	}
 	if fn == nil {
-		app.onDashboardPreviewInvalidate.Store(nil)
+		app.previewInvalidator.fn.Store(nil)
 		return
 	}
-	app.onDashboardPreviewInvalidate.Store(&fn)
+	app.previewInvalidator.fn.Store(&fn)
 }
 
 // InvalidateDashboardPreview invokes the registered preview invalidation callback, if any.
 func (app *App) InvalidateDashboardPreview(dashboardID string) {
-	if app == nil || dashboardID == "" {
+	if app == nil || dashboardID == "" || app.previewInvalidator == nil {
 		return
 	}
-	if fnPtr := app.onDashboardPreviewInvalidate.Load(); fnPtr != nil && *fnPtr != nil {
+	if fnPtr := app.previewInvalidator.fn.Load(); fnPtr != nil && *fnPtr != nil {
 		(*fnPtr)(dashboardID)
 	}
 }
@@ -396,6 +403,7 @@ func New(
 		PgSessionVarsPrefix:         validPgPrefix,
 		AllowedSQLFunctions:         allowedSQLFuncs,
 		PreviewTTL:                  DefaultPreviewTTL,
+		previewInvalidator:          &previewInvalidator{},
 	}
 	return app, nil
 }
