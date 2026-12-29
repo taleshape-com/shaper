@@ -4,8 +4,9 @@ import React, { useCallback, useRef } from "react";
 import { Column, ContentSection, GaugeCategory } from "../../lib/types";
 import { EChart } from "../charts/EChart";
 import type { ECharts } from "echarts/core";
-import { getThemeColors, getChartFont, AvailableEChartsColors, getEChartsColor, getDisplayFont, toSingleLine } from "../../lib/chartUtils";
+import { getThemeColors, getChartFont, AvailableEChartsColors, getEChartsColor, getDisplayFont, toSingleLine, CHART_EXPORT_SIZES } from "../../lib/chartUtils";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
+import { useChartExport } from "../../contexts/ChartExportContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { formatValue } from "../../lib/render";
 
@@ -34,8 +35,9 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
   const [chartSize, setChartSize] = React.useState<{ width: number, height: number }>({ width: 0, height: 0 });
   const [fontsReadyCount, setFontsReadyCount] = React.useState(0);
 
-  const chartOptions = React.useMemo(() => {
+  const buildChartOptions = React.useCallback((width: number, height: number) => {
     void fontsReadyCount;
+    const chartSize = { width, height };
     const theme = getThemeColors(isDarkMode, chartId);
     const chartFont = getChartFont(chartId);
     const displayFont = getDisplayFont(chartId);
@@ -249,11 +251,22 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
     headers,
     label,
     subtitle,
-    chartSize,
     chartId,
     dateFormats,
     fontsReadyCount,
   ]);
+
+  const chartOptions = React.useMemo(
+    () => buildChartOptions(chartSize.width, chartSize.height),
+    [buildChartOptions, chartSize.width, chartSize.height],
+  );
+
+  const exportConfig = React.useMemo(() => ({
+    ...CHART_EXPORT_SIZES.compact,
+    buildOption: buildChartOptions,
+  }), [buildChartOptions]);
+
+  useChartExport(chartId, exportConfig);
 
   const handleChartReady = useCallback((chart: ECharts) => {
     chartRef.current = chart;

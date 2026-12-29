@@ -4,6 +4,7 @@ import { ErrorBoundary } from "react-error-boundary";
 import { ContentSection, DashboardSection, HeaderSection, Result } from "../../lib/types";
 import { queryTypeToCardCssClass, toCssId, scopeDashboardCSS, getComputedDateFormats, type DateFormatOptions } from "../../lib/render";
 import { ChartHoverProvider } from "../providers/ChartHoverProvider";
+import { ChartExportProvider } from "../providers/ChartExportProvider";
 import { DateFormatContext } from "../../contexts/DateFormatContext";
 import { cx, VarsParamSchema, getRenderMode, copyToClipboard } from "../../lib/utils";
 import { fetchDashboard } from "../../lib/dashboardFetch";
@@ -764,7 +765,7 @@ const DataView = ({
                           "max-h-[calc(100cqh-5.2rem)] print:max-h-none": getRenderMode() !== "pdf" && singleTable,
                           // pdf
                           "h-[340px]": getRenderMode() === "pdf" && sectionHasBigChart && (numContentSections > 1 || numQueriesInSection > 1),
-                          // single chart in pdf should should be higher. This is also what we use for PNG API downloads.
+                          // single chart in pdf should be higher.
                           "h-[400px]": getRenderMode() === "pdf" && isChartQuery && numContentSections === 1 && numQueriesInSection === 1,
                           // fill screen height if only 2 sections
                           "@sm:h-[calc(50cqh-3.1rem)]": getRenderMode() !== "pdf" && sectionHasBigChart && numContentSections === 2,
@@ -898,7 +899,7 @@ const DataView = ({
     });
   };
 
-  return (<DateFormatContext.Provider value={dateFormats}><ChartHoverProvider>
+  return (<DateFormatContext.Provider value={dateFormats}><ChartExportProvider><ChartHoverProvider>
     <div ref={containerRef} className={cx("relative w-full h-full shaper-scope min-h-0", scopeClass, { "shaper-fullscreen-active invisible overflow-hidden max-h-screen": !!fullscreenId })}>
       {safeCSS && (
         <style dangerouslySetInnerHTML={{ __html: safeCSS }} />
@@ -969,7 +970,7 @@ const DataView = ({
         )}
       </div>
     </div>
-  </ChartHoverProvider></DateFormatContext.Provider>);
+  </ChartHoverProvider></ChartExportProvider></DateFormatContext.Provider>);
 };
 
 const renderContent = (

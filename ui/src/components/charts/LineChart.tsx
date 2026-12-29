@@ -20,9 +20,13 @@ import {
   getSortedContinuousValues,
   toContinuousNumber,
   getCategoryXAxisNameGap,
+  measureCategoryAxisLength,
+  measureContinuousAxisSpan,
+  CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx, getNameIfSet } from "../../lib/utils";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
+import { useChartExport } from "../../contexts/ChartExportContext";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column, isDatableType, MarkLine } from "../../lib/types";
@@ -176,8 +180,12 @@ const LineChart = (props: LineChartProps) => {
     return map;
   }, [data, index]);
 
-  // Memoize the chart options to prevent unnecessary re-renders
-  const chartOptions = React.useMemo(() => {
+  // Build ECharts options for a given container size (used both for live rendering and fixed-size PNG export)
+  const buildChartOptions = React.useCallback((
+    chartWidth: number,
+    chartHeight: number,
+    categoryAxisLength?: number,
+  ) => {
     void fontsReadyCount;
     // Get computed colors for theme
     const { borderColor, textColor, textColorSecondary, referenceLineColor, backgroundColorSecondary, textColorInverted, backgroundColorInverted } = getThemeColors(isDarkMode, chartId);
@@ -874,8 +882,6 @@ const LineChart = (props: LineChartProps) => {
     yAxisLabel,
     extraDataByIndexAxis,
     isDarkMode,
-    chartWidth,
-    chartHeight,
     label,
     subtitle,
     markLines,
@@ -889,10 +895,30 @@ const LineChart = (props: LineChartProps) => {
     isContinuousData,
     isEmpty,
     isCompletelyEmpty,
-    categoryAxisLength,
     continuousXValues,
     fontsReadyCount,
   ]);
+
+  const chartOptions = React.useMemo(
+    () => buildChartOptions(chartWidth, chartHeight, categoryAxisLength),
+    [buildChartOptions, chartWidth, chartHeight, categoryAxisLength],
+  );
+
+  const exportConfig = React.useMemo(() => ({
+    ...CHART_EXPORT_SIZES.standard,
+    buildOption: buildChartOptions,
+    measureAxis: (chart: ECharts) => {
+      if (isCategoryAxis && dataCopy.length >= 2) {
+        return measureCategoryAxisLength(chart, "x", dataCopy.length);
+      }
+      if (!isCategoryAxis && continuousXSpan) {
+        return measureContinuousAxisSpan(chart, "x", continuousXSpan[0], continuousXSpan[1]);
+      }
+      return undefined;
+    },
+  }), [buildChartOptions, isCategoryAxis, dataCopy.length, continuousXSpan]);
+
+  useChartExport(chartId, exportConfig);
 
   useEffect(() => {
     const chart = chartRef.current;
