@@ -817,14 +817,29 @@ func loadJWTSecretForce(app *App) error {
 	ctx := context.Background()
 	// Atomically insert a generated secret if none exists yet so concurrent multi-node startups agree on one secret.
 	candidate := []byte(util.GenerateRandomString(64))
-	_, err := app.Sqlite.ExecContext(ctx,
-		`INSERT INTO kv_store (bucket, key, value, created_at, expires_at)
-		 VALUES ($1, $2, $3, $4, NULL)
-		 ON CONFLICT(bucket, key) DO NOTHING`,
-		KVBucketConfig, CONFIG_KEY_JWT_SECRET, candidate, time.Now().UTC(),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to ensure JWT secret in kv_store: %w", err)
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		_, err := app.Sqlite.ExecContext(ctx,
+			`INSERT INTO kv_store (bucket, key, value, created_at, expires_at)
+			 VALUES ($1, $2, $3, $4, NULL)
+			 ON CONFLICT(bucket, key) DO NOTHING`,
+			KVBucketConfig, CONFIG_KEY_JWT_SECRET, candidate, time.Now().UTC(),
+		)
+		rt.sqliteWriteMu.Unlock()
+		if err != nil {
+			return fmt.Errorf("failed to ensure JWT secret in kv_store: %w", err)
+		}
+	} else {
+		_, err := app.Sqlite.ExecContext(ctx,
+			`INSERT INTO kv_store (bucket, key, value, created_at, expires_at)
+			 VALUES ($1, $2, $3, $4, NULL)
+			 ON CONFLICT(bucket, key) DO NOTHING`,
+			KVBucketConfig, CONFIG_KEY_JWT_SECRET, candidate, time.Now().UTC(),
+		)
+		if err != nil {
+			return fmt.Errorf("failed to ensure JWT secret in kv_store: %w", err)
+		}
 	}
 	entry, err := dbKVGet(ctx, app.Sqlite, KVBucketConfig, CONFIG_KEY_JWT_SECRET)
 	if err != nil {

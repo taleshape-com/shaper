@@ -142,8 +142,8 @@ func isScheduleQueryStart(sqlString string) bool {
 
 func isScheduleQueryCandidate(sqlString string) bool {
 	trimmed := strings.TrimSpace(sqlString)
-	upper := strings.ToUpper(trimmed)
-	if !strings.Contains(upper, "SCHEDULE") {
+	strippedUpper := strings.ToUpper(stripStringsAndComments(trimmed))
+	if !strings.Contains(strippedUpper, "SCHEDULE") {
 		return false
 	}
 	if isTransactionControlStatement(trimmed) {
@@ -154,7 +154,7 @@ func isScheduleQueryCandidate(sqlString string) bool {
 
 // isSafeScheduleProbe ensures getNextTaskRun never executes mutating SQL or side-effecting
 // functions while probing candidate SCHEDULE queries prior to backend validation.
-func isSafeScheduleProbe(sqlString string) bool {
+func isSafeScheduleProbe(app *App, sqlString string) bool {
 	if _, isWrite := extractWriteTarget(sqlString); isWrite {
 		return false
 	}
@@ -162,6 +162,19 @@ func isSafeScheduleProbe(sqlString string) bool {
 	for _, fn := range disallowedDashboardFunctions {
 		if matchesFunctionCall(lower, fn) {
 			return false
+		}
+	}
+	for _, fn := range pgSessionVarsDisallowedFunctions {
+		if matchesFunctionCall(lower, fn) {
+			return false
+		}
+	}
+	if app != nil {
+		for _, fn := range app.BlockedDuckDBFunctions {
+			normalized := strings.ToLower(strings.TrimSpace(fn))
+			if normalized != "" && matchesFunctionCall(lower, normalized) {
+				return false
+			}
 		}
 	}
 	return true
@@ -211,6 +224,11 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		return nil, "", fmt.Errorf("failed to get database connection: %w", err)
 	}
 	defer conn.Close()
+
+	probeTimeout := 5 * time.Second
+	if app.QueryTimeout > 0 && app.QueryTimeout < probeTimeout {
+		probeTimeout = app.QueryTimeout
+	}
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
 
@@ -286,14 +304,19 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		if !isSetup && !isCandidate {
 			continue
 		}
-
 		if err := ValidateTaskStatement(app, sqlString); err != nil {
 			return nil, "", err
 		}
+		if !isSafeScheduleProbe(app, sqlString) {
+			continue
+		}
 		if isSetup {
-			if err := execTxStatement(ctx, tx, sqlString); err != nil {
+			setupCtx, cancelSetup := context.WithTimeout(ctx, probeTimeout)
+			setupErr := execTxStatement(setupCtx, tx, sqlString)
+			cancelSetup()
+			if setupErr != nil {
 				if app.Logger != nil {
-					app.Logger.WithGroup("tasks").Debug("Setup statement failed during schedule detection", slog.Any("error", err))
+					app.Logger.WithGroup("tasks").Debug("Setup statement failed during schedule detection", slog.Any("error", setupErr))
 				}
 				if i < len(evalSQLs)-1 {
 					if recErr := recoverTx(); recErr != nil {
@@ -312,12 +335,10 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			continue
 		}
 
-		if !isSafeScheduleProbe(sqlString) {
-			continue
-		}
-
-		rows, err := tx.QueryxContext(ctx, sqlString)
+		probeCtx, cancelProbe := context.WithTimeout(ctx, probeTimeout)
+		rows, err := tx.QueryxContext(probeCtx, sqlString)
 		if err != nil {
+			cancelProbe()
 			lastCandidateErr = err
 			if i < len(evalSQLs)-1 {
 				if recErr := recoverTx(); recErr != nil {
@@ -330,6 +351,7 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
 			rows.Close()
+			cancelProbe()
 			lastCandidateErr = err
 			if i < len(evalSQLs)-1 {
 				if recErr := recoverTx(); recErr != nil {
@@ -346,6 +368,7 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		}
 		if col == nil || len(colTypes) != 1 {
 			rows.Close()
+			cancelProbe()
 			continue
 		}
 
@@ -359,12 +382,14 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 				break
 			}
 			result = append(result, row)
+			// getScheduleColumn only distinguishes 0, 1, or >1 rows; cap scanning at 2 rows.
 			if len(result) > 1 {
 				break
 			}
 		}
 		rowsErr := rows.Err()
 		rows.Close()
+		cancelProbe()
 		if scanErr != nil {
 			lastCandidateErr = scanErr
 			if i < len(evalSQLs)-1 {

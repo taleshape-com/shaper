@@ -120,6 +120,7 @@ func DrainNATSToSQLite(ctx context.Context, nc *nats.Conn, sqliteDbx *sqlx.DB, c
 		StateSubjectPrefix: cfg.StateSubjectPrefix,
 		TaskTimers:         make(map[string]*time.Timer),
 		LoginRequired:      true, // avoid calling LoadJWTSecret during replay
+		runtime:            &appRuntime{},
 	}
 	replayApp.SetLoginRequired(true)
 
@@ -211,7 +212,7 @@ func DrainNATSToSQLite(ctx context.Context, nc *nats.Conn, sqliteDbx *sqlx.DB, c
 	}
 
 	// Normalize any legacy local-timezone task_runs timestamps in SQLite to UTC so text comparison works cleanly.
-	if err := normalizeSQLiteTaskRunsTimestamps(ctx, sqliteDbx); err != nil {
+	if err := NormalizeSQLiteTaskRunsTimestamps(ctx, sqliteDbx); err != nil {
 		return nil, fmt.Errorf("failed to normalize task_runs timestamps: %w", err)
 	}
 
@@ -234,10 +235,27 @@ func DrainNATSToSQLite(ctx context.Context, nc *nats.Conn, sqliteDbx *sqlx.DB, c
 		}
 	}
 
+	// Ensure ConfigKV exists so WriteNATSMigratedMarker can record the "migrated-to" guard even
+	// on NATS stores that used a static JWT secret and never previously created the ConfigKV bucket.
+	if configKV == nil && cfg.ConfigKVBucketName != "" {
+		kv, createErr := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket: cfg.ConfigKVBucketName,
+		})
+		if createErr != nil {
+			if cfg.Logger != nil {
+				cfg.Logger.Warn("Failed to create NATS ConfigKV bucket for migration marker", slog.String("bucket", cfg.ConfigKVBucketName), slog.Any("error", createErr))
+			}
+		} else {
+			configKV = kv
+		}
+	}
+
 	return configKV, nil
 }
 
-func normalizeSQLiteTaskRunsTimestamps(ctx context.Context, sqliteDbx *sqlx.DB) error {
+// NormalizeSQLiteTaskRunsTimestamps converts any legacy local-timezone task_runs timestamps in
+// SQLite into canonical UTC format so string-based SQLite timestamp comparisons are accurate.
+func NormalizeSQLiteTaskRunsTimestamps(ctx context.Context, sqliteDbx *sqlx.DB) error {
 	type trTS struct {
 		TaskID    string     `db:"task_id"`
 		LastRunAt *time.Time `db:"last_run_at"`
@@ -370,13 +388,23 @@ func WriteNATSMigratedMarker(ctx context.Context, configKV jetstream.KeyValue, b
 	if err != nil {
 		return err
 	}
-	if _, err := configKV.Put(ctx, CONFIG_KEY_MIGRATED_TO, b); err != nil {
-		if logger != nil {
-			logger.Warn("Failed to write migrated-to marker in NATS ConfigKV", slog.Any("error", err))
+	var putErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, putErr = configKV.Put(ctx, CONFIG_KEY_MIGRATED_TO, b); putErr == nil {
+			return nil
 		}
-		return err
+		if attempt == 0 {
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
 	}
-	return nil
+	if logger != nil {
+		logger.Warn("Failed to write migrated-to marker in NATS ConfigKV", slog.Any("error", putErr))
+	}
+	return putErr
 }
 
 // MarkDBMigratedFromNATS persists the migration marker in the target state DB's kv_store.

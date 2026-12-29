@@ -22,15 +22,15 @@ func GetSystemConfig(app *core.App) echo.HandlerFunc {
 			"passwordProtectedSharingEnabled": !app.NoPasswordProtectedSharing,
 			"ssoLoginUrl":                     app.SSOLoginURL,
 			"jwtSecretStatic":                 app.JWTSecretStatic,
-			"natsDeprecated":                  app.IsNATSMode(),
 		})
 	}
 }
 
 func GetVersion(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		return c.JSON(http.StatusOK, map[string]string{
-			"version": app.Version,
+		return c.JSON(http.StatusOK, map[string]any{
+			"version":        app.Version,
+			"natsDeprecated": app.IsNATSMode(),
 		})
 	}
 }

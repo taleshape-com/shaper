@@ -630,7 +630,7 @@ function Index () {
 
         <NatsDeprecationBanner dismissible className="mb-2 mx-1 md:mx-3" />
 
-        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow min-h-0 md:mt-2 md:mx-3 md:p-3">
+        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-1 min-h-0 md:mt-2 md:mx-3 md:p-3">
           {data.apps.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center">
               <RiLayoutFill

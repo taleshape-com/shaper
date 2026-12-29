@@ -53,11 +53,12 @@ type DirectRecord struct {
 
 // DirectWriter writes HTTP ingest records directly into DuckDB or an attached remote database.
 type DirectWriter struct {
-	dbConnector       *duckdb.Connector
-	duckDbx           *sqlx.DB
-	logger            *slog.Logger
-	rejectLocalDuckDB bool
-	ddlMu             sync.RWMutex
+	dbConnector             *duckdb.Connector
+	duckDbx                 *sqlx.DB
+	logger                  *slog.Logger
+	rejectLocalDuckDB       bool
+	protectedPostgresSchema string
+	ddlMu                   sync.RWMutex
 }
 
 func NewDirectWriter(dbConnector *duckdb.Connector, duckDbx *sqlx.DB, logger *slog.Logger, rejectLocalDuckDB bool) *DirectWriter {
@@ -69,13 +70,27 @@ func NewDirectWriter(dbConnector *duckdb.Connector, duckDbx *sqlx.DB, logger *sl
 	}
 }
 
-// resolveTargetCatalogInfo returns whether the target catalog is a local DuckDB/SQLite catalog
-// and whether DuckDB's native Appender API is supported for it.
-func (w *DirectWriter) resolveTargetCatalogInfo(ctx context.Context, catalog string) (isLocalDuckDB bool, supportsAppender bool, err error) {
+// SetProtectedPostgresSchema configures Shaper's own PostgreSQL state schema so direct HTTP ingest
+// cannot write tables or rows into Shaper's state tables even if the same Postgres database is
+// attached to DuckDB.
+func (w *DirectWriter) SetProtectedPostgresSchema(schema string) {
+	w.protectedPostgresSchema = strings.TrimSpace(schema)
+}
+
+type targetCatalogInfo struct {
+	catalog          string
+	dbType           string
+	isLocalDuckDB    bool
+	supportsAppender bool
+}
+
+// resolveTargetCatalogInfo returns metadata about the target catalog including whether it is a
+// local DuckDB/SQLite/local-DuckLake catalog and whether DuckDB's native Appender API is supported.
+func (w *DirectWriter) resolveTargetCatalogInfo(ctx context.Context, catalog string) (targetCatalogInfo, error) {
 	effectiveCatalog := catalog
 	if effectiveCatalog == "" {
 		if err := w.duckDbx.GetContext(ctx, &effectiveCatalog, `SELECT current_database()`); err != nil {
-			return true, true, fmt.Errorf("failed to resolve current database: %w", err)
+			return targetCatalogInfo{isLocalDuckDB: true, supportsAppender: true}, fmt.Errorf("failed to resolve current database: %w", err)
 		}
 	}
 
@@ -83,19 +98,19 @@ func (w *DirectWriter) resolveTargetCatalogInfo(ctx context.Context, catalog str
 		Type string  `db:"type"`
 		Path *string `db:"path"`
 	}
-	err = w.duckDbx.GetContext(ctx, &row,
+	err := w.duckDbx.GetContext(ctx, &row,
 		`SELECT type, path FROM duckdb_databases() WHERE lower(database_name) = lower($1) LIMIT 1`,
 		effectiveCatalog,
 	)
 	if err != nil {
 		if ctx.Err() != nil {
-			return true, false, ctx.Err()
+			return targetCatalogInfo{catalog: effectiveCatalog, isLocalDuckDB: true}, ctx.Err()
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return true, false, fmt.Errorf("failed to inspect target catalog %q: %w", effectiveCatalog, err)
+			return targetCatalogInfo{catalog: effectiveCatalog, isLocalDuckDB: true}, fmt.Errorf("failed to inspect target catalog %q: %w", effectiveCatalog, err)
 		}
 		// Unresolved catalog name defaults to local DuckDB (fail closed for rejectLocalDuckDB).
-		return true, true, nil
+		return targetCatalogInfo{catalog: effectiveCatalog, dbType: "duckdb", isLocalDuckDB: true, supportsAppender: true}, nil
 	}
 
 	dbType := strings.ToLower(row.Type)
@@ -106,18 +121,53 @@ func (w *DirectWriter) resolveTargetCatalogInfo(ctx context.Context, catalog str
 
 	switch dbType {
 	case "motherduck":
-		return false, true, nil
+		return targetCatalogInfo{catalog: effectiveCatalog, dbType: dbType, isLocalDuckDB: false, supportsAppender: true}, nil
 	case "sqlite", "sqlite3":
-		return true, false, nil
+		return targetCatalogInfo{catalog: effectiveCatalog, dbType: dbType, isLocalDuckDB: true, supportsAppender: false}, nil
+	case "ducklake":
+		isLocal := !util.IsRemoteDuckDBDSN(dbPath) && !util.IsRemoteDuckDBDSN("ducklake:"+dbPath)
+		return targetCatalogInfo{catalog: effectiveCatalog, dbType: dbType, isLocalDuckDB: isLocal, supportsAppender: false}, nil
 	case "duckdb":
 		if util.IsRemoteDuckDBDSN(dbPath) {
-			return false, true, nil
+			return targetCatalogInfo{catalog: effectiveCatalog, dbType: dbType, isLocalDuckDB: false, supportsAppender: true}, nil
 		}
-		return true, true, nil
+		return targetCatalogInfo{catalog: effectiveCatalog, dbType: dbType, isLocalDuckDB: true, supportsAppender: true}, nil
 	default:
-		// Attached non-DuckDB remote database (Postgres, MySQL, DuckLake, Iceberg, etc.)
-		return false, false, nil
+		// Attached non-DuckDB remote database (Postgres, MySQL, Iceberg, etc.)
+		return targetCatalogInfo{catalog: effectiveCatalog, dbType: dbType, isLocalDuckDB: false, supportsAppender: false}, nil
 	}
+}
+
+func (w *DirectWriter) resolveDefaultSchema(ctx context.Context, info targetCatalogInfo) (string, error) {
+	if info.catalog == "" {
+		var cur string
+		if err := w.duckDbx.GetContext(ctx, &cur, `SELECT current_schema()`); err == nil && cur != "" {
+			return cur, nil
+		}
+	}
+	var preferred string
+	err := w.duckDbx.GetContext(ctx, &preferred, `
+		SELECT schema_name FROM duckdb_schemas()
+		WHERE lower(database_name) = lower($1)
+		  AND lower(schema_name) IN ('main', 'public')
+		ORDER BY CASE WHEN lower(schema_name) = 'public' THEN 0 ELSE 1 END
+		LIMIT 1`, info.catalog)
+	if err == nil && preferred != "" {
+		return preferred, nil
+	}
+	var anySchema string
+	err = w.duckDbx.GetContext(ctx, &anySchema, `
+		SELECT schema_name FROM duckdb_schemas()
+		WHERE lower(database_name) = lower($1) AND NOT internal
+		ORDER BY schema_name ASC
+		LIMIT 1`, info.catalog)
+	if err == nil && anySchema != "" {
+		return anySchema, nil
+	}
+	if info.dbType == "postgres" {
+		return "public", nil
+	}
+	return "main", nil
 }
 
 // WriteBatch ingests a batch of records for a single table directly into DuckDB or an attached remote DB.
@@ -137,12 +187,30 @@ func (w *DirectWriter) WriteBatch(ctx context.Context, tableName string, records
 		return err
 	}
 
-	isLocalDuckDB, supportsAppender, err := w.resolveTargetCatalogInfo(ctx, catalog)
+	catInfo, err := w.resolveTargetCatalogInfo(ctx, catalog)
 	if err != nil {
 		return err
 	}
-	if w.rejectLocalDuckDB && isLocalDuckDB {
+	if w.rejectLocalDuckDB && catInfo.isLocalDuckDB {
 		return newClientError("ingesting into local DuckDB is not supported in Postgres mode; target a remote database")
+	}
+
+	effectiveSchema := schema
+	if effectiveSchema == "" {
+		effectiveSchema, err = w.resolveDefaultSchema(ctx, catInfo)
+		if err != nil {
+			return err
+		}
+	}
+	if w.protectedPostgresSchema != "" && catInfo.dbType == "postgres" && strings.EqualFold(effectiveSchema, w.protectedPostgresSchema) {
+		return newClientError("ingesting into Shaper's Postgres state schema %q is not allowed", w.protectedPostgresSchema)
+	}
+
+	// Always use an explicit 3-part name when a catalog was specified so a same-named local schema
+	// cannot hijack a 2-part catalog.table reference in DuckDB DDL/DML resolution.
+	qualifiedTableName := tableName
+	if catalog != "" && schema == "" && effectiveSchema != "" {
+		qualifiedTableName = catalog + "." + effectiveSchema + "." + table
 	}
 
 	columnTypes, columnOrder, err := detectSchemaFromDirectRecords(records)
@@ -152,20 +220,20 @@ func (w *DirectWriter) WriteBatch(ctx context.Context, tableName string, records
 
 	// Ensure table/columns exist, then hold RLock across appender writes so concurrent ALTER TABLE
 	// DDL cannot race with DuckDB's Appender column layout.
-	columns, releaseReadLock, err := w.acquireSchemaForWrite(ctx, tableName, columnTypes, columnOrder)
+	columns, releaseReadLock, err := w.acquireSchemaForWrite(ctx, qualifiedTableName, columnTypes, columnOrder)
 	if err != nil {
 		// Retry once in case another node concurrently created the table or added a column on a remote DB.
-		columns, releaseReadLock, err = w.acquireSchemaForWrite(ctx, tableName, columnTypes, columnOrder)
+		columns, releaseReadLock, err = w.acquireSchemaForWrite(ctx, qualifiedTableName, columnTypes, columnOrder)
 		if err != nil {
 			return err
 		}
 	}
 	defer releaseReadLock()
 
-	if supportsAppender && w.dbConnector != nil {
-		return w.insertWithAppender(ctx, catalog, schema, table, columns, records)
+	if catInfo.supportsAppender && w.dbConnector != nil {
+		return w.insertWithAppender(ctx, catalog, effectiveSchema, table, columns, records)
 	}
-	return w.insertWithSQL(ctx, tableName, columns, records)
+	return w.insertWithSQL(ctx, qualifiedTableName, columns, records)
 }
 
 func schemaCoversColumns(existing []ColInfo, needed []string) bool {
@@ -248,13 +316,14 @@ func (w *DirectWriter) ensureTableSchemaLocked(ctx context.Context, tableName st
 
 // colTypeTracker tracks observed JSON value kinds in O(1) memory per column (avoiding O(N*M) slice allocation).
 type colTypeTracker struct {
-	hasAny     bool
-	hasBool    bool
-	hasNum     bool
-	hasStr     bool
-	hasTS      bool
-	hasDate    bool
-	hasComplex bool
+	hasAny      bool
+	hasBool     bool
+	hasNum      bool
+	hasStr      bool
+	hasPlainStr bool
+	hasTS       bool
+	hasDate     bool
+	hasComplex  bool
 }
 
 func (t *colTypeTracker) observe(sample any) {
@@ -277,6 +346,8 @@ func (t *colTypeTracker) observe(sample any) {
 			t.hasTS = true
 		} else if isDate(strVal) {
 			t.hasDate = true
+		} else {
+			t.hasPlainStr = true
 		}
 	case reflect.Map, reflect.Slice:
 		t.hasComplex = true
@@ -294,10 +365,10 @@ func (t *colTypeTracker) sqlType() string {
 		return SQL_TYPE_DOUBLE
 	}
 	if t.hasStr && !t.hasNum && !t.hasBool && !t.hasComplex {
-		if t.hasTS && !t.hasDate {
+		if t.hasTS && !t.hasDate && !t.hasPlainStr {
 			return SQL_TYPE_TIMESTAMP
 		}
-		if t.hasDate && !t.hasTS {
+		if t.hasDate && !t.hasTS && !t.hasPlainStr {
 			return SQL_TYPE_DATE
 		}
 		return SQL_TYPE_VARCHAR
@@ -508,6 +579,19 @@ func (w *DirectWriter) insertWithAppender(ctx context.Context, catalog, schema, 
 	}
 	defer conn.Close()
 
+	// Wrap the Appender in an explicit transaction so mid-batch AppendRow or flush failures roll
+	// back completely instead of committing partial chunks.
+	tx, err := conn.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin ingest transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
 	appender, err := duckdb.NewAppender(conn, catalog, schema, table)
 	if err != nil {
 		return fmt.Errorf("failed to create appender: %w", err)
@@ -515,6 +599,7 @@ func (w *DirectWriter) insertWithAppender(ctx context.Context, catalog, schema, 
 
 	for _, values := range extracted {
 		if err := appender.AppendRow(values...); err != nil {
+			_ = appender.Clear()
 			_ = appender.Close()
 			return fmt.Errorf("failed to append row: %w", err)
 		}
@@ -523,6 +608,10 @@ func (w *DirectWriter) insertWithAppender(ctx context.Context, catalog, schema, 
 	if err := appender.Close(); err != nil {
 		return fmt.Errorf("failed to close appender: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit ingest transaction: %w", err)
+	}
+	committed = true
 	return nil
 }
 

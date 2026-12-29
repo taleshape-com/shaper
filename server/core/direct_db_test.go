@@ -204,7 +204,21 @@ func TestPostgresTaskWriteGuard(t *testing.T) {
 		"ATTACH '/tmp/evil.duckdb' AS local_ext; CREATE TABLE local_ext.main.t (id INT);",
 		"ATTACH ':memory:' AS mem2; CREATE TABLE mem2.t (id INT);",
 		"ATTACH '/tmp/evil.sqlite' AS sqldb (TYPE SQLITE);",
+		"ATTACH '/tmp/local.db' AS \"type postgres\"; CREATE TABLE \"type postgres\".t (id INT);",
+		"ATTACH IF NOT EXISTS DATABASE '/tmp/local.db' AS ext; CREATE TABLE ext.t (id INT);",
+		"ATTACH 'postgres://user:pass@host/db' AS main (TYPE POSTGRES); CREATE TABLE main.t (id INT);",
+		"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); DETACH pgdb; CREATE TABLE pgdb.t (id INT);",
+		"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); USE pgdb; DETACH pgdb; CREATE TABLE t (id INT);",
+		"ATTACH 'ducklake:/tmp/local.ducklake' AS dl (TYPE DUCKLAKE); CREATE TABLE dl.t (id INT);",
 		"WITH cte AS (SELECT 1 AS a) INSERT INTO local_tbl SELECT a FROM cte;",
+		"WITH cte AS MATERIALIZED (SELECT 1 AS a) INSERT INTO local_tbl SELECT a FROM cte;",
+		"WITH cte AS NOT MATERIALIZED (SELECT 1 AS a) INSERT INTO local_tbl SELECT a FROM cte;",
+		"EXPLAIN (ANALYZE, FORMAT JSON) CREATE TABLE sneaky_tbl (id INT);",
+		"SELECT * FROM query('CREATE TABLE evil(x INT)');",
+		"SELECT * FROM json_execute_serialized_sql('{}');",
+		"CALL sqlite_attach('/tmp/local.sqlite');",
+		"COPY FROM DATABASE memory TO memory;",
+		"IMPORT DATABASE '/tmp/export';",
 	}
 	for _, sql := range blocked {
 		err := ValidateTaskContentForBackend(pgApp, ctx, sql, "single")
@@ -219,8 +233,10 @@ func TestPostgresTaskWriteGuard(t *testing.T) {
 		{"CREATE TEMP TABLE staging AS SELECT 1 AS a; SELECT * FROM staging;", "single"},
 		{"CREATE TEMPORARY VIEW tmp_v AS SELECT 1;", "single"},
 		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); INSERT INTO pgdb.summary SELECT 1;", "single"},
+		{"ATTACH OR REPLACE DATABASE 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); INSERT INTO pgdb.summary SELECT 1;", "single"},
 		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); CREATE TABLE pgdb.public.summary (id INT);", "single"},
 		{"ATTACH 'postgres://user:pass@host/db' AS pgdb (TYPE POSTGRES); USE pgdb; CREATE TABLE summary (id INT); INSERT INTO summary VALUES (1);", "single"},
+		{"ATTACH 'ducklake:postgres://user:pass@host/db' AS dl (TYPE DUCKLAKE); CREATE TABLE dl.summary (id INT);", "single"},
 		{"CREATE OR REPLACE SECRET s3_sec (TYPE S3, KEY_ID 'a', SECRET 'b');", "single"},
 		{"COPY (SELECT 1) TO 's3://bucket/out.parquet' (FORMAT parquet);", "single"},
 		{"SELECT 'init'::SCHEDULE; CREATE OR REPLACE VIEW my_view AS SELECT 1;", "init"},
@@ -363,4 +379,89 @@ func TestNATSToSQLiteMigrationAndSplitBrainGuard(t *testing.T) {
 	err = CheckNATSMigrated(ctx, cfgKV)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already been migrated to sqlite")
+}
+
+func TestScheduleProbeBlocksSideEffectingFunctions(t *testing.T) {
+	app := &App{BlockedDuckDBFunctions: []string{"custom_side_effect"}}
+	assert.True(t, isSafeScheduleProbe(app, "SELECT INTERVAL '5 minutes'::SCHEDULE"))
+	assert.False(t, isSafeScheduleProbe(app, "SELECT postgres_query('pg', 'DROP TABLE t') AS SCHEDULE"))
+	assert.False(t, isSafeScheduleProbe(app, "SELECT query('CREATE TABLE x(a INT)') AS SCHEDULE"))
+	assert.False(t, isSafeScheduleProbe(app, "SELECT set_config('a', 'b', false) AS SCHEDULE"))
+	assert.False(t, isSafeScheduleProbe(app, "SELECT custom_side_effect() AS SCHEDULE"))
+	assert.False(t, isSafeScheduleProbe(app, "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c"))
+}
+
+func TestInitDirectRunsUntrackedInitTasksSynchronously(t *testing.T) {
+	ctx := context.Background()
+	dbName := cuid2.Generate()
+	sdb, err := sqlx.Open("sqlite", fmt.Sprintf("file:%s?mode=memory&cache=shared", dbName))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sdb.Close() })
+	require.NoError(t, InitStateDB(sdb))
+
+	// Insert an untracked init task directly (as happens after NATS migration drain with NoTasks=true).
+	now := time.Now().UTC()
+	_, err = sdb.ExecContext(ctx, `
+		INSERT INTO apps (id, name, content, type, created_at, updated_at, created_by, updated_by)
+		VALUES ('t-untracked-init', 'Init View', $1, 'task', $2, $2, 'system', 'system')`,
+		"SELECT 'init'::SCHEDULE;\nCREATE OR REPLACE VIEW migrated_init_v AS SELECT 99 AS val;",
+		now,
+	)
+	require.NoError(t, err)
+
+	ddb, err := sqlx.Open("duckdb", ":memory:")
+	require.NoError(t, err)
+	ddb.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = ddb.Close() })
+	internalDBName, err := initDuckDB(ddb)
+	require.NoError(t, err)
+
+	app := &App{
+		Name:              "test",
+		NodeID:            "node-" + cuid2.Generate(),
+		StateBackend:      StateBackendSQLite,
+		Sqlite:            sdb,
+		DuckDB:            ddb,
+		DuckDBDSN:         ":memory:",
+		InternalDBName:    internalDBName,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		JWTExp:            15 * time.Minute,
+		SessionExp:        24 * time.Hour,
+		InviteExp:         7 * 24 * time.Hour,
+		TmpDashboardsTTL:  time.Hour,
+		DownloadsTTL:      10 * time.Minute,
+		AuditLogRetention: DefaultAuditLogRetention,
+		TaskTimers:        make(map[string]*time.Timer),
+	}
+	require.NoError(t, app.InitDirect())
+	t.Cleanup(func() { app.Close() })
+
+	// View must already exist immediately after InitDirect returns (no async startup race).
+	var val int
+	require.NoError(t, ddb.GetContext(ctx, &val, `SELECT val FROM migrated_init_v`))
+	assert.Equal(t, 99, val)
+
+	var nextRunType string
+	require.NoError(t, sdb.GetContext(ctx, &nextRunType, `SELECT next_run_type FROM task_runs WHERE task_id = 't-untracked-init'`))
+	assert.Equal(t, "init", nextRunType)
+}
+
+func TestPublishEventsDirectRejectsOversizedBatchEarly(t *testing.T) {
+	called := false
+	app := &App{
+		StateBackend: StateBackendSQLite,
+		DirectIngest: func(ctx context.Context, tableName string, records []DirectIngestRecord) error {
+			called = true
+			return nil
+		},
+	}
+	oversized := make([]map[string]any, MaxDirectIngestRecords+1)
+	for i := range oversized {
+		oversized[i] = map[string]any{"x": i}
+	}
+	_, err := PublishEvents(context.Background(), app, "events", oversized)
+	require.Error(t, err)
+	assert.True(t, IsClientSafeError(err))
+	assert.Contains(t, err.Error(), "too many records")
+	assert.False(t, called, "DirectIngest must not be called for oversized batches")
 }

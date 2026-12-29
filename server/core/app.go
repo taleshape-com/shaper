@@ -878,18 +878,19 @@ func (app *App) Close() {
 	} else if v, ok := fallbackRuntimes.LoadAndDelete(app); ok {
 		rt = v.(*appRuntime)
 	}
+	// 1. Stop any NATS-mode local task timers first so no new publishes/runs fire during shutdown.
 	if rt != nil {
-		if rt.bgCancel != nil {
-			rt.bgCancel()
-			rt.bgWG.Wait()
+		rt.taskTimersMu.Lock()
+		for id, timer := range app.TaskTimers {
+			if timer != nil {
+				timer.Stop()
+			}
+			delete(app.TaskTimers, id)
 		}
-		rt.duckDBInitMu.Lock()
-		if rt.lazyDuckDB != nil {
-			_ = rt.lazyDuckDB.Close()
-			rt.lazyDuckDB = nil
-		}
-		rt.duckDBInitMu.Unlock()
+		rt.taskTimersMu.Unlock()
 	}
+	// 2. Drain NATS consumers/subscriptions BEFORE waiting on background goroutines and closing DuckDB,
+	//    so in-flight message handlers finish cleanly and cannot spawn work after bgWG.Wait().
 	if app.StateConsumeCtx != nil {
 		app.StateConsumeCtx.Drain()
 		<-app.StateConsumeCtx.Closed()
@@ -904,6 +905,20 @@ func (app *App) Close() {
 	}
 	if app.TaskBroadcastSubscription != nil {
 		_ = app.TaskBroadcastSubscription.Unsubscribe()
+	}
+	// 3. Cancel direct-mode workers (if started), unconditionally wait for all background goroutines
+	//    (including async init tasks in NATS mode), and finally close lazyDuckDB.
+	if rt != nil {
+		if rt.bgCancel != nil {
+			rt.bgCancel()
+		}
+		rt.bgWG.Wait()
+		rt.duckDBInitMu.Lock()
+		if rt.lazyDuckDB != nil {
+			_ = rt.lazyDuckDB.Close()
+			rt.lazyDuckDB = nil
+		}
+		rt.duckDBInitMu.Unlock()
 	}
 }
 

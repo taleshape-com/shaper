@@ -73,45 +73,4 @@ describe("system config", () => {
     expect(getSystemConfig().customSqlEnabled).toBe(true);
     expect(window.location.reload).not.toHaveBeenCalled();
   });
-
-  it("reloads when natsDeprecated changes after migrating off NATS", async () => {
-    storage.set(
-      localStorageSystemConfigKey,
-      JSON.stringify({
-        loginRequired: false,
-        tasksEnabled: true,
-        editEnabled: true,
-        customSqlEnabled: true,
-        apiKeysEnabled: true,
-        ingestEnabled: true,
-        publicSharingEnabled: true,
-        passwordProtectedSharingEnabled: true,
-        natsDeprecated: true,
-      }),
-    );
-
-    const migratedConfig = {
-      loginRequired: false,
-      tasksEnabled: true,
-      editEnabled: true,
-      customSqlEnabled: true,
-      apiKeysEnabled: true,
-      ingestEnabled: true,
-      publicSharingEnabled: true,
-      passwordProtectedSharingEnabled: true,
-      natsDeprecated: false,
-    };
-
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => migratedConfig,
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    await loadSystemConfig();
-    await vi.waitFor(() => {
-      expect(window.location.reload).toHaveBeenCalledTimes(1);
-    });
-    expect(getSystemConfig().natsDeprecated).toBe(false);
-  });
 });

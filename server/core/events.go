@@ -40,7 +40,12 @@ func ClientSafeErrorMessage(err error, fallback string) string {
 	return fallback
 }
 
-const ID_COLUMN = "_id"
+const (
+	ID_COLUMN = "_id"
+	// MaxDirectIngestRecords mirrors ingest.MaxDirectIngestRecords so oversized direct batches are
+	// rejected before allocating/marshaling payloads or generating IDs.
+	MaxDirectIngestRecords = 3000
+)
 
 // DirectIngestRecord represents a single JSON payload for direct (non-NATS) ingestion.
 type DirectIngestRecord struct {
@@ -125,12 +130,14 @@ func PublishEvents(ctx context.Context, app *App, tableName string, payloads []m
 		return nil, &ingestClientError{msg: "invalid table name. Each part must be alphanumeric with underscores (max 128 characters) and separated by dots (up to 3 parts)"}
 	}
 
-	ids := make([]string, 0, len(payloads))
-
 	if app.IsDirectDB() {
 		if app.DirectIngest == nil {
 			return nil, fmt.Errorf("direct ingest is not configured")
 		}
+		if len(payloads) > MaxDirectIngestRecords {
+			return nil, &ingestClientError{msg: fmt.Sprintf("too many records in batch: maximum is %d", MaxDirectIngestRecords)}
+		}
+		ids := make([]string, 0, len(payloads))
 		now := time.Now().UTC()
 		records := make([]DirectIngestRecord, 0, len(payloads))
 		for _, payload := range payloads {
@@ -151,6 +158,8 @@ func PublishEvents(ctx context.Context, app *App, tableName string, payloads []m
 		}
 		return ids, nil
 	}
+
+	ids := make([]string, 0, len(payloads))
 
 	for _, payload := range payloads {
 		// Verify it can be marshaled to JSON

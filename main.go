@@ -1264,7 +1264,7 @@ func Run(cfg Config) func(context.Context) {
 	// connect to duckdb
 	duckDBConnector, err := duckdb.NewConnector(duckDBFile, nil)
 	if err != nil {
-		logger.Error("Failed to create DuckDB connector", slog.String("file", util.RedactDSN(duckDBFile)), slog.Any("error", err))
+		logger.Error("Failed to create DuckDB connector", slog.String("file", util.RedactDSN(duckDBFile)), slog.Any("error", util.RedactDSNInError(err, duckDBFile)))
 		os.Exit(1)
 	}
 	duckDbSqlDb := sql.OpenDB(duckDBConnector)
@@ -1332,6 +1332,14 @@ func Run(cfg Config) func(context.Context) {
 				os.Exit(1)
 			}
 		} else if !alreadyMigrated && restoredFromS3 {
+			if err := core.CheckTasksForDirectMigration(ctx, stateDbx, "direct SQLite (--no-nats)"); err != nil {
+				logger.Error("Failed to validate restored S3 snapshot tasks for --no-nats", slog.Any("error", err))
+				os.Exit(1)
+			}
+			if err := core.NormalizeSQLiteTaskRunsTimestamps(ctx, stateDbx); err != nil {
+				logger.Error("Failed to normalize task_runs timestamps after S3 snapshot restore", slog.Any("error", err))
+				os.Exit(1)
+			}
 			if err := core.MarkDBMigratedFromNATS(ctx, stateDbx, core.StateBackendSQLite, nodeID); err != nil {
 				logger.Error("Failed to record SQLite migration marker after S3 snapshot restore", slog.Any("error", err))
 				os.Exit(1)
@@ -1513,6 +1521,9 @@ func Run(cfg Config) func(context.Context) {
 				logger.WithGroup("ingest"),
 				stateBackend == core.StateBackendPostgres,
 			)
+			if stateBackend == core.StateBackendPostgres {
+				directWriter.SetProtectedPostgresSchema(cfg.PostgresSchema)
+			}
 			app.DirectIngest = func(ctx context.Context, tableName string, records []core.DirectIngestRecord) error {
 				converted := make([]ingest.DirectRecord, len(records))
 				for i, r := range records {
@@ -1674,7 +1685,9 @@ func finishAutoMigrateNATSToSQLite(
 	if err := core.MarkDBMigratedFromNATS(ctx, sqliteDbx, core.StateBackendSQLite, nodeID); err != nil {
 		return fmt.Errorf("failed to record SQLite migration marker: %w", err)
 	}
-	_ = core.WriteNATSMigratedMarker(ctx, pending.configKV, core.StateBackendSQLite, nodeID, logger)
+	if err := core.WriteNATSMigratedMarker(ctx, pending.configKV, core.StateBackendSQLite, nodeID, logger); err != nil {
+		logger.Error("SQLite migration committed, but failed to write migrated-to marker in NATS ConfigKV; do not restart Shaper in NATS mode against this NATS store — delete the NATS data directory or streams to prevent split-brain", slog.String("nats_dir", cfg.NatsJSDir), slog.Any("error", err))
+	}
 
 	logger.Info("Migrated from NATS to direct SQLite mode. You can safely delete the NATS data directory once verified.", slog.String("nats_dir", cfg.NatsJSDir))
 	return nil
@@ -1862,7 +1875,9 @@ func runAutoMigrateToPostgres(
 		return err
 	}
 	if migrated && configKV != nil {
-		_ = core.WriteNATSMigratedMarker(ctx, configKV, core.StateBackendPostgres, nodeID, logger)
+		if err := core.WriteNATSMigratedMarker(ctx, configKV, core.StateBackendPostgres, nodeID, logger); err != nil {
+			logger.Error("Postgres migration committed, but failed to write migrated-to marker in NATS ConfigKV; do not restart Shaper in NATS mode against this NATS store — remove NATS data or streams to prevent split-brain", slog.Any("error", err))
+		}
 	}
 	if migrated && cfg.NatsServers != "" {
 		logger.Warn("Migration to Postgres is complete; you can now remove --nats-servers from your configuration.")

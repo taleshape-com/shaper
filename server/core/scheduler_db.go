@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nrednav/cuid2"
 )
 
 const (
@@ -24,6 +25,7 @@ const (
 	dbMaxConcurrentTasks    = 4
 	pgNotifyMinInterval     = 100 * time.Millisecond
 	pgListenerCloseTimeout  = 2 * time.Second
+	dbInitTaskSyncTimeout   = 2 * time.Minute
 	// dbTaskErrorRetryDelay is how long to wait before retrying a task whose run failed with an error
 	// before a schedule could be determined (e.g. backend validation or DB errors).
 	dbTaskErrorRetryDelay = 5 * time.Minute
@@ -138,10 +140,10 @@ func (app *App) InitDirect() error {
 	}
 
 	if !app.NoTasks {
+		scheduleUntrackedTasksDirect(app, ctx)
 		if err := runStartupInitTasksDirect(app, ctx); err != nil {
 			return fmt.Errorf("failed to run startup init tasks: %w", err)
 		}
-		scheduleUntrackedTasksDirect(app, ctx)
 		app.Logger.Info("Loaded scheduled tasks")
 	}
 
@@ -152,7 +154,8 @@ func (app *App) InitDirect() error {
 // scheduleUntrackedTasksDirect computes and stores the schedule for tasks that have no task_runs row yet.
 // This happens for tasks whose create/update events were replayed during a NATS migration drain
 // (replay runs with NoTasks, so no schedule is computed). Tasks without a schedule get a placeholder
-// row so they are not re-probed on every startup.
+// row so they are not re-probed on every startup. Init tasks are only recorded here so
+// runStartupInitTasksDirect executes them synchronously in deterministic folder/name order.
 func scheduleUntrackedTasksDirect(app *App, ctx context.Context) {
 	type untrackedTask struct {
 		ID      string `db:"id"`
@@ -174,23 +177,29 @@ func scheduleUntrackedTasksDirect(app *App, ctx context.Context) {
 			app.Logger.WithGroup("tasks").Error("Error getting next run for untracked task", slog.String("task", t.ID), slog.Any("error", err))
 			continue
 		}
-		if nextRunAt != nil || scheduleType == "init" {
-			app.Logger.WithGroup("tasks").Info("Scheduling previously untracked task", slog.String("task", t.ID))
-			scheduleAndTrackNextTaskRun(app, ctx, t.ID, t.Content)
-			continue
+		if scheduleType == "" {
+			scheduleType = "single"
+		}
+		var nextRunUTC *time.Time
+		if scheduleType != "init" && nextRunAt != nil {
+			u := nextRunAt.UTC()
+			nextRunUTC = &u
+		}
+		if scheduleType == "init" || nextRunUTC != nil {
+			app.Logger.WithGroup("tasks").Info("Scheduling previously untracked task", slog.String("task", t.ID), slog.String("type", scheduleType))
 		}
 		if !IsPostgresDB(app.Sqlite) {
 			app.rt().sqliteWriteMu.Lock()
 		}
 		_, err = app.Sqlite.ExecContext(ctx,
-			`INSERT INTO task_runs (task_id, next_run_type, locked_until, locked_by)
-			 VALUES ($1, 'single', NULL, NULL)
-			 ON CONFLICT(task_id) DO NOTHING`, t.ID)
+			`INSERT INTO task_runs (task_id, next_run_at, next_run_type, locked_until, locked_by)
+			 VALUES ($1, $2, $3, NULL, NULL)
+			 ON CONFLICT(task_id) DO NOTHING`, t.ID, nextRunUTC, scheduleType)
 		if !IsPostgresDB(app.Sqlite) {
 			app.rt().sqliteWriteMu.Unlock()
 		}
 		if err != nil {
-			app.Logger.WithGroup("tasks").Error("Error tracking unscheduled task", slog.String("task", t.ID), slog.Any("error", err))
+			app.Logger.WithGroup("tasks").Error("Error tracking untracked task", slog.String("task", t.ID), slog.Any("error", err))
 		}
 	}
 }
@@ -272,6 +281,7 @@ func (app *App) startDirectBackgroundWorkers() {
 
 	wakeCh := make(chan string, 16)
 	taskWorkerSem := make(chan struct{}, dbMaxConcurrentTasks)
+	initSyncSem := make(chan struct{}, 1)
 
 	// Main polling loop: lightweight cross-node sync + dispatching due tasks to bounded workers.
 	rt.bgWG.Add(1)
@@ -309,10 +319,10 @@ func (app *App) startDirectBackgroundWorkers() {
 				}
 			drained:
 				lastWake = time.Now()
-				app.handleDirectTick(bgCtx, ev, taskWorkerSem)
+				app.handleDirectTick(bgCtx, ev, taskWorkerSem, initSyncSem)
 			case <-ticker.C:
 				lastWake = time.Now()
-				app.handleDirectTick(bgCtx, "", taskWorkerSem)
+				app.handleDirectTick(bgCtx, "", taskWorkerSem, initSyncSem)
 			}
 		}
 	}()
@@ -344,6 +354,11 @@ func (app *App) startDirectBackgroundWorkers() {
 }
 
 func (app *App) runPeriodicCleanup(ctx context.Context) {
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		defer rt.sqliteWriteMu.Unlock()
+	}
 	if _, err := CleanupExpiredKV(ctx, app.Sqlite); err != nil && app.Logger != nil {
 		app.Logger.Warn("Failed to cleanup expired KV entries", slog.Any("error", err))
 	}
@@ -411,7 +426,7 @@ func (app *App) listenOnce(ctx context.Context, wakeCh chan<- string) error {
 	}
 }
 
-func (app *App) handleDirectTick(ctx context.Context, notifyEvent string, taskWorkerSem chan struct{}) {
+func (app *App) handleDirectTick(ctx context.Context, notifyEvent string, taskWorkerSem chan struct{}, initSyncSem chan struct{}) {
 	if app.IsPostgres() {
 		if !app.IsLoginRequired() {
 			app.SyncLoginRequired(ctx)
@@ -422,7 +437,21 @@ func (app *App) handleDirectTick(ctx context.Context, notifyEvent string, taskWo
 			}
 		}
 		if !app.NoTasks {
-			app.syncUpdatedInitTasks(ctx)
+			// Run init-task sync asynchronously in a single-flight bounded goroutine so a slow
+			// remote init task never stalls JWT secret reloads or due-task claiming.
+			select {
+			case initSyncSem <- struct{}{}:
+				rt := app.rt()
+				rt.bgWG.Add(1)
+				go func() {
+					defer rt.bgWG.Done()
+					defer func() { <-initSyncSem }()
+					syncCtx, cancel := context.WithTimeout(ctx, dbInitTaskSyncTimeout)
+					defer cancel()
+					app.syncUpdatedInitTasks(syncCtx)
+				}()
+			default:
+			}
 		}
 	}
 
@@ -482,6 +511,20 @@ func (app *App) syncUpdatedInitTasks(ctx context.Context) {
 
 	taskCtx := ContextWithActor(ctx, &Actor{Type: ActorTask})
 	for _, t := range toRun {
+		// Re-verify the updated content is still an init task before running it so a task
+		// concurrently edited from init -> non-init cannot run with non-init SQL during the
+		// brief window before task_runs.next_run_type is updated.
+		_, schedType, err := getNextTaskRun(app, taskCtx, t.Content)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.WithGroup("tasks").Warn("Failed to verify updated init task schedule", slog.String("task", t.TaskID), slog.Any("error", err))
+			}
+			continue
+		}
+		if schedType != "init" {
+			app.forgetInitTaskSeen(t.TaskID)
+			continue
+		}
 		if app.Logger != nil {
 			app.Logger.WithGroup("tasks").Info("Running updated init task", slog.String("task", t.TaskID), slog.String("path", t.FolderPath+"/"+t.TaskName))
 		}
@@ -509,7 +552,7 @@ func (app *App) drainDueTasksDirect(ctx context.Context, taskWorkerSem chan stru
 			return
 		}
 
-		taskID, claimed, err := app.claimNextDueTask(ctx)
+		taskID, leaseToken, claimed, err := app.claimNextDueTaskWithToken(ctx)
 		if err != nil {
 			<-taskWorkerSem
 			if app.Logger != nil {
@@ -523,25 +566,34 @@ func (app *App) drainDueTasksDirect(ctx context.Context, taskWorkerSem chan stru
 		}
 
 		rt.bgWG.Add(1)
-		go func(id string) {
+		go func(id, token string) {
 			defer rt.bgWG.Done()
 			defer func() { <-taskWorkerSem }()
-			app.executeClaimedTask(ctx, id)
-		}(taskID)
+			app.executeClaimedTask(ctx, id, token)
+		}(taskID, leaseToken)
 	}
 }
 
 func (app *App) claimNextDueTask(ctx context.Context) (string, bool, error) {
+	taskID, _, claimed, err := app.claimNextDueTaskWithToken(ctx)
+	return taskID, claimed, err
+}
+
+func (app *App) claimNextDueTaskWithToken(ctx context.Context) (string, string, bool, error) {
 	if IsPostgresDB(app.Sqlite) {
 		return app.claimNextDueTaskPostgres(ctx)
 	}
 	return app.claimNextDueTaskSQLite(ctx)
 }
 
-func (app *App) claimNextDueTaskPostgres(ctx context.Context) (string, bool, error) {
+func (app *App) newTaskLeaseToken() string {
+	return app.NodeID + ":" + cuid2.Generate()
+}
+
+func (app *App) claimNextDueTaskPostgres(ctx context.Context) (string, string, bool, error) {
 	tx, err := app.Sqlite.BeginTxx(ctx, nil)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -560,33 +612,34 @@ func (app *App) claimNextDueTaskPostgres(ctx context.Context) (string, bool, err
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", false, nil
+			return "", "", false, nil
 		}
-		return "", false, err
+		return "", "", false, err
 	}
 
+	leaseToken := app.newTaskLeaseToken()
 	leaseSeconds := int(dbTaskLeaseDuration.Seconds())
 	res, err := tx.ExecContext(ctx,
 		`UPDATE task_runs
 		 SET locked_until = NOW() + ($1 * INTERVAL '1 second'), locked_by = $2
 		 WHERE task_id = $3 AND (locked_until IS NULL OR locked_until < NOW())`,
-		leaseSeconds, app.NodeID, taskID,
+		leaseSeconds, leaseToken, taskID,
 	)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	rows, err := res.RowsAffected()
 	if err != nil || rows == 0 {
-		return "", false, err
+		return "", "", false, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
-	return taskID, true, nil
+	return taskID, leaseToken, true, nil
 }
 
-func (app *App) claimNextDueTaskSQLite(ctx context.Context) (string, bool, error) {
+func (app *App) claimNextDueTaskSQLite(ctx context.Context) (string, string, bool, error) {
 	rt := app.rt()
 	rt.sqliteWriteMu.Lock()
 	defer rt.sqliteWriteMu.Unlock()
@@ -596,7 +649,7 @@ func (app *App) claimNextDueTaskSQLite(ctx context.Context) (string, bool, error
 
 	tx, err := app.Sqlite.BeginTxx(ctx, nil)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -612,33 +665,34 @@ func (app *App) claimNextDueTaskSQLite(ctx context.Context) (string, bool, error
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", false, nil
+			return "", "", false, nil
 		}
-		return "", false, err
+		return "", "", false, err
 	}
 
+	leaseToken := app.newTaskLeaseToken()
 	res, err := tx.ExecContext(ctx,
 		`UPDATE task_runs
 		 SET locked_until = $1, locked_by = $2
 		 WHERE task_id = $3 AND (locked_until IS NULL OR locked_until < $4)`,
-		leaseUntil, app.NodeID, taskID, now,
+		leaseUntil, leaseToken, taskID, now,
 	)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	rows, err := res.RowsAffected()
 	if err != nil || rows == 0 {
-		return "", false, err
+		return "", "", false, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
-	return taskID, true, nil
+	return taskID, leaseToken, true, nil
 }
 
-// releaseTaskLease clears this node's lease on a task without touching its schedule.
-func (app *App) releaseTaskLease(taskID string) {
+// releaseTaskLease clears this claim's lease on a task without touching its schedule.
+func (app *App) releaseTaskLease(taskID, leaseToken string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if !IsPostgresDB(app.Sqlite) {
@@ -648,19 +702,19 @@ func (app *App) releaseTaskLease(taskID string) {
 	}
 	_, err := app.Sqlite.ExecContext(ctx,
 		`UPDATE task_runs SET locked_until = NULL, locked_by = NULL WHERE task_id = $1 AND locked_by = $2`,
-		taskID, app.NodeID,
+		taskID, leaseToken,
 	)
 	if err != nil && app.Logger != nil {
 		app.Logger.WithGroup("tasks").Warn("Failed to release task lease", slog.String("task", taskID), slog.Any("error", err))
 	}
 }
 
-func (app *App) renewTaskLease(ctx context.Context, taskID string) error {
+func (app *App) renewTaskLease(ctx context.Context, taskID, leaseToken string) error {
 	if IsPostgresDB(app.Sqlite) {
 		leaseSeconds := int(dbTaskLeaseDuration.Seconds())
 		_, err := app.Sqlite.ExecContext(ctx,
 			`UPDATE task_runs SET locked_until = NOW() + ($1 * INTERVAL '1 second') WHERE task_id = $2 AND locked_by = $3`,
-			leaseSeconds, taskID, app.NodeID,
+			leaseSeconds, taskID, leaseToken,
 		)
 		return err
 	}
@@ -669,26 +723,35 @@ func (app *App) renewTaskLease(ctx context.Context, taskID string) error {
 	defer rt.sqliteWriteMu.Unlock()
 	_, err := app.Sqlite.ExecContext(ctx,
 		`UPDATE task_runs SET locked_until = $1 WHERE task_id = $2 AND locked_by = $3`,
-		time.Now().UTC().Add(dbTaskLeaseDuration), taskID, app.NodeID,
+		time.Now().UTC().Add(dbTaskLeaseDuration), taskID, leaseToken,
 	)
 	return err
 }
 
-func (app *App) executeClaimedTask(ctx context.Context, taskID string) {
+func (app *App) executeClaimedTask(ctx context.Context, taskID, leaseToken string) {
 	taskCtx := ContextWithActor(ctx, &Actor{Type: ActorTask})
 	task, err := GetTask(app, taskCtx, taskID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			if app.Logger != nil {
+				app.Logger.WithGroup("tasks").Warn("Claimed task no longer exists. Removing task_runs entry.", slog.String("task", taskID))
+			}
+			delCtx, cancelDel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelDel()
+			if !IsPostgresDB(app.Sqlite) {
+				rt := app.rt()
+				rt.sqliteWriteMu.Lock()
+				_, _ = app.Sqlite.ExecContext(delCtx, `DELETE FROM task_runs WHERE task_id = $1 AND locked_by = $2`, taskID, leaseToken)
+				rt.sqliteWriteMu.Unlock()
+			} else {
+				_, _ = app.Sqlite.ExecContext(delCtx, `DELETE FROM task_runs WHERE task_id = $1 AND locked_by = $2`, taskID, leaseToken)
+			}
+			return
+		}
 		if app.Logger != nil {
-			app.Logger.WithGroup("tasks").Warn("Cannot get claimed task. Clearing lock.", slog.String("task", taskID), slog.Any("error", err))
+			app.Logger.WithGroup("tasks").Warn("Failed to fetch claimed task. Releasing lease.", slog.String("task", taskID), slog.Any("error", err))
 		}
-		if !IsPostgresDB(app.Sqlite) {
-			rt := app.rt()
-			rt.sqliteWriteMu.Lock()
-			_, _ = app.Sqlite.ExecContext(ctx, `DELETE FROM task_runs WHERE task_id = $1 AND locked_by = $2`, taskID, app.NodeID)
-			rt.sqliteWriteMu.Unlock()
-		} else {
-			_, _ = app.Sqlite.ExecContext(ctx, `DELETE FROM task_runs WHERE task_id = $1 AND locked_by = $2`, taskID, app.NodeID)
-		}
+		app.releaseTaskLease(taskID, leaseToken)
 		return
 	}
 
@@ -705,7 +768,7 @@ func (app *App) executeClaimedTask(ctx context.Context, taskID string) {
 			case <-renewCtx.Done():
 				return
 			case <-ticker.C:
-				if err := app.renewTaskLease(renewCtx, taskID); err != nil && renewCtx.Err() == nil && app.Logger != nil {
+				if err := app.renewTaskLease(renewCtx, taskID, leaseToken); err != nil && renewCtx.Err() == nil && app.Logger != nil {
 					app.Logger.WithGroup("tasks").Warn("Failed to renew task lease", slog.String("task", taskID), slog.Any("error", err))
 				}
 			}
@@ -719,7 +782,7 @@ func (app *App) executeClaimedTask(ctx context.Context, taskID string) {
 	// Run was interrupted (e.g. shutdown): keep the existing schedule and only release the lease,
 	// so the task is picked up again after restart instead of being de-scheduled.
 	if ctx.Err() != nil {
-		app.releaseTaskLease(taskID)
+		app.releaseTaskLease(taskID, leaseToken)
 		return
 	}
 
@@ -750,10 +813,10 @@ func (app *App) executeClaimedTask(ctx context.Context, taskID string) {
 		totalDuration += time.Duration(qr.Duration) * time.Millisecond
 	}
 
-	// Conditional UPDATE scoped to our lease (WHERE task_id = $6 AND locked_by = $7):
+	// Conditional UPDATE scoped to our per-claim fencing token (WHERE task_id = $6 AND locked_by = $7):
 	// - Never resurrects a task deleted while running.
 	// - Never overwrites a task whose schedule was edited while running (edit clears locked_by).
-	// - Never clears another node's lease if our lease expired during a stall.
+	// - Never clears another claim's lease even if the same node reclaimed after lease expiry.
 	startedAt := time.UnixMilli(runResult.StartedAt).UTC()
 	updateCtx, cancelUpdate := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelUpdate()
@@ -778,7 +841,7 @@ func (app *App) executeClaimedTask(ctx context.Context, taskID string) {
 		nextRunAt,
 		scheduleType,
 		taskID,
-		app.NodeID,
+		leaseToken,
 	)
 	if execErr != nil && app.Logger != nil {
 		app.Logger.WithGroup("tasks").Error("Error saving claimed task run result", slog.String("task", taskID), slog.Any("error", execErr))

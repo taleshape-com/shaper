@@ -107,6 +107,9 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 		// Do not wrap the raw pgx ParseConfig error as it may echo the DSN containing credentials.
 		return nil, nil, fmt.Errorf("invalid postgres connection string (check URL/DSN syntax and credentials)")
 	}
+	// Use simple query protocol on both initConn and pooled connections so PgBouncer transaction
+	// pooling works without prepared-statement errors during startup and steady state.
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 
 	// Ensure the target schema exists before setting search_path.
 	// Check information_schema first so least-privilege database users without CREATE ON DATABASE
@@ -149,8 +152,6 @@ func OpenPostgres(ctx context.Context, dsn string, schema string) (*sqlx.DB, *pg
 		}
 		poolCfg.RuntimeParams["search_path"] = validSchema
 	}
-	// Use simple query protocol so PgBouncer transaction pooling works without prepared-statement errors.
-	poolCfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 
 	sqlDB := stdlib.OpenDB(*poolCfg)
 	sqlDB.SetMaxOpenConns(25)

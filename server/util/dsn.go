@@ -4,6 +4,7 @@ package util
 
 import (
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -45,14 +46,107 @@ func IsRemoteDuckDBDSN(dsn string) bool {
 	return false
 }
 
-// RedactDSN strips credentials (userinfo passwords and sensitive query parameters such as
-// motherduck_token, password, token, secret, key) from a DSN or URI so it is safe to log.
+var (
+	dsnWrapperPrefixes = []string{
+		"ducklake:",
+		"postgresql:",
+		"postgres:",
+		"mysql:",
+		"motherduck:",
+		"md:",
+	}
+	urlUserPassRegex = regexp.MustCompile(`(://[^/\s@:]+):([^/\s@]+)@`)
+	urlQuerySecRegex = regexp.MustCompile(`(?i)([?&][^=&\s]*(?:token|pass|secret|key|cred)[^=&\s]*=)([^&\s]*)`)
+)
+
+func isSensitiveDSNKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if lk == "password" || lk == "pass" || strings.HasSuffix(lk, "_password") || strings.HasSuffix(lk, ":password") || strings.HasSuffix(lk, ":pass") {
+		return true
+	}
+	return strings.Contains(lk, "token") || strings.Contains(lk, "pass") ||
+		strings.Contains(lk, "secret") || strings.Contains(lk, "key") ||
+		strings.Contains(lk, "cred")
+}
+
+// redactLibpqDSN tokenizes libpq-style `key=value` / `key='quoted value'` strings while
+// preserving quotes and redacting any sensitive values (including quoted passwords with spaces).
+func redactLibpqDSN(s string) (string, bool) {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	redacted := false
+	i := 0
+	for i < len(s) {
+		// Copy whitespace verbatim.
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' {
+			sb.WriteByte(s[i])
+			i++
+			continue
+		}
+		// Read key up to '=' or whitespace.
+		keyStart := i
+		for i < len(s) && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+			i++
+		}
+		key := s[keyStart:i]
+		if i >= len(s) || s[i] != '=' {
+			sb.WriteString(key)
+			continue
+		}
+		i++ // skip '='
+		// Read value (either single-quoted with \' / \\ escapes, or unquoted up to whitespace).
+		valStart := i
+		if i < len(s) && s[i] == '\'' {
+			i++
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					i += 2
+					continue
+				}
+				if s[i] == '\'' {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+				i++
+			}
+		}
+		val := s[valStart:i]
+		sb.WriteString(key)
+		sb.WriteByte('=')
+		if isSensitiveDSNKey(key) {
+			sb.WriteString("REDACTED")
+			redacted = true
+		} else {
+			sb.WriteString(val)
+		}
+	}
+	return sb.String(), redacted
+}
+
+// RedactDSN strips credentials (userinfo passwords, sensitive query parameters, and libpq
+// key=value secrets — including nested ducklake: prefixes and quoted passwords with spaces)
+// from a DSN or URI so it is safe to log.
 func RedactDSN(dsn string) string {
 	s := strings.TrimSpace(dsn)
 	if s == "" || s == ":memory:" {
 		return s
 	}
-	if u, err := url.Parse(s); err == nil && (u.Scheme != "" || u.User != nil || u.RawQuery != "") {
+
+	// Strip nested wrapper prefixes (e.g. "ducklake:postgres://..." or "ducklake:postgres:password=...")
+	// while keeping full scheme:// URIs intact for url.Parse.
+	lower := strings.ToLower(s)
+	for _, p := range dsnWrapperPrefixes {
+		if strings.HasPrefix(lower, p) && !strings.HasPrefix(lower, p+"//") {
+			inner := s[len(p):]
+			return s[:len(p)] + RedactDSN(inner)
+		}
+	}
+
+	if u, err := url.Parse(s); err == nil && (u.Scheme != "" || u.User != nil || u.RawQuery != "") && u.Opaque == "" {
 		changed := false
 		if u.User != nil {
 			if _, hasPass := u.User.Password(); hasPass {
@@ -63,10 +157,7 @@ func RedactDSN(dsn string) string {
 		if u.RawQuery != "" {
 			q := u.Query()
 			for k := range q {
-				lk := strings.ToLower(k)
-				if strings.Contains(lk, "token") || strings.Contains(lk, "pass") ||
-					strings.Contains(lk, "secret") || strings.Contains(lk, "key") ||
-					strings.Contains(lk, "cred") {
+				if isSensitiveDSNKey(k) {
 					q.Set(k, "REDACTED")
 					changed = true
 				}
@@ -79,22 +170,38 @@ func RedactDSN(dsn string) string {
 			return u.String()
 		}
 	}
-	// Handle key=value libpq-style DSNs (e.g. "host=localhost password=secret dbname=shaper").
+
+	// Handle opaque URLs with query parameters (e.g. "md:my_db?motherduck_token=secret")
+	// and unparseable URLs containing ://user:pass@ or sensitive query params.
+	out := urlUserPassRegex.ReplaceAllString(s, "$1:REDACTED@")
+	out = urlQuerySecRegex.ReplaceAllString(out, "${1}REDACTED")
+	if out != s {
+		return out
+	}
+
+	// Handle key=value libpq-style DSNs (e.g. "host=localhost password='my secret' dbname=shaper").
 	if strings.Contains(s, "=") {
-		fields := strings.Fields(s)
-		redacted := false
-		for i, f := range fields {
-			if eq := strings.IndexByte(f, '='); eq > 0 {
-				k := strings.ToLower(f[:eq])
-				if k == "password" || k == "pass" || strings.Contains(k, "token") || strings.Contains(k, "secret") {
-					fields[i] = f[:eq+1] + "REDACTED"
-					redacted = true
-				}
-			}
-		}
-		if redacted {
-			return strings.Join(fields, " ")
+		if redactedStr, ok := redactLibpqDSN(s); ok {
+			return redactedStr
 		}
 	}
 	return s
+}
+
+// RedactDSNInError replaces any raw occurrence of rawDSN inside an error message with RedactDSN(rawDSN)
+// and also scrubs any embedded ://user:pass@ or sensitive query tokens.
+func RedactDSNInError(err error, rawDSN string) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if rawDSN != "" {
+		redacted := RedactDSN(rawDSN)
+		if redacted != rawDSN {
+			msg = strings.ReplaceAll(msg, rawDSN, redacted)
+		}
+	}
+	msg = urlUserPassRegex.ReplaceAllString(msg, "$1:REDACTED@")
+	msg = urlQuerySecRegex.ReplaceAllString(msg, "${1}REDACTED")
+	return msg
 }

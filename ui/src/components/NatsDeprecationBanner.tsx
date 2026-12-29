@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   RiAlertLine,
   RiCloseLine,
   RiExternalLinkLine,
 } from "@remixicon/react";
 import { Callout } from "./tremor/Callout";
-import { getSystemConfig } from "../lib/system";
+import { useQueryApi } from "../hooks/useQueryApi";
 import { cx } from "../lib/utils";
 
 const DISMISSED_KEY = "shaper-nats-deprecation-dismissed";
@@ -15,13 +15,16 @@ const MIGRATION_DOCS_URL =
   "https://taleshape.com/shaper/docs/deploy-to-production/#migrating-from-nats";
 
 export function NatsDeprecationBanner ({
+  natsDeprecated,
   dismissible = false,
   className,
 }: {
+  natsDeprecated?: boolean;
   dismissible?: boolean;
   className?: string;
 }) {
-  const config = getSystemConfig();
+  const queryApi = useQueryApi();
+  const [fetchedDeprecated, setFetchedDeprecated] = useState(false);
   const [dismissed, setDismissed] = useState(() => {
     if (!dismissible) return false;
     try {
@@ -31,7 +34,33 @@ export function NatsDeprecationBanner ({
     }
   });
 
-  if (!config.natsDeprecated || dismissed) {
+  useEffect(() => {
+    if (natsDeprecated !== undefined || dismissed) {
+      return;
+    }
+    let cancelled = false;
+    const fetchStatus = async () => {
+      try {
+        const data = (await queryApi("version")) as {
+          natsDeprecated?: boolean;
+        };
+        if (!cancelled) {
+          setFetchedDeprecated(Boolean(data?.natsDeprecated));
+        }
+      } catch {
+        // Ignore errors; banner stays hidden.
+      }
+    };
+    fetchStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, [natsDeprecated, dismissed, queryApi]);
+
+  const isDeprecated =
+    natsDeprecated !== undefined ? natsDeprecated : fetchedDeprecated;
+
+  if (!isDeprecated || dismissed) {
     return null;
   }
 
@@ -49,7 +78,7 @@ export function NatsDeprecationBanner ({
       variant="warning"
       title="NATS backend is deprecated"
       icon={RiAlertLine}
-      className={cx("relative print:hidden", className)}
+      className={cx("relative shrink-0 print:hidden", className)}
     >
       {dismissible && (
         <button

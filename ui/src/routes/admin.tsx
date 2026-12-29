@@ -27,6 +27,7 @@ function Admin () {
   const location = useLocation();
   const queryApi = useQueryApi();
   const [version, setVersion] = useState<string | null>(null);
+  const [natsDeprecated, setNatsDeprecated] = useState(false);
 
   const config = getSystemConfig();
   const showUsersTab = !config.ssoLoginUrl;
@@ -46,8 +47,12 @@ function Admin () {
   useEffect(() => {
     const fetchVersion = async () => {
       try {
-        const data = await queryApi("version") as { version: string };
+        const data = await queryApi("version") as {
+          version: string;
+          natsDeprecated?: boolean;
+        };
         setVersion(data.version);
+        setNatsDeprecated(Boolean(data.natsDeprecated));
       } catch (error) {
         // Silently fail - version is not critical
         console.error("Failed to fetch version:", error);
@@ -72,7 +77,7 @@ function Admin () {
           </h1>
         </div>
 
-        <NatsDeprecationBanner className="mt-2" />
+        <NatsDeprecationBanner natsDeprecated={natsDeprecated} className="mt-2" />
 
         <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow flex flex-col mt-2">
           <div className="px-6 pt-6">

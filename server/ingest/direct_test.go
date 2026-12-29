@@ -105,6 +105,32 @@ func TestDirectWriterLocalDuckDBAndPostgresGuard(t *testing.T) {
 		require.NoError(t, dbx.Get(&bobActive, `SELECT active FROM events WHERE _id = 'e2'`))
 		assert.True(t, bobActive)
 	})
+
+	t.Run("infers VARCHAR for mixed timestamp/date and plain string columns", func(t *testing.T) {
+		w := NewDirectWriter(connector, dbx, logger, false)
+		now := time.Now().UTC()
+		err := w.WriteBatch(ctx, "mixed_str_tbl", []DirectRecord{
+			{ID: "m1", Timestamp: now, Data: []byte(`{"ts_col":"2026-01-02T03:04:05Z","date_col":"2026-01-02"}`)},
+			{ID: "m2", Timestamp: now, Data: []byte(`{"ts_col":"not-a-timestamp","date_col":"not-a-date"}`)},
+		})
+		require.NoError(t, err)
+
+		var count int
+		require.NoError(t, dbx.Get(&count, `SELECT COUNT(*) FROM mixed_str_tbl`))
+		assert.Equal(t, 2, count)
+
+		var colTypes []struct {
+			Name string `db:"column_name"`
+			Type string `db:"column_type"`
+		}
+		require.NoError(t, dbx.Select(&colTypes, `SELECT column_name, column_type FROM (DESCRIBE mixed_str_tbl)`))
+		typeMap := make(map[string]string, len(colTypes))
+		for _, c := range colTypes {
+			typeMap[c.Name] = c.Type
+		}
+		assert.Equal(t, "VARCHAR", typeMap["ts_col"])
+		assert.Equal(t, "VARCHAR", typeMap["date_col"])
+	})
 }
 
 func TestDirectWriterStoresReturnedID(t *testing.T) {
@@ -163,12 +189,24 @@ func TestDirectWriterAttachedPostgresIntegration(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	w := NewDirectWriter(connector, dbx, logger, true)
+	w.SetProtectedPostgresSchema("shaper")
 
 	// Local DuckDB ingest must still be rejected
 	err = w.WriteBatch(ctx, "local_events", []DirectRecord{
 		{ID: "l1", Timestamp: time.Now().UTC(), Data: []byte(`{"x":1}`)},
 	})
 	require.Error(t, err)
+
+	// Ingest targeting Shaper's own Postgres state schema must be rejected
+	err = w.WriteBatch(ctx, "pgdb.shaper.users", []DirectRecord{
+		{ID: "s1", Timestamp: time.Now().UTC(), Data: []byte(`{"x":1}`)},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "state schema")
+
+	// Creating a same-named local schema ("pgdb") must NOT hijack 2-part "pgdb.remote_events"
+	_, err = dbx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS pgdb`)
+	require.NoError(t, err)
 
 	// Remote attached Postgres ingest must succeed (via multi-row INSERT fallback),
 	// including scalar values written into a JSON column (mixed object + string in "meta").
@@ -180,7 +218,7 @@ func TestDirectWriterAttachedPostgresIntegration(t *testing.T) {
 	require.NoError(t, err)
 
 	var count int
-	require.NoError(t, dbx.GetContext(ctx, &count, `SELECT COUNT(*) FROM pgdb.remote_events`))
+	require.NoError(t, dbx.GetContext(ctx, &count, `SELECT COUNT(*) FROM pgdb.public.remote_events`))
 	assert.Equal(t, 2, count)
 
 	// Schema evolution on remote Postgres table
@@ -190,6 +228,6 @@ func TestDirectWriterAttachedPostgresIntegration(t *testing.T) {
 	require.NoError(t, err)
 
 	var plan string
-	require.NoError(t, dbx.GetContext(ctx, &plan, `SELECT plan FROM pgdb.remote_events WHERE _id = 'r3'`))
+	require.NoError(t, dbx.GetContext(ctx, &plan, `SELECT plan FROM pgdb.public.remote_events WHERE _id = 'r3'`))
 	assert.Equal(t, "pro", plan)
 }

@@ -13,7 +13,6 @@ export interface ISystemConfig {
   passwordProtectedSharingEnabled: boolean;
   ssoLoginUrl?: string;
   jwtSecretStatic?: boolean;
-  natsDeprecated?: boolean;
 }
 
 export const localStorageSystemConfigKey = "shaper-system-config";
@@ -82,8 +81,7 @@ const configChanged = (existingSystemConfig: ISystemConfig) => {
     existingSystemConfig.publicSharingEnabled !== refreshedSystemConfig.publicSharingEnabled ||
     existingSystemConfig.passwordProtectedSharingEnabled !== refreshedSystemConfig.passwordProtectedSharingEnabled ||
     existingSystemConfig.ssoLoginUrl !== refreshedSystemConfig.ssoLoginUrl ||
-    existingSystemConfig.jwtSecretStatic !== refreshedSystemConfig.jwtSecretStatic ||
-    existingSystemConfig.natsDeprecated !== refreshedSystemConfig.natsDeprecated;
+    existingSystemConfig.jwtSecretStatic !== refreshedSystemConfig.jwtSecretStatic;
 };
 
 export const reloadSystemConfig = async () => {

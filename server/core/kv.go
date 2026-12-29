@@ -87,6 +87,11 @@ func (app *App) KVPut(ctx context.Context, bucket, key string, value []byte) err
 		return err
 	}
 
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		defer rt.sqliteWriteMu.Unlock()
+	}
 	return dbKVPut(ctx, app.Sqlite, bucket, key, value, app.kvBucketTTL(bucket))
 }
 
@@ -100,6 +105,11 @@ func (app *App) KVDelete(ctx context.Context, bucket, key string) error {
 		return kv.Purge(ctx, key)
 	}
 
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		defer rt.sqliteWriteMu.Unlock()
+	}
 	_, err := app.Sqlite.ExecContext(ctx, `DELETE FROM kv_store WHERE bucket = $1 AND key = $2`, bucket, key)
 	return err
 }

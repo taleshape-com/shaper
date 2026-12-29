@@ -142,7 +142,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			`INSERT INTO apps (
 				id, folder_id, name, content, created_at, updated_at, created_by, updated_by, type
 			) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'dashboard') ON CONFLICT DO NOTHING`,
-			payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp, payload.CreatedBy,
+			payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp.UTC(), payload.CreatedBy,
 		); err != nil {
 			return fmt.Errorf("failed to insert dashboard: %w", err)
 		}
@@ -155,7 +155,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		auditTS = payload.TimeStamp
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE apps SET content = $1, updated_at = $2, updated_by = $3 WHERE id = $4 AND type = 'dashboard'`,
-			payload.Content, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+			payload.Content, payload.TimeStamp.UTC(), payload.UpdatedBy, payload.ID,
 		); err != nil {
 			return fmt.Errorf("failed to update dashboard content: %w", err)
 		}
@@ -168,7 +168,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		auditTS = payload.TimeStamp
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE apps SET name = $1, updated_at = $2, updated_by = $3 WHERE id = $4 AND type = 'dashboard'`,
-			payload.Name, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+			payload.Name, payload.TimeStamp.UTC(), payload.UpdatedBy, payload.ID,
 		); err != nil {
 			return fmt.Errorf("failed to update dashboard name: %w", err)
 		}
@@ -230,7 +230,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			`INSERT INTO apps (
 				id, folder_id, name, content, created_at, updated_at, created_by, updated_by, type
 			) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'task') ON CONFLICT DO NOTHING`,
-			payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp, payload.CreatedBy,
+			payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp.UTC(), payload.CreatedBy,
 		); err != nil {
 			return fmt.Errorf("failed to insert task: %w", err)
 		}
@@ -252,7 +252,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		auditTS = payload.TimeStamp
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE apps SET content = $1, updated_at = $2, updated_by = $3 WHERE id = $4 AND type = 'task'`,
-			payload.Content, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+			payload.Content, payload.TimeStamp.UTC(), payload.UpdatedBy, payload.ID,
 		); err != nil {
 			return fmt.Errorf("failed to update task content: %w", err)
 		}
@@ -274,7 +274,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		auditTS = payload.TimeStamp
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE apps SET name = $1, updated_at = $2, updated_by = $3 WHERE id = $4 AND type = 'task'`,
-			payload.Name, payload.TimeStamp, payload.UpdatedBy, payload.ID,
+			payload.Name, payload.TimeStamp.UTC(), payload.UpdatedBy, payload.ID,
 		); err != nil {
 			return fmt.Errorf("failed to update task name: %w", err)
 		}
@@ -312,7 +312,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			`INSERT INTO api_keys (
 				id, hash, salt, name, permissions, created_at, updated_at, created_by, updated_by
 			) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $7) ON CONFLICT DO NOTHING`,
-			payload.ID, payload.Hash, payload.Salt, payload.Name, string(perms), payload.Timestamp, payload.CreatedBy,
+			payload.ID, payload.Hash, payload.Salt, payload.Name, string(perms), payload.Timestamp.UTC(), payload.CreatedBy,
 		); err != nil {
 			return fmt.Errorf("failed to insert api key: %w", err)
 		}
@@ -363,23 +363,25 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			`INSERT INTO users (
 				id, email, name, password_hash, created_at, updated_at, created_by, updated_by
 			) VALUES ($1, $2, $3, $4, $5, $5, $6, $6) ON CONFLICT DO NOTHING`,
-			payload.ID, email, payload.Name, payload.PasswordHash, payload.Timestamp, payload.CreatedBy,
+			payload.ID, email, payload.Name, payload.PasswordHash, payload.Timestamp.UTC(), payload.CreatedBy,
 		); err != nil {
 			return fmt.Errorf("failed to insert user: %w", err)
 		}
 		postCommit = func() error {
 			rt := app.rt()
 			rt.loginCheckMu.Lock()
-			if !app.IsLoginRequired() {
-				if err := loadJWTSecretForce(app); err != nil {
-					rt.loginCheckMu.Unlock()
-					return fmt.Errorf("failed to load JWT secret: %w", err)
-				}
+			var secretErr error
+			if !app.IsLoginRequired() || len(app.GetJWTSecret()) == 0 {
+				// Always latch LoginRequired=true once the user row committed so direct SQLite mode
+				// can never fail open to ActorNoAuth on a transient secret-load error.
 				app.SetLoginRequired(true)
+				if err := loadJWTSecretForce(app); err != nil {
+					secretErr = fmt.Errorf("failed to load JWT secret: %w", err)
+				}
 			}
 			rt.loginCheckMu.Unlock()
 			app.notifyPostgres(ctx, pgNotifyLoginRequired)
-			return nil
+			return secretErr
 		}
 
 	case "create_session":
@@ -387,7 +389,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		if err := json.Unmarshal(rawPayload, &payload); err != nil {
 			return fmt.Errorf("failed to unmarshal create_session payload: %w", err)
 		}
-		auditTS = payload.Timestamp
+		auditTS = payload.Timestamp.UTC()
 		var activeUser bool
 		if err := tx.GetContext(ctx, &activeUser, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL)`, payload.UserID); err != nil {
 			return fmt.Errorf("failed to verify active user for session: %w", err)
@@ -404,7 +406,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-			payload.ID, payload.UserID, payload.Hash, payload.Salt, payload.Timestamp,
+			payload.ID, payload.UserID, payload.Hash, payload.Salt, payload.Timestamp.UTC(),
 		); err != nil {
 			return fmt.Errorf("failed to insert session: %w", err)
 		}
@@ -542,7 +544,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO invites (code_hash, email, created_at, created_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
-			codeHash, email, payload.Timestamp, payload.CreatedBy,
+			codeHash, email, payload.Timestamp.UTC(), payload.CreatedBy,
 		); err != nil {
 			return fmt.Errorf("failed to insert invite: %w", err)
 		}
@@ -597,7 +599,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)`,
-			payload.UserId, email, payload.Name, payload.PasswordHash, payload.Timestamp,
+			payload.UserId, email, payload.Name, payload.PasswordHash, payload.Timestamp.UTC(),
 		); err != nil {
 			return fmt.Errorf("failed to insert claimed user: %w", err)
 		}
@@ -626,7 +628,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at, created_by, updated_by)
 			 VALUES ($1, $2, $3, $4, $4, $5, $5) ON CONFLICT DO NOTHING`,
-			payload.ID, payload.ParentFolderID, payload.Name, payload.Timestamp, payload.CreatedBy,
+			payload.ID, payload.ParentFolderID, payload.Name, payload.Timestamp.UTC(), payload.CreatedBy,
 		); err != nil {
 			return fmt.Errorf("failed to insert folder: %w", err)
 		}
