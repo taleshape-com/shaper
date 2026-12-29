@@ -555,6 +555,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		Public: true,
 	})
 	e.GET("/favicon.ico", func(c *echo.Context) error {
+		c.Response().Header().Add("Vary", "X-Forwarded-Prefix")
 		bp := webutil.ResolveBasePath(c, app.BasePath)
 		if IsBasePathSet(bp) && favicon == "" {
 			return c.String(http.StatusNotFound, "Not Found")

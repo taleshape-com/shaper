@@ -784,10 +784,13 @@ func splitWithStatement(sql string) (string, []string, error) {
 	}
 
 	pos := len("WITH")
-	// Skip RECURSIVE
-	restUpper := strings.TrimSpace(upper[pos:])
-	if strings.HasPrefix(restUpper, "RECURSIVE") {
-		pos += strings.Index(upper[pos:], "RECURSIVE") + len("RECURSIVE")
+	// Skip optional RECURSIVE keyword (unless it's actually a CTE named "recursive" followed by AS or '(').
+	pos = skipSpaces(sql, pos)
+	if kw, next := readSQLWordAt(sql, pos); strings.EqualFold(kw, "RECURSIVE") {
+		afterRec := skipSpaces(sql, next)
+		if nextKw, _ := readSQLWordAt(sql, afterRec); !strings.EqualFold(nextKw, "AS") && (afterRec >= len(sql) || sql[afterRec] != '(') {
+			pos = afterRec
+		}
 	}
 
 	var ctes []string
@@ -819,7 +822,7 @@ func splitWithStatement(sql string) (string, []string, error) {
 			pos = endParen + 1
 		}
 
-		// Expect AS
+		// Expect AS [NOT] MATERIALIZED (
 		for pos < len(sql) && isSpace(sql[pos]) {
 			pos++
 		}
@@ -828,10 +831,17 @@ func splitWithStatement(sql string) (string, []string, error) {
 		}
 		pos += 2
 
-		// Expect (
-		for pos < len(sql) && isSpace(sql[pos]) {
-			pos++
+		pos = skipSpaces(sql, pos)
+		if kw, next := readSQLWordAt(sql, pos); strings.EqualFold(kw, "NOT") {
+			afterNot := skipSpaces(sql, next)
+			if kw2, next2 := readSQLWordAt(sql, afterNot); strings.EqualFold(kw2, "MATERIALIZED") {
+				pos = skipSpaces(sql, next2)
+			}
+		} else if strings.EqualFold(kw, "MATERIALIZED") {
+			pos = skipSpaces(sql, next)
 		}
+
+		// Expect (
 		if pos >= len(sql) || sql[pos] != '(' {
 			return "", nil, fmt.Errorf("missing ( after AS in WITH clause")
 		}
