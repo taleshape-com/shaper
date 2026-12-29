@@ -198,7 +198,7 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 		}
 
 		if scheduleType, isSchedule := getScheduleColumn(colTypes, queryResult.ResultRows); isSchedule {
-			if result.NextRunAt != 0 {
+			if result.ScheduleType != "" {
 				errMsg := "Multiple SCHEDULE queries in task"
 				queryResult.Error = &errMsg
 				success = false
