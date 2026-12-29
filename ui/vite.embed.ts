@@ -13,10 +13,12 @@ export default defineConfig({
     react(),
     // Include tailwind-generated CSS in the JS library
     cssInjectedByJsPlugin(),
-    visualizer({
-      filename: ".vite-stats/stats-embed.html",
-      gzipSize: true,
-    }) as PluginOption,
+    // Bundle analysis is slow; only generate it when ANALYZE=1 is set
+    process.env.ANALYZE === "1" &&
+      (visualizer({
+        filename: ".vite-stats/stats-embed.html",
+        gzipSize: true,
+      }) as PluginOption),
   ],
   css: {
     postcss: {
@@ -36,6 +38,8 @@ export default defineConfig({
       fileName: () => "shaper.js",
     },
     sourcemap: false,
+    // Skip gzipping every output file just to print sizes
+    reportCompressedSize: false,
   },
   define: {
     "process.env.NODE_ENV": JSON.stringify("production"),
