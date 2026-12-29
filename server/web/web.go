@@ -26,7 +26,7 @@ const (
 	DEFAULT_HTTPS_PORT = "443"
 )
 
-func Start(
+func newEcho(
 	addr string,
 	app *core.App,
 	frontendFS fs.FS,
@@ -34,10 +34,7 @@ func Start(
 	customCSS any,
 	favicon,
 	tlsDomain,
-	tlsEmail,
-	tlsCacheDir,
-	httpsHost string,
-	pdfDateFormat string,
+	pdfDateFormat,
 	corsDomains string,
 ) *echo.Echo {
 	// Echo instance
@@ -90,6 +87,25 @@ func Start(
 
 	// Routes
 	routes(e, app, frontendFS, modTime, customCSS, favicon, getInternalUrl(addr, tlsDomain), pdfDateFormat)
+
+	return e
+}
+
+func Start(
+	addr string,
+	app *core.App,
+	frontendFS fs.FS,
+	modTime time.Time,
+	customCSS any,
+	favicon,
+	tlsDomain,
+	tlsEmail,
+	tlsCacheDir,
+	httpsHost string,
+	pdfDateFormat string,
+	corsDomains string,
+) *echo.Echo {
+	e := newEcho(addr, app, frontendFS, modTime, customCSS, favicon, tlsDomain, pdfDateFormat, corsDomains)
 
 	// Configure Let's Encrypt if TLS is enabled
 	if tlsDomain != "" {
@@ -237,4 +253,3 @@ func ParseCORSDomains(corsDomains string) []string {
 
 	return origins
 }
-
