@@ -106,7 +106,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 		return func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
 			queryNum := queryIndex + 1
 			usesPivot := containsPivotKeyword(sqlString)
-			if usesPivot && isCreateTempRelation(sqlString) {
+			if usesPivot {
 				taintedByPivot = true
 			}
 			pivotSensitive := usesPivot || taintedByPivot
@@ -230,7 +230,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 	if !opts.RedactDataErrors {
 		return err
 	}
-	return sanitizePostQueryError(err, content)
+	return sanitizePostQueryError(err, content, taintedByPivot || taintedByDynamicLookup)
 }
 
 func containsPivotKeyword(sqlString string) bool {
@@ -510,7 +510,7 @@ func sanitizeRuntimeError(queryNum int, err error) string {
 // query execution (e.g. SQL splitting, allow-list checks, tab/dropdown/axis
 // processing), ensuring cell values embedded in Shaper's Go error messages are
 // never returned verbatim.
-func sanitizePostQueryError(err error, sqlContent string) error {
+func sanitizePostQueryError(err error, sqlContent string, tainted bool) error {
 	if errors.Is(err, ErrDynamicDownloadPDFID) {
 		return err
 	}
@@ -539,9 +539,7 @@ func sanitizePostQueryError(err error, sqlContent string) error {
 		"missing DATEPICKER_FROM column",
 		"missing DATEPICKER_TO column",
 		"missing hint column",
-		"invalid variable name ",
 		"invalid column tag",
-		"duplicate modifier ",
 		"column tag #",
 		"incompatible type for column tag ",
 		"incompatible value for column tag ",
@@ -562,13 +560,35 @@ func sanitizePostQueryError(err error, sqlContent string) error {
 		return err
 	}
 
-	// Unknown column tag errors: preserve the tag name only when it appears literally
-	// in the submitted SQL (so user typos get helpful messages while dynamic PIVOT
-	// column names cannot leak data values).
+	// Duplicate modifier errors: redact details when tainted by PIVOT/dynamic lookup.
+	if strings.HasPrefix(inner, "duplicate modifier ") {
+		if tainted {
+			return fmt.Errorf("%sduplicate modifier on column tag (details redacted)", queryPrefix)
+		}
+		return err
+	}
+
+	// Invalid variable name errors: redact whenever tainted by PIVOT/dynamic lookup
+	// or when the reported name is not a literal top-level SELECT alias in the SQL.
+	if strings.HasPrefix(msg, "invalid variable name ") || strings.HasPrefix(inner, "invalid variable name ") {
+		if !tainted {
+			if m := doubleQuotedIdentRegex.FindStringSubmatch(inner); len(m) > 1 && sqlHasLiteralVarName(sqlContent, m[1]) {
+				return err
+			}
+		}
+		return fmt.Errorf("%sinvalid variable name (name redacted)", queryPrefix)
+	}
+
+	// Unknown column tag errors: unconditionally redact when tainted by PIVOT/dynamic
+	// lookup; otherwise preserve the tag name only when it appears as an actual
+	// top-level SELECT alias (never matching SQL comments or string literals).
 	const unknownTagPrefix = "unknown column tag #"
 	if strings.HasPrefix(inner, unknownTagPrefix) {
+		if tainted {
+			return fmt.Errorf("%sunknown column tag (name redacted)", queryPrefix)
+		}
 		tagName := strings.TrimSpace(strings.TrimPrefix(inner, unknownTagPrefix))
-		if tagName != "" && strings.Contains(sqlContent, "#"+tagName) {
+		if tagName != "" && sqlHasLiteralTagBase(sqlContent, tagName) {
 			return err
 		}
 		return fmt.Errorf("%sunknown column tag (name redacted)", queryPrefix)
@@ -590,6 +610,8 @@ func sanitizePostQueryError(err error, sqlContent string) error {
 		"invalid string value for dropdown value",
 		"invalid union value for dropdown-multi value",
 		"invalid string value for dropdown-multi value",
+		"invalid union value for default dropdown value",
+		"invalid string value for default dropdown value",
 		"invalid union value as first value for default dropdown value",
 		"invalid string value as first value for default dropdown value",
 		"invalid union value for default dropdown-multi value",

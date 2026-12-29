@@ -122,16 +122,22 @@ func isIdentChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
-func isTabQuery(sqlString string) bool {
-	if hasQuotedTag(sqlString, "TAB") {
+func isTabQuery(sqlString string, allowTypeTags bool) bool {
+	if isTopLevelTabTagQuery(sqlString) {
 		return true
+	}
+	if !allowTypeTags {
+		return false
 	}
 	return isTabRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
-func isTabEndQuery(sqlString string) bool {
-	if hasQuotedTag(sqlString, "TAB_END") {
+func isTabEndQuery(sqlString string, allowTypeTags bool) bool {
+	if isTopLevelTabEndTagQuery(sqlString) {
 		return true
+	}
+	if !allowTypeTags {
+		return false
 	}
 	return isTabEndRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
@@ -140,9 +146,12 @@ func isTabEndQuery(sqlString string) bool {
 // determine its lowercased variable name (defaulting to DefaultTabVarName).
 // This is used while skipping an inactive outer tab so nested TAB queries
 // (which may reference skipped temp tables) are not executed.
-func extractTabVarNameFromSQL(sqlString string) string {
+func extractTabVarNameFromSQL(sqlString string, allowTypeTags bool) string {
 	if varName, ok := extractQuotedTabVarName(sqlString); ok {
 		return varName
+	}
+	if !allowTypeTags {
+		return DefaultTabVarName
 	}
 	stripped := stripSQLQuotes(sqlString, true)
 	m := tabAliasInSQLRegex.FindStringSubmatch(stripped)
@@ -328,7 +337,7 @@ func newTabGroupState(varName string, queryParams url.Values, protectedVariables
 		tg.requestedVal = queryParams.Get(varName)
 		tg.hasRequestedVal = true
 	} else if rawDefault, ok := sqlDefaultVars[varNameLower]; ok {
-		tg.requestedVal = extractSQLDefaultString(rawDefault)
+		tg.requestedVal = extractSQLDefaultString(rawDefault, "")
 		tg.hasRequestedVal = true
 	}
 	return tg
@@ -336,7 +345,7 @@ func newTabGroupState(varName string, queryParams url.Values, protectedVariables
 
 // shouldSkipInTabStack decides whether sqlString should be skipped without
 // executing when inside an inactive tab. Returns (skip, err).
-func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, error) {
+func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowTypeTags bool) (bool, error) {
 	if len(tabStack) == 0 {
 		return false, nil
 	}
@@ -346,15 +355,15 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, er
 	}
 
 	if top.skippedNestedDepth > 0 {
-		if isTabEndQuery(sqlString) {
+		if isTabEndQuery(sqlString, allowTypeTags) {
 			top.skippedNestedDepth--
 			if top.skippedNestedDepth == 0 {
 				top.skippedNestedVarLower = ""
 			}
 			return true, nil
 		}
-		if isTabQuery(sqlString) {
-			varLower := extractTabVarNameFromSQL(sqlString)
+		if isTabQuery(sqlString, allowTypeTags) {
+			varLower := extractTabVarNameFromSQL(sqlString, allowTypeTags)
 			if varLower == top.varNameLower {
 				// Outer sibling tab implicitly closes skipped nested tab group
 				top.skippedNestedDepth = 0
@@ -371,11 +380,11 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, er
 	}
 
 	// top is inactive and we are directly at top's depth
-	if isTabEndQuery(sqlString) {
+	if isTabEndQuery(sqlString, allowTypeTags) {
 		return false, nil
 	}
-	if isTabQuery(sqlString) {
-		varLower := extractTabVarNameFromSQL(sqlString)
+	if isTabQuery(sqlString, allowTypeTags) {
+		varLower := extractTabVarNameFromSQL(sqlString, allowTypeTags)
 		if varLower == top.varNameLower {
 			return false, nil
 		}

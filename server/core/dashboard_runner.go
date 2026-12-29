@@ -226,7 +226,8 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			return fmt.Errorf("Disallowed SQL statement in query %d: transaction control statements are not allowed while PostgreSQL session variables are enabled", queryIndex+1)
 		}
 
-		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString)
+		allowTypeTags := r.app.allowTypeTagSyntax()
+		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString, allowTypeTags)
 		if err != nil {
 			return err
 		}
@@ -234,7 +235,7 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			continue
 		}
 
-		if r.hideNextContentSection && !canStartSection(sqlString) && !isCSSQuery(sqlString) {
+		if r.hideNextContentSection && !canStartSection(sqlString, allowTypeTags) && !isCSSQuery(sqlString, allowTypeTags) {
 			continue
 		}
 

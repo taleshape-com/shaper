@@ -13,7 +13,7 @@ import { Button } from "../tremor/Button";
 import { Label } from "../tremor/Label";
 import { useState } from "react";
 import { isRedirect } from "@tanstack/react-router";
-import { cx } from "../../lib/utils";
+import { cx, getNameIfSet } from "../../lib/utils";
 import { fetchDownloadWithJwtRetry } from "../../lib/dashboardFetch";
 import { toCssId } from "../../lib/render";
 import { translate } from "../../lib/translate";
@@ -56,9 +56,12 @@ function DashboardButton ({
 
   const downloadIndex = headers.findIndex((h) => h.tag === "download");
   const effectiveIndex = downloadIndex !== -1 ? downloadIndex : 0;
-  const buttonText = headers[effectiveIndex]?.name || translate("Download");
+  const buttonText = getNameIfSet(headers[effectiveIndex]?.name ?? "") || translate("Download");
 
-  const relativeUrl = data[0][effectiveIndex] as string;
+  const relativeUrl = (data[0]?.[effectiveIndex] as string | undefined) ?? "";
+  if (!relativeUrl) {
+    return null;
+  }
   const urlPath = relativeUrl.split("?")[0];
   const defaultFilename = urlPath.split("/").pop() || "download";
   const extension = defaultFilename.split(".").pop()?.toLowerCase();

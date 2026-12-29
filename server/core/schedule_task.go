@@ -107,8 +107,10 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		if err := ValidateTaskStatement(app, sqlString); err != nil {
 			return nil, "", err
 		}
-		rows, err := conn.QueryxContext(ctx, sqlString)
+		queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
+		rows, err := conn.QueryxContext(queryCtx, sqlString)
 		if err != nil {
+			cancel()
 			if app != nil && app.Logger != nil {
 				app.Logger.WithGroup("tasks").Debug("Skipping schedule candidate query due to execution error", slog.Any("error", err))
 			}
@@ -116,30 +118,33 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		}
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
-			rows.Close()
+			_ = rows.Close()
+			cancel()
 			continue
 		}
+		// A schedule query must return at most 1 row; scan at most 2 rows so we
+		// can detect multi-row queries without buffering large tables in memory.
 		result := [][]any{}
-		for rows.Next() {
+		for len(result) < 2 && rows.Next() {
 			row, err := rows.SliceScan()
 			if err != nil {
-				rows.Close()
 				break
 			}
 			result = append(result, row)
 		}
-		rows.Close()
+		_ = rows.Close()
+		cancel()
 
 		schedCols, scheduleType, isSchedule, schedErr := getScheduleColumn(app, colTypes, result)
 		if schedErr != nil {
 			return nil, "", schedErr
 		}
 		if isSchedule {
-			reloadValue, timeErr := getScheduleTimeWithErr(schedCols, result)
+			reloadValue, isInit, timeErr := getScheduleTimeWithErr(schedCols, result)
 			if timeErr != nil {
 				return nil, "", timeErr
 			}
-			if reloadValue == -1 {
+			if isInit {
 				return nil, "init", nil
 			}
 			if reloadValue <= 0 {

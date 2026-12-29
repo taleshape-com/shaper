@@ -121,4 +121,29 @@ describe("Dashboard charts with unnamed #tag columns", () => {
       { [props.index]: 6, [props.categories[0]]: 60 },
     ]);
   });
+
+  it("avoids indexKey collision when a category is named __shaper_index and blocks __proto__ pollution", () => {
+    render(
+      <DashboardBarChart
+        chartId="bar-security"
+        minTimeValue={0}
+        maxTimeValue={0}
+        headers={[
+          { name: "X", type: "string", nullable: false, tag: "index" },
+          { name: "Cat", type: "string", nullable: false, tag: "category" },
+          { name: "Val", type: "number", nullable: false, tag: "value" },
+          { name: "Extra", type: "string", nullable: false, tag: "" },
+        ]}
+        data={[
+          ["__proto__", "__shaper_index", 99, "info"],
+        ]}
+      />,
+    );
+    expect(({} as Record<string, unknown>)["__shaper_index"]).toBeUndefined();
+    expect(capturedBarProps).toHaveLength(1);
+    const props = capturedBarProps[0];
+    expect(props.index).not.toBe("__shaper_index");
+    expect(props.data[0][props.index]).toBe("__proto__");
+    expect(props.data[0]["__shaper_index"]).toBe(99);
+  });
 });

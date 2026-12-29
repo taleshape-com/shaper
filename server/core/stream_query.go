@@ -38,19 +38,23 @@ var excludedQuotedTags = []string{
 	"PLACEHOLDER", "INPUT", "RELOAD", "HEADER_IMAGE", "FOOTER_LINK", "CSS",
 }
 
-func isExcludedDownloadSQL(sqlString string) bool {
+func isExcludedDownloadSQL(sqlString string, allowTypeTags bool) bool {
 	if hasQuotedTag(sqlString, excludedQuotedTags...) {
 		return true
+	}
+	if !allowTypeTags {
+		return false
 	}
 	return excludedTypesRegex.MatchString(strings.ToUpper(sqlString))
 }
 
 func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, error) {
+	allowTypeTags := app.allowTypeTagSyntax()
 	upperType := "DOWNLOAD_" + strings.ToUpper(downloadType)
 	foundIndex := -1
 	count := 0
 	for i, s := range sqls {
-		if hasQuotedTag(s, upperType) || strings.Contains(strings.ToUpper(s), upperType) {
+		if hasQuotedTag(s, upperType) || (allowTypeTags && strings.Contains(strings.ToUpper(s), upperType)) {
 			foundIndex = i
 			count++
 		}
@@ -65,7 +69,7 @@ func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, 
 		if isSideEffect(app, s) {
 			continue
 		}
-		if !isExcludedDownloadSQL(s) {
+		if !isExcludedDownloadSQL(s, allowTypeTags) {
 			foundIndex = i
 			count++
 		}
@@ -107,7 +111,7 @@ func prepareDownloadQuery(
 		}
 		if nonEmptyCount == 1 {
 			onlySQL := strings.TrimSpace(sqls[singleIdx])
-			if !isSideEffect(app, onlySQL) && !isExcludedDownloadSQL(onlySQL) {
+			if !isSideEffect(app, onlySQL) && !isExcludedDownloadSQL(onlySQL, app.allowTypeTagSyntax()) {
 				queryID = singleIdx
 			}
 		}
@@ -460,7 +464,7 @@ func streamSQLToJSONWithConn(
 	}
 	defer rows.Close()
 
-	// Get column names (stripping any Shaper #tag...: prefixes)
+	// Get column names (stripping any Shaper #tag...: prefixes and deduplicating keys)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
@@ -468,6 +472,7 @@ func streamSQLToJSONWithConn(
 	for i, col := range columns {
 		columns[i] = stripColumnTagDisplayName(col)
 	}
+	columns = deduplicateColumnNames(columns)
 
 	lw := &limitedWriter{w: writer, max: maxBytes}
 
@@ -560,12 +565,54 @@ func jsonValue(value any) any {
 		return intervalToString(v)
 	case duckdb.Decimal:
 		return v.Float64()
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil
+		}
+		return normalizeUnionFloat64(f)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil
+		}
+		return v
 	case duckdb.Union:
 		return jsonValue(v.Value)
 	case []any:
 		res := make([]any, len(v))
 		for i, item := range v {
 			res[i] = jsonValue(item)
+		}
+		return res
+	case map[string]any:
+		res := make(map[string]any, len(v))
+		for k, item := range v {
+			res[k] = jsonValue(item)
+		}
+		return res
+	case duckdb.Map:
+		res := make(map[string]any, len(v))
+		for k, item := range v {
+			res[fmt.Sprint(k)] = jsonValue(item)
+		}
+		return res
+	case duckdb.OrderedMap:
+		keys := v.Keys()
+		vals := v.Values()
+		res := make(map[string]any, len(keys))
+		for i := range keys {
+			res[fmt.Sprint(keys[i])] = jsonValue(vals[i])
+		}
+		return res
+	case *duckdb.OrderedMap:
+		if v == nil {
+			return nil
+		}
+		keys := v.Keys()
+		vals := v.Values()
+		res := make(map[string]any, len(keys))
+		for i := range keys {
+			res[fmt.Sprint(keys[i])] = jsonValue(vals[i])
 		}
 		return res
 	default:
@@ -616,7 +663,7 @@ func StreamSQLToCSVWithConn(
 	}
 	defer rows.Close()
 
-	// Get column names (stripping any Shaper #tag...: prefixes)
+	// Get column names (stripping any Shaper #tag...: prefixes and deduplicating keys)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
@@ -624,6 +671,7 @@ func StreamSQLToCSVWithConn(
 	for i, col := range columns {
 		columns[i] = stripColumnTagDisplayName(col)
 	}
+	columns = deduplicateColumnNames(columns)
 
 	lw := &limitedWriter{w: writer, max: maxBytes}
 	csvWriter := csv.NewWriter(lw)
@@ -787,7 +835,7 @@ func StreamQueryXLSX(
 	}
 	defer rows.Close()
 
-	// Get column names (stripping any Shaper #tag...: prefixes)
+	// Get column names (stripping any Shaper #tag...: prefixes and deduplicating keys)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
@@ -795,6 +843,7 @@ func StreamQueryXLSX(
 	for i, col := range columns {
 		columns[i] = stripColumnTagDisplayName(col)
 	}
+	columns = deduplicateColumnNames(columns)
 
 	// Initialize maxWidths slice to track maximum width for each column
 	maxWidths := make([]float64, len(columns))

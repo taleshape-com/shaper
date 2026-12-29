@@ -605,11 +605,11 @@ func TestParallelAndMixedSyntaxRules(t *testing.T) {
 func TestNoTypeTagSyntaxFlagAndExternalDatabase(t *testing.T) {
 	sdb, err := sqlx.Open("sqlite", ":memory:")
 	require.NoError(t, err)
-	defer sdb.Close()
+	defer func() { _ = sdb.Close() }()
 
 	ddb, err := sqlx.Open("duckdb", ":memory:")
 	require.NoError(t, err)
-	defer ddb.Close()
+	defer func() { _ = ddb.Close() }()
 	ddb.SetMaxOpenConns(1)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

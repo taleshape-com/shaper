@@ -201,7 +201,7 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 			if result.ReloadAt != 0 {
 				return fmt.Errorf("Multiple RELOAD queries in dashboard %s", dashboardQuery.ID)
 			}
-			reloadAt, err := getScheduleTimeWithErr(cols, queryRows)
+			reloadAt, _, err := getScheduleTimeWithErr(cols, queryRows)
 			if err != nil {
 				return err
 			}
@@ -273,7 +273,7 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 				c := pc.Raw
 				nullable, ok := c.Nullable()
 				tag := mapTag(colIndex, rInfo)
-				colType, err := mapParsedDBType(pc, colIndex, query.Rows)
+				colType, err := mapParsedDBType(pc, colIndex, query.Rows, app.allowTypeTagSyntax())
 				if err != nil {
 					return false, err
 				}
@@ -327,9 +327,9 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 							}
 							id = staticDownloadID
 						}
-						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", id, url.QueryEscape(filename), rInfo.Download, queryString)
+						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", url.PathEscape(id), url.QueryEscape(filename), rInfo.Download, queryString)
 					} else {
-						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", dashboardQuery.ID, url.QueryEscape(filename), rInfo.Download, queryString)
+						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", url.PathEscape(dashboardQuery.ID), url.QueryEscape(filename), rInfo.Download, queryString)
 					}
 				}
 			}
@@ -372,7 +372,7 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 						row[i] = norm
 						continue
 					}
-					if pc.FromColName && isStringCanonicalTag(pc.Canonical) {
+					if pc.FromColName && (isStringCanonicalTag(pc.Canonical) || ((pc.Canonical == "XAXIS" || pc.Canonical == "YAXIS") && colType == "string")) {
 						if cell != nil {
 							row[i] = cellToString(cell, dbTypeName)
 						}
@@ -386,7 +386,7 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 							continue
 						}
 					}
-					if pc.FromColName && (pc.Canonical == "RANGE" || pc.Canonical == "LABELS" || pc.Canonical == "COLORS") {
+					if pc.Canonical == "RANGE" || pc.Canonical == "LABELS" || pc.Canonical == "COLORS" {
 						row[i] = duckMapToMap(cell)
 						continue
 					}
@@ -696,7 +696,7 @@ var matchDecimal = regexp.MustCompile(`DECIMAL\(\d+,\d+\)`)
 
 // mapParsedDBType maps a parsedColumn (supporting both #tag syntax and legacy
 // DuckDB UNION custom types) to Shaper's frontend column type string.
-func mapParsedDBType(pc parsedColumn, index int, rows Rows) (string, error) {
+func mapParsedDBType(pc parsedColumn, index int, rows Rows, allowTypeTags bool) (string, error) {
 	if pc.FromColName {
 		dbType := pc.Raw.DatabaseTypeName()
 		switch pc.Canonical {
@@ -719,6 +719,9 @@ func mapParsedDBType(pc parsedColumn, index int, rows Rows) (string, error) {
 				return "string", nil
 			}
 			if isDateSQLType(dbType) {
+				if len(rows) >= 2 {
+					return getTimestampType(rows, index)
+				}
 				return "date", nil
 			}
 			if isTimeSQLType(dbType) {
@@ -737,6 +740,9 @@ func mapParsedDBType(pc parsedColumn, index int, rows Rows) (string, error) {
 		case "DATEPICKER", "DATEPICKER_FROM", "DATEPICKER_TO":
 			return "date", nil
 		case "RELOAD", "SCHEDULE":
+			if isIntervalSQLType(dbType) {
+				return "duration", nil
+			}
 			return "timestamp", nil
 		case "RANGE", "LABELS", "COLORS":
 			return "array", nil
@@ -752,24 +758,26 @@ func mapParsedDBType(pc parsedColumn, index int, rows Rows) (string, error) {
 		if pc.Canonical == "BOXPLOT" {
 			return "struct", nil
 		}
-		return mapDBType(pc.Raw.DatabaseTypeName(), index, rows)
+		return mapDBType(pc.Raw.DatabaseTypeName(), index, rows, allowTypeTags)
 	}
-	return mapDBType(pc.Raw.DatabaseTypeName(), index, rows)
+	return mapDBType(pc.Raw.DatabaseTypeName(), index, rows, allowTypeTags)
 }
 
 // TODO: BIT type is not supported yet by Go duckdb lib
 // TODO: Support ARRAY, LIST, more MAP types and generic UNION types
-func mapDBType(dbType string, index int, rows Rows) (string, error) {
+func mapDBType(dbType string, index int, rows Rows, allowTypeTags bool) (string, error) {
 	t := dbType
-	for _, dbType := range dbTypes {
-		if dbType.Definition == t {
-			if dbType.ResultType == "chart" {
-				return getChartType(rows, index)
+	if allowTypeTags {
+		for _, dbType := range dbTypes {
+			if dbType.Definition == t {
+				if dbType.ResultType == "chart" {
+					return getChartType(rows, index)
+				}
+				if dbType.ResultType == "axis" {
+					return getAxisType(rows, index)
+				}
+				return dbType.ResultType, nil
 			}
-			if dbType.ResultType == "axis" {
-				return getAxisType(rows, index)
-			}
-			return dbType.ResultType, nil
 		}
 	}
 	switch t {
@@ -864,74 +872,23 @@ func getFirstNonEmptyCell(rows Rows, index int) any {
 	return nil
 }
 
-func findColumnByTag(columns []*sql.ColumnType, tag string) (*sql.ColumnType, int) {
-	unionDefinition := ""
-	for _, dbType := range dbTypes {
-		if dbType.Name == tag {
-			unionDefinition = dbType.Definition
-			break
-		}
-	}
-	if unionDefinition == "" {
-		return nil, -1
-	}
-	for i, c := range columns {
-		if c.DatabaseTypeName() == unionDefinition {
-			return c, i
-		}
-	}
-	return nil, -1
-}
-
-func findAllColumnsByTag(columns []*sql.ColumnType, tag string) []int {
-	unionDefinition := ""
-	for _, dbType := range dbTypes {
-		if dbType.Name == tag {
-			unionDefinition = dbType.Definition
-			break
-		}
-	}
-	if unionDefinition == "" {
-		return []int{}
-	}
-	var indices []int
-	for i, c := range columns {
-		if c.DatabaseTypeName() == unionDefinition {
-			indices = append(indices, i)
-		}
-	}
-	return indices
-}
-
-func findBoxplotColumnIndex(columns []*sql.ColumnType) int {
-	for i, c := range columns {
-		if c.DatabaseTypeName() == boxplotType {
-			return i
-		}
-	}
-	return -1
-}
-
 // TODO: Currently header sections are not hidden. The first header section should be hidden though.
-func canStartSection(sqlString string) bool {
-	if hasQuotedTag(sqlString,
-		"SECTION", "DROPDOWN", "DROPDOWN_MULTI",
-		"DATEPICKER", "DATEPICKER_FROM", "DATEPICKER_TO",
-		"DOWNLOAD_CSV", "DOWNLOAD_XLSX", "DOWNLOAD_JSON", "DOWNLOAD_PDF",
-		"INPUT", "TAB", "TAB_END",
-	) {
+func canStartSection(sqlString string, allowTypeTags bool) bool {
+	if isTopLevelSectionTagQuery(sqlString) ||
+		isTopLevelTabTagQuery(sqlString) ||
+		isTopLevelTabEndTagQuery(sqlString) ||
+		hasQuotedTag(sqlString,
+			"DROPDOWN", "DROPDOWN_MULTI",
+			"DATEPICKER", "DATEPICKER_FROM", "DATEPICKER_TO",
+			"DOWNLOAD_CSV", "DOWNLOAD_XLSX", "DOWNLOAD_JSON", "DOWNLOAD_PDF",
+			"INPUT",
+		) {
 		return true
 	}
-	return canStartSectionRegex.MatchString(stripSQLQuotes(sqlString, false))
-}
-
-func isTag(c *sql.ColumnType, tag string) bool {
-	for _, dbType := range dbTypes {
-		if dbType.Name == tag {
-			return c.DatabaseTypeName() == dbType.Definition
-		}
+	if !allowTypeTags {
+		return false
 	}
-	return false
+	return canStartSectionRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
 func formatClasses(raw string) string {
@@ -1444,7 +1401,9 @@ func getRenderInfo(columns []parsedColumn, rows Rows, label string, subtitle str
 			}
 		}
 		labelsArr := []any{}
+		labelsElemType := ""
 		if labelsCol != nil {
+			labelsElemType, _ = unwrapArrayElemSQLType(labelsCol.Raw.DatabaseTypeName())
 			if arr, ok := unwrapCell(row[labelsIndex]).([]any); ok {
 				labelsArr = arr
 			}
@@ -1452,7 +1411,9 @@ func getRenderInfo(columns []parsedColumn, rows Rows, label string, subtitle str
 		// TODO: warn if labels length doesn't match range length
 		labelsLen := len(labelsArr)
 		colorsArr := []any{}
+		colorsElemType := ""
 		if colorsCol != nil {
+			colorsElemType, _ = unwrapArrayElemSQLType(colorsCol.Raw.DatabaseTypeName())
 			if arr, ok := unwrapCell(row[colorsIndex]).([]any); ok {
 				colorsArr = arr
 			}
@@ -1463,6 +1424,9 @@ func getRenderInfo(columns []parsedColumn, rows Rows, label string, subtitle str
 		toGaugeBound := func(v any) float64 {
 			v = unwrapCell(v)
 			if f, ok := cellToFloat64(v); ok {
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return 0
+				}
 				return normalizeUnionFloat64(f)
 			}
 			return float64(formatInterval(v))
@@ -1475,10 +1439,10 @@ func getRenderInfo(columns []parsedColumn, rows Rows, label string, subtitle str
 				To:   to,
 			}
 			if labelsLen >= i && labelsArr[i-1] != nil {
-				g.Label = cellToString(labelsArr[i-1], "")
+				g.Label = cellToString(labelsArr[i-1], labelsElemType)
 			}
 			if colorsLen >= i && colorsArr[i-1] != nil {
-				g.Color = cellToString(colorsArr[i-1], "")
+				g.Color = cellToString(colorsArr[i-1], colorsElemType)
 			}
 			categories = append(categories, g)
 			from = to
@@ -1845,7 +1809,7 @@ func readSQLVariables(app *App, ctx context.Context, conn *sqlx.Conn, setMatches
 	return totalBytes, nil
 }
 
-func extractSQLDefaultString(val any) string {
+func extractSQLDefaultString(val any, dbType string) string {
 	if val == nil {
 		return ""
 	}
@@ -1856,10 +1820,7 @@ func extractSQLDefaultString(val any) string {
 		if len(arr) == 0 || arr[0] == nil {
 			return ""
 		}
-		if s, ok := arr[0].(string); ok {
-			return s
-		}
-		return fmt.Sprint(arr[0])
+		return cellToString(arr[0], dbType)
 	}
 	if arr, ok := val.([]string); ok {
 		if len(arr) == 0 {
@@ -1867,10 +1828,10 @@ func extractSQLDefaultString(val any) string {
 		}
 		return arr[0]
 	}
-	return fmt.Sprint(val)
+	return cellToString(val, dbType)
 }
 
-func extractSQLDefaultSlice(val any) []string {
+func extractSQLDefaultSlice(val any, dbType string) []string {
 	if val == nil {
 		return []string{}
 	}
@@ -1879,10 +1840,8 @@ func extractSQLDefaultSlice(val any) []string {
 		for _, item := range arr {
 			if item == nil {
 				res = append(res, "")
-			} else if s, ok := item.(string); ok {
-				res = append(res, s)
 			} else {
-				res = append(res, fmt.Sprint(item))
+				res = append(res, cellToString(item, dbType))
 			}
 		}
 		return res
@@ -1893,7 +1852,7 @@ func extractSQLDefaultSlice(val any) []string {
 	if s, ok := val.(string); ok {
 		return []string{s}
 	}
-	return []string{fmt.Sprint(val)}
+	return []string{cellToString(val, dbType)}
 }
 
 func extractDropdownRowString(raw any, pc parsedColumn, rowIdx int, columnIndex int, label string) (string, error) {
@@ -1995,7 +1954,7 @@ func collectVars(singleVars map[string]string, multiVars map[string][]string, pr
 
 		var sqlDefaultStr *string
 		if rawDefault, hasSQLDefault := sqlDefaultVars[varName]; hasSQLDefault {
-			candidate := extractSQLDefaultString(rawDefault)
+			candidate := extractSQLDefaultString(rawDefault, pc.Raw.DatabaseTypeName())
 			isValid, err := isDropdownValueInData(data, pc, columnIndex, candidate)
 			if err != nil {
 				return nil, err
@@ -2062,7 +2021,7 @@ func collectVars(singleVars map[string]string, multiVars map[string][]string, pr
 		var sqlDefaultParams []string
 		rawDefault, hasSQLDefault := sqlDefaultVars[varName]
 		if hasSQLDefault {
-			candidates := extractSQLDefaultSlice(rawDefault)
+			candidates := extractSQLDefaultSlice(rawDefault, pc.Raw.DatabaseTypeName())
 			if len(candidates) > util.MaxMultiVariableCount {
 				return nil, fmt.Errorf("dropdownMulti variable %q item count (%d) exceeds maximum allowed count of %d", columnName, len(candidates), util.MaxMultiVariableCount)
 			}
@@ -2143,7 +2102,7 @@ func collectVars(singleVars map[string]string, multiVars map[string][]string, pr
 			// Set default value
 			if defaultValueIndex != -1 {
 				if date, ok := cellToTime(data[0][defaultValueIndex]); ok {
-					param = date.Format(time.DateOnly)
+					param = date.UTC().Format(time.DateOnly)
 				}
 			}
 		} else {
@@ -2201,7 +2160,7 @@ func collectVars(singleVars map[string]string, multiVars map[string][]string, pr
 			// Set default value
 			if fromDefaultValueIndex != -1 {
 				if date, ok := cellToTime(data[0][fromDefaultValueIndex]); ok {
-					fromParam = date.Format(time.DateOnly)
+					fromParam = date.UTC().Format(time.DateOnly)
 				}
 			}
 		} else {
@@ -2218,7 +2177,7 @@ func collectVars(singleVars map[string]string, multiVars map[string][]string, pr
 			// Set default value
 			if toDefaultValueIndex != -1 {
 				if date, ok := cellToTime(data[0][toDefaultValueIndex]); ok {
-					toParam = date.Format(time.DateOnly)
+					toParam = date.UTC().Format(time.DateOnly)
 				}
 			}
 		} else {
@@ -2253,7 +2212,7 @@ func collectVars(singleVars map[string]string, multiVars map[string][]string, pr
 		}
 		param := queryParams.Get(columnName)
 		if rawDefault, hasSQLDefault := sqlDefaultVars[varName]; hasSQLDefault {
-			sqlDefaultStr := extractSQLDefaultString(rawDefault)
+			sqlDefaultStr := extractSQLDefaultString(rawDefault, "")
 			defaultValue = sqlDefaultStr
 			if !queryParams.Has(columnName) {
 				param = sqlDefaultStr
@@ -2290,7 +2249,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 		pc := parsedCols[columnIndex]
 		var sqlDefaultStr *string
 		if rawDefault, hasSQLDefault := sqlDefaultVars[varName]; hasSQLDefault {
-			candidate := extractSQLDefaultString(rawDefault)
+			candidate := extractSQLDefaultString(rawDefault, pc.Raw.DatabaseTypeName())
 			isValid, err := isDropdownValueInData(data, pc, columnIndex, candidate)
 			if err != nil {
 				return err
@@ -2351,7 +2310,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 		var sqlDefaultParams []string
 		rawDefault, hasSQLDefault := sqlDefaultVars[varName]
 		if hasSQLDefault {
-			candidates := extractSQLDefaultSlice(rawDefault)
+			candidates := extractSQLDefaultSlice(rawDefault, pc.Raw.DatabaseTypeName())
 			if len(candidates) > util.MaxMultiVariableCount {
 				return fmt.Errorf("dropdownMulti variable %q item count (%d) exceeds maximum allowed count of %d", columnName, len(candidates), util.MaxMultiVariableCount)
 			}
@@ -2432,7 +2391,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 			// Set default value
 			if defaultValueIndex != -1 {
 				if date, ok := cellToTime(data[0][defaultValueIndex]); ok {
-					param = date.Format(time.DateOnly)
+					param = date.UTC().Format(time.DateOnly)
 				}
 			}
 		} else {
@@ -2482,7 +2441,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 			// Set default value
 			if fromDefaultValueIndex != -1 {
 				if date, ok := cellToTime(data[0][fromDefaultValueIndex]); ok {
-					fromParam = date.Format(time.DateOnly)
+					fromParam = date.UTC().Format(time.DateOnly)
 				}
 			}
 		} else {
@@ -2499,7 +2458,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 			// Set default value
 			if toDefaultValueIndex != -1 {
 				if date, ok := cellToTime(data[0][toDefaultValueIndex]); ok {
-					toParam = date.Format(time.DateOnly)
+					toParam = date.UTC().Format(time.DateOnly)
 				}
 			}
 		} else {
@@ -2532,7 +2491,7 @@ func collectDownloadLinkParams(downloadLinkParams url.Values, sqlDefaultVars map
 		param := queryParams.Get(columnName)
 		if !queryParams.Has(columnName) {
 			if rawDefault, hasSQLDefault := sqlDefaultVars[varName]; hasSQLDefault {
-				param = extractSQLDefaultString(rawDefault)
+				param = extractSQLDefaultString(rawDefault, "")
 			}
 		}
 		if len(param) > util.MaxInputVariableLength {
@@ -2605,7 +2564,10 @@ func formatUUID(s []uint8) string {
 
 // interval in milliseconds
 func formatInterval(v any) int64 {
-	interval := v.(duckdb.Interval)
+	interval, ok := v.(duckdb.Interval)
+	if !ok {
+		return 0
+	}
 	ms := interval.Micros / 1000
 	ms += int64(interval.Days) * 24 * 60 * 60 * 1000
 	ms += int64(interval.Months) * 30 * 24 * 60 * 60 * 1000
@@ -2631,40 +2593,49 @@ func isReload(columns []parsedColumn, rows Rows) bool {
 	return len(rows) == 0 || (len(rows) == 1 && len(rows[0]) == 1)
 }
 
-func getScheduleTimeWithErr(columns []parsedColumn, rows Rows) (int64, error) {
+func getScheduleTimeWithErr(columns []parsedColumn, rows Rows) (int64, bool, error) {
 	if len(rows) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 	row := rows[0]
 	if len(row) == 0 || row[0] == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 	raw := unwrapCell(row[0])
 	if raw == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 	if interval, ok := raw.(duckdb.Interval); ok {
-		return time.Now().Add(time.Millisecond * time.Duration(formatInterval(interval))).UnixMilli(), nil
+		ms := formatInterval(interval)
+		if ms <= 0 {
+			return 0, false, nil
+		}
+		// Guard against time.Duration overflow (~292 years in nanoseconds)
+		const maxDurationMs = math.MaxInt64 / int64(time.Millisecond)
+		if ms > maxDurationMs {
+			ms = maxDurationMs
+		}
+		return time.Now().Add(time.Millisecond * time.Duration(ms)).UnixMilli(), false, nil
 	}
 	if t, ok := raw.(time.Time); ok {
-		return t.UnixMilli(), nil
+		return t.UnixMilli(), false, nil
 	}
 	if s, ok := raw.(string); ok {
 		if strings.EqualFold(strings.TrimSpace(s), "init") {
-			return -1, nil
+			return 0, true, nil
 		}
 		if t, ok := parseDateTimeString(s); ok {
-			return t.UnixMilli(), nil
+			return t.UnixMilli(), false, nil
 		}
 		if len(columns) > 0 && columns[0].FromColName {
-			return 0, fmt.Errorf("incompatible value for column tag %s: expected timestamp, interval, or 'init'", formatColTagLabel(columns[0]))
+			return 0, false, fmt.Errorf("incompatible value for column tag %s: expected timestamp, interval, or 'init'", formatColTagLabel(columns[0]))
 		}
-		return 0, nil
+		return 0, false, nil
 	}
 	if len(columns) > 0 && columns[0].FromColName {
-		return 0, fmt.Errorf("incompatible type for column tag %s: expected TIMESTAMP, DATE, or INTERVAL", formatColTagLabel(columns[0]))
+		return 0, false, fmt.Errorf("incompatible type for column tag %s: expected TIMESTAMP, DATE, or INTERVAL", formatColTagLabel(columns[0]))
 	}
-	return 0, nil
+	return 0, false, nil
 }
 
 func isHeaderImage(columns []parsedColumn, rows Rows) bool {
@@ -2696,9 +2667,12 @@ func isCSS(columns []parsedColumn) bool {
 	return len(cssCols) == len(columns)
 }
 
-func isCSSQuery(sqlString string) bool {
-	if hasQuotedTag(sqlString, "CSS") {
+func isCSSQuery(sqlString string, allowTypeTags bool) bool {
+	if isTopLevelCSSTagQuery(sqlString) {
 		return true
+	}
+	if !allowTypeTags {
+		return false
 	}
 	return isCSSRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
@@ -2889,19 +2863,22 @@ func lessThanTwoUniqueRangeValues(r []any) bool {
 	uniqueValues := make(map[float64]bool)
 	for _, v := range r {
 		v = unwrapCell(v)
+		if v == nil {
+			return true
+		}
 		if iv, ok := v.(duckdb.Interval); ok {
 			ms := float64(formatInterval(iv))
 			uniqueValues[ms] = true
 		} else if f, ok := cellToFloat64(v); ok {
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return true
+			}
 			uniqueValues[f] = true
 		} else {
 			return true // Unsupported type
 		}
-		if len(uniqueValues) >= 2 {
-			return false
-		}
 	}
-	return true
+	return len(uniqueValues) < 2
 }
 
 func duckMapToMap(value any) any {

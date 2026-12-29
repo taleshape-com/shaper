@@ -135,6 +135,9 @@ var columnTagCanonicalMap = map[string]string{
 // knownBaseTags contains every valid base tag name (the segment immediately after `#`).
 var knownBaseTags map[string]bool
 
+// knownModifiers contains every valid modifier segment across all tags.
+var knownModifiers map[string]bool
+
 var (
 	tagSegmentRegex     = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:[a-z0-9])?$`)
 	arrayTypeSizeRegex  = regexp.MustCompile(`^(.+)\[\d*\]$`)
@@ -151,9 +154,13 @@ func init() {
 		}
 	}
 	knownBaseTags = make(map[string]bool)
+	knownModifiers = make(map[string]bool)
 	for k := range columnTagCanonicalMap {
-		base, _, _ := strings.Cut(k, ".")
-		knownBaseTags[base] = true
+		parts := strings.Split(k, ".")
+		knownBaseTags[parts[0]] = true
+		for _, mod := range parts[1:] {
+			knownModifiers[mod] = true
+		}
 	}
 }
 
@@ -207,6 +214,9 @@ func parseColumnTagName(name string) (canonical string, baseTag string, modifier
 		if !tagSegmentRegex.MatchString(m) {
 			return "", "", nil, "", true, fmt.Errorf("invalid column tag modifier on #%s: modifiers must be lowercase alphanumeric", baseTag)
 		}
+		if !knownModifiers[m] {
+			return "", "", nil, "", true, fmt.Errorf("invalid modifier combination on column tag #%s", baseTag)
+		}
 		if seenMods[m] {
 			return "", "", nil, "", true, fmt.Errorf("duplicate modifier %q on column tag #%s", m, baseTag)
 		}
@@ -231,14 +241,50 @@ func parseColumnTagName(name string) (canonical string, baseTag string, modifier
 }
 
 // stripColumnTagDisplayName returns the display name for a column if it uses
-// column-name tag syntax (falling back to the original name if not a valid tag).
+// column-name tag syntax (falling back to the base tag name when no `:<name>`
+// is specified, or the original name if not a valid tag).
 // Used when formatting headers for CSV/JSON/XLSX downloads.
 func stripColumnTagDisplayName(name string) string {
-	_, _, _, displayName, isTag, err := parseColumnTagName(name)
+	_, baseTag, _, displayName, isTag, err := parseColumnTagName(name)
 	if isTag && err == nil {
-		return displayName
+		if displayName != "" {
+			return displayName
+		}
+		return baseTag
 	}
 	return name
+}
+
+// deduplicateColumnNames ensures every column header in a slice is unique by
+// appending _2, _3, ... to colliding names (used by JSON downloads so unnamed
+// or duplicate column headers never overwrite each other in row objects).
+func deduplicateColumnNames(names []string) []string {
+	out := make([]string, len(names))
+	counts := make(map[string]int, len(names))
+	used := make(map[string]bool, len(names))
+	for i, name := range names {
+		if name == "" {
+			name = fmt.Sprintf("column_%d", i+1)
+		}
+		counts[name]++
+		candidate := name
+		if counts[name] > 1 || used[candidate] {
+			suffix := counts[name]
+			if suffix < 2 {
+				suffix = 2
+			}
+			for {
+				candidate = fmt.Sprintf("%s_%d", name, suffix)
+				if !used[candidate] {
+					break
+				}
+				suffix++
+			}
+		}
+		used[candidate] = true
+		out[i] = candidate
+	}
+	return out
 }
 
 // parseColumns parses all SQL result columns into normalized parsedColumn metadata.
@@ -312,7 +358,7 @@ func parseTaskColumns(colTypes []*sql.ColumnType, allowTypeTags bool) ([]parsedC
 		if isColumnTagCandidate(name) {
 			spec, _, _ := strings.Cut(name[1:], ":")
 			base, _, _ := strings.Cut(spec, ".")
-			if base == "schedule" || strings.HasPrefix(base, "schedule=") || strings.HasPrefix(base, "schedule(") {
+			if base == "schedule" || strings.HasPrefix(base, "schedule=") || strings.HasPrefix(base, "schedule(") || strings.HasPrefix(base, "schedule)") {
 				colCanonical, baseTag, mods, displayName, _, err := parseColumnTagName(name)
 				if err != nil {
 					return nil, err
@@ -403,7 +449,7 @@ func isIntervalSQLType(dbType string) bool {
 }
 
 func isStringifiableScalarSQLType(dbType string) bool {
-	if isSQLNullType(dbType) || isNumericSQLType(dbType) || isDateSQLType(dbType) || isTimestampSQLType(dbType) || isTimeSQLType(dbType) {
+	if isSQLNullType(dbType) || isNumericSQLType(dbType) || isDateSQLType(dbType) || isTimestampSQLType(dbType) || isTimeSQLType(dbType) || isIntervalSQLType(dbType) {
 		return true
 	}
 	upper := strings.ToUpper(strings.TrimSpace(dbType))
@@ -540,7 +586,7 @@ func validateColumnTagType(pc parsedColumn, rows Rows) error {
 
 	case "RANGE":
 		elemType, ok := unwrapArrayElemSQLType(dbType)
-		if !ok || (!isNumericSQLType(elemType) && !isIntervalSQLType(elemType)) {
+		if !ok || (!isSQLNullType(elemType) && !isNumericSQLType(elemType) && !isIntervalSQLType(elemType)) {
 			return fmt.Errorf("incompatible type for column tag %s: expected an array of numbers or intervals", tagLabel)
 		}
 
@@ -645,12 +691,14 @@ func cellToString(v any, dbType string) string {
 	case string:
 		return val
 	case []uint8:
-		if strings.EqualFold(dbType, "UUID") && len(val) == 16 {
+		if (strings.EqualFold(dbType, "UUID") && len(val) == 16) || (dbType == "" && isUUID(val)) {
 			return formatUUID(val)
 		}
 		return string(val)
 	case duckdb.Decimal:
-		return strconv.FormatFloat(val.Float64(), 'f', -1, 64)
+		return val.String()
+	case duckdb.Interval:
+		return intervalToString(val)
 	case float32:
 		f := normalizeUnionFloat64(float64(val))
 		return strconv.FormatFloat(f, 'f', -1, 32)
@@ -666,9 +714,9 @@ func cellToString(v any, dbType string) string {
 			return val.UTC().Format(time.DateOnly)
 		}
 		if isTimeSQLType(dbType) {
-			return val.UTC().Format("15:04:05")
+			return val.UTC().Format("15:04:05.999999")
 		}
-		return val.UTC().Format(time.RFC3339)
+		return val.UTC().Format(time.RFC3339Nano)
 	case bool:
 		return strconv.FormatBool(val)
 	default:
@@ -694,7 +742,7 @@ func parseDateTimeString(s string) (time.Time, bool) {
 	}
 	for _, layout := range dateTimeParseLayouts {
 		if t, err := time.Parse(layout, trimmed); err == nil {
-			return t, true
+			return t.UTC(), true
 		}
 	}
 	return time.Time{}, false
@@ -819,7 +867,7 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 				continue
 			}
 			// Form 2 & 3: struct with {value, info} or flat {value, ...extraFields}
-			elemMap, ok := duckMapToMap(elem).(map[string]any)
+			elemMap, ok := toRawStringMap(elem)
 			if !ok {
 				return nil, fmt.Errorf("invalid #boxplot struct: outlier entries must be numbers or structs with a \"value\" field")
 			}
@@ -836,24 +884,25 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 			}
 			info := map[string]any{}
 			if rawInfo, hasInfo := elemMap["info"]; hasInfo && len(elemMap) == 2 {
+				rawInfo = unwrapCell(rawInfo)
 				if rawInfo == nil {
 					// Empty nested info map
-				} else if infoMap, ok := rawInfo.(map[string]any); ok {
+				} else if infoMap, ok := toRawStringMap(rawInfo); ok {
 					for k, iv := range infoMap {
 						if iv != nil {
-							info[k] = fmt.Sprintf("%v", iv)
+							info[k] = formatBoxplotInfoValue(iv)
 						}
 					}
 				} else {
 					// Flat struct with a scalar "info" field
-					info["info"] = fmt.Sprintf("%v", rawInfo)
+					info["info"] = formatBoxplotInfoValue(rawInfo)
 				}
 			} else {
 				for k, iv := range elemMap {
 					if k == "value" || iv == nil {
 						continue
 					}
-					info[k] = fmt.Sprintf("%v", iv)
+					info[k] = formatBoxplotInfoValue(iv)
 				}
 			}
 			outliers = append(outliers, map[string]any{
@@ -873,6 +922,77 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 	}, nil
 }
 
+// toRawStringMap converts a Go map or DuckDB Map/OrderedMap into a shallow
+// map[string]any without altering leaf value types (preserving duckdb.Interval,
+// duckdb.Decimal, time.Time, and UUID []byte for type-aware formatting).
+func toRawStringMap(v any) (map[string]any, bool) {
+	v = unwrapCell(v)
+	switch raw := v.(type) {
+	case map[string]any:
+		return raw, true
+	case duckdb.Map:
+		m := make(map[string]any, len(raw))
+		for k, val := range raw {
+			m[fmt.Sprint(k)] = val
+		}
+		return m, true
+	case duckdb.OrderedMap:
+		keys := raw.Keys()
+		vals := raw.Values()
+		m := make(map[string]any, len(keys))
+		for i := range keys {
+			m[fmt.Sprint(keys[i])] = vals[i]
+		}
+		return m, true
+	case *duckdb.OrderedMap:
+		if raw == nil {
+			return nil, false
+		}
+		keys := raw.Keys()
+		vals := raw.Values()
+		m := make(map[string]any, len(keys))
+		for i := range keys {
+			m[fmt.Sprint(keys[i])] = vals[i]
+		}
+		return m, true
+	}
+	return nil, false
+}
+
+func formatBoxplotInfoValue(v any) string {
+	v = unwrapCell(v)
+	if v == nil {
+		return ""
+	}
+	switch val := v.(type) {
+	case string:
+		return val
+	case []uint8:
+		if isUUID(val) {
+			return formatUUID(val)
+		}
+		return string(val)
+	case duckdb.Decimal:
+		return val.String()
+	case duckdb.Interval:
+		return intervalToString(val)
+	case time.Time:
+		u := val.UTC()
+		if u.Hour() == 0 && u.Minute() == 0 && u.Second() == 0 && u.Nanosecond() == 0 && u.Year() > 1 {
+			return u.Format(time.DateOnly)
+		}
+		if u.Year() == 1 && u.Month() == 1 && u.Day() == 1 {
+			return u.Format("15:04:05.999999")
+		}
+		return u.Format(time.RFC3339Nano)
+	case map[string]any, duckdb.Map, duckdb.OrderedMap, *duckdb.OrderedMap, []any:
+		if b, err := json.Marshal(jsonValue(val)); err == nil {
+			return string(b)
+		}
+	}
+	return cellToString(v, "")
+}
+
 // isStringCanonicalTag reports whether a canonical tag produces string-typed cells
 // (where non-VARCHAR scalar SQL values should be stringified in Go).
 func isStringCanonicalTag(canonical string) bool {
@@ -890,43 +1010,293 @@ func isStringCanonicalTag(canonical string) bool {
 	return false
 }
 
-// extractQuotedTagIdentifiers returns the unescaped content of every double-quoted
-// SQL identifier in sqlString that begins with `#`, skipping single-quoted strings,
-// dollar-quoted strings, and SQL comments.
-func extractQuotedTagIdentifiers(sqlString string) []string {
-	var idents []string
-	n := len(sqlString)
-	for i := 0; i < n; i++ {
-		if end := util.SQLBlockCommentEnd(sqlString, i); end != i {
+type selectProjectionAlias struct {
+	alias string
+	has   bool
+}
+
+// extractTopLevelSelectProjections parses a single SQL statement and returns the
+// alias (if any) of every top-level SELECT projection item, ignoring WITH CTEs,
+// subqueries, FROM/WHERE clauses, comments, and string literals.
+// Recognizes:
+//   - explicit aliases: `<expr> AS "#tag"` and DuckDB single-quoted `<expr> AS '#tag'`
+//   - implicit double-quoted aliases: `<expr> "#tag"`
+//   - DuckDB prefix aliases: `"#tag": <expr>` and `'#tag': <expr>`
+func extractTopLevelSelectProjections(sqlString string) []selectProjectionAlias {
+	cleaned := strings.TrimSpace(util.StripSQLComments(sqlString))
+	for strings.HasSuffix(cleaned, ";") {
+		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, ";"))
+	}
+	if cleaned == "" {
+		return nil
+	}
+
+	// Unwrap optional leading WITH CTEs and outer parentheses. For set operations
+	// like `(SELECT ...) UNION ALL (SELECT ...)`, inspecting the first parenthesized
+	// branch matches SQL's rule that the first SELECT determines output column names.
+	for {
+		cleaned = strings.TrimSpace(cleaned)
+		if strings.HasPrefix(cleaned, "(") {
+			endParen, err := findClosingParen(cleaned, 0)
+			if err != nil || endParen <= 0 {
+				return nil
+			}
+			cleaned = strings.TrimSpace(cleaned[1:endParen])
+			continue
+		}
+		if matchesPrefix(strings.ToUpper(cleaned), []string{"WITH"}) {
+			remaining, _, err := splitWithStatement(cleaned)
+			if err != nil {
+				return nil
+			}
+			cleaned = strings.TrimSpace(remaining)
+			continue
+		}
+		break
+	}
+
+	// Support DuckDB's FROM-first syntax (`FROM tbl SELECT ...`).
+	if matchesPrefix(strings.ToUpper(cleaned), []string{"FROM"}) {
+		idx := findTopLevelSelectKeyword(cleaned)
+		if idx < 0 {
+			return nil
+		}
+		cleaned = strings.TrimSpace(cleaned[idx:])
+	}
+
+	if !matchesPrefix(strings.ToUpper(cleaned), []string{"SELECT"}) {
+		return nil
+	}
+
+	pos := skipSpaces(cleaned, len("SELECT"))
+	if kw, next := readSQLWordAt(cleaned, pos); strings.EqualFold(kw, "ALL") && next < len(cleaned) && isSpace(cleaned[next]) {
+		pos = skipSpaces(cleaned, next)
+	} else if strings.EqualFold(kw, "DISTINCT") && next < len(cleaned) && (isSpace(cleaned[next]) || cleaned[next] == '(' || cleaned[next] == '\'' || cleaned[next] == '"') {
+		pos = skipSpaces(cleaned, next)
+		if kw2, next2 := readSQLWordAt(cleaned, pos); strings.EqualFold(kw2, "ON") {
+			pos2 := skipSpaces(cleaned, next2)
+			if pos2 < len(cleaned) && cleaned[pos2] == '(' {
+				endParen, err := findClosingParen(cleaned, pos2)
+				if err != nil {
+					return nil
+				}
+				pos = skipSpaces(cleaned, endParen+1)
+			}
+		}
+	}
+
+	items, _, err := splitSelectProjections(cleaned, pos)
+	if err != nil || len(items) == 0 {
+		return nil
+	}
+
+	res := make([]selectProjectionAlias, len(items))
+	for i, item := range items {
+		alias, ok := extractProjectionAlias(item)
+		res[i] = selectProjectionAlias{alias: alias, has: ok}
+	}
+	return res
+}
+
+func findTopLevelSelectKeyword(sql string) int {
+	depth := 0
+	prevWasDot := false
+	for i := 0; i < len(sql); i++ {
+		if kind, end, closed := util.SQLQuotedSpan(sql, i); kind != util.SQLQuoteNone {
+			if !closed {
+				return -1
+			}
+			prevWasDot = false
 			i = end - 1
 			continue
 		}
-		if end := util.SQLLineCommentEnd(sqlString, i); end != i {
+		if end := util.SQLBlockCommentEnd(sql, i); end != i {
 			i = end - 1
 			continue
 		}
-		if kind, end, closed := util.SQLQuotedSpan(sqlString, i); kind != util.SQLQuoteNone {
-			if kind == util.SQLQuoteDouble && closed && end-i >= 2 {
-				inner := strings.ReplaceAll(sqlString[i+1:end-1], `""`, `"`)
-				if strings.HasPrefix(inner, "#") {
-					idents = append(idents, inner)
+		if end := util.SQLLineCommentEnd(sql, i); end != i {
+			i = end - 1
+			continue
+		}
+		c := sql[i]
+		if c == '(' || c == '[' || c == '{' {
+			depth++
+			prevWasDot = false
+			continue
+		}
+		if c == ')' || c == ']' || c == '}' {
+			depth--
+			if depth < 0 {
+				return -1
+			}
+			prevWasDot = false
+			continue
+		}
+		if depth != 0 {
+			continue
+		}
+		if isSQLWordStart(c) {
+			word, end := readSQLWordAt(sql, i)
+			if !prevWasDot && strings.EqualFold(word, "SELECT") {
+				return i
+			}
+			prevWasDot = false
+			i = end - 1
+			continue
+		}
+		if !isSpace(c) {
+			prevWasDot = (c == '.')
+		}
+	}
+	return -1
+}
+
+func unescapeSQLQuoteSpan(sql string, kind util.SQLQuoteKind, start, end int) (string, bool) {
+	if end-start < 2 {
+		return "", false
+	}
+	switch kind {
+	case util.SQLQuoteDouble:
+		return strings.ReplaceAll(sql[start+1:end-1], `""`, `"`), true
+	case util.SQLQuoteSingle:
+		return strings.ReplaceAll(sql[start+1:end-1], `''`, `'`), true
+	default:
+		return "", false
+	}
+}
+
+func extractProjectionAlias(item string) (string, bool) {
+	item = strings.TrimSpace(item)
+	if item == "" {
+		return "", false
+	}
+
+	// Form 1: DuckDB prefix alias `"#tag": <expr>` or `'#tag': <expr>`
+	if kind, end, closed := util.SQLQuotedSpan(item, 0); (kind == util.SQLQuoteDouble || kind == util.SQLQuoteSingle) && closed {
+		next := skipSpaces(item, end)
+		if next < len(item) && item[next] == ':' && (next+1 >= len(item) || item[next+1] != ':') {
+			return unescapeSQLQuoteSpan(item, kind, 0, end)
+		}
+	}
+
+	// Scan top-level tokens of item to identify trailing `AS "<alias>"`, `AS '<alias>'`,
+	// or implicit `<expr> "<alias>"`.
+	type projTokKind int
+	const (
+		tokOther projTokKind = iota
+		tokWord
+		tokDoubleQuote
+		tokSingleQuote
+		tokExprEnd // ), ], }, number, dollar-string
+	)
+	type projTok struct {
+		kind  projTokKind
+		start int
+		end   int
+		word  string
+	}
+
+	var tokens []projTok
+	depth := 0
+	for i := 0; i < len(item); i++ {
+		if end := util.SQLBlockCommentEnd(item, i); end != i {
+			i = end - 1
+			continue
+		}
+		if end := util.SQLLineCommentEnd(item, i); end != i {
+			i = end - 1
+			continue
+		}
+		if kind, end, closed := util.SQLQuotedSpan(item, i); kind != util.SQLQuoteNone {
+			if !closed {
+				return "", false
+			}
+			if depth == 0 {
+				switch kind {
+				case util.SQLQuoteDouble:
+					tokens = append(tokens, projTok{kind: tokDoubleQuote, start: i, end: end})
+				case util.SQLQuoteSingle:
+					tokens = append(tokens, projTok{kind: tokSingleQuote, start: i, end: end})
+				default:
+					tokens = append(tokens, projTok{kind: tokExprEnd, start: i, end: end})
 				}
 			}
 			i = end - 1
 			continue
 		}
+		c := item[i]
+		if isSpace(c) {
+			continue
+		}
+		if c == '(' || c == '[' || c == '{' {
+			depth++
+			continue
+		}
+		if c == ')' || c == ']' || c == '}' {
+			depth--
+			if depth < 0 {
+				return "", false
+			}
+			if depth == 0 {
+				tokens = append(tokens, projTok{kind: tokExprEnd, start: i, end: i + 1})
+			}
+			continue
+		}
+		if depth != 0 {
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			end := skipSQLNumber(item, i)
+			tokens = append(tokens, projTok{kind: tokExprEnd, start: i, end: end})
+			i = end - 1
+			continue
+		}
+		if isSQLWordStart(c) {
+			word, end := readSQLWordAt(item, i)
+			tokens = append(tokens, projTok{kind: tokWord, start: i, end: end, word: word})
+			i = end - 1
+			continue
+		}
+		tokens = append(tokens, projTok{kind: tokOther, start: i, end: i + 1})
 	}
-	return idents
+	if depth != 0 || len(tokens) < 2 {
+		return "", false
+	}
+
+	last := tokens[len(tokens)-1]
+	prev := tokens[len(tokens)-2]
+
+	// Form 2: `<expr> AS "<alias>"` or `<expr> AS '<alias>'`
+	if prev.kind == tokWord && strings.EqualFold(prev.word, "AS") && len(tokens) >= 3 {
+		if last.kind == tokDoubleQuote {
+			return unescapeSQLQuoteSpan(item, util.SQLQuoteDouble, last.start, last.end)
+		}
+		if last.kind == tokSingleQuote {
+			return unescapeSQLQuoteSpan(item, util.SQLQuoteSingle, last.start, last.end)
+		}
+	}
+
+	// Form 3: implicit `<expr> "<alias>"` (without AS)
+	if last.kind == tokDoubleQuote {
+		if prev.kind == tokWord || prev.kind == tokExprEnd || prev.kind == tokDoubleQuote || prev.kind == tokSingleQuote {
+			return unescapeSQLQuoteSpan(item, util.SQLQuoteDouble, last.start, last.end)
+		}
+	}
+
+	return "", false
 }
 
-// hasQuotedTag reports whether sqlString contains a double-quoted identifier whose
+// hasQuotedTag reports whether sqlString contains a top-level SELECT alias whose
 // parsed column-name tag matches any of the given canonical tag names.
 func hasQuotedTag(sqlString string, canonicals ...string) bool {
 	if !strings.Contains(sqlString, "#") {
 		return false
 	}
-	for _, ident := range extractQuotedTagIdentifiers(sqlString) {
-		canon, _, _, _, isTag, err := parseColumnTagName(ident)
+	for _, p := range extractTopLevelSelectProjections(sqlString) {
+		if !p.has || !strings.HasPrefix(p.alias, "#") {
+			continue
+		}
+		canon, _, _, _, isTag, err := parseColumnTagName(p.alias)
 		if err != nil || !isTag {
 			continue
 		}
@@ -939,15 +1309,75 @@ func hasQuotedTag(sqlString string, canonicals ...string) bool {
 	return false
 }
 
-// extractQuotedTabVarName finds the first double-quoted `#tab` or `#tab:<var>`
-// identifier in sqlString and returns its lowercased variable name (defaulting to
-// DefaultTabVarName when no `:<var>` is given).
+// hasExactTopLevelTags reports whether sqlString has at least one top-level SELECT
+// projection, contains at least one projection matching requiredCanonical, and every
+// top-level projection alias parses to a tag in allowedCanonicals (with no duplicate
+// requiredCanonical if singleOnly is true).
+func hasExactTopLevelTags(sqlString string, requiredCanonical string, allowedCanonicals map[string]bool, singleProjectionOnly bool) bool {
+	if !strings.Contains(sqlString, "#") {
+		return false
+	}
+	projs := extractTopLevelSelectProjections(sqlString)
+	if len(projs) == 0 {
+		return false
+	}
+	if singleProjectionOnly && len(projs) != 1 {
+		return false
+	}
+	seenRequired := false
+	for _, p := range projs {
+		if !p.has || !strings.HasPrefix(p.alias, "#") {
+			return false
+		}
+		canon, _, _, _, isTag, err := parseColumnTagName(p.alias)
+		if err != nil || !isTag || !allowedCanonicals[canon] {
+			return false
+		}
+		if canon == requiredCanonical {
+			seenRequired = true
+		}
+	}
+	return seenRequired
+}
+
+var (
+	topLevelTabAllowedTags     = map[string]bool{"TAB": true, "LABEL": true, "HINT": true, "TOOLTIP": true, "CLASS": true}
+	topLevelTabEndAllowedTags  = map[string]bool{"TAB_END": true}
+	topLevelSectionAllowedTags = map[string]bool{"SECTION": true, "SUBTITLE": true, "TOOLTIP": true, "CLASS": true}
+	topLevelCSSAllowedTags     = map[string]bool{"CSS": true}
+)
+
+func isTopLevelTabTagQuery(sqlString string) bool {
+	return hasExactTopLevelTags(sqlString, "TAB", topLevelTabAllowedTags, false)
+}
+
+func isTopLevelTabEndTagQuery(sqlString string) bool {
+	return hasExactTopLevelTags(sqlString, "TAB_END", topLevelTabEndAllowedTags, true)
+}
+
+func isTopLevelSectionTagQuery(sqlString string) bool {
+	return hasExactTopLevelTags(sqlString, "SECTION", topLevelSectionAllowedTags, false)
+}
+
+func isTopLevelCSSTagQuery(sqlString string) bool {
+	return hasExactTopLevelTags(sqlString, "CSS", topLevelCSSAllowedTags, false)
+}
+
+// extractQuotedTabVarName finds the top-level `#tab` or `#tab:<var>` alias in
+// sqlString (when sqlString is a valid top-level tab query) and returns its
+// lowercased variable name (defaulting to DefaultTabVarName when no `:<var>` is given).
 func extractQuotedTabVarName(sqlString string) (string, bool) {
 	if !strings.Contains(sqlString, "#") {
 		return "", false
 	}
-	for _, ident := range extractQuotedTagIdentifiers(sqlString) {
-		canon, _, _, displayName, isTag, err := parseColumnTagName(ident)
+	if !isTopLevelTabTagQuery(sqlString) {
+		return "", false
+	}
+	for _, p := range extractTopLevelSelectProjections(sqlString) {
+		if !p.has || !strings.HasPrefix(p.alias, "#") {
+			continue
+		}
+		canon, _, _, displayName, isTag, err := parseColumnTagName(p.alias)
 		if err == nil && isTag && canon == "TAB" {
 			if displayName == "" {
 				return DefaultTabVarName, true
@@ -956,4 +1386,51 @@ func extractQuotedTabVarName(sqlString string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// sqlHasLiteralTagBase reports whether sqlContent contains a top-level SELECT
+// alias whose raw `#<base>...` base tag equals tagName (ignoring SQL comments).
+func sqlHasLiteralTagBase(sqlContent string, tagName string) bool {
+	clean := util.StripSQLComments(sqlContent)
+	queries, err := util.SplitSQLQueries(clean)
+	if err != nil {
+		return false
+	}
+	for _, q := range queries {
+		for _, p := range extractTopLevelSelectProjections(q) {
+			if !p.has || !isColumnTagCandidate(p.alias) {
+				continue
+			}
+			spec, _, _ := strings.Cut(p.alias[1:], ":")
+			base, _, _ := strings.Cut(spec, ".")
+			if base == tagName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sqlHasLiteralVarName reports whether sqlContent contains a top-level SELECT
+// alias whose display/variable name equals varName (ignoring SQL comments).
+func sqlHasLiteralVarName(sqlContent string, varName string) bool {
+	clean := util.StripSQLComments(sqlContent)
+	queries, err := util.SplitSQLQueries(clean)
+	if err != nil {
+		return false
+	}
+	for _, q := range queries {
+		for _, p := range extractTopLevelSelectProjections(q) {
+			if !p.has {
+				continue
+			}
+			if p.alias == varName {
+				return true
+			}
+			if _, _, _, displayName, isTag, err := parseColumnTagName(p.alias); err == nil && isTag && displayName == varName {
+				return true
+			}
+		}
+	}
+	return false
 }

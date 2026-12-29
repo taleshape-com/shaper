@@ -217,23 +217,25 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 			success = false
 			result.Queries = append(result.Queries, queryResult)
 		} else if isSchedule {
-			if result.NextRunAt != 0 {
+			if result.ScheduleType != "" {
 				errMsg := "Multiple SCHEDULE queries in task"
 				queryResult.Error = &errMsg
 				success = false
 				result.Queries = append(result.Queries, queryResult)
 			} else {
-				timeVal, timeErr := getScheduleTimeWithErr(schedCols, queryResult.ResultRows)
+				timeVal, isInit, timeErr := getScheduleTimeWithErr(schedCols, queryResult.ResultRows)
 				if timeErr != nil {
 					errMsg := timeErr.Error()
 					queryResult.Error = &errMsg
 					success = false
 					result.Queries = append(result.Queries, queryResult)
 				} else {
-					if timeVal == -1 {
+					if isInit {
 						scheduleType = "all"
+						result.NextRunAt = -1
+					} else if timeVal > 0 {
+						result.NextRunAt = timeVal
 					}
-					result.NextRunAt = timeVal
 					result.ScheduleType = scheduleType
 					result.TotalQueries = len(sqls) - 1
 				}
