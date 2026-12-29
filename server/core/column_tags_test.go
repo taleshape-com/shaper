@@ -757,5 +757,5 @@ func TestValidateDashboardRedactedWithColumnTags(t *testing.T) {
 
 	err = ValidateDashboard(app, ctx, `SELECT 1 AS "#xaxis", {min: 1} AS "#boxplot";`, opts)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid #boxplot struct")
+	assert.Contains(t, err.Error(), "invalid #boxplot value (details redacted)")
 }

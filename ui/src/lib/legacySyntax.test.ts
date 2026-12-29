@@ -4,7 +4,6 @@ import { describe, it, expect } from "vitest";
 import {
   containsLegacyTypeTagSyntax,
   formatDeprecatedSyntaxSummary,
-  stripSqlCommentsAndStrings,
 } from "./legacySyntax";
 
 describe("containsLegacyTypeTagSyntax", () => {
@@ -12,6 +11,7 @@ describe("containsLegacyTypeTagSyntax", () => {
     ["legacy ::SECTION", "SELECT 'Hello'::SECTION"],
     ["legacy ::barchart with space", "SELECT y:: barchart FROM t"],
     ["legacy ::BARCHART_STACKED_PERCENT", "SELECT y::BARCHART_STACKED_PERCENT FROM t"],
+    ["legacy chained cast ::DATE::DATEPICKER_FROM", "SELECT min(ts)::DATE::DATEPICKER_FROM FROM t"],
     ["legacy schema-qualified ::main.SECTION", "SELECT 'Hi'::main.SECTION"],
     ["legacy catalog-qualified ::memory.main.BARCHART", "SELECT x::memory.main.BARCHART FROM t"],
     ["legacy double-quoted ::SECTION", "SELECT 'Hi'::\"SECTION\""],
@@ -29,6 +29,7 @@ describe("containsLegacyTypeTagSyntax", () => {
     ["double dollar in identifier does not swallow rest", "SELECT a$$, x::BARCHART FROM t"],
     ["positional $1$ does not swallow rest", "SELECT $1$, x::BARCHART FROM t"],
     ["digit dollar in identifier does not swallow rest", "SELECT col$1$2, x::BARCHART FROM t"],
+    ["non-ASCII identifier ending in e before string literal", "SELECT äe, 'str', x::BARCHART FROM t"],
   ])("detects %s", (_label, sql) => {
     expect(containsLegacyTypeTagSyntax(sql)).toBe(true);
   });
@@ -44,7 +45,9 @@ describe("containsLegacyTypeTagSyntax", () => {
     ["nested block comment", "/* outer /* inner x::LABEL */ still comment x::SECTION */\nSELECT 1"],
     ["single-quoted string", "SELECT 'x::BARCHART CAST(x AS LABEL) BOXPLOT(x)' AS \"#label\""],
     ["escape single-quoted string", "SELECT E'escaped \\' x::BARCHART' AS \"#label\""],
+    ["non-ASCII identifier before single quote is not E-string", "SELECT äe'\\' || x::INTEGER FROM t"],
     ["double-quoted alias", "SELECT x AS \"foo::BARCHART\" FROM t"],
+    ["unclosed double quote after ::", "SELECT x::\"SECTION"],
     ["dollar-quoted string", "SELECT $$ x::BARCHART BOXPLOT(v) $$ AS \"#text.small\""],
     ["non-legacy CAST followed by unrelated AS LABEL", "SELECT CAST(a AS VARCHAR), (SELECT 1 AS LABEL) FROM t"],
     ["non-legacy CAST wrapping subquery with AS LABEL", "SELECT CAST((SELECT 1 AS LABEL) AS VARCHAR) FROM t"],
@@ -53,7 +56,9 @@ describe("containsLegacyTypeTagSyntax", () => {
     ["CREATE TEMP TABLE IF NOT EXISTS boxplot", "CREATE TEMP TABLE IF NOT EXISTS boxplot (a INT);"],
     ["INSERT INTO boxplot", "INSERT INTO boxplot (a, b) VALUES (1, 2);"],
     ["CTE named boxplot", "WITH boxplot (min, q1, q2, q3, max) AS (SELECT 1, 2, 3, 4, 5) SELECT * FROM boxplot"],
-    ["table alias boxplot", "SELECT * FROM (VALUES (1)) AS boxplot(x)"],
+    ["second CTE named boxplot with column list", "WITH raw AS (SELECT 1), boxplot(min, q1, q2, q3, max) AS (SELECT 1, 2, 3, 4, 5) SELECT * FROM boxplot"],
+    ["table alias boxplot with AS", "SELECT * FROM (VALUES (1)) AS boxplot(x)"],
+    ["table alias boxplot without AS", "SELECT * FROM (VALUES (1)) boxplot(x)"],
     ["external schema boxplot call", "SELECT other_schema.boxplot(x) FROM t"],
   ])("does not flag %s", (_label, sql) => {
     expect(containsLegacyTypeTagSyntax(sql)).toBe(false);
@@ -66,17 +71,6 @@ describe("containsLegacyTypeTagSyntax", () => {
       containsLegacyTypeTagSyntax("CAST(".repeat(20000) + "1" + " AS INT)".repeat(20000)),
     ).toBe(false);
     expect(performance.now() - start).toBeLessThan(1000);
-  });
-
-  it("strips SQL comments and string literals accurately", () => {
-    const out = stripSqlCommentsAndStrings(
-      "SELECT 'a::LABEL' -- b::BARCHART\n, \"c::XAXIS\" /* d::SECTION */ FROM t",
-    );
-    expect(out).not.toContain("LABEL");
-    expect(out).not.toContain("BARCHART");
-    expect(out).not.toContain("XAXIS");
-    expect(out).not.toContain("SECTION");
-    expect(out).toContain("FROM t");
   });
 });
 

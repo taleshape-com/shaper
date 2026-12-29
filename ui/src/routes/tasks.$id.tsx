@@ -241,7 +241,7 @@ function TaskEdit () {
   const handleDiscardChanges = () => {
     editorStorage.clearChanges(id, "task");
     setEditorQuery(task.content);
-    setLastRunQuery(null);
+    setLastRunQuery((prev) => (prev === task.content ? prev : null));
     setShowDiscardDialog(false);
   };
 

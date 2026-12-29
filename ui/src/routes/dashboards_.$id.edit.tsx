@@ -431,7 +431,7 @@ function DashboardEditor () {
     editorStorage.clearChanges(params.id);
     setEditorQuery(dashboard.content);
     setRunningQuery(dashboard.content);
-    setPreviewLegacyQuery(null);
+    setPreviewLegacyQuery((prev) => (prev === dashboard.content ? prev : null));
     setShowDiscardDialog(false);
   };
 

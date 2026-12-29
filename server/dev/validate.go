@@ -199,24 +199,26 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 		}
 		resp.Body.Close()
 
+		safePath := sanitizeTerminalOutput(displayPath)
 		if valResp.Valid {
 			if valResp.Duration > 0 {
-				fmt.Printf("✅ %s (%dms)\n", displayPath, valResp.Duration)
+				fmt.Printf("✅ %s (%dms)\n", safePath, valResp.Duration)
 			} else {
-				fmt.Printf("✅ %s\n", displayPath)
+				fmt.Printf("✅ %s\n", safePath)
 			}
 			for _, w := range valResp.Warnings {
-				fmt.Printf("   ⚠️  Warning: %s\n", w)
+				fmt.Printf("   ⚠️  Warning: %s\n", sanitizeTerminalOutput(w))
 				warningsCount++
 			}
 		} else {
+			safeErr := sanitizeTerminalOutput(valResp.Error)
 			if valResp.Duration > 0 {
-				fmt.Printf("❌ %s (%dms)\n   Error: %s\n", displayPath, valResp.Duration, valResp.Error)
+				fmt.Printf("❌ %s (%dms)\n   Error: %s\n", safePath, valResp.Duration, safeErr)
 			} else {
-				fmt.Printf("❌ %s\n   Error: %s\n", displayPath, valResp.Error)
+				fmt.Printf("❌ %s\n   Error: %s\n", safePath, safeErr)
 			}
 			for _, w := range valResp.Warnings {
-				fmt.Printf("   ⚠️  Warning: %s\n", w)
+				fmt.Printf("   ⚠️  Warning: %s\n", sanitizeTerminalOutput(w))
 			}
 			errorsCount++
 			hasErrors = true
@@ -291,6 +293,22 @@ func parseRetryAfter(header string, attempt int) time.Duration {
 		return maxValidateRetryAfter
 	}
 	return wait
+}
+
+// sanitizeTerminalOutput strips ANSI/OSC escape sequences and C0/C1 control
+// characters (preserving \n and \t) so untrusted server messages or filenames
+// cannot spoof terminal output.
+func sanitizeTerminalOutput(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && !(r >= 0x80 && r <= 0x9f)) {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('?')
+		}
+	}
+	return b.String()
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

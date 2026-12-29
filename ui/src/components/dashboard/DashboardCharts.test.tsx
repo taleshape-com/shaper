@@ -7,6 +7,7 @@ import { render, cleanup } from "@testing-library/react";
 const capturedBarProps: any[] = [];
 const capturedLineProps: any[] = [];
 const capturedScatterProps: any[] = [];
+const capturedPieProps: any[] = [];
 
 vi.mock("../charts/BarChart", () => ({
   BarChart: (props: any) => {
@@ -29,9 +30,17 @@ vi.mock("../charts/Scatterplot", () => ({
   },
 }));
 
+vi.mock("../charts/PieChart", () => ({
+  PieChart: (props: any) => {
+    capturedPieProps.push(props);
+    return null;
+  },
+}));
+
 import DashboardBarChart from "./DashboardBarChart";
 import DashboardLineChart from "./DashboardLineChart";
 import DashboardScatterplot from "./DashboardScatterplot";
+import DashboardPieChart from "./DashboardPieChart";
 
 describe("Dashboard charts with unnamed #tag columns", () => {
   afterEach(() => {
@@ -39,6 +48,7 @@ describe("Dashboard charts with unnamed #tag columns", () => {
     capturedBarProps.length = 0;
     capturedLineProps.length = 0;
     capturedScatterProps.length = 0;
+    capturedPieProps.length = 0;
   });
 
   it("preserves both index and value when #xaxis and #barchart have empty names", () => {
@@ -145,5 +155,26 @@ describe("Dashboard charts with unnamed #tag columns", () => {
     expect(props.index).not.toBe("__shaper_index");
     expect(props.data[0][props.index]).toBe("__proto__");
     expect(props.data[0]["__shaper_index"]).toBe(99);
+  });
+
+  it("does not clobber global Object.* methods when DashboardPieChart category is constructor", () => {
+    const origKeys = Object.keys;
+    render(
+      <DashboardPieChart
+        chartId="pie-security"
+        headers={[
+          { name: "Cat", type: "string", nullable: false, tag: "category" },
+          { name: "Val", type: "number", nullable: false, tag: "value" },
+          { name: "keys", type: "string", nullable: false, tag: "" },
+        ]}
+        data={[
+          ["constructor", 100, "clobbered"],
+        ]}
+      />,
+    );
+    expect(Object.keys).toBe(origKeys);
+    expect(typeof Object.keys).toBe("function");
+    expect(capturedPieProps).toHaveLength(1);
+    expect(capturedPieProps[0].extraDataByName.constructor.keys).toEqual(["clobbered", "string"]);
   });
 });

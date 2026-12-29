@@ -60,6 +60,9 @@ func stripSQLQuotes(s string, keepDoubleQuotes bool) string {
 }
 
 func isTabQuery(sqlString string, allowTypeTags bool) bool {
+	if isSideEffect(nil, sqlString) {
+		return false
+	}
 	if isTopLevelTabTagQuery(sqlString) {
 		return true
 	}
@@ -70,6 +73,9 @@ func isTabQuery(sqlString string, allowTypeTags bool) bool {
 }
 
 func isTabEndQuery(sqlString string, allowTypeTags bool) bool {
+	if isSideEffect(nil, sqlString) {
+		return false
+	}
 	if isTopLevelTabEndTagQuery(sqlString) {
 		return true
 	}
@@ -106,28 +112,35 @@ func extractTabVarNameFromSQL(sqlString string, allowTypeTags bool) string {
 	return DefaultTabVarName
 }
 
-// checkTabScannerParity fails closed when a query produces a `#tab` or `#tab.end`
-// result at runtime that the pre-execution scanner (isTabQuery / isTabEndQuery)
-// would not recognize. Skipping inside inactive (e.g. JWT-protected) tabs relies
-// solely on the scanner, so a tab that only becomes visible at runtime (such as
-// `SELECT "#tab:x" FROM t` or `SELECT * FROM (SELECT ... AS "#tab")`) would make
-// a later `#tab.end` close the wrong tab group and expose protected content.
+// checkTabScannerParity fails closed when a query produces a `TAB` or `TAB_END`
+// result at runtime (via `#tag` or legacy `::TYPE`) that the pre-execution scanner
+// (isTabQuery / isTabEndQuery / extractTabVarNameFromSQL) would not recognize.
+// Skipping inside inactive (e.g. JWT-protected) tabs relies on the scanner, so a
+// tab that only becomes visible at runtime (such as `SELECT "#tab:x" FROM t`,
+// `SELECT * FROM view_with_tab`, or `PIVOT`) would make a later `#tab.end` close
+// the wrong tab group and expose protected content.
 func checkTabScannerParity(cols []parsedColumn, sqlString string, allowTypeTags bool) error {
-	fromColName := false
+	hasTabTag := false
 	for _, c := range cols {
-		if c.FromColName && (c.Canonical == "TAB" || c.Canonical == "TAB_END") {
-			fromColName = true
+		if c.Canonical == "TAB" || c.Canonical == "TAB_END" {
+			hasTabTag = true
 			break
 		}
 	}
-	if !fromColName {
+	if !hasTabTag {
 		return nil
 	}
 	if isTabEnd(cols) && !isTabEndQuery(sqlString, allowTypeTags) {
 		return errors.New(`#tab.end must be written as a top-level alias, e.g. SELECT '' AS "#tab.end"`)
 	}
-	if isTab(cols) && !isTabQuery(sqlString, allowTypeTags) {
-		return errors.New(`#tab queries must declare every column as an explicit top-level alias, e.g. SELECT 'A' AS "#tab:var"`)
+	if isTab(cols) {
+		if !isTabQuery(sqlString, allowTypeTags) {
+			return errors.New(`#tab queries must declare every column as an explicit top-level alias, e.g. SELECT 'A' AS "#tab:var"`)
+		}
+		varName, _, err := parseTabQuery(cols, nil)
+		if err == nil && !strings.EqualFold(varName, extractTabVarNameFromSQL(sqlString, allowTypeTags)) {
+			return errors.New(`#tab queries must declare every column as an explicit top-level alias, e.g. SELECT 'A' AS "#tab:var"`)
+		}
 	}
 	return nil
 }
@@ -383,11 +396,35 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowType
 
 var errAmbiguousSkippedTab = errors.New(`#tab.end follows a query that may produce a #tab column but is not written as a top-level alias; nested #tab queries must declare every column as an explicit alias, e.g. SELECT 'A' AS "#tab:var"`)
 
-// markPossibleTab flags top when a skipped (not executed) query mentions `#tab`
-// and could therefore open a nested tab group at runtime, e.g.
-// `SELECT "#tab:x" FROM t` or `SELECT * FROM (SELECT 'A' AS "#tab:x")`.
+var possibleTabTagRegex = regexp.MustCompile(`#tab(?:[:."'\s]|$)`)
+
+// markPossibleTab flags top when a skipped (not executed) query could open a
+// nested tab group at runtime (e.g. `SELECT "#tab:x" FROM t`,
+// `SELECT * FROM (SELECT 'A' AS "#tab:x")`, or `PIVOT`), while avoiding false
+// positives on `#table` CSS selectors, `#tabs` URL fragments, or `#tables` columns.
 func markPossibleTab(top *tabGroupState, sqlString string) {
-	if strings.Contains(util.StripSQLComments(sqlString), "#tab") {
+	if isSideEffect(nil, sqlString) {
+		return
+	}
+	if projs := extractTopLevelSelectProjections(sqlString); len(projs) > 0 {
+		allExplicitNonTab := true
+		for _, p := range projs {
+			if p.multi || !p.has {
+				allExplicitNonTab = false
+				break
+			}
+			canon, _, _, _, isTag, err := parseColumnTagName(p.alias)
+			if err != nil || (isTag && canon == "TAB") {
+				allExplicitNonTab = false
+				break
+			}
+		}
+		if allExplicitNonTab {
+			return
+		}
+	}
+	clean := util.StripSQLComments(sqlString)
+	if possibleTabTagRegex.MatchString(clean) || containsPivotKeyword(clean) {
 		top.skippedPossibleTab = true
 	}
 }

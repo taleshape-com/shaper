@@ -365,6 +365,10 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 						row[i] = u.Value
 					}
 					if pc.FromColName && pc.Canonical == "BOXPLOT" {
+						if nb, ok := cell.(normalizedBoxplot); ok {
+							row[i] = map[string]any(nb)
+							continue
+						}
 						norm, err := normalizeBoxplotCell(cell)
 						if err != nil {
 							return false, err
@@ -2712,8 +2716,8 @@ func (app *App) getDashboardConn(ctx context.Context, variables map[string]any) 
 		return nil, false, nil, fmt.Errorf("Error getting conn: %w", wrapQueryTimeoutErr(setupCtx, ctx, err))
 	}
 
-	if app.InternalDBName != "" {
-		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
+	if dbName := app.internalDBName(); dbName != "" {
+		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(dbName))
 		if _, err := conn.ExecContext(setupCtx, searchPath); err != nil {
 			conn.Close()
 			dbCleanup()

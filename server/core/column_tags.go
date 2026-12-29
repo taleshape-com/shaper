@@ -302,8 +302,8 @@ func ContainsLegacyTypeTagSyntax(sqlString string) bool {
 		var kind legacyScanTokKind
 		var val string
 
-		if qKind, end, _ := util.SQLQuotedSpan(clean, i); qKind != util.SQLQuoteNone {
-			if qKind == util.SQLQuoteDouble {
+		if qKind, end, closed := util.SQLQuotedSpan(clean, i); qKind != util.SQLQuoteNone {
+			if qKind == util.SQLQuoteDouble && closed {
 				kind = legacyTokQuotedIdent
 				if unescaped, ok := unescapeSQLQuoteSpan(clean, qKind, i, end); ok {
 					val = strings.ToUpper(unescaped)
@@ -391,9 +391,12 @@ func ContainsLegacyTypeTagSyntax(sqlString string) bool {
 			isNonCall := false
 			if prevPrevKind == legacyTokWord && boxplotNonCallPrevKeywords[prevPrevVal] {
 				isNonCall = true
-			} else if prevPrevKind == legacyTokDot {
-				// Only treat schema.boxplot(...) as legacy if it is not another schema;
-				// skip qualified calls to avoid false positives on external schemas.
+			} else if prevPrevKind == legacyTokDot || prevPrevKind == legacyTokRParen {
+				// Skip schema-qualified calls (`other_schema.boxplot(...)`) and
+				// AS-less derived-table aliases (`FROM (VALUES (1)) boxplot(x)`).
+				isNonCall = true
+			} else if isBoxplotCTEColumnList(clean, i-1) {
+				// Skip 2nd+ CTE definitions with column list (`WITH a AS (...), boxplot(c1, c2) AS (...)`).
 				isNonCall = true
 			}
 			if !isNonCall {
@@ -435,6 +438,28 @@ func ContainsLegacyTypeTagSyntax(sqlString string) bool {
 		return true
 	}
 	return false
+}
+
+func isBoxplotCTEColumnList(clean string, lparenIdx int) bool {
+	endParen, err := findClosingParen(clean, lparenIdx)
+	if err != nil {
+		return false
+	}
+	pos := skipSpaces(clean, endParen+1)
+	kw, next := readSQLWordAt(clean, pos)
+	if !strings.EqualFold(kw, "AS") {
+		return false
+	}
+	pos = skipSpaces(clean, next)
+	if kw2, next2 := readSQLWordAt(clean, pos); strings.EqualFold(kw2, "NOT") {
+		pos2 := skipSpaces(clean, next2)
+		if kw3, next3 := readSQLWordAt(clean, pos2); strings.EqualFold(kw3, "MATERIALIZED") {
+			pos = skipSpaces(clean, next3)
+		}
+	} else if strings.EqualFold(kw2, "MATERIALIZED") {
+		pos = skipSpaces(clean, next2)
+	}
+	return pos < len(clean) && clean[pos] == '('
 }
 
 func isAllDigits(s string) bool {
@@ -579,6 +604,7 @@ func deduplicateColumnNames(names []string) []string {
 				}
 				suffix++
 			}
+			counts[name] = suffix
 		}
 		used[candidate] = true
 		out[i] = candidate
@@ -772,18 +798,28 @@ func isStructSQLType(dbType string) bool {
 	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(dbType)), "STRUCT(")
 }
 
+const MaxBoxplotOutliersPerQuery = 10000
+
+// normalizedBoxplot wraps a validated, canonicalized `#boxplot` cell map so
+// downstream rendering does not re-parse or re-allocate the cell a second time.
+type normalizedBoxplot map[string]any
+
 // validateParsedColumns checks that every column using `#tag` syntax has a SQL type
-// (and, where applicable, values) compatible with its tag.
-func validateParsedColumns(columns []parsedColumn, rows Rows) error {
+// (and, where applicable, values) compatible with its tag. Returns any extra heap
+// bytes allocated by normalizing structured cells (such as `#boxplot` outliers).
+func validateParsedColumns(columns []parsedColumn, rows Rows) (int64, error) {
+	var extraBytes int64
 	for _, pc := range columns {
 		if !pc.FromColName {
 			continue
 		}
-		if err := validateColumnTagType(pc, rows); err != nil {
-			return err
+		added, err := validateColumnTagType(pc, rows)
+		if err != nil {
+			return extraBytes, err
 		}
+		extraBytes += added
 	}
-	return nil
+	return extraBytes, nil
 }
 
 func formatColTagLabel(pc parsedColumn) string {
@@ -793,10 +829,10 @@ func formatColTagLabel(pc parsedColumn) string {
 	return "#" + pc.Tag + "." + strings.Join(pc.Modifiers, ".")
 }
 
-func validateColumnTagType(pc parsedColumn, rows Rows) error {
+func validateColumnTagType(pc parsedColumn, rows Rows) (int64, error) {
 	dbType := pc.Raw.DatabaseTypeName()
 	if isSQLNullType(dbType) {
-		return nil
+		return 0, nil
 	}
 	upper := strings.ToUpper(strings.TrimSpace(dbType))
 	tagLabel := formatColTagLabel(pc)
@@ -809,7 +845,7 @@ func validateColumnTagType(pc parsedColumn, rows Rows) error {
 		"PIECHART", "PIECHART_PERCENT",
 		"DONUTCHART", "DONUTCHART_PERCENT":
 		if !isNumericSQLType(dbType) {
-			return fmt.Errorf("incompatible type for column tag %s: expected a numeric type", tagLabel)
+			return 0, fmt.Errorf("incompatible type for column tag %s: expected a numeric type", tagLabel)
 		}
 
 	case "LINECHART", "SCATTERPLOT",
@@ -817,17 +853,17 @@ func validateColumnTagType(pc parsedColumn, rows Rows) error {
 		"GAUGE", "COMPARE",
 		"BAND_LOWER", "BAND_UPPER":
 		if !isNumericSQLType(dbType) && !isIntervalSQLType(dbType) {
-			return fmt.Errorf("incompatible type for column tag %s: expected a numeric or interval type", tagLabel)
+			return 0, fmt.Errorf("incompatible type for column tag %s: expected a numeric or interval type", tagLabel)
 		}
 
 	case "XAXIS", "YAXIS", "XLINE", "YLINE":
-		if !isStringifiableScalarSQLType(dbType) && !isIntervalSQLType(dbType) {
-			return fmt.Errorf("incompatible type for column tag %s: expected a string, date, timestamp, time, interval, or numeric type", tagLabel)
+		if !isStringifiableScalarSQLType(dbType) {
+			return 0, fmt.Errorf("incompatible type for column tag %s: expected a string, date, timestamp, time, interval, or numeric type", tagLabel)
 		}
 
 	case "DATEPICKER", "DATEPICKER_FROM", "DATEPICKER_TO":
 		if isDateSQLType(dbType) || isTimestampSQLType(dbType) {
-			return nil
+			return 0, nil
 		}
 		if upper == "VARCHAR" {
 			for _, row := range rows {
@@ -835,16 +871,16 @@ func validateColumnTagType(pc parsedColumn, rows Rows) error {
 					continue
 				}
 				if _, ok := cellToTime(row[pc.Index]); !ok {
-					return fmt.Errorf("incompatible value for column tag %s: string cannot be parsed as a date", tagLabel)
+					return 0, fmt.Errorf("incompatible value for column tag %s: string cannot be parsed as a date", tagLabel)
 				}
 			}
-			return nil
+			return 0, nil
 		}
-		return fmt.Errorf("incompatible type for column tag %s: expected DATE, TIMESTAMP, or ISO date string", tagLabel)
+		return 0, fmt.Errorf("incompatible type for column tag %s: expected DATE, TIMESTAMP, or ISO date string", tagLabel)
 
 	case "RELOAD":
 		if isTimestampSQLType(dbType) || isDateSQLType(dbType) || isIntervalSQLType(dbType) {
-			return nil
+			return 0, nil
 		}
 		if upper == "VARCHAR" {
 			for _, row := range rows {
@@ -852,16 +888,16 @@ func validateColumnTagType(pc parsedColumn, rows Rows) error {
 					continue
 				}
 				if _, ok := cellToTime(row[pc.Index]); !ok {
-					return fmt.Errorf("incompatible value for column tag %s: string cannot be parsed as a timestamp", tagLabel)
+					return 0, fmt.Errorf("incompatible value for column tag %s: string cannot be parsed as a timestamp", tagLabel)
 				}
 			}
-			return nil
+			return 0, nil
 		}
-		return fmt.Errorf("incompatible type for column tag %s: expected TIMESTAMP, DATE, or INTERVAL", tagLabel)
+		return 0, fmt.Errorf("incompatible type for column tag %s: expected TIMESTAMP, DATE, or INTERVAL", tagLabel)
 
 	case "SCHEDULE":
 		if isTimestampSQLType(dbType) || isDateSQLType(dbType) || isIntervalSQLType(dbType) {
-			return nil
+			return 0, nil
 		}
 		if upper == "VARCHAR" {
 			for _, row := range rows {
@@ -870,48 +906,55 @@ func validateColumnTagType(pc parsedColumn, rows Rows) error {
 				}
 				s, ok := row[pc.Index].(string)
 				if !ok {
-					return fmt.Errorf("incompatible value for column tag %s: expected timestamp, interval, or 'init'", tagLabel)
+					return 0, fmt.Errorf("incompatible value for column tag %s: expected timestamp, interval, or 'init'", tagLabel)
 				}
 				if strings.EqualFold(strings.TrimSpace(s), "init") {
 					continue
 				}
 				if _, ok := parseDateTimeString(s); !ok {
-					return fmt.Errorf("incompatible value for column tag %s: expected timestamp, interval, or 'init'", tagLabel)
+					return 0, fmt.Errorf("incompatible value for column tag %s: expected timestamp, interval, or 'init'", tagLabel)
 				}
 			}
-			return nil
+			return 0, nil
 		}
-		return fmt.Errorf("incompatible type for column tag %s: expected TIMESTAMP, DATE, INTERVAL, or 'init'", tagLabel)
+		return 0, fmt.Errorf("incompatible type for column tag %s: expected TIMESTAMP, DATE, INTERVAL, or 'init'", tagLabel)
 
 	case "RANGE":
 		elemType, ok := unwrapArrayElemSQLType(dbType)
 		if !ok || (!isSQLNullType(elemType) && !isNumericSQLType(elemType) && !isIntervalSQLType(elemType)) {
-			return fmt.Errorf("incompatible type for column tag %s: expected an array of numbers or intervals", tagLabel)
+			return 0, fmt.Errorf("incompatible type for column tag %s: expected an array of numbers or intervals", tagLabel)
 		}
 
 	case "LABELS", "COLORS":
 		elemType, ok := unwrapArrayElemSQLType(dbType)
 		if !ok || !isStringifiableScalarSQLType(elemType) {
-			return fmt.Errorf("incompatible type for column tag %s: expected an array of strings", tagLabel)
+			return 0, fmt.Errorf("incompatible type for column tag %s: expected an array of strings", tagLabel)
 		}
 
 	case "BOXPLOT":
 		if !isStructSQLType(dbType) && upper != "JSON" && upper != "VARCHAR" {
-			return fmt.Errorf("incompatible type for column tag %s: expected a STRUCT or JSON object with min, q1, median (or q2), q3, max fields", tagLabel)
+			return 0, fmt.Errorf("incompatible type for column tag %s: expected a STRUCT or JSON object with min, q1, median (or q2), q3, max fields", tagLabel)
 		}
-		for _, row := range rows {
+		remainingOutliers := MaxBoxplotOutliersPerQuery
+		var extraBytes int64
+		for rIdx, row := range rows {
 			if pc.Index >= len(row) || row[pc.Index] == nil {
 				continue
 			}
-			if _, err := normalizeBoxplotCell(row[pc.Index]); err != nil {
-				return err
+			norm, outlierCount, allocBytes, err := normalizeBoxplotCellWithLimit(row[pc.Index], remainingOutliers)
+			if err != nil {
+				return extraBytes, err
 			}
+			remainingOutliers -= outlierCount
+			extraBytes += allocBytes
+			rows[rIdx][pc.Index] = normalizedBoxplot(norm)
 		}
+		return extraBytes, nil
 
 	case "TAB_END":
 		// Any scalar or NULL value is accepted for #tab.end (e.g. SELECT '' AS "#tab.end" or SELECT NULL AS "#tab.end").
 		if !isStringifiableScalarSQLType(dbType) {
-			return fmt.Errorf("incompatible type for column tag %s: expected a scalar or NULL value", tagLabel)
+			return 0, fmt.Errorf("incompatible type for column tag %s: expected a scalar or NULL value", tagLabel)
 		}
 
 	case "LABEL", "SUBTITLE", "TOOLTIP", "CLASS", "SECTION", "TAB",
@@ -923,11 +966,11 @@ func validateColumnTagType(pc parsedColumn, rows Rows) error {
 		"PLACEHOLDER", "HEADER_IMAGE", "FOOTER_LINK", "CSS",
 		"TEXT_SMALL", "TEXT_MEDIUM", "TEXT_LARGE":
 		if !isStringifiableScalarSQLType(dbType) {
-			return fmt.Errorf("incompatible type for column tag %s: expected a string or scalar value", tagLabel)
+			return 0, fmt.Errorf("incompatible type for column tag %s: expected a string or scalar value", tagLabel)
 		}
 	}
 
-	return nil
+	return 0, nil
 }
 
 // --- Value unwrapping and safe auto-casting helpers ---
@@ -1064,9 +1107,17 @@ func cellToTime(v any) (time.Time, bool) {
 // normalizeBoxplotCell validates and normalizes a `#boxplot` STRUCT or JSON object
 // into the canonical `{min, q1, q2, q3, max, outliers}` shape expected by the frontend.
 func normalizeBoxplotCell(v any) (map[string]any, error) {
+	norm, _, _, err := normalizeBoxplotCellWithLimit(v, MaxBoxplotOutliersPerQuery)
+	return norm, err
+}
+
+func normalizeBoxplotCellWithLimit(v any, maxOutliers int) (map[string]any, int, int64, error) {
+	if nb, ok := v.(normalizedBoxplot); ok {
+		return map[string]any(nb), 0, 0, nil
+	}
 	v = unwrapCell(v)
 	if v == nil {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 
 	var m map[string]any
@@ -1076,26 +1127,26 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 	case string:
 		trimmed := strings.TrimSpace(raw)
 		if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
-			return nil, fmt.Errorf("invalid #boxplot value: expected a STRUCT or JSON object")
+			return nil, 0, 0, fmt.Errorf("invalid #boxplot value: expected a STRUCT or JSON object")
 		}
 		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
-			return nil, fmt.Errorf("invalid #boxplot value: failed to parse JSON object")
+			return nil, 0, 0, fmt.Errorf("invalid #boxplot value: failed to parse JSON object")
 		}
 	default:
 		if converted, ok := duckMapToMap(v).(map[string]any); ok {
 			m = converted
 		} else {
-			return nil, fmt.Errorf("invalid #boxplot value: expected a STRUCT or JSON object")
+			return nil, 0, 0, fmt.Errorf("invalid #boxplot value: expected a STRUCT or JSON object")
 		}
 	}
 
 	_, hasMedian := m["median"]
 	_, hasQ2 := m["q2"]
 	if hasMedian && hasQ2 {
-		return nil, fmt.Errorf("invalid #boxplot struct: specify either \"median\" or \"q2\", not both")
+		return nil, 0, 0, fmt.Errorf("invalid #boxplot struct: specify either \"median\" or \"q2\", not both")
 	}
 	if !hasMedian && !hasQ2 {
-		return nil, fmt.Errorf("invalid #boxplot struct: missing required field \"median\" (or \"q2\")")
+		return nil, 0, 0, fmt.Errorf("invalid #boxplot struct: missing required field \"median\" (or \"q2\")")
 	}
 
 	extractStat := func(key string) (any, error) {
@@ -1119,11 +1170,11 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 
 	minVal, err := extractStat("min")
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	q1Val, err := extractStat("q1")
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	medianKey := "median"
 	if !hasMedian {
@@ -1131,22 +1182,27 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 	}
 	q2Val, err := extractStat(medianKey)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	q3Val, err := extractStat("q3")
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	maxVal, err := extractStat("max")
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 
+	var allocBytes int64 = 256
 	outliers := []any{}
+	outlierCount := 0
 	if rawOutliers, hasOutliers := m["outliers"]; hasOutliers && rawOutliers != nil {
 		arr, ok := unwrapCell(rawOutliers).([]any)
 		if !ok {
-			return nil, fmt.Errorf("invalid #boxplot struct: field \"outliers\" must be a list")
+			return nil, 0, 0, fmt.Errorf("invalid #boxplot struct: field \"outliers\" must be a list")
+		}
+		if maxOutliers >= 0 && len(arr) > maxOutliers {
+			return nil, 0, 0, fmt.Errorf("%w: #boxplot outlier count exceeds maximum (%d per query)", ErrQueryResultTooLarge, MaxBoxplotOutliersPerQuery)
 		}
 		outliers = make([]any, 0, len(arr))
 		for _, elem := range arr {
@@ -1163,20 +1219,22 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 					"value": normalizeUnionFloat64(f),
 					"info":  map[string]any{},
 				})
+				outlierCount++
+				allocBytes += 320
 				continue
 			}
 			// Form 2 & 3: struct with {value, info} or flat {value, ...extraFields}
 			elemMap, ok := toRawStringMap(elem)
 			if !ok {
-				return nil, fmt.Errorf("invalid #boxplot struct: outlier entries must be numbers or structs with a \"value\" field")
+				return nil, 0, 0, fmt.Errorf("invalid #boxplot struct: outlier entries must be numbers or structs with a \"value\" field")
 			}
 			rawVal, hasVal := elemMap["value"]
 			if !hasVal || rawVal == nil {
-				return nil, fmt.Errorf("invalid #boxplot struct: outlier struct is missing numeric \"value\" field")
+				return nil, 0, 0, fmt.Errorf("invalid #boxplot struct: outlier struct is missing numeric \"value\" field")
 			}
 			f, ok := cellToFloat64(rawVal)
 			if !ok {
-				return nil, fmt.Errorf("invalid #boxplot struct: outlier \"value\" field must be numeric")
+				return nil, 0, 0, fmt.Errorf("invalid #boxplot struct: outlier \"value\" field must be numeric")
 			}
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				continue
@@ -1189,25 +1247,33 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 				} else if infoMap, ok := toRawStringMap(rawInfo); ok {
 					for k, iv := range infoMap {
 						if iv != nil {
-							info[k] = formatBoxplotInfoValue(iv)
+							s := formatBoxplotInfoValue(iv)
+							info[k] = s
+							allocBytes += int64(len(k)+len(s)) + 32
 						}
 					}
 				} else {
 					// Flat struct with a scalar "info" field
-					info["info"] = formatBoxplotInfoValue(rawInfo)
+					s := formatBoxplotInfoValue(rawInfo)
+					info["info"] = s
+					allocBytes += int64(len(s)) + 40
 				}
 			} else {
 				for k, iv := range elemMap {
 					if k == "value" || iv == nil {
 						continue
 					}
-					info[k] = formatBoxplotInfoValue(iv)
+					s := formatBoxplotInfoValue(iv)
+					info[k] = s
+					allocBytes += int64(len(k)+len(s)) + 32
 				}
 			}
 			outliers = append(outliers, map[string]any{
 				"value": normalizeUnionFloat64(f),
 				"info":  info,
 			})
+			outlierCount++
+			allocBytes += 320
 		}
 	}
 
@@ -1218,7 +1284,7 @@ func normalizeBoxplotCell(v any) (map[string]any, error) {
 		"q3":       q3Val,
 		"max":      maxVal,
 		"outliers": outliers,
-	}, nil
+	}, outlierCount, allocBytes, nil
 }
 
 // toRawStringMap converts a Go map or DuckDB Map/OrderedMap into a shallow
@@ -1312,6 +1378,20 @@ func isStringCanonicalTag(canonical string) bool {
 type selectProjectionAlias struct {
 	alias string
 	has   bool
+	multi bool
+}
+
+var nonImplicitAliasPrevWords = map[string]bool{
+	"select": true, "distinct": true, "all": true, "from": true, "where": true,
+	"and": true, "or": true, "not": true, "in": true, "is": true, "like": true,
+	"ilike": true, "similar": true, "to": true, "escape": true, "between": true,
+	"case": true, "when": true, "then": true, "else": true, "end": true,
+	"as": true, "on": true, "using": true, "join": true, "left": true,
+	"right": true, "inner": true, "outer": true, "cross": true, "full": true,
+	"natural": true, "group": true, "order": true, "by": true, "having": true,
+	"qualify": true, "window": true, "limit": true, "offset": true, "fetch": true,
+	"union": true, "intersect": true, "except": true, "over": true, "filter": true,
+	"within": true, "collate": true,
 }
 
 // extractTopLevelSelectProjections parses a single SQL statement and returns the
@@ -1330,20 +1410,18 @@ func extractTopLevelSelectProjections(sqlString string) []selectProjectionAlias 
 		return nil
 	}
 
-	// Unwrap optional leading WITH CTEs and outer parentheses. For set operations
-	// like `(SELECT ...) UNION ALL (SELECT ...)`, inspecting the first parenthesized
-	// branch matches SQL's rule that the first SELECT determines output column names.
-	for {
+	// Unwrap optional leading WITH CTEs and outer parentheses in linear time.
+	for iter := 0; iter < 64; iter++ {
 		cleaned = strings.TrimSpace(cleaned)
 		if strings.HasPrefix(cleaned, "(") {
-			endParen, err := findClosingParen(cleaned, 0)
-			if err != nil || endParen <= 0 {
+			unwrapped, ok := unwrapLeadingParens(cleaned, false)
+			if !ok || unwrapped == "" {
 				return nil
 			}
-			cleaned = strings.TrimSpace(cleaned[1:endParen])
+			cleaned = unwrapped
 			continue
 		}
-		if matchesPrefix(strings.ToUpper(cleaned), []string{"WITH"}) {
+		if matchesPrefix(cleaned, []string{"WITH"}) {
 			remaining, _, err := splitWithStatement(cleaned)
 			if err != nil {
 				return nil
@@ -1353,9 +1431,12 @@ func extractTopLevelSelectProjections(sqlString string) []selectProjectionAlias 
 		}
 		break
 	}
+	if strings.HasPrefix(cleaned, "(") || matchesPrefix(cleaned, []string{"WITH"}) {
+		return nil
+	}
 
 	// Support DuckDB's FROM-first syntax (`FROM tbl SELECT ...`).
-	if matchesPrefix(strings.ToUpper(cleaned), []string{"FROM"}) {
+	if matchesPrefix(cleaned, []string{"FROM"}) {
 		idx := findTopLevelSelectKeyword(cleaned)
 		if idx < 0 {
 			return nil
@@ -1363,7 +1444,7 @@ func extractTopLevelSelectProjections(sqlString string) []selectProjectionAlias 
 		cleaned = strings.TrimSpace(cleaned[idx:])
 	}
 
-	if !matchesPrefix(strings.ToUpper(cleaned), []string{"SELECT"}) {
+	if !matchesPrefix(cleaned, []string{"SELECT"}) {
 		return nil
 	}
 
@@ -1392,7 +1473,11 @@ func extractTopLevelSelectProjections(sqlString string) []selectProjectionAlias 
 	res := make([]selectProjectionAlias, len(items))
 	for i, item := range items {
 		alias, ok := extractProjectionAlias(item)
-		res[i] = selectProjectionAlias{alias: alias, has: ok}
+		res[i] = selectProjectionAlias{
+			alias: alias,
+			has:   ok,
+			multi: hasMultiColumnExpansion(item),
+		}
 	}
 	return res
 }
@@ -1577,7 +1662,8 @@ func extractProjectionAlias(item string) (string, bool) {
 
 	// Form 3: implicit `<expr> "<alias>"` (without AS)
 	if last.kind == tokDoubleQuote {
-		if prev.kind == tokWord || prev.kind == tokExprEnd || prev.kind == tokDoubleQuote || prev.kind == tokSingleQuote {
+		if prev.kind == tokExprEnd || prev.kind == tokDoubleQuote || prev.kind == tokSingleQuote ||
+			(prev.kind == tokWord && !nonImplicitAliasPrevWords[strings.ToLower(prev.word)]) {
 			return unescapeSQLQuoteSpan(item, util.SQLQuoteDouble, last.start, last.end)
 		}
 	}
@@ -1610,9 +1696,9 @@ func hasQuotedTag(sqlString string, canonicals ...string) bool {
 
 // hasExactTopLevelTags reports whether sqlString has at least one top-level SELECT
 // projection, contains at least one projection matching requiredCanonical, and every
-// top-level projection alias parses to a tag in allowedCanonicals (with no duplicate
-// requiredCanonical if singleOnly is true).
-func hasExactTopLevelTags(sqlString string, requiredCanonical string, allowedCanonicals map[string]bool, singleProjectionOnly bool) bool {
+// top-level projection alias parses to a tag in allowedCanonicals (without multi-column
+// expansions, and without duplicate canonicals when allowDuplicates is false).
+func hasExactTopLevelTags(sqlString string, requiredCanonical string, allowedCanonicals map[string]bool, singleProjectionOnly bool, allowDuplicates bool) bool {
 	if !strings.Contains(sqlString, "#") {
 		return false
 	}
@@ -1624,14 +1710,19 @@ func hasExactTopLevelTags(sqlString string, requiredCanonical string, allowedCan
 		return false
 	}
 	seenRequired := false
+	seenCanonicals := make(map[string]bool, len(projs))
 	for _, p := range projs {
-		if !p.has || !strings.HasPrefix(p.alias, "#") {
+		if p.multi || !p.has || !strings.HasPrefix(p.alias, "#") {
 			return false
 		}
 		canon, _, _, _, isTag, err := parseColumnTagName(p.alias)
 		if err != nil || !isTag || !allowedCanonicals[canon] {
 			return false
 		}
+		if !allowDuplicates && seenCanonicals[canon] {
+			return false
+		}
+		seenCanonicals[canon] = true
 		if canon == requiredCanonical {
 			seenRequired = true
 		}
@@ -1647,19 +1738,19 @@ var (
 )
 
 func isTopLevelTabTagQuery(sqlString string) bool {
-	return hasExactTopLevelTags(sqlString, "TAB", topLevelTabAllowedTags, false)
+	return hasExactTopLevelTags(sqlString, "TAB", topLevelTabAllowedTags, false, false)
 }
 
 func isTopLevelTabEndTagQuery(sqlString string) bool {
-	return hasExactTopLevelTags(sqlString, "TAB_END", topLevelTabEndAllowedTags, true)
+	return hasExactTopLevelTags(sqlString, "TAB_END", topLevelTabEndAllowedTags, true, false)
 }
 
 func isTopLevelSectionTagQuery(sqlString string) bool {
-	return hasExactTopLevelTags(sqlString, "SECTION", topLevelSectionAllowedTags, false)
+	return hasExactTopLevelTags(sqlString, "SECTION", topLevelSectionAllowedTags, false, false)
 }
 
 func isTopLevelCSSTagQuery(sqlString string) bool {
-	return hasExactTopLevelTags(sqlString, "CSS", topLevelCSSAllowedTags, false)
+	return hasExactTopLevelTags(sqlString, "CSS", topLevelCSSAllowedTags, false, true)
 }
 
 // extractQuotedTabVarName finds the top-level `#tab` or `#tab:<var>` alias in
@@ -1685,6 +1776,44 @@ func extractQuotedTabVarName(sqlString string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// sqlHasLiteralColumnTag reports whether sqlContent contains a top-level SELECT
+// projection alias whose normalized `#tag[.modifier...]` label (or raw `#base`
+// prefix for invalid tags) equals tagLabel (ignoring SQL comments).
+func sqlHasLiteralColumnTag(sqlContent string, tagLabel string) bool {
+	if !strings.HasPrefix(tagLabel, "#") {
+		return false
+	}
+	clean := util.StripSQLComments(sqlContent)
+	queries, err := util.SplitSQLQueries(clean)
+	if err != nil {
+		return false
+	}
+	for _, q := range queries {
+		for _, p := range extractTopLevelSelectProjections(q) {
+			if !p.has || !strings.HasPrefix(p.alias, "#") {
+				continue
+			}
+			spec, _, _ := strings.Cut(p.alias[1:], ":")
+			if "#"+spec == tagLabel {
+				return true
+			}
+			_, baseTag, mods, _, isTag, err := parseColumnTagName(p.alias)
+			if isTag && err == nil {
+				formatted := "#" + baseTag
+				if len(mods) > 0 {
+					formatted += "." + strings.Join(mods, ".")
+				}
+				if formatted == tagLabel {
+					return true
+				}
+			} else if isTag && "#"+baseTag == tagLabel {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // sqlHasLiteralVarName reports whether sqlContent contains a top-level SELECT

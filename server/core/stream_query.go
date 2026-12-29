@@ -207,7 +207,7 @@ func prepareDownloadQuery(
 			onRenderQuery: func(queryIndex int, _ string, cols []parsedColumn, queryRows Rows, rInfo renderInfo) (bool, error) {
 				if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
 					pendingDownloadType = rInfo.Download
-				} else if !isHeaderRenderType(rInfo.Type) {
+				} else if !isHeaderRenderType(rInfo.Type) && rInfo.Type != "placeholder" {
 					activeContentQueries = append(activeContentQueries, queryIndex)
 				}
 				_, err := discExec.collectVarsForQuery(cols, queryRows, rInfo)
@@ -1107,8 +1107,8 @@ func createStyle(xlsx *excelize.File, style *excelize.Style) int {
 }
 
 func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []string, queryParams url.Values, variables map[string]any) (string, string, error) {
-	if app.InternalDBName != "" {
-		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
+	if dbName := app.internalDBName(); dbName != "" {
+		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(dbName))
 		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
 			return "", "", fmt.Errorf("Error setting search path: %v", err)
 		}

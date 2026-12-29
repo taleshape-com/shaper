@@ -64,11 +64,13 @@ func GetInitTasks(app *App, ctx context.Context) ([]InitTask, error) {
 
 func isScheduleQueryCandidate(sqlString string) bool {
 	trimmed := strings.TrimSpace(sqlString)
-	upper := strings.ToUpper(trimmed)
-	if !strings.Contains(upper, "SCHEDULE") {
+	if !strings.Contains(strings.ToUpper(trimmed), "SCHEDULE") {
 		return false
 	}
-	return strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH") || strings.HasPrefix(upper, "(")
+	return matchesPrefix(trimmed, []string{"SELECT"}) ||
+		matchesPrefix(trimmed, []string{"WITH"}) ||
+		matchesPrefix(trimmed, []string{"FROM"}) ||
+		strings.HasPrefix(trimmed, "(")
 }
 
 func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, string, error) {
@@ -103,12 +105,13 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 	}
 	defer conn.Close()
 
+	varPrefix, _ := buildVarPrefix(app, nil, nil)
 	for _, sqlString := range candidateSQLs {
 		if err := ValidateTaskStatement(app, sqlString); err != nil {
 			return nil, "", err
 		}
 		queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
-		rows, err := conn.QueryxContext(queryCtx, sqlString)
+		rows, err := conn.QueryxContext(queryCtx, varPrefix+sqlString)
 		if err != nil {
 			cancel()
 			if app != nil && app.Logger != nil {

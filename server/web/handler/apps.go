@@ -82,7 +82,7 @@ func ListApps(app *core.App) echo.HandlerFunc {
 				}{Error: "invalid include_deprecated_summary value"}, "  ")
 			}
 			actor := core.ActorFromContext(c.Request().Context())
-			if parsed && (actor == nil || (actor.Type != core.ActorAPIKey && actor.Type != core.ActorAPIToken && !actor.IsScoped())) {
+			if parsed && actor != nil && actor.Type != core.ActorAPIKey && actor.Type != core.ActorAPIToken && !actor.IsScoped() {
 				includeDeprecatedSummary = true
 			}
 		}

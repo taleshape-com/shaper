@@ -86,8 +86,6 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		order = "desc"
 	}
 
-	dbApps := []AppDbRecord{}
-
 	// Build folder filters
 	var folderIDFilter string
 	var folderIDArgs []interface{}
@@ -158,6 +156,11 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 	}
 
 	// Special handling for search queries - use simpler query with relevance ordering
+	contentExpr := "a.content"
+	if !opts.IncludeContent && !app.allowTypeTagSyntax() {
+		contentExpr = "'' as content"
+	}
+
 	if opts.Query != "" {
 		lowerQuery := strings.ToLower(opts.Query)
 		typeFilter := ""
@@ -182,7 +185,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 					COALESCE(fp.path, '/') as path,
 					a.folder_id,
 					a.name,
-					a.content,
+					%s,
 					a.created_at,
 					a.updated_at,
 					a.created_by,
@@ -209,7 +212,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 				created_by, updated_by, visibility, type,
 				last_run_at, last_run_success, last_run_duration, next_run_at, next_run_type
 			FROM ranked
-			ORDER BY relevance ASC, name ASC%s`, typeFilter, paginationClause)
+			ORDER BY relevance ASC, name ASC%s`, contentExpr, typeFilter, paginationClause)
 
 		// Args: apps exact, apps prefix, apps contains
 		searchArgs := []interface{}{
@@ -224,47 +227,9 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			searchArgs = append(searchArgs, opts.Offset)
 		}
 
-		err := app.Sqlite.SelectContext(ctx, &dbApps, querySearch, searchArgs...)
+		apps, knownByID, err := scanAppsQuery(ctx, app, opts.IncludeContent, querySearch, searchArgs...)
 		if err != nil {
 			return api.AppsResponse{}, fmt.Errorf("error listing apps: %w", err)
-		}
-
-		// Convert to API response
-		apps := make([]api.App, len(dbApps))
-		for i, a := range dbApps {
-			apps[i] = api.App{
-				ID:         a.ID,
-				Path:       a.Path,
-				FolderID:   a.FolderID,
-				Name:       a.Name,
-				CreatedAt:  a.CreatedAt,
-				UpdatedAt:  a.UpdatedAt,
-				CreatedBy:  a.CreatedBy,
-				UpdatedBy:  a.UpdatedBy,
-				Visibility: a.Visibility,
-				Type:       a.Type,
-			}
-			if opts.IncludeContent {
-				apps[i].Content = a.Content
-			}
-			if app.allowTypeTagSyntax() && (a.Type == "dashboard" || a.Type == "task") {
-				apps[i].LegacySyntax = ContainsLegacyTypeTagSyntax(a.Content)
-			}
-			apps[i].TaskInfo = &api.TaskInfo{
-				LastRunAt:       a.LastRunAt,
-				LastRunSuccess:  a.LastRunSuccess,
-				LastRunDuration: a.LastRunDuration,
-				NextRunAt:       a.NextRunAt,
-			}
-			if a.NextRunType != nil {
-				apps[i].TaskInfo.NextRunType = *a.NextRunType
-			}
-			if app.NoPublicSharing && apps[i].Visibility != nil && *apps[i].Visibility == "public" {
-				apps[i].Visibility = nil
-			}
-			if app.NoPasswordProtectedSharing && apps[i].Visibility != nil && *apps[i].Visibility == "password-protected" {
-				apps[i].Visibility = nil
-			}
 		}
 
 		pageSize := opts.Limit
@@ -281,7 +246,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 
 		var deprecatedSyntax *api.DeprecatedSyntaxSummary
 		if opts.IncludeDeprecatedSummary {
-			deprecatedSyntax, err = computeDeprecatedSyntaxSummary(app, ctx)
+			deprecatedSyntax, err = computeDeprecatedSyntaxSummary(app, ctx, knownByID)
 			if err != nil {
 				return api.AppsResponse{}, fmt.Errorf("error checking deprecated syntax: %w", err)
 			}
@@ -313,7 +278,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			COALESCE(fp.path, '/') as path,
 			a.folder_id,
 			a.name,
-			a.content,
+			%s,
 			a.created_at,
 			a.updated_at,
 			a.created_by,
@@ -352,7 +317,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		FROM folders f
 		LEFT JOIN folder_path fp ON f.parent_folder_id = fp.id
 		WHERE f.parent_folder_id %s
-		ORDER BY type, %s %s%s`, folderIDFilter,
+		ORDER BY type, %s %s%s`, contentExpr, folderIDFilter,
 		func() string {
 			if path == "/" || path == "" {
 				return "IS NULL"
@@ -390,7 +355,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			COALESCE(fp.path, '/') as path,
 			a.folder_id,
 			a.name,
-			a.content,
+			%s,
 			a.created_at,
 			a.updated_at,
 			a.created_by,
@@ -429,7 +394,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		FROM folders f
 		LEFT JOIN folder_path fp ON f.parent_folder_id = fp.id
 		WHERE %s
-		ORDER BY type, %s %s%s`, folderIDFilter,
+		ORDER BY type, %s %s%s`, contentExpr, folderIDFilter,
 		func() string {
 			// Build folder filter for recursive mode
 			if path == "/" || path == "" {
@@ -465,46 +430,9 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		query = queryWithFolders
 	}
 
-	err := app.Sqlite.SelectContext(ctx, &dbApps, query, args...)
+	apps, knownByID, err := scanAppsQuery(ctx, app, opts.IncludeContent, query, args...)
 	if err != nil {
 		err = fmt.Errorf("error listing apps: %w", err)
-	}
-
-	apps := make([]api.App, len(dbApps))
-	for i, a := range dbApps {
-		apps[i] = api.App{
-			ID:         a.ID,
-			Path:       a.Path,
-			FolderID:   a.FolderID,
-			Name:       a.Name,
-			CreatedAt:  a.CreatedAt,
-			UpdatedAt:  a.UpdatedAt,
-			CreatedBy:  a.CreatedBy,
-			UpdatedBy:  a.UpdatedBy,
-			Visibility: a.Visibility,
-			Type:       a.Type,
-		}
-		if opts.IncludeContent {
-			apps[i].Content = a.Content
-		}
-		if app.allowTypeTagSyntax() && (a.Type == "dashboard" || a.Type == "task") {
-			apps[i].LegacySyntax = ContainsLegacyTypeTagSyntax(a.Content)
-		}
-		apps[i].TaskInfo = &api.TaskInfo{
-			LastRunAt:       a.LastRunAt,
-			LastRunSuccess:  a.LastRunSuccess,
-			LastRunDuration: a.LastRunDuration,
-			NextRunAt:       a.NextRunAt,
-		}
-		if a.NextRunType != nil {
-			apps[i].TaskInfo.NextRunType = *a.NextRunType
-		}
-		if app.NoPublicSharing && apps[i].Visibility != nil && *apps[i].Visibility == "public" {
-			apps[i].Visibility = nil
-		}
-		if app.NoPasswordProtectedSharing && apps[i].Visibility != nil && *apps[i].Visibility == "password-protected" {
-			apps[i].Visibility = nil
-		}
 	}
 
 	// Calculate pagination info from limit/offset
@@ -525,7 +453,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		if opts.IncludeSubfolders && (path == "/" || path == "") && opts.Limit == 0 && opts.Offset == 0 {
 			deprecatedSyntax = summarizeDeprecatedSyntaxFromApps(app, apps)
 		} else {
-			deprecatedSyntax, err = computeDeprecatedSyntaxSummary(app, ctx)
+			deprecatedSyntax, err = computeDeprecatedSyntaxSummary(app, ctx, knownByID)
 			if err != nil {
 				err = fmt.Errorf("error checking deprecated syntax: %w", err)
 			}
@@ -538,6 +466,68 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		PageSize:         pageSize,
 		DeprecatedSyntax: deprecatedSyntax,
 	}, err
+}
+
+func scanAppsQuery(ctx context.Context, app *App, includeContent bool, query string, args ...any) ([]api.App, map[string]bool, error) {
+	rows, err := app.Sqlite.QueryxContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	apps := []api.App{}
+	var knownByID map[string]bool
+	if app.allowTypeTagSyntax() {
+		knownByID = make(map[string]bool)
+	}
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		var a AppDbRecord
+		if err := rows.StructScan(&a); err != nil {
+			return nil, nil, err
+		}
+		item := api.App{
+			ID:         a.ID,
+			Path:       a.Path,
+			FolderID:   a.FolderID,
+			Name:       a.Name,
+			CreatedAt:  a.CreatedAt,
+			UpdatedAt:  a.UpdatedAt,
+			CreatedBy:  a.CreatedBy,
+			UpdatedBy:  a.UpdatedBy,
+			Visibility: a.Visibility,
+			Type:       a.Type,
+		}
+		if includeContent {
+			item.Content = a.Content
+		}
+		if app.allowTypeTagSyntax() && (a.Type == "dashboard" || a.Type == "task") {
+			item.LegacySyntax = ContainsLegacyTypeTagSyntax(a.Content)
+			knownByID[a.ID] = item.LegacySyntax
+		}
+		item.TaskInfo = &api.TaskInfo{
+			LastRunAt:       a.LastRunAt,
+			LastRunSuccess:  a.LastRunSuccess,
+			LastRunDuration: a.LastRunDuration,
+			NextRunAt:       a.NextRunAt,
+		}
+		if a.NextRunType != nil {
+			item.TaskInfo.NextRunType = *a.NextRunType
+		}
+		if app.NoPublicSharing && item.Visibility != nil && *item.Visibility == "public" {
+			item.Visibility = nil
+		}
+		if app.NoPasswordProtectedSharing && item.Visibility != nil && *item.Visibility == "password-protected" {
+			item.Visibility = nil
+		}
+		apps = append(apps, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return apps, knownByID, nil
 }
 
 func summarizeDeprecatedSyntaxFromApps(app *App, apps []api.App) *api.DeprecatedSyntaxSummary {
@@ -566,14 +556,14 @@ func summarizeDeprecatedSyntaxFromApps(app *App, apps []api.App) *api.Deprecated
 	return summary
 }
 
-func computeDeprecatedSyntaxSummary(app *App, ctx context.Context) (*api.DeprecatedSyntaxSummary, error) {
+func computeDeprecatedSyntaxSummary(app *App, ctx context.Context, knownByID map[string]bool) (*api.DeprecatedSyntaxSummary, error) {
 	if !app.allowTypeTagSyntax() {
 		return nil, nil
 	}
 
-	query := "SELECT type, content FROM apps WHERE type IN ('dashboard', 'task')"
+	query := "SELECT id, type, content FROM apps WHERE type IN ('dashboard', 'task')"
 	if app.NoTasks {
-		query = "SELECT type, content FROM apps WHERE type = 'dashboard'"
+		query = "SELECT id, type, content FROM apps WHERE type = 'dashboard'"
 	}
 	rows, err := app.Sqlite.QueryContext(ctx, query)
 	if err != nil {
@@ -585,11 +575,20 @@ func computeDeprecatedSyntaxSummary(app *App, ctx context.Context) (*api.Depreca
 		InitSQL: app.InitSQLUsesLegacySyntax,
 	}
 	for rows.Next() {
-		var appType, content string
-		if err := rows.Scan(&appType, &content); err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !ContainsLegacyTypeTagSyntax(content) {
+		var id, appType, content string
+		if err := rows.Scan(&id, &appType, &content); err != nil {
+			return nil, err
+		}
+		var isLegacy bool
+		if known, ok := knownByID[id]; ok {
+			isLegacy = known
+		} else {
+			isLegacy = ContainsLegacyTypeTagSyntax(content)
+		}
+		if !isLegacy {
 			continue
 		}
 		switch appType {

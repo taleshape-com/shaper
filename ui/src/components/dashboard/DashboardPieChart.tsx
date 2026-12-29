@@ -38,7 +38,7 @@ const DashboardPieChart = ({
 
   // Calculate extra data by name (category)
   const extraDataByName = useMemo(() => {
-    const extraData: Record<string, Record<string, [any, Column["type"]]>> = {};
+    const extraData: Record<string, Record<string, [any, Column["type"]]>> = Object.create(null);
 
     // Calculate all original data first
     const allData = data.map(row => {
@@ -90,7 +90,9 @@ const DashboardPieChart = ({
           if (extraDataForName != null) {
             extraDataForName[header.name] = [formattedValue, header.type];
           } else {
-            extraData[name] = { [header.name]: [formattedValue, header.type] };
+            const entry: Record<string, [any, Column["type"]]> = Object.create(null);
+            entry[header.name] = [formattedValue, header.type];
+            extraData[name] = entry;
           }
         }
       });
@@ -99,7 +101,7 @@ const DashboardPieChart = ({
     // If there are multiple small items, create special extra data for "Other" category
     if (smallItems.length > 1) {
       // Create a summary of values for each category in "Other"
-      const otherExtraData: Record<string, [any, Column["type"]]> = {};
+      const otherExtraData: Record<string, [any, Column["type"]]> = Object.create(null);
       smallItems.forEach(item => {
         otherExtraData[item.name] = [item.value, valueHeader.type];
       });
@@ -130,7 +132,9 @@ const DashboardPieChart = ({
             if (extraDataForName != null) {
               extraDataForName[header.name] = [formattedValue, header.type];
             } else {
-              extraData[name] = { [header.name]: [formattedValue, header.type] };
+              const entry: Record<string, [any, Column["type"]]> = Object.create(null);
+              entry[header.name] = [formattedValue, header.type];
+              extraData[name] = entry;
             }
           });
         }

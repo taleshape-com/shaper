@@ -234,7 +234,7 @@ func warnLegacySyntaxCLI(local map[string]LocalApp, includeTasks bool) {
 	fmt.Printf("\nWARNING: %d app(s) use deprecated SQL type-tag syntax (::TYPE / BOXPLOT / ::SCHEDULE).\n", len(legacy))
 	fmt.Println("Migrate to #tag column-name syntax before v1.0 (https://taleshape.com/shaper/docs/dashboard-sql-reference/).")
 	for _, a := range legacy {
-		fmt.Printf("  - %s\n", formatLocalAppPath(a))
+		fmt.Printf("  - %s\n", sanitizeTerminalOutput(formatLocalAppPath(a)))
 	}
 }
 

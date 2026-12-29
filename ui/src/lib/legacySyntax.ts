@@ -97,17 +97,28 @@ const BOXPLOT_NON_CALL_PREV_KEYWORDS = new Set([
   "RECURSIVE",
 ]);
 
-function isSqlIdentChar (ch: string): boolean {
+function isWordStart (ch: string): boolean {
   return (
     (ch >= "a" && ch <= "z") ||
     (ch >= "A" && ch <= "Z") ||
-    (ch >= "0" && ch <= "9") ||
-    ch === "_"
+    ch === "_" ||
+    ch.charCodeAt(0) >= 0x80
   );
 }
 
-function isWordStart (ch: string): boolean {
-  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
+function isSqlIdentChar (ch: string): boolean {
+  return isWordStart(ch) || (ch >= "0" && ch <= "9");
+}
+
+function isSpaceChar (ch: string): boolean {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\f" ||
+    ch === "\v"
+  );
 }
 
 function isAllDigits (s: string): boolean {
@@ -160,7 +171,10 @@ function skipSingleQuoted (sql: string, start: number, isEscape: boolean): numbe
   return n;
 }
 
-function readDoubleQuoted (sql: string, start: number): { value: string; end: number } {
+function readDoubleQuoted (
+  sql: string,
+  start: number,
+): { value: string; end: number; closed: boolean } {
   const parts: string[] = [];
   let i = start + 1;
   const n = sql.length;
@@ -171,38 +185,31 @@ function readDoubleQuoted (sql: string, start: number): { value: string; end: nu
         i += 2;
         continue;
       }
-      return { value: parts.join(""), end: i + 1 };
+      return { value: parts.join(""), end: i + 1, closed: true };
     }
     parts.push(sql[i]);
     i++;
   }
-  return { value: parts.join(""), end: n };
+  return { value: parts.join(""), end: n, closed: false };
 }
 
-/**
- * Strips SQL comments (-- and /* ... *\/) and the interiors of single-quoted,
- * double-quoted, and dollar-quoted literals.
- */
-export function stripSqlCommentsAndStrings (sql: string): string {
-  const out: string[] = [];
-  let i = 0;
+function skipWhitespaceAndComments (sql: string, pos: number): number {
   const n = sql.length;
-
+  let i = pos;
   while (i < n) {
-    const ch = sql[i];
+    if (isSpaceChar(sql[i])) {
+      i++;
+      continue;
+    }
     const next = i + 1 < n ? sql[i + 1] : "";
-
-    if (ch === "-" && next === "-") {
-      out.push(" ");
+    if (sql[i] === "-" && next === "-") {
       i += 2;
       while (i < n && sql[i] !== "\n" && sql[i] !== "\r") {
         i++;
       }
       continue;
     }
-
-    if (ch === "/" && next === "*") {
-      out.push(" ");
+    if (sql[i] === "/" && next === "*") {
       i += 2;
       let depth = 1;
       while (i < n && depth > 0) {
@@ -218,46 +225,92 @@ export function stripSqlCommentsAndStrings (sql: string): string {
       }
       continue;
     }
+    break;
+  }
+  return i;
+}
 
+function findClosingParenTS (sql: string, lparenIdx: number): number {
+  const n = sql.length;
+  let depth = 0;
+  let i = lparenIdx;
+  while (i < n) {
+    const nextPos = skipWhitespaceAndComments(sql, i);
+    if (nextPos !== i) {
+      i = nextPos;
+      continue;
+    }
+    const ch = sql[i];
+    const next = i + 1 < n ? sql[i + 1] : "";
     if ((ch === "e" || ch === "E") && next === "'") {
       const prev = i > 0 ? sql[i - 1] : "";
       if (!isSqlIdentChar(prev) && prev !== "$") {
-        out.push("''");
         i = skipSingleQuoted(sql, i + 1, true);
         continue;
       }
     }
-
     if (ch === "'") {
-      out.push("''");
       i = skipSingleQuoted(sql, i, false);
       continue;
     }
-
     if (ch === "\"") {
-      out.push("\"\"");
       i = readDoubleQuoted(sql, i).end;
       continue;
     }
-
     if (ch === "$") {
       const tag = matchDollarTag(sql, i);
       if (tag) {
-        out.push("''");
         const endIdx = sql.indexOf(tag, i + tag.length);
-        if (endIdx === -1) {
-          break;
-        }
-        i = endIdx + tag.length;
+        i = endIdx === -1 ? n : endIdx + tag.length;
         continue;
       }
     }
-
-    out.push(ch);
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        return i;
+      }
+    }
     i++;
   }
+  return -1;
+}
 
-  return out.join("");
+function readWordUpperAt (sql: string, pos: number): { word: string; end: number } {
+  if (pos >= sql.length || !isWordStart(sql[pos])) {
+    return { word: "", end: pos };
+  }
+  let end = pos + 1;
+  while (end < sql.length && (isSqlIdentChar(sql[end]) || sql[end] === "$")) {
+    end++;
+  }
+  return { word: sql.slice(pos, end).toUpperCase(), end };
+}
+
+function isBoxplotCTEColumnList (sql: string, lparenIdx: number): boolean {
+  const endParen = findClosingParenTS(sql, lparenIdx);
+  if (endParen < 0) {
+    return false;
+  }
+  let pos = skipWhitespaceAndComments(sql, endParen + 1);
+  const w1 = readWordUpperAt(sql, pos);
+  if (w1.word !== "AS") {
+    return false;
+  }
+  pos = skipWhitespaceAndComments(sql, w1.end);
+  const w2 = readWordUpperAt(sql, pos);
+  if (w2.word === "NOT") {
+    const pos2 = skipWhitespaceAndComments(sql, w2.end);
+    const w3 = readWordUpperAt(sql, pos2);
+    if (w3.word === "MATERIALIZED") {
+      pos = skipWhitespaceAndComments(sql, w3.end);
+    }
+  } else if (w2.word === "MATERIALIZED") {
+    pos = skipWhitespaceAndComments(sql, w2.end);
+  }
+  return pos < sql.length && sql[pos] === "(";
 }
 
 type TokKind =
@@ -349,52 +402,18 @@ export function containsLegacyTypeTagSyntax (sql: string): boolean {
 
   let i = 0;
   while (i < n) {
+    const nextPos = skipWhitespaceAndComments(sql, i);
+    if (nextPos !== i) {
+      i = nextPos;
+      continue;
+    }
+
     const ch = sql[i];
-
-    // Whitespace
-    if (
-      ch === " " ||
-      ch === "\t" ||
-      ch === "\n" ||
-      ch === "\r" ||
-      ch === "\f" ||
-      ch === "\v"
-    ) {
-      i++;
-      continue;
-    }
-
     const next = i + 1 < n ? sql[i + 1] : "";
-
-    // Line comment
-    if (ch === "-" && next === "-") {
-      i += 2;
-      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") {
-        i++;
-      }
-      continue;
-    }
-
-    // Block comment (supports nesting)
-    if (ch === "/" && next === "*") {
-      i += 2;
-      let depth = 1;
-      while (i < n && depth > 0) {
-        if (sql[i] === "/" && i + 1 < n && sql[i + 1] === "*") {
-          depth++;
-          i += 2;
-        } else if (sql[i] === "*" && i + 1 < n && sql[i + 1] === "/") {
-          depth--;
-          i += 2;
-        } else {
-          i++;
-        }
-      }
-      continue;
-    }
 
     let kind: TokKind;
     let val = "";
+    const tokStart = i;
 
     if ((ch === "e" || ch === "E") && next === "'") {
       const prev = i > 0 ? sql[i - 1] : "";
@@ -411,8 +430,12 @@ export function containsLegacyTypeTagSyntax (sql: string): boolean {
       i = skipSingleQuoted(sql, i, false);
     } else if (ch === "\"") {
       const res = readDoubleQuoted(sql, i);
-      kind = "quotedIdent";
-      val = res.value.toUpperCase();
+      if (res.closed) {
+        kind = "quotedIdent";
+        val = res.value.toUpperCase();
+      } else {
+        kind = "other";
+      }
       i = res.end;
     } else if (ch === "$") {
       const tag = matchDollarTag(sql, i);
@@ -443,13 +466,10 @@ export function containsLegacyTypeTagSyntax (sql: string): boolean {
       kind = "rbracket";
       i++;
     } else if (isWordStart(ch)) {
-      const start = i;
-      i++;
-      while (i < n && (isSqlIdentChar(sql[i]) || sql[i] === "$")) {
-        i++;
-      }
+      const w = readWordUpperAt(sql, i);
       kind = "word";
-      val = sql.slice(start, i).toUpperCase();
+      val = w.word;
+      i = w.end;
     } else if (ch >= "0" && ch <= "9") {
       const start = i;
       i++;
@@ -490,7 +510,9 @@ export function containsLegacyTypeTagSyntax (sql: string): boolean {
     if (kind === "lparen" && prevKind === "word" && prevVal === "BOXPLOT") {
       const isNonCall =
         (prevPrevKind === "word" && BOXPLOT_NON_CALL_PREV_KEYWORDS.has(prevPrevVal)) ||
-        prevPrevKind === "dot";
+        prevPrevKind === "dot" ||
+        prevPrevKind === "rparen" ||
+        isBoxplotCTEColumnList(sql, tokStart);
       if (!isNonCall) {
         return true;
       }
@@ -572,11 +594,21 @@ export function isLegacySyntaxBannerDismissed (summary: DeprecatedSyntaxSummary)
     ) {
       return false;
     }
-    return (
+    const isDismissed =
       summary.dashboards <= parsed.dashboards &&
       summary.tasks <= parsed.tasks &&
-      (!summary.initSql || parsed.initSql)
-    );
+      (!summary.initSql || parsed.initSql);
+    if (
+      isDismissed &&
+      (summary.dashboards < parsed.dashboards ||
+        summary.tasks < parsed.tasks ||
+        (!summary.initSql && parsed.initSql))
+    ) {
+      // Ratchet stored high-water mark down as items are migrated so any newly
+      // added legacy item later will re-surface the banner.
+      dismissLegacySyntaxBanner(summary);
+    }
+    return isDismissed;
   } catch {
     return false;
   }

@@ -70,7 +70,7 @@ func Validate(app *core.App) echo.HandlerFunc {
 		redact := !canReadData
 
 		start := time.Now()
-		err := core.ValidateDashboard(app, ctx, req.SQL, core.ValidateOptions{
+		usesLegacy, err := core.ValidateDashboardWithResult(app, ctx, req.SQL, core.ValidateOptions{
 			RedactDataErrors: redact,
 			StaticOnly:       req.StaticOnly || req.DryRun,
 		})
@@ -80,7 +80,7 @@ func Validate(app *core.App) echo.HandlerFunc {
 		}
 
 		var warnings []string
-		if ctx.Err() == nil && !app.NoTypeTagSyntax && core.ContainsLegacyTypeTagSyntax(req.SQL) {
+		if ctx.Err() == nil && !app.NoTypeTagSyntax && (core.ContainsLegacyTypeTagSyntax(req.SQL) || (!redact && usesLegacy)) {
 			warnings = append(warnings, "Deprecated SQL type-tag syntax (::TYPE / BOXPLOT) detected. Migrate to #tag column-name syntax before v1.0 (https://taleshape.com/shaper/docs/dashboard-sql-reference/).")
 		}
 

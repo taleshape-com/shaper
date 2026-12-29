@@ -228,6 +228,7 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 		}
 
 		allowTypeTags := r.app.allowTypeTagSyntax()
+		wasInInactiveTab := len(r.tabStack) > 0 && !r.tabStack[len(r.tabStack)-1].active
 		skipTab, err := shouldSkipInTabStack(r.tabStack, sqlString, allowTypeTags)
 		if err != nil {
 			return err
@@ -235,12 +236,15 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 		if skipTab {
 			continue
 		}
+		if wasInInactiveTab && isSideEffect(r.app, sqlString) {
+			return fmt.Errorf("Error in query %d: side-effect statements cannot open or close tabs", queryIndex+1)
+		}
 
 		if r.hideNextContentSection && !canStartSection(sqlString, allowTypeTags) && !isCSSQuery(sqlString, allowTypeTags) {
 			continue
 		}
 
-		if r.hooks.onBeforeQuery != nil {
+		if !wasInInactiveTab && !r.hideNextContentSection && r.hooks.onBeforeQuery != nil {
 			stop, err := r.hooks.onBeforeQuery(queryIndex, sqlString)
 			if err != nil {
 				return err
@@ -346,12 +350,22 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 		if hasLegacyTypeTagColumns(cols) {
 			r.usesLegacySyntax = true
 		}
-		if err := validateParsedColumns(cols, queryRows); err != nil {
+		normBytes, err := validateParsedColumns(cols, queryRows)
+		if err != nil {
 			return fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+		}
+		if normBytes > 0 {
+			r.totalRenderBytes += normBytes
+			if dashMaxBytes > 0 && r.totalRenderBytes > dashMaxBytes {
+				return fmt.Errorf("%w (%d bytes total across dashboard)", ErrQueryResultTooLarge, dashMaxBytes)
+			}
 		}
 
 		if err := checkTabScannerParity(cols, sqlString, allowTypeTags); err != nil {
 			return fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+		}
+		if wasInInactiveTab && !isTab(cols) && !isTabEnd(cols) {
+			return fmt.Errorf("Error in query %d: query in inactive tab did not produce a valid #tab or #tab.end result", queryIndex+1)
 		}
 
 		if isTabEnd(cols) {
@@ -455,6 +469,16 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 
 		if isHeaderRenderType(rInfo.Type) {
 			r.hideNextContentSection = false
+		}
+		if r.hideNextContentSection {
+			r.nextLabel = ""
+			r.nextSubtitle = ""
+			r.nextTooltip = ""
+			r.nextClass = ""
+			r.nextLink = ""
+			r.nextLinkNewTab = false
+			r.nextMarkLines = []MarkLine{}
+			continue
 		}
 
 		if r.hooks.onRenderQuery != nil {

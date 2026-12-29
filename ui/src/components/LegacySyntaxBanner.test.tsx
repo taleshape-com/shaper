@@ -65,7 +65,7 @@ describe("LegacySyntaxBanner", () => {
     expect(container.textContent).toBe("");
     expect(localStorage.getItem(LEGACY_SYNTAX_DISMISS_STORAGE_KEY)).toBeTruthy();
 
-    // Still dismissed if counts stay the same or decrease
+    // Still dismissed if counts stay the same or decrease (and ratchets stored count down)
     rerender(
       <AppsLegacySyntaxBanner
         summary={{ dashboards: 1, tasks: 0, initSql: false }}
@@ -73,7 +73,19 @@ describe("LegacySyntaxBanner", () => {
     );
     expect(container.textContent).toBe("");
 
-    // Re-surfaces if a new legacy dashboard or init-sql appears
+    // Dismiss at 5, migrate down to 1 (ratchets to 1), then adding a new legacy item (1 -> 2) re-surfaces!
+    rerender(
+      <AppsLegacySyntaxBanner
+        summary={{ dashboards: 5, tasks: 0, initSql: false }}
+      />,
+    );
+    fireEvent.click(getByLabelText("Dismiss deprecation warning"));
+    rerender(
+      <AppsLegacySyntaxBanner
+        summary={{ dashboards: 1, tasks: 0, initSql: false }}
+      />,
+    );
+    expect(container.textContent).toBe("");
     rerender(
       <AppsLegacySyntaxBanner
         summary={{ dashboards: 2, tasks: 0, initSql: false }}

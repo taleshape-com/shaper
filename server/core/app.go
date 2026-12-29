@@ -244,7 +244,11 @@ func New(
 		if _, err := duckDbx.Exec("SET lock_configuration = true"); err != nil {
 			return nil, fmt.Errorf("failed to lock DuckDB configuration: %w", err)
 		}
-	} else if duckDbx != nil {
+	} else if !noTypeTagSyntax {
+		internalDBName = "memory"
+	}
+
+	if duckDBDSN == ":memory:" && duckDbx != nil {
 		if _, err := duckDbx.Exec("SET lock_configuration = true"); err != nil {
 			return nil, fmt.Errorf("failed to lock DuckDB configuration: %w", err)
 		}
@@ -436,17 +440,18 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 		}
 	}
 
+	dbName := ""
 	if !app.NoTypeTagSyntax {
-		dbName, err := initDuckDB(dbx)
+		var err error
+		dbName, err = initDuckDB(dbx)
 		if err != nil {
 			cleanup()
 			return nil, nil, fmt.Errorf("failed to initialize DuckDB: %w", err)
 		}
-		app.InternalDBName = dbName
 	}
 
 	if app.InitSQL != "" {
-		varPrefix, _ := buildVarPrefix(app, nil, nil)
+		varPrefix, _ := buildVarPrefixWithDBName(dbName, nil, nil)
 
 		conn, err := dbx.Conn(ctx)
 		if err != nil {
@@ -809,13 +814,22 @@ func initDuckDB(duckDbx *sqlx.DB) (string, error) {
 	return name, nil
 }
 
+func (app *App) internalDBName() string {
+	if app == nil {
+		return ""
+	}
+	if app.InternalDBName != "" {
+		return app.InternalDBName
+	}
+	if app.DuckDBDSN == ":memory:" && !app.NoTypeTagSyntax {
+		return "memory"
+	}
+	return ""
+}
+
 // buildVarPrefix prepends session state like search_path and variables to SQL queries.
 func buildVarPrefix(app *App, singleVars map[string]string, multiVars map[string][]string) (string, string) {
-	dbName := ""
-	if app != nil {
-		dbName = app.InternalDBName
-	}
-	return buildVarPrefixWithDBName(dbName, singleVars, multiVars)
+	return buildVarPrefixWithDBName(app.internalDBName(), singleVars, multiVars)
 }
 
 func buildVarPrefixWithDBName(dbName string, singleVars map[string]string, multiVars map[string][]string) (string, string) {

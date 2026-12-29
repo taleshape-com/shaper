@@ -224,6 +224,22 @@ func estimateStackBytes(stack []any, total int64, budget int64) (int64, bool) {
 					total += 16
 					stack = append(stack, k, item)
 				}
+			case duckdb.OrderedMap:
+				keys := val.Keys()
+				vals := val.Values()
+				total += 16 + int64(len(keys))*16
+				stack = append(stack, keys...)
+				stack = append(stack, vals...)
+			case *duckdb.OrderedMap:
+				if val == nil {
+					total += 8
+				} else {
+					keys := val.Keys()
+					vals := val.Values()
+					total += 16 + int64(len(keys))*16
+					stack = append(stack, keys...)
+					stack = append(stack, vals...)
+				}
 			default:
 				total += int64(len(fmt.Sprint(val))) + 16
 			}

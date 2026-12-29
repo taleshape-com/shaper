@@ -54,7 +54,7 @@ func getScheduleColumn(app *App, columns []*sql.ColumnType, rows Rows) ([]parsed
 		}
 		return parsedCols, scheduleType, false, nil
 	}
-	if err := validateParsedColumns(parsedCols, rows); err != nil {
+	if _, err := validateParsedColumns(parsedCols, rows); err != nil {
 		return nil, "", false, err
 	}
 	return parsedCols, scheduleType, true, nil

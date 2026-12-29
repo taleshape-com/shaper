@@ -72,7 +72,7 @@ const PieChart = (props: PieChartProps) => {
     const cleanOtherLabel = toSingleLine(otherLabel);
 
     const categories = cleanData.map((d) => d.name);
-    const colorsByCategory: Record<string, string> = {};
+    const colorsByCategory: Record<string, string> = Object.create(null);
     cleanData.forEach((d) => {
       if (d.color) colorsByCategory[d.name] = d.color;
     });

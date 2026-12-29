@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"shaper/server/util"
 	"strings"
 
 	"github.com/jmoiron/sqlx"
@@ -47,6 +48,7 @@ var (
 	quotedCatalogObjRegex   = regexp.MustCompile(`(?is)(\b(?:Catalog|Schema|Table|Column|View|Function|Macro|Type|Sequence)\s+")(.+)("\s+(?:does not exist|already exists|not found|is not|cannot be))`)
 	configParamRegex        = regexp.MustCompile(`(?is)(\bunrecognized configuration parameter\s+")(.+)("(?:\s|$))`)
 	structTypeRegex         = regexp.MustCompile(`(?i)\bSTRUCT\s*\(`)
+	columnTagInErrorRegex   = regexp.MustCompile(`#[a-z][a-z0-9.-]*`)
 )
 
 // dynamicCatalogLookupFunctions lists DuckDB functions that resolve a runtime
@@ -84,15 +86,23 @@ func usesDynamicCatalogLookup(sqlString string) bool {
 //     data-dependent errors, passing any failure through a fail-closed sanitizer
 //     so actual cell values can never appear in the returned error message.
 func ValidateDashboard(app *App, ctx context.Context, content string, opts ValidateOptions) error {
+	_, err := ValidateDashboardWithResult(app, ctx, content, opts)
+	return err
+}
+
+// ValidateDashboardWithResult validates a Shaper dashboard SQL document and also
+// reports whether runtime execution detected legacy SQL type-tag syntax (e.g. via
+// DuckDB views or macros).
+func ValidateDashboardWithResult(app *App, ctx context.Context, content string, opts ValidateOptions) (bool, error) {
 	if app.NoCustomSQL {
-		return fmt.Errorf("custom SQL is disabled")
+		return false, fmt.Errorf("custom SQL is disabled")
 	}
 	if !opts.RedactDataErrors && !opts.StaticOnly {
-		_, err := QueryDashboard(app, ctx, DashboardQuery{
+		res, err := QueryDashboard(app, ctx, DashboardQuery{
 			Content: content,
 			ID:      "validate",
 		}, nil, nil)
-		return err
+		return res.UsesLegacySyntax, err
 	}
 
 	taintedByPivot := false
@@ -171,6 +181,9 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 						msg: fmt.Sprintf("Error in query %d: failed cleaning up query variables", queryNum),
 					}
 				}
+				if staticErr := validateStaticOnlyProjections(queryNum, sqlString); staticErr != nil {
+					return nil, nil, staticErr
+				}
 				return Rows{}, nil, nil
 			}
 
@@ -215,22 +228,65 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 		}
 	}
 
-	_, err := queryDashboardWithOptions(app, ctx, DashboardQuery{
+	res, err := queryDashboardWithOptions(app, ctx, DashboardQuery{
 		Content: content,
 		ID:      "validate",
 	}, nil, nil, makeRunner)
 	if err == nil {
-		return nil
+		return res.UsesLegacySyntax, nil
 	}
 
 	var safeErr *safeValidationError
 	if errors.As(err, &safeErr) {
-		return errors.New(safeErr.msg)
+		return res.UsesLegacySyntax, errors.New(safeErr.msg)
 	}
 	if !opts.RedactDataErrors {
-		return err
+		return res.UsesLegacySyntax, err
 	}
-	return sanitizePostQueryError(err, content, taintedByPivot || taintedByDynamicLookup)
+	return res.UsesLegacySyntax, sanitizePostQueryError(err, content, taintedByPivot || taintedByDynamicLookup)
+}
+
+func validateStaticOnlyProjections(queryNum int, sqlString string) error {
+	projs := extractTopLevelSelectProjections(sqlString)
+	if len(projs) == 0 {
+		return nil
+	}
+	hasDownloadPDF := false
+	var idIndices []int
+	for idx, p := range projs {
+		if !p.has || !strings.HasPrefix(p.alias, "#") {
+			continue
+		}
+		canon, _, _, displayName, isTag, err := parseColumnTagName(p.alias)
+		if err != nil {
+			return fmt.Errorf("Error in query %d: %w", queryNum, err)
+		}
+		if !isTag {
+			continue
+		}
+		switch canon {
+		case "DROPDOWN", "DROPDOWN_MULTI", "DATEPICKER", "DATEPICKER_FROM", "DATEPICKER_TO", "INPUT":
+			if !util.IsValidVariableName(displayName) {
+				return fmt.Errorf("Error in query %d: invalid variable name %q: must match [a-zA-Z_][a-zA-Z0-9_]* (max 64 chars)", queryNum, displayName)
+			}
+		case "TAB":
+			if displayName != "" && !util.IsValidVariableName(displayName) {
+				return fmt.Errorf("Error in query %d: invalid variable name %q: must match [a-zA-Z_][a-zA-Z0-9_]* (max 64 chars)", queryNum, displayName)
+			}
+		case "DOWNLOAD_PDF":
+			hasDownloadPDF = true
+		case "ID":
+			idIndices = append(idIndices, idx)
+		}
+	}
+	if hasDownloadPDF && len(idIndices) > 0 {
+		for _, idIdx := range idIndices {
+			if _, err := extractStaticDownloadPDFID(sqlString, idIdx, len(projs)); err != nil {
+				return fmt.Errorf("Error in query %d: %w", queryNum, err)
+			}
+		}
+	}
+	return nil
 }
 
 func containsPivotKeyword(sqlString string) bool {
@@ -536,17 +592,14 @@ func sanitizePostQueryError(err error, sqlContent string, tainted bool) error {
 		"#tab queries must declare",
 		"#tab.end must be written",
 		"#tab.end follows a query that may produce",
+		"side-effect statements cannot open or close tabs",
+		"query in inactive tab did not produce a valid #tab or #tab.end result",
 		"missing TAB column",
 		"missing value column",
 		"missing datepicker column",
 		"missing DATEPICKER_FROM column",
 		"missing DATEPICKER_TO column",
 		"missing hint column",
-		"invalid column tag",
-		"column tag #",
-		"incompatible type for column tag ",
-		"incompatible value for column tag ",
-		"invalid #boxplot",
 		"unclosed ",
 		"unterminated ",
 		ErrQueryTimeout.Error(),
@@ -558,9 +611,42 @@ func sanitizePostQueryError(err error, sqlContent string, tainted bool) error {
 		}
 	}
 
-	// Safe mixed-syntax conflict error: "column N cannot combine type-tag syntax (...) with column-name tag syntax (#...)"
+	// Collapse runtime #boxplot cell validation details so cell shapes/fields never leak.
+	if strings.HasPrefix(inner, "invalid #boxplot") {
+		return fmt.Errorf("%sinvalid #boxplot value (details redacted)", queryPrefix)
+	}
+
+	// Collapse runtime column-tag value errors; only keep #tag name if untainted & literal.
+	if strings.HasPrefix(inner, "incompatible value for column tag ") {
+		if !tainted {
+			if tag := columnTagInErrorRegex.FindString(inner); tag != "" && sqlHasLiteralColumnTag(sqlContent, tag) {
+				return fmt.Errorf("%sincompatible value for column tag %s (details redacted)", queryPrefix, tag)
+			}
+		}
+		return fmt.Errorf("%sincompatible value for column tag (details redacted)", queryPrefix)
+	}
+
+	// Structural column-tag errors: only pass through when untainted and the #tag
+	// appears as a literal top-level SELECT projection alias in sqlContent.
+	if strings.HasPrefix(inner, "invalid column tag") ||
+		strings.HasPrefix(inner, "column tag #") ||
+		strings.HasPrefix(inner, "incompatible type for column tag ") ||
+		strings.HasPrefix(inner, "invalid modifier combination on column tag ") {
+		if !tainted {
+			if strings.HasPrefix(inner, "invalid column tag syntax:") {
+				return err
+			}
+			if tag := columnTagInErrorRegex.FindString(inner); tag != "" && sqlHasLiteralColumnTag(sqlContent, tag) {
+				return err
+			}
+		}
+		return fmt.Errorf("%sinvalid or incompatible column tag (details redacted)", queryPrefix)
+	}
+
+	// Mixed-syntax conflict error: strip column index N so table column counts or
+	// PIVOT column positions are never disclosed under RedactDataErrors.
 	if strings.HasPrefix(inner, "column ") && strings.Contains(inner, "cannot combine type-tag syntax") {
-		return err
+		return fmt.Errorf("%scolumn cannot combine type-tag syntax with column-name tag syntax", queryPrefix)
 	}
 
 	// Duplicate modifier errors: redact details when tainted by PIVOT/dynamic lookup.

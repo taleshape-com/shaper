@@ -88,6 +88,33 @@ func TestValidateDeprecationWarnings(t *testing.T) {
 		resp := doValidate(`SELECT 'Hello'::SECTION;`)
 		assert.Empty(t, resp.Warnings)
 	})
+
+	t.Run("warns on indirect legacy view for data readers but not redacted callers", func(t *testing.T) {
+		_, err := ddb.Exec(`CREATE OR REPLACE VIEW v_legacy_warn AS SELECT 'A'::XAXIS AS x, 10::BARCHART AS y;`)
+		require.NoError(t, err)
+
+		reqBody, err := json.Marshal(ValidateRequest{Type: "dashboard", SQL: `SELECT * FROM v_legacy_warn;`})
+		require.NoError(t, err)
+
+		// Redacted caller (nil actor -> redact = true): no view-metadata warning leak
+		redactedResp := doValidate(`SELECT * FROM v_legacy_warn;`)
+		assert.True(t, redactedResp.Valid)
+		assert.Empty(t, redactedResp.Warnings)
+
+		// Authenticated unscoped user (CanReadData = true -> redact = false): gets runtime warning
+		req := httptest.NewRequest(http.MethodPost, "/api/validate", bytes.NewReader(reqBody))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req = req.WithContext(core.ContextWithActor(req.Context(), &core.Actor{Type: core.ActorUser, ID: "u1"}))
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+		require.NoError(t, Validate(app)(c))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var fullResp ValidateResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &fullResp))
+		assert.True(t, fullResp.Valid)
+		require.Len(t, fullResp.Warnings, 1)
+	})
 }
 
 func TestGetDashboardHidesUsesLegacySyntaxOnScopedTokens(t *testing.T) {
@@ -196,4 +223,8 @@ func TestListAppsHandlerGatesDeprecatedSummary(t *testing.T) {
 	// Scoped API key does NOT receive instance-wide summary (including initSql)
 	apiKeyResp := callList("/api/apps?include_deprecated_summary=true", &core.Actor{Type: core.ActorAPIKey, ID: "k1"})
 	assert.Nil(t, apiKeyResp.DeprecatedSyntax)
+
+	// Nil actor fails closed and omits summary
+	nilActorResp := callList("/api/apps?include_deprecated_summary=true", nil)
+	assert.Nil(t, nilActorResp.DeprecatedSyntax)
 }

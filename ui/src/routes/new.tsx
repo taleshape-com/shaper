@@ -265,13 +265,8 @@ function NewDashboard () {
       setUnsetVariables([]);
       setPreviewLegacyQuery(null);
       setLastRunTaskQuery(null);
-
-      // Auto-run dashboard when switching to it
-      if (type === "dashboard") {
-        setTimeout(() => previewDashboard(), 0);
-      }
     },
-    [previewDashboard],
+    [],
   );
 
   const handleQueryChange = (value: string | undefined) => {

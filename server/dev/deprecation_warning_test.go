@@ -75,3 +75,7 @@ func TestValidateResponseWarningsUnmarshal(t *testing.T) {
 	assert.Equal(t, int64(12), resp.Duration)
 	assert.Equal(t, []string{"Deprecated SQL type-tag syntax detected."}, resp.Warnings)
 }
+
+func TestSanitizeTerminalOutput(t *testing.T) {
+	assert.Equal(t, "ok\n\tline?bell?[31mred", sanitizeTerminalOutput("ok\n\tline\x07bell\x1b[31mred"))
+}

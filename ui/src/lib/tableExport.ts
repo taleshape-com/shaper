@@ -236,8 +236,9 @@ export function generateTableCSV (
   headers: Column[],
   data: TableCellValue[][],
 ): string {
+  const headerNames = buildUniqueColumnKeys(headers);
   const rows = [
-    headers.map((h) => escapeCSV(h.name)),
+    headerNames.map((name) => escapeCSV(name)),
     ...data.map((row) =>
       headers.map((h, i) => {
         const { text, isNumericLiteral } = serializeValueForCSV(row[i], h);
@@ -248,18 +249,32 @@ export function generateTableCSV (
   return rows.map((row) => row.join(",")).join("\n") + "\n";
 }
 
+function defaultColumnHeaderName (h: Column, idx: number): string {
+  if (h.name !== "") {
+    return h.name;
+  }
+  if (h.tag === "trend") {
+    return "trend";
+  }
+  if (h.type === "percent") {
+    return "percent";
+  }
+  return `column_${idx + 1}`;
+}
+
 function buildUniqueColumnKeys (headers: Column[]): string[] {
   const used = new Set<string>();
   const nextSuffix = new Map<string, number>();
-  return headers.map((h) => {
-    let key = h.name;
+  return headers.map((h, idx) => {
+    const base = defaultColumnHeaderName(h, idx);
+    let key = base;
     if (used.has(key)) {
-      let suffix = nextSuffix.get(h.name) ?? 2;
-      while (used.has(`${h.name}_${suffix}`)) {
+      let suffix = nextSuffix.get(base) ?? 2;
+      while (used.has(`${base}_${suffix}`)) {
         suffix++;
       }
-      key = `${h.name}_${suffix}`;
-      nextSuffix.set(h.name, suffix + 1);
+      key = `${base}_${suffix}`;
+      nextSuffix.set(base, suffix + 1);
     }
     used.add(key);
     return key;

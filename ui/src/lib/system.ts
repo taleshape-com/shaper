@@ -61,8 +61,8 @@ export const fetchSystemConfig = async () => {
   if (!response.ok) {
     throw new Error("Failed to fetch system config");
   }
-  const data = await response.json() as ISystemConfig;
-  if (typeof data !== "object" || data === null) {
+  const data: unknown = await response.json();
+  if (!isValidSystemConfig(data)) {
     throw new Error("Invalid system config format");
   }
   systemConfig = data;
