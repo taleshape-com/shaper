@@ -436,7 +436,7 @@ func resolveNextTaskRun(app *App, ctx context.Context, taskID string, content st
 			return nil, "init"
 		}
 		if runResult.NextRunAt > 0 {
-			t := time.UnixMilli(runResult.NextRunAt)
+			t := time.UnixMilli(runResult.NextRunAt).UTC()
 			return &t, runResult.ScheduleType
 		}
 		// Schedule query ran and returned NULL / no next run

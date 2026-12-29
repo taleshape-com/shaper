@@ -643,9 +643,8 @@ func unquoteSQLToken(raw string, kind util.SQLQuoteKind) string {
 		}
 	case util.SQLQuoteSingle:
 		isEscape := len(raw) >= 3 && (raw[0] == 'E' || raw[0] == 'e') && raw[1] == '\'' && raw[len(raw)-1] == '\''
-		body := raw
 		if isEscape {
-			body = raw[2 : len(raw)-1]
+			body := raw[2 : len(raw)-1]
 			var sb strings.Builder
 			sb.Grow(len(body))
 			for i := 0; i < len(body); i++ {

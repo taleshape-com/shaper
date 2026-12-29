@@ -868,18 +868,10 @@ func (app *App) executeClaimedTask(ctx context.Context, taskID, leaseToken strin
 		app.Logger.WithGroup("tasks").Error("Error running task", slog.String("task", taskID), slog.Any("error", err))
 	}
 
-	var nextRunAt *time.Time
-	scheduleType := runResult.ScheduleType
-	if scheduleType == "" {
-		scheduleType = "single"
-	}
-	if runResult.NextRunAt == -1 {
-		scheduleType = "init"
-	} else if runResult.NextRunAt > 0 {
-		t := time.UnixMilli(runResult.NextRunAt).UTC()
-		nextRunAt = &t
-	} else if err != nil {
-		// RunTask failed before a schedule was determined. Retry later instead of silently de-scheduling.
+	nextRunAt, scheduleType := resolveNextTaskRun(app, taskCtx, taskID, task.Content, runResult)
+	if nextRunAt == nil && scheduleType != "init" && err != nil {
+		// RunTask failed before a schedule was determined and fallback resolution found none.
+		// Retry later instead of silently de-scheduling.
 		t := time.Now().UTC().Add(dbTaskErrorRetryDelay)
 		nextRunAt = &t
 	}

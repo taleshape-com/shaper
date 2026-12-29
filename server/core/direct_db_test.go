@@ -540,12 +540,19 @@ func TestScheduleProbeInitToSingleDesyncRejected(t *testing.T) {
 	app := setupDirectSQLiteApp(t)
 	ctx := ContextWithActor(context.Background(), &Actor{Type: ActorTask})
 
-	// Probed as 'init' because getNextTaskRun skips SET VARIABLE, then tries to switch to a timestamp schedule at runtime.
+	// 1. With session-local setup execution in getNextTaskRun (#547), SET VARIABLE is evaluated
+	// during probing so the schedule resolves to 'single' (not 'init').
 	content := `
 		SET VARIABLE dyn_sched = 'single';
 		SELECT CASE WHEN getvariable('dyn_sched') IS NULL THEN 'init'::SCHEDULE ELSE '2099-01-01 00:00:00'::TIMESTAMP::SCHEDULE END;
 	`
-	res, err := RunTask(app, ctx, content)
+	_, schedType, err := getNextTaskRun(app, ctx, content)
+	require.NoError(t, err)
+	assert.Equal(t, "single", schedType)
+
+	// 2. Defense-in-depth: if a task was validated under "init" and dynamically evaluates to a
+	// non-init schedule at runtime, executeTaskOnDB must still reject execution.
+	res, err := runTaskValidated(app, ctx, "SELECT '2099-01-01 00:00:00'::TIMESTAMP::SCHEDULE;", "init")
 	require.NoError(t, err)
 	assert.False(t, res.Success, "runtime switch from init to non-init schedule must fail execution")
 }
