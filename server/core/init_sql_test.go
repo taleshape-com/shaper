@@ -90,6 +90,7 @@ func TestInitSQLConfigurationOption(t *testing.T) {
 		"",
 		"",
 		"",
+		false,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, app)
@@ -171,6 +172,7 @@ func TestInitSQLConfigurationOptionMemoryMode(t *testing.T) {
 		"",
 		"",
 		"",
+		false,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, app)
@@ -260,6 +262,7 @@ func TestNewAdminEmailValidation(t *testing.T) {
 			"",
 			"",
 			"",
+			false,
 		)
 	}
 
@@ -364,6 +367,7 @@ func TestNewAPITokenValidation(t *testing.T) {
 			"",
 			"",
 			"",
+			false,
 		)
 	}
 
@@ -431,7 +435,7 @@ func TestNewPgSessionVarsPrefixValidation(t *testing.T) {
 			"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 			"tasks-stream", "shaper.tasks.", "task-consumer",
 			"results-stream", "shaper.task-results.", 0, "broadcast",
-			"", "", "", "", "", false, prefix, "", "",
+			"", "", "", "", "", false, prefix, "", "", false,
 		)
 	}
 
@@ -471,7 +475,7 @@ func TestNewAllowedSQLFunctionsParsingAndWarning(t *testing.T) {
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
 		"results-stream", "shaper.task-results.", 0, "broadcast",
-		"", "", "", "", "", false, "", " Query , , postgres_query ", "",
+		"", "", "", "", "", false, "", " Query , , postgres_query ", "", false,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"query", "postgres_query"}, app.AllowedSQLFunctions)
@@ -502,7 +506,7 @@ func TestNewBlockedDuckDBFunctionsParsing(t *testing.T) {
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
 		"results-stream", "shaper.task-results.", 0, "broadcast",
-		"", "", "", "", "", false, "", "", " Query_Table , read_text ",
+		"", "", "", "", "", false, "", "", " Query_Table , read_text ", false,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"query_table", "read_text"}, app.BlockedDuckDBFunctions)
@@ -521,7 +525,7 @@ func TestNewBlockedDuckDBFunctionsParsing(t *testing.T) {
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
 		"results-stream", "shaper.task-results.", 0, "broadcast",
-		"", "", "", "", "", false, "", "", "bad-func!",
+		"", "", "", "", "", false, "", "", "bad-func!", false,
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid --blocked-duckdb-functions")
@@ -547,7 +551,7 @@ func TestNewNoCustomSQLImpliesNoEdit(t *testing.T) {
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
 		"results-stream", "shaper.task-results.", 0, "broadcast",
-		"", "", "", "", "", false, "", "", "",
+		"", "", "", "", "", false, "", "", "", false,
 	)
 	require.NoError(t, err)
 	assert.True(t, app.NoCustomSQL)

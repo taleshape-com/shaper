@@ -554,14 +554,34 @@ func parseStaticIDProjection(expr string) (string, bool) {
 	}
 
 	// Strip optional trailing column alias (`... AS <ident|'alias'>` or `... <ident>`).
+	var alias string
+	hasAlias := false
 	if len(tokens) >= 2 && (isIdentToken(tokens[len(tokens)-1]) || tokens[len(tokens)-1].kind == idTokString) &&
 		tokens[len(tokens)-2].kind == idTokWord && strings.EqualFold(tokens[len(tokens)-2].val, "AS") {
+		alias = tokens[len(tokens)-1].val
+		hasAlias = true
 		tokens = tokens[:len(tokens)-2]
 	} else if len(tokens) >= 2 && isIdentToken(tokens[len(tokens)-1]) {
-		if tokens[len(tokens)-2].kind == idTokRParen {
+		if tokens[len(tokens)-2].kind == idTokRParen || tokens[len(tokens)-2].kind == idTokString {
+			alias = tokens[len(tokens)-1].val
+			hasAlias = true
 			tokens = tokens[:len(tokens)-1]
 		} else if len(tokens) >= 3 && isIDTypeToken(tokens[len(tokens)-2]) && tokens[len(tokens)-3].kind == idTokDoubleColon {
+			alias = tokens[len(tokens)-1].val
+			hasAlias = true
 			tokens = tokens[:len(tokens)-1]
+		}
+	}
+
+	if hasAlias {
+		canon, _, _, _, isTag, err := parseColumnTagName(alias)
+		if err == nil && isTag && canon == "ID" {
+			// Column-name tag syntax: `'abc' AS "#id"` (optionally parenthesized).
+			inner := unwrapTokenParens(tokens)
+			if len(inner) == 1 && inner[0].kind == idTokString {
+				return inner[0].val, true
+			}
+			return "", false
 		}
 	}
 

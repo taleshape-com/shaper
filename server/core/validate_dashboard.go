@@ -230,7 +230,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 	if !opts.RedactDataErrors {
 		return err
 	}
-	return sanitizePostQueryError(err)
+	return sanitizePostQueryError(err, content)
 }
 
 func containsPivotKeyword(sqlString string) bool {
@@ -510,12 +510,23 @@ func sanitizeRuntimeError(queryNum int, err error) string {
 // query execution (e.g. SQL splitting, allow-list checks, tab/dropdown/axis
 // processing), ensuring cell values embedded in Shaper's Go error messages are
 // never returned verbatim.
-func sanitizePostQueryError(err error) error {
+func sanitizePostQueryError(err error, sqlContent string) error {
 	if errors.Is(err, ErrDynamicDownloadPDFID) {
 		return err
 	}
 
 	msg := strings.TrimSpace(err.Error())
+
+	// Unwrap optional "Error in query N: " prefix so structural Shaper tag/type
+	// validation errors pass through cleanly while still redacting dynamic PIVOT names.
+	queryPrefix := ""
+	inner := msg
+	if strings.HasPrefix(msg, "Error in query ") {
+		if idx := strings.Index(msg, ": "); idx > 0 {
+			queryPrefix = msg[:idx+2]
+			inner = msg[idx+2:]
+		}
+	}
 
 	// Pre-execution / purely structural Shaper errors (never contain row values).
 	safePrefixes := []string{
@@ -529,15 +540,38 @@ func sanitizePostQueryError(err error) error {
 		"missing DATEPICKER_TO column",
 		"missing hint column",
 		"invalid variable name ",
+		"invalid column tag",
+		"duplicate modifier ",
+		"column tag #",
+		"incompatible type for column tag ",
+		"incompatible value for column tag ",
+		"invalid #boxplot",
 		"unclosed ",
 		"unterminated ",
 		ErrQueryTimeout.Error(),
 		ErrQueryResultTooLarge.Error(),
 	}
 	for _, p := range safePrefixes {
-		if strings.HasPrefix(msg, p) {
+		if strings.HasPrefix(msg, p) || strings.HasPrefix(inner, p) {
 			return err
 		}
+	}
+
+	// Safe mixed-syntax conflict error: "column N cannot combine type-tag syntax (...) with column-name tag syntax (#...)"
+	if strings.HasPrefix(inner, "column ") && strings.Contains(inner, "cannot combine type-tag syntax") {
+		return err
+	}
+
+	// Unknown column tag errors: preserve the tag name only when it appears literally
+	// in the submitted SQL (so user typos get helpful messages while dynamic PIVOT
+	// column names cannot leak data values).
+	const unknownTagPrefix = "unknown column tag #"
+	if strings.HasPrefix(inner, unknownTagPrefix) {
+		tagName := strings.TrimSpace(strings.TrimPrefix(inner, unknownTagPrefix))
+		if tagName != "" && strings.Contains(sqlContent, "#"+tagName) {
+			return err
+		}
+		return fmt.Errorf("%sunknown column tag (name redacted)", queryPrefix)
 	}
 
 	if strings.HasPrefix(msg, "unsupported type: ") {

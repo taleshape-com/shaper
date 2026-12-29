@@ -44,12 +44,13 @@ const DashboardLineChart = ({
   const categories = new Set<string>();
   const colorsByCategory = {} as Record<string, string>;
   const nonCategoryColors = new Set<string>();
-  const defaultCategory = toSingleLine(valueAxisName);
+  const defaultCategory = toSingleLine(valueAxisName) || "__shaper_value";
   if (categoryIndex === -1) {
     categories.add(defaultCategory);
   }
   const indexAxisIndex = headers.findIndex((c) => c.tag === "index");
   const indexAxisHeader = headers[indexAxisIndex];
+  const indexKey = "__shaper_index";
   // TODO: With ECharts there should be a nicer way to show extra columns in the tooltip without aggregating them before.
   const extraDataByIndexAxis: Record<string, Record<string, Record<string, [any, Column["type"]]>>> = {};
   const dataByIndexAxis = new Map<string | number, Record<string, string | number>>();
@@ -63,7 +64,7 @@ const DashboardLineChart = ({
     }
     if (!dataByIndexAxis.get(key)) {
       dataByIndexAxis.set(key, {
-        [indexAxisHeader.name]:
+        [indexKey]:
           isTimeType(indexAxisHeader.type) ?
             (new Date(key)).getTime() : key,
       });
@@ -137,7 +138,7 @@ const DashboardLineChart = ({
       subtitle={subtitle}
       data={Array.from(dataByIndexAxis.values())}
       extraDataByIndexAxis={extraDataByIndexAxis}
-      index={indexAxisHeader.name}
+      index={indexKey}
       indexType={indexType}
       valueType={valueAxisHeader.type}
       categories={Array.from(categories)}

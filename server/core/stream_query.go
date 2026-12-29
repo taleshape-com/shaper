@@ -29,12 +29,28 @@ const EXCEL_INTERVAL_FORMAT = "[h]:mm:ss"
 
 var excludedTypesRegex = regexp.MustCompile(`\b(LABEL|SUBTITLE|TOOLTIP|CLASS|LINK|LINK_NEWTAB|SECTION|TAB|TAB_END|XLINE|YLINE|DROPDOWN|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|PLACEHOLDER|INPUT|RELOAD|HEADER_IMAGE|FOOTER_LINK|CSS)\b`)
 
+var excludedQuotedTags = []string{
+	"LABEL", "SUBTITLE", "TOOLTIP", "CLASS", "LINK", "LINK_NEWTAB",
+	"SECTION", "TAB", "TAB_END", "XLINE", "YLINE",
+	"DROPDOWN", "DROPDOWN_MULTI",
+	"DOWNLOAD_CSV", "DOWNLOAD_XLSX", "DOWNLOAD_JSON", "DOWNLOAD_PDF",
+	"DATEPICKER", "DATEPICKER_FROM", "DATEPICKER_TO",
+	"PLACEHOLDER", "INPUT", "RELOAD", "HEADER_IMAGE", "FOOTER_LINK", "CSS",
+}
+
+func isExcludedDownloadSQL(sqlString string) bool {
+	if hasQuotedTag(sqlString, excludedQuotedTags...) {
+		return true
+	}
+	return excludedTypesRegex.MatchString(strings.ToUpper(sqlString))
+}
+
 func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, error) {
 	upperType := "DOWNLOAD_" + strings.ToUpper(downloadType)
 	foundIndex := -1
 	count := 0
 	for i, s := range sqls {
-		if strings.Contains(strings.ToUpper(s), upperType) {
+		if hasQuotedTag(s, upperType) || strings.Contains(strings.ToUpper(s), upperType) {
 			foundIndex = i
 			count++
 		}
@@ -49,8 +65,7 @@ func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, 
 		if isSideEffect(app, s) {
 			continue
 		}
-		upper := strings.ToUpper(s)
-		if !excludedTypesRegex.MatchString(upper) {
+		if !isExcludedDownloadSQL(s) {
 			foundIndex = i
 			count++
 		}
@@ -92,7 +107,7 @@ func prepareDownloadQuery(
 		}
 		if nonEmptyCount == 1 {
 			onlySQL := strings.TrimSpace(sqls[singleIdx])
-			if !isSideEffect(app, onlySQL) && !excludedTypesRegex.MatchString(strings.ToUpper(onlySQL)) {
+			if !isSideEffect(app, onlySQL) && !isExcludedDownloadSQL(onlySQL) {
 				queryID = singleIdx
 			}
 		}
@@ -147,13 +162,15 @@ func prepareDownloadQuery(
 				// Control queries (TAB, DROPDOWN, DROPDOWN_MULTI) need their full option rows;
 				// content queries only need column types (and at most 1 row for metadata checks)
 				// during discovery so large downloadable queries are not rejected by render limits.
-				needsAllRows := isTab(colTypes)
-				if !needsAllRows {
-					for _, ct := range colTypes {
-						dt := ct.DatabaseTypeName()
-						if dt == "DROPDOWN" || dt == "DROPDOWN_MULTI" {
-							needsAllRows = true
-							break
+				needsAllRows := false
+				if parsedCols, parseErr := parseColumns(colTypes, app.allowTypeTagSyntax()); parseErr == nil {
+					needsAllRows = isTab(parsedCols)
+					if !needsAllRows {
+						for _, pc := range parsedCols {
+							if pc.Canonical == "DROPDOWN" || pc.Canonical == "DROPDOWN_MULTI" {
+								needsAllRows = true
+								break
+							}
 						}
 					}
 				}
@@ -183,13 +200,13 @@ func prepareDownloadQuery(
 				}
 				pendingDownloadType = ""
 			},
-			onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			onRenderQuery: func(queryIndex int, _ string, cols []parsedColumn, queryRows Rows, rInfo renderInfo) (bool, error) {
 				if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
 					pendingDownloadType = rInfo.Download
 				} else if !isHeaderRenderType(rInfo.Type) {
 					activeContentQueries = append(activeContentQueries, queryIndex)
 				}
-				_, err := discExec.collectVarsForQuery(colTypes, queryRows, rInfo)
+				_, err := discExec.collectVarsForQuery(cols, queryRows, rInfo)
 				return false, err
 			},
 		}
@@ -244,8 +261,8 @@ func prepareDownloadQuery(
 			}
 			return false, nil
 		},
-		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
-			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
+		onRenderQuery: func(_ int, _ string, cols []parsedColumn, queryRows Rows, rInfo renderInfo) (bool, error) {
+			_, err := exec.collectVarsForQuery(cols, queryRows, rInfo)
 			return false, err
 		},
 	}
@@ -443,10 +460,13 @@ func streamSQLToJSONWithConn(
 	}
 	defer rows.Close()
 
-	// Get column names
+	// Get column names (stripping any Shaper #tag...: prefixes)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
+	}
+	for i, col := range columns {
+		columns[i] = stripColumnTagDisplayName(col)
 	}
 
 	lw := &limitedWriter{w: writer, max: maxBytes}
@@ -538,6 +558,8 @@ func jsonValue(value any) any {
 		return string(v)
 	case duckdb.Interval:
 		return intervalToString(v)
+	case duckdb.Decimal:
+		return v.Float64()
 	case duckdb.Union:
 		return jsonValue(v.Value)
 	case []any:
@@ -594,10 +616,13 @@ func StreamSQLToCSVWithConn(
 	}
 	defer rows.Close()
 
-	// Get column names
+	// Get column names (stripping any Shaper #tag...: prefixes)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
+	}
+	for i, col := range columns {
+		columns[i] = stripColumnTagDisplayName(col)
 	}
 
 	lw := &limitedWriter{w: writer, max: maxBytes}
@@ -762,10 +787,13 @@ func StreamQueryXLSX(
 	}
 	defer rows.Close()
 
-	// Get column names
+	// Get column names (stripping any Shaper #tag...: prefixes)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
+	}
+	for i, col := range columns {
+		columns[i] = stripColumnTagDisplayName(col)
 	}
 
 	// Initialize maxWidths slice to track maximum width for each column
@@ -1039,8 +1067,8 @@ func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []s
 
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
-		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
-			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
+		onRenderQuery: func(_ int, _ string, cols []parsedColumn, queryRows Rows, rInfo renderInfo) (bool, error) {
+			_, err := exec.collectVarsForQuery(cols, queryRows, rInfo)
 			return false, err
 		},
 	}

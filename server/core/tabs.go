@@ -3,7 +3,6 @@
 package core
 
 import (
-	"database/sql"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -124,18 +123,27 @@ func isIdentChar(c byte) bool {
 }
 
 func isTabQuery(sqlString string) bool {
+	if hasQuotedTag(sqlString, "TAB") {
+		return true
+	}
 	return isTabRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
 func isTabEndQuery(sqlString string) bool {
+	if hasQuotedTag(sqlString, "TAB_END") {
+		return true
+	}
 	return isTabEndRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
-// extractTabVarNameFromSQL inspects a ::TAB SQL statement before execution to
+// extractTabVarNameFromSQL inspects a TAB SQL statement before execution to
 // determine its lowercased variable name (defaulting to DefaultTabVarName).
-// This is used while skipping an inactive outer tab so nested ::TAB queries
+// This is used while skipping an inactive outer tab so nested TAB queries
 // (which may reference skipped temp tables) are not executed.
 func extractTabVarNameFromSQL(sqlString string) string {
+	if varName, ok := extractQuotedTabVarName(sqlString); ok {
+		return varName
+	}
 	stripped := stripSQLQuotes(sqlString, true)
 	m := tabAliasInSQLRegex.FindStringSubmatch(stripped)
 	if len(m) >= 3 {
@@ -152,7 +160,7 @@ func extractTabVarNameFromSQL(sqlString string) string {
 	return DefaultTabVarName
 }
 
-func isTab(columns []*sql.ColumnType) bool {
+func isTab(columns []parsedColumn) bool {
 	if len(columns) == 0 {
 		return false
 	}
@@ -162,27 +170,27 @@ func isTab(columns []*sql.ColumnType) bool {
 	hasTooltip := false
 	hasClass := false
 	for _, c := range columns {
-		if isTag(c, "TAB") {
+		if isParsedTag(c, "TAB") {
 			if hasTab {
 				return false
 			}
 			hasTab = true
-		} else if isTag(c, "LABEL") {
+		} else if isParsedTag(c, "LABEL") {
 			if hasLabel {
 				return false
 			}
 			hasLabel = true
-		} else if isTag(c, "HINT") {
+		} else if isParsedTag(c, "HINT") {
 			if hasHint {
 				return false
 			}
 			hasHint = true
-		} else if isTag(c, "TOOLTIP") {
+		} else if isParsedTag(c, "TOOLTIP") {
 			if hasTooltip {
 				return false
 			}
 			hasTooltip = true
-		} else if isTag(c, "CLASS") {
+		} else if isParsedTag(c, "CLASS") {
 			if hasClass {
 				return false
 			}
@@ -194,19 +202,22 @@ func isTab(columns []*sql.ColumnType) bool {
 	return hasTab
 }
 
-func isTabEnd(columns []*sql.ColumnType) bool {
+func isTabEnd(columns []parsedColumn) bool {
 	if len(columns) != 1 {
 		return false
 	}
-	return isTag(columns[0], "TAB_END")
+	return isParsedTag(columns[0], "TAB_END")
 }
 
-func parseTabQuery(columns []*sql.ColumnType, rows Rows) (string, []TabOption, error) {
-	tabCol, tabIndex := findColumnByTag(columns, "TAB")
+func parseTabQuery(columns []parsedColumn, rows Rows) (string, []TabOption, error) {
+	tabCol, tabIndex := findParsedColumnByTag(columns, "TAB")
 	if tabCol == nil {
 		return "", nil, fmt.Errorf("missing TAB column")
 	}
-	varName := getNameIfSet(tabCol.Name())
+	varName := tabCol.DisplayName
+	if !tabCol.FromColName {
+		varName = getNameIfSet(varName)
+	}
 	if varName == "" {
 		varName = DefaultTabVarName
 	}
@@ -214,20 +225,20 @@ func parseTabQuery(columns []*sql.ColumnType, rows Rows) (string, []TabOption, e
 		return "", nil, fmt.Errorf("invalid variable name %q for TAB", varName)
 	}
 
-	_, labelIndex := findColumnByTag(columns, "LABEL")
-	_, hintIndex := findColumnByTag(columns, "HINT")
-	_, tooltipIndex := findColumnByTag(columns, "TOOLTIP")
-	_, classIndex := findColumnByTag(columns, "CLASS")
+	_, labelIndex := findParsedColumnByTag(columns, "LABEL")
+	_, hintIndex := findParsedColumnByTag(columns, "HINT")
+	_, tooltipIndex := findParsedColumnByTag(columns, "TOOLTIP")
+	_, classIndex := findParsedColumnByTag(columns, "CLASS")
 
 	options := make([]TabOption, 0, len(rows))
 	for _, row := range rows {
 		if tabIndex >= len(row) {
 			continue
 		}
-		val := getUnionOrString(row[tabIndex])
+		val := cellToString(row[tabIndex], columns[tabIndex].Raw.DatabaseTypeName())
 		label := val
 		if labelIndex >= 0 && labelIndex < len(row) {
-			if l := getUnionOrString(row[labelIndex]); l != "" {
+			if l := cellToString(row[labelIndex], columns[labelIndex].Raw.DatabaseTypeName()); l != "" {
 				label = l
 			}
 		}
@@ -236,17 +247,17 @@ func parseTabQuery(columns []*sql.ColumnType, rows Rows) (string, []TabOption, e
 			Label: label,
 		}
 		if hintIndex >= 0 && hintIndex < len(row) {
-			if h := getUnionOrString(row[hintIndex]); h != "" {
+			if h := cellToString(row[hintIndex], columns[hintIndex].Raw.DatabaseTypeName()); h != "" {
 				opt.Hint = &h
 			}
 		}
 		if tooltipIndex >= 0 && tooltipIndex < len(row) {
-			if tt := getUnionOrString(row[tooltipIndex]); tt != "" {
+			if tt := cellToString(row[tooltipIndex], columns[tooltipIndex].Raw.DatabaseTypeName()); tt != "" {
 				opt.Tooltip = &tt
 			}
 		}
 		if classIndex >= 0 && classIndex < len(row) {
-			if cls := formatClasses(getUnionOrString(row[classIndex])); cls != "" {
+			if cls := formatClasses(cellToString(row[classIndex], columns[classIndex].Raw.DatabaseTypeName())); cls != "" {
 				opt.Class = &cls
 			}
 		}

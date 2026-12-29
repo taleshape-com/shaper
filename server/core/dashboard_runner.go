@@ -36,13 +36,13 @@ type sqlExecHooks struct {
 	// onTabGroupClosed is invoked right after a tab group pops from tabStack.
 	onTabGroupClosed func(tg *tabGroupState)
 	// Optional metadata statement hooks.
-	onSection     func(colTypes []*sql.ColumnType, queryRows Rows)
-	onReload      func(queryRows Rows) error
-	onHeaderImage func(queryRows Rows)
-	onFooterLink  func(colTypes []*sql.ColumnType, queryRows Rows)
-	onCSS         func(colTypes []*sql.ColumnType, queryRows Rows)
+	onSection     func(cols []parsedColumn, queryRows Rows)
+	onReload      func(cols []parsedColumn, queryRows Rows) error
+	onHeaderImage func(cols []parsedColumn, queryRows Rows)
+	onFooterLink  func(cols []parsedColumn, queryRows Rows)
+	onCSS         func(cols []parsedColumn, queryRows Rows)
 	// onRenderQuery handles non-metadata queries. Returning stop=true halts execution.
-	onRenderQuery func(queryIndex int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (stop bool, err error)
+	onRenderQuery func(queryIndex int, sqlString string, cols []parsedColumn, queryRows Rows, rInfo renderInfo) (stop bool, err error)
 	// runQuery optionally overrides query execution (used by two-phase validation).
 	runQuery func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error)
 }
@@ -167,8 +167,8 @@ func (r *sqlExecRunner) closeTopTabGroup(endIdx int) error {
 	return nil
 }
 
-func (r *sqlExecRunner) handleTab(colTypes []*sql.ColumnType, queryRows Rows, queryIndex int) error {
-	varName, options, err := parseTabQuery(colTypes, queryRows)
+func (r *sqlExecRunner) handleTab(cols []parsedColumn, queryRows Rows, queryIndex int) error {
+	varName, options, err := parseTabQuery(cols, queryRows)
 	if err != nil {
 		return err
 	}
@@ -337,7 +337,15 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			continue
 		}
 
-		if isTabEnd(colTypes) {
+		cols, err := parseColumns(colTypes, r.app.allowTypeTagSyntax())
+		if err != nil {
+			return fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+		}
+		if err := validateParsedColumns(cols, queryRows); err != nil {
+			return fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+		}
+
+		if isTabEnd(cols) {
 			if err := r.handleTabEnd(queryIndex); err != nil {
 				return err
 			}
@@ -347,8 +355,8 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			continue
 		}
 
-		if isTab(colTypes) {
-			if err := r.handleTab(colTypes, queryRows, queryIndex); err != nil {
+		if isTab(cols) {
+			if err := r.handleTab(cols, queryRows, queryIndex); err != nil {
 				return err
 			}
 			if r.stopped {
@@ -357,80 +365,80 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			continue
 		}
 
-		if isLabel(colTypes, queryRows) {
-			_, labelIndex := findColumnByTag(colTypes, "LABEL")
+		if isLabel(cols, queryRows) {
+			_, labelIndex := findParsedColumnByTag(cols, "LABEL")
 			if labelIndex >= 0 {
-				r.nextLabel = getUnionStringValue(queryRows, labelIndex)
+				r.nextLabel = getParsedStringValue(cols, queryRows, labelIndex)
 			}
-			_, subtitleIndex := findColumnByTag(colTypes, "SUBTITLE")
+			_, subtitleIndex := findParsedColumnByTag(cols, "SUBTITLE")
 			if subtitleIndex >= 0 {
-				r.nextSubtitle = getUnionStringValue(queryRows, subtitleIndex)
+				r.nextSubtitle = getParsedStringValue(cols, queryRows, subtitleIndex)
 			}
-			_, tooltipIndex := findColumnByTag(colTypes, "TOOLTIP")
+			_, tooltipIndex := findParsedColumnByTag(cols, "TOOLTIP")
 			if tooltipIndex >= 0 {
-				r.nextTooltip = getUnionStringValue(queryRows, tooltipIndex)
+				r.nextTooltip = getParsedStringValue(cols, queryRows, tooltipIndex)
 			}
-			_, classIndex := findColumnByTag(colTypes, "CLASS")
+			_, classIndex := findParsedColumnByTag(cols, "CLASS")
 			if classIndex >= 0 {
-				r.nextClass = formatClasses(getUnionStringValue(queryRows, classIndex))
+				r.nextClass = formatClasses(getParsedStringValue(cols, queryRows, classIndex))
 			}
-			_, linkIndex := findColumnByTag(colTypes, "LINK")
+			_, linkIndex := findParsedColumnByTag(cols, "LINK")
 			if linkIndex >= 0 {
-				r.nextLink = getUnionStringValue(queryRows, linkIndex)
+				r.nextLink = getParsedStringValue(cols, queryRows, linkIndex)
 				r.nextLinkNewTab = false
 			}
-			_, linkNewTabIndex := findColumnByTag(colTypes, "LINK_NEWTAB")
+			_, linkNewTabIndex := findParsedColumnByTag(cols, "LINK_NEWTAB")
 			if linkNewTabIndex >= 0 {
-				r.nextLink = getUnionStringValue(queryRows, linkNewTabIndex)
+				r.nextLink = getParsedStringValue(cols, queryRows, linkNewTabIndex)
 				r.nextLinkNewTab = true
 			}
 			continue
 		}
 
-		if isSectionTitle(colTypes, queryRows) {
+		if isSectionTitle(cols, queryRows) {
 			r.hideNextContentSection = len(queryRows) == 0
 			if r.hooks.onSection != nil {
-				r.hooks.onSection(colTypes, queryRows)
+				r.hooks.onSection(cols, queryRows)
 			}
 			continue
 		}
 
-		if isReload(colTypes, queryRows) {
+		if isReload(cols, queryRows) {
 			if r.hooks.onReload != nil {
-				if err := r.hooks.onReload(queryRows); err != nil {
+				if err := r.hooks.onReload(cols, queryRows); err != nil {
 					return err
 				}
 			}
 			continue
 		}
 
-		if isHeaderImage(colTypes, queryRows) {
+		if isHeaderImage(cols, queryRows) {
 			if r.hooks.onHeaderImage != nil {
-				r.hooks.onHeaderImage(queryRows)
+				r.hooks.onHeaderImage(cols, queryRows)
 			}
 			continue
 		}
 
-		if isFooterLink(colTypes, queryRows) {
+		if isFooterLink(cols, queryRows) {
 			if r.hooks.onFooterLink != nil {
-				r.hooks.onFooterLink(colTypes, queryRows)
+				r.hooks.onFooterLink(cols, queryRows)
 			}
 			continue
 		}
 
-		if isCSS(colTypes) {
+		if isCSS(cols) {
 			if r.hooks.onCSS != nil {
-				r.hooks.onCSS(colTypes, queryRows)
+				r.hooks.onCSS(cols, queryRows)
 			}
 			continue
 		}
 
-		if lines, ok := getMarkLines(colTypes, queryRows); ok {
+		if lines, ok := getMarkLines(cols, queryRows); ok {
 			r.nextMarkLines = append(r.nextMarkLines, lines...)
 			continue
 		}
 
-		rInfo := getRenderInfo(colTypes, queryRows, r.nextLabel, r.nextSubtitle, r.nextTooltip, r.nextMarkLines)
+		rInfo := getRenderInfo(cols, queryRows, r.nextLabel, r.nextSubtitle, r.nextTooltip, r.nextMarkLines)
 
 		if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
 			r.nextIsDownload = true
@@ -441,7 +449,7 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 		}
 
 		if r.hooks.onRenderQuery != nil {
-			stop, err := r.hooks.onRenderQuery(queryIndex, sqlString, colTypes, queryRows, rInfo)
+			stop, err := r.hooks.onRenderQuery(queryIndex, sqlString, cols, queryRows, rInfo)
 			if err != nil {
 				return err
 			}
@@ -468,15 +476,15 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 	return nil
 }
 
-func (r *sqlExecRunner) collectVarsForQuery(colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (any, error) {
-	columns := make([]Column, 0, len(colTypes))
-	for colIndex, c := range colTypes {
+func (r *sqlExecRunner) collectVarsForQuery(cols []parsedColumn, queryRows Rows, rInfo renderInfo) (any, error) {
+	columns := make([]Column, 0, len(cols))
+	for colIndex, c := range cols {
 		columns = append(columns, Column{
-			Name: c.Name(),
+			Name: c.DisplayName,
 			Tag:  mapTag(colIndex, rInfo),
 		})
 	}
-	defaultVal, err := collectVars(r.singleVars, r.multiVars, r.variables, r.sqlDefaultVars, rInfo.Type, r.queryParams, columns, queryRows)
+	defaultVal, err := collectVars(r.singleVars, r.multiVars, r.variables, r.sqlDefaultVars, rInfo.Type, r.queryParams, columns, cols, queryRows)
 	if err != nil {
 		return nil, err
 	}

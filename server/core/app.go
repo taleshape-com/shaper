@@ -89,6 +89,7 @@ type App struct {
 	TaskBroadcastSubscription  *nats.Subscription
 	TaskTimers                 map[string]*time.Timer
 	InternalDBName             string
+	NoTypeTagSyntax            bool
 	NoPgSessionVars            bool
 	PgSessionVarsPrefix        string
 	AllowedSQLFunctions        []string
@@ -152,6 +153,7 @@ func New(
 	pgSessionVarsPrefix string,
 	allowedSQLFunctions string,
 	blockedDuckDBFunctions string,
+	noTypeTagSyntax bool,
 ) (*App, error) {
 	if adminEmail != "" && ssoLoginURL != "" {
 		return nil, fmt.Errorf("cannot set admin-email and sso-login-url at the same time")
@@ -189,11 +191,13 @@ func New(
 
 	internalDBName := ""
 	if duckDBDSN != ":memory:" {
-		logger.Info("Setting up DuckDB")
-		var err error
-		internalDBName, err = initDuckDB(duckDbx)
-		if err != nil {
-			return nil, err
+		if !noTypeTagSyntax {
+			logger.Info("Setting up DuckDB")
+			var err error
+			internalDBName, err = initDuckDB(duckDbx)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// TODO: Remove this once data is migrated for all active users
@@ -283,6 +287,9 @@ func New(
 	if noPgSessionVars {
 		logger.Info("Automatic PostgreSQL session variable propagation disabled.")
 	}
+	if noTypeTagSyntax {
+		logger.Info("Custom SQL type-tag syntax (::TYPE / BOXPLOT) disabled.")
+	}
 	var allowedExts []string
 	if allowedDuckDBExtensions != "" {
 		for _, ext := range strings.Split(allowedDuckDBExtensions, ",") {
@@ -364,6 +371,7 @@ func New(
 		TaskBroadcastSubject:        taskBroadcastSubject,
 		TaskTimers:                  make(map[string]*time.Timer),
 		InternalDBName:              internalDBName,
+		NoTypeTagSyntax:             noTypeTagSyntax,
 		NoPgSessionVars:             noPgSessionVars,
 		PgSessionVarsPrefix:         validPgPrefix,
 		AllowedSQLFunctions:         allowedSQLFuncs,
@@ -420,12 +428,14 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 		}
 	}
 
-	dbName, err := initDuckDB(dbx)
-	if err != nil {
-		cleanup()
-		return nil, nil, fmt.Errorf("failed to initialize DuckDB: %w", err)
+	if !app.NoTypeTagSyntax {
+		dbName, err := initDuckDB(dbx)
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("failed to initialize DuckDB: %w", err)
+		}
+		app.InternalDBName = dbName
 	}
-	app.InternalDBName = dbName
 
 	if app.InitSQL != "" {
 		varPrefix, _ := buildVarPrefix(app, nil, nil)
@@ -767,6 +777,10 @@ func isLoginRequired(sdb *sqlx.DB) (bool, error) {
 		FROM users
 	`)
 	return count > 0, err
+}
+
+func (app *App) allowTypeTagSyntax() bool {
+	return app == nil || !app.NoTypeTagSyntax
 }
 
 // TODO: This init costs us 27ms on startup. No need to recreate types and func ever time

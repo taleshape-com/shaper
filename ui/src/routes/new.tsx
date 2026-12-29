@@ -47,14 +47,14 @@ import "../lib/editorInit";
 import { getSystemConfig } from "../lib/system";
 import { DashboardWrapper } from "../components/DashboardWrapper";
 
-const defaultDashboardQuery = `SELECT 'Dashboard Title'::SECTION;
+const defaultDashboardQuery = `SELECT 'Dashboard Title' AS "#section";
 
-SELECT 'Label'::LABEL;
+SELECT 'Label' AS "#label";
 SELECT 'Hello World';
 
 SELECT
-  col0::XAXIS,
-  col1::BARCHART,
+  col0 AS "#xaxis",
+  col1 AS "#barchart",
 FROM (
   VALUES
   (1, 10),
@@ -62,20 +62,20 @@ FROM (
   (3, 30),
 );`;
 
-const defaultTaskQuery = `-- To schedule task, start with a SCHEDULE statement that defines when the task runs.
+const defaultTaskQuery = `-- To schedule a task, start with a #schedule statement that defines when the task runs.
 -- Examples:
 
 -- Every hour:
--- SELECT (INTERVAL '1h')::SCHEDULE;
+-- SELECT INTERVAL '1h' AS "#schedule";
 
 -- Every day at 1am:
--- SELECT (date_trunc('day', now()) + INTERVAL '25h')::SCHEDULE;
+-- SELECT date_trunc('day', now()) + INTERVAL '25h' AS "#schedule";
 
 -- Every Monday at 1am:
--- SELECT (date_trunc('week', now()) + INTERVAL '7days 1hour')::SCHEDULE;
+-- SELECT date_trunc('week', now()) + INTERVAL '7days 1hour' AS "#schedule";
 
 -- Run once on startup:
--- SELECT 'init'::SCHEDULE;
+-- SELECT 'init' AS "#schedule";
 `;
 
 // LocalStorage key for storing the app type preference

@@ -39,12 +39,13 @@ const DashboardScatterplot = ({
   const categories = new Set<string>();
   const colorsByCategory = {} as Record<string, string>;
   const nonCategoryColors = new Set<string>();
-  const defaultCategory = toSingleLine(valueAxisName);
+  const defaultCategory = toSingleLine(valueAxisName) || "__shaper_value";
   if (categoryIndex === -1) {
     categories.add(defaultCategory);
   }
   const indexAxisIndex = headers.findIndex((c) => c.tag === "index");
   const indexAxisHeader = headers[indexAxisIndex];
+  const indexKey = "__shaper_index";
   const extraDataByIndexAxis: Record<string, Record<string, Record<string, [any, Column["type"]]>>> = {};
   const dataByIndexAxis = new Map<string | number, Record<string, string | number>>();
   data.forEach((row) => {
@@ -57,7 +58,7 @@ const DashboardScatterplot = ({
     }
     if (!dataByIndexAxis.get(key)) {
       dataByIndexAxis.set(key, {
-        [indexAxisHeader.name]:
+        [indexKey]:
           isTimeType(indexAxisHeader.type) ?
             (new Date(key)).getTime() : key,
       });
@@ -121,7 +122,7 @@ const DashboardScatterplot = ({
       subtitle={subtitle}
       data={Array.from(dataByIndexAxis.values())}
       extraDataByIndexAxis={extraDataByIndexAxis}
-      index={indexAxisHeader.name}
+      index={indexKey}
       indexType={indexType}
       valueType={valueAxisHeader.type}
       categories={Array.from(categories)}

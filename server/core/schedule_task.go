@@ -109,6 +109,9 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		}
 		rows, err := conn.QueryxContext(ctx, sqlString)
 		if err != nil {
+			if app != nil && app.Logger != nil {
+				app.Logger.WithGroup("tasks").Debug("Skipping schedule candidate query due to execution error", slog.Any("error", err))
+			}
 			continue
 		}
 		colTypes, err := rows.ColumnTypes()
@@ -127,9 +130,15 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		}
 		rows.Close()
 
-		scheduleType, isSchedule := getScheduleColumn(colTypes, result)
+		schedCols, scheduleType, isSchedule, schedErr := getScheduleColumn(app, colTypes, result)
+		if schedErr != nil {
+			return nil, "", schedErr
+		}
 		if isSchedule {
-			reloadValue := getScheduleTime(result)
+			reloadValue, timeErr := getScheduleTimeWithErr(schedCols, result)
+			if timeErr != nil {
+				return nil, "", timeErr
+			}
 			if reloadValue == -1 {
 				return nil, "init", nil
 			}

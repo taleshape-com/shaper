@@ -33,17 +33,30 @@ type TaskResult struct {
 	Queries      []TaskQueryResult `json:"queries"`
 }
 
-func getScheduleColumn(columns []*sql.ColumnType, rows Rows) (string, bool) {
+func getScheduleColumn(app *App, columns []*sql.ColumnType, rows Rows) ([]parsedColumn, string, bool, error) {
+	parsedCols, err := parseTaskColumns(columns, app.allowTypeTagSyntax())
+	if err != nil {
+		return nil, "", false, err
+	}
 	scheduleType := "single"
-	col, _ := findColumnByTag(columns, "SCHEDULE")
+	col, _ := findParsedColumnByTag(parsedCols, "SCHEDULE")
 	if col == nil {
-		col, _ = findColumnByTag(columns, "SCHEDULE_ALL")
+		col, _ = findParsedColumnByTag(parsedCols, "SCHEDULE_ALL")
 		if col == nil {
-			return "", false
+			return parsedCols, "", false, nil
 		}
 		scheduleType = "all"
 	}
-	return scheduleType, (len(rows) == 0 || (len(rows) == 1 && len(rows[0]) == 1))
+	if len(parsedCols) != 1 || len(rows) > 1 {
+		if col.FromColName {
+			return nil, "", false, fmt.Errorf("invalid #schedule query: must return a single column and at most one row")
+		}
+		return parsedCols, scheduleType, false, nil
+	}
+	if err := validateParsedColumns(parsedCols, rows); err != nil {
+		return nil, "", false, err
+	}
+	return parsedCols, scheduleType, true, nil
 }
 
 func needsNoTransaction(sql string) bool {
@@ -197,20 +210,33 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 			}
 		}
 
-		if scheduleType, isSchedule := getScheduleColumn(colTypes, queryResult.ResultRows); isSchedule {
+		schedCols, scheduleType, isSchedule, schedErr := getScheduleColumn(app, colTypes, queryResult.ResultRows)
+		if schedErr != nil {
+			errMsg := schedErr.Error()
+			queryResult.Error = &errMsg
+			success = false
+			result.Queries = append(result.Queries, queryResult)
+		} else if isSchedule {
 			if result.NextRunAt != 0 {
 				errMsg := "Multiple SCHEDULE queries in task"
 				queryResult.Error = &errMsg
 				success = false
 				result.Queries = append(result.Queries, queryResult)
 			} else {
-				timeVal := getScheduleTime(queryResult.ResultRows)
-				if timeVal == -1 {
-					scheduleType = "all"
+				timeVal, timeErr := getScheduleTimeWithErr(schedCols, queryResult.ResultRows)
+				if timeErr != nil {
+					errMsg := timeErr.Error()
+					queryResult.Error = &errMsg
+					success = false
+					result.Queries = append(result.Queries, queryResult)
+				} else {
+					if timeVal == -1 {
+						scheduleType = "all"
+					}
+					result.NextRunAt = timeVal
+					result.ScheduleType = scheduleType
+					result.TotalQueries = len(sqls) - 1
 				}
-				result.NextRunAt = timeVal
-				result.ScheduleType = scheduleType
-				result.TotalQueries = len(sqls) - 1
 			}
 		} else {
 			result.Queries = append(result.Queries, queryResult)
