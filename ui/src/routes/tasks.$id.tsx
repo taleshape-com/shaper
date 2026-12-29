@@ -25,6 +25,7 @@ import {
   DialogTitle,
 } from "../components/tremor/Dialog";
 import { SqlEditor } from "../components/SqlEditor";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
 import { PreviewError } from "../components/PreviewError";
 import { TaskResults, TaskResult } from "../components/TaskResults";
 import { RelativeDate } from "../components/RelativeDate";
@@ -239,15 +240,8 @@ function TaskEdit () {
       </Helmet>
 
       <div className="h-dvh flex flex-col">
-        <div
-          className={cx(
-            "flex flex-col overflow-y-hidden",
-            canRunTask
-              ? "h-[42dvh] max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none"
-              : "flex-grow",
-          )}
-        >
-          <div className="flex items-center p-2 border-b border-cb dark:border-none">
+        <ResizableEditorPane resizable={canRunTask}>
+          <div className="flex items-center p-2 border-b border-cb dark:border-none shrink-0">
             <MenuTrigger className="pr-2">
               <div className="px-4">
                 {task.nextRunType === "init" ? (
@@ -411,7 +405,7 @@ function TaskEdit () {
             </div>
           </div>
 
-          <div className="flex-grow">
+          <div className="flex-grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
@@ -419,10 +413,10 @@ function TaskEdit () {
               readOnly={!systemConfig.editEnabled}
             />
           </div>
-        </div>
+        </ResizableEditorPane>
 
         {canRunTask && (
-          <div className="flex-grow overflow-y-auto relative">
+          <div className="flex-grow min-h-0 overflow-y-auto relative">
             {previewError && (
               <PreviewError>{previewError}</PreviewError>
             )}
