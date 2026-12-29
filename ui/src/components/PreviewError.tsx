@@ -20,8 +20,8 @@ export function PreviewError ({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="absolute inset-0 p-4 z-50 backdrop-blur-sm flex items-center justify-center">
-      <div className="p-4 bg-red-100 text-red-700 rounded h-fit max-w-full flex items-start gap-4">
+    <div className="absolute inset-0 p-4 z-50 backdrop-blur-xs flex items-center justify-center">
+      <div className="p-4 bg-red-100 text-red-700 rounded-sm h-fit max-w-full flex items-start gap-4">
         <div id="preview-error-content" className="break-words">{children}</div>
         <button
           onClick={handleCopy}

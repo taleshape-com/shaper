@@ -605,7 +605,7 @@ const LineChart = (props: LineChartProps) => {
             const formattedValue = valueFormatter(value);
             tooltipContent += `<div class="flex items-center justify-between space-x-2">
               <div class="flex items-center space-x-2">
-                <span class="inline-block size-2 rounded-sm" style="background-color: ${safeColor(param.color)}"></span>
+                <span class="inline-block size-2 rounded-xs" style="background-color: ${safeColor(param.color)}"></span>
                 ${(showLegend || cleanCategories.length > 1) ? `<span>${echartsEncode(param.seriesName)}</span>` : ""}
               </div>
               <span class="font-medium">${echartsEncode(formattedValue)}</span>
@@ -623,7 +623,7 @@ const LineChart = (props: LineChartProps) => {
 
               tooltipContent += `<div class="flex items-center justify-between space-x-2 pl-4 text-xs text-muted-foreground opacity-80 mt-0.5">
                 <div class="flex items-center space-x-2">
-                  <span class="inline-block size-2 rounded-sm" style="background-color: ${safeColor(bandColor)}"></span>
+                  <span class="inline-block size-2 rounded-xs" style="background-color: ${safeColor(bandColor)}"></span>
                   <span>${echartsEncode(getNameIfSet(bandLowerName ?? "") ?? "")}</span>
                 </div>
                 <span class="font-medium">${echartsEncode(formattedLower)}</span>
@@ -631,7 +631,7 @@ const LineChart = (props: LineChartProps) => {
 
               tooltipContent += `<div class="flex items-center justify-between space-x-2 pl-4 text-xs text-muted-foreground opacity-80 mt-0.5">
                 <div class="flex items-center space-x-2">
-                  <span class="inline-block size-2 rounded-sm" style="background-color: ${safeColor(bandColor)}"></span>
+                  <span class="inline-block size-2 rounded-xs" style="background-color: ${safeColor(bandColor)}"></span>
                   <span>${echartsEncode(getNameIfSet(bandUpperName ?? "") ?? "")}</span>
                 </div>
                 <span class="font-medium">${echartsEncode(formattedUpper)}</span>

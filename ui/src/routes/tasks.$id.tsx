@@ -290,15 +290,15 @@ function TaskEdit () {
                     handleSaveName(name);
                   }
                 }}
-                className="flex flex-grow"
+                className="flex grow"
               >
                 <input
                   type='text'
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   className={cx(
-                    "text-lg font-semibold font-display px-2 py-0.5 border rounded",
-                    "bg-cbgs dark:bg-dbgs border-cb dark:border-db shadow-sm outline-none ring-0 rounded-md w-96 max-w-[calc(100%-2rem)]",
+                    "text-lg font-semibold font-display px-2 py-0.5 border rounded-sm",
+                    "bg-cbgs dark:bg-dbgs border-cb dark:border-db shadow-xs outline-hidden ring-0 rounded-md w-96 max-w-[calc(100%-2rem)]",
                     focusRing,
                   )}
                   autoFocus
@@ -327,7 +327,7 @@ function TaskEdit () {
                 </Button>
               </form>
             ) : (
-              <div className="hidden sm:block flex-grow">
+              <div className="hidden sm:block grow">
                 {systemConfig.editEnabled ? (
                   <Tooltip
                     showArrow={false}
@@ -335,7 +335,7 @@ function TaskEdit () {
                     content="Click to edit task name"
                   >
                     <h1
-                      className="text-xl font-semibold font-display cursor-pointer hover:bg-cbga dark:hover:bg-dbga px-2 py-0.5 rounded inline-block"
+                      className="text-xl font-semibold font-display cursor-pointer hover:bg-cbga dark:hover:bg-dbga px-2 py-0.5 rounded-sm inline-block"
                       onClick={() => setEditingName(true)}
                     >
                       {name}
@@ -402,7 +402,7 @@ function TaskEdit () {
             </div>
           </div>
 
-          <div className="flex-grow min-h-0">
+          <div className="grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
@@ -413,7 +413,7 @@ function TaskEdit () {
         </ResizableEditorPane>
 
         {canRunTask && (
-          <div className="flex-grow min-h-0 overflow-y-auto relative">
+          <div className="grow min-h-0 overflow-y-auto relative">
             {previewError && (
               <PreviewError>{previewError}</PreviewError>
             )}

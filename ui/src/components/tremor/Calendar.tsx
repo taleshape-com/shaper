@@ -48,7 +48,7 @@ const NavigationButton = React.forwardRef<
         type="button"
         disabled={disabled}
         className={cx(
-          "flex size-8 shrink-0 select-none items-center justify-center rounded border p-1 outline-none transition @sm:size-[30px]",
+          "flex size-8 shrink-0 select-none items-center justify-center rounded-sm border p-1 outline-hidden transition @sm:size-[30px]",
           // text color
           "text-ctext2 hover:text-ctext",
           "dark:text-dtext2 hover:dark:text-dtext",
@@ -244,7 +244,7 @@ function CustomDayButton ({
       {...buttonProps}
       type="button"
       className={cx(
-        "relative size-9 rounded text-sm focus:z-10",
+        "relative size-9 rounded-sm text-sm focus:z-10",
         "text-ctext dark:text-dtext",
         "hover:bg-cprimary hover:dark:bg-dprimary",
         "hover:text-ctexti hover:dark:text-dtexti",
@@ -253,23 +253,23 @@ function CustomDayButton ({
         outside && "text-gray-400 dark:text-gray-600",
         selected &&
           cx(
-            "rounded",
+            "rounded-sm",
             "bg-cprimary text-ctexti",
             "hover:bg-cprimarya dark:hover:bg-dprimarya",
             "dark:bg-dprimary dark:text-dtexti",
           ),
         disabled &&
-          "!text-gray-300 dark:!text-gray-700 line-through disabled:hover:bg-transparent",
+          "text-gray-300! dark:text-gray-700! line-through disabled:hover:bg-transparent",
         range_middle &&
           cx(
-            "!rounded-none",
-            "bg-cbga !text-ctext",
-            "hover:bg-cprimary dark:hover:!bg-dprimary",
-            "dark:!bg-dbga dark:!text-dtext",
-            "hover:!text-ctexti dark:hover:!text-dtexti",
+            "rounded-none!",
+            "bg-cbga text-ctext!",
+            "hover:bg-cprimary dark:hover:bg-dprimary!",
+            "dark:bg-dbga! dark:text-dtext!",
+            "hover:text-ctexti! dark:hover:text-dtexti!",
           ),
-        range_start && "rounded-r-none !rounded-l",
-        range_end && "rounded-l-none !rounded-r",
+        range_start && "rounded-r-none rounded-l-sm!",
+        range_end && "rounded-l-none rounded-r-sm!",
         className,
       )}
     >
@@ -280,8 +280,8 @@ function CustomDayButton ({
             "absolute inset-x-1/2 bottom-1.5 h-0.5 w-4 -translate-x-1/2 rounded-[2px]",
             {
               "bg-cprimary dark:bg-dprimary": !selected,
-              "!bg-ctexti dark:!bg-dtexti": selected,
-              "!bg-ctext dark:!bg-dtext": selected && range_middle,
+              "bg-ctexti! dark:bg-dtexti!": selected,
+              "bg-ctext! dark:bg-dtext!": selected && range_middle,
               "bg-gray-400 text-gray-400 dark:bg-gray-400 dark:text-gray-600":
                 disabled,
             },

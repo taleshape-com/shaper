@@ -134,14 +134,14 @@ function Settings () {
       <div className="px-3 pb-3 min-h-dvh flex flex-col">
         <div className="flex">
           <MenuTrigger className="pr-1.5 py-3 -ml-1.5" />
-          <h1 className="font-semibold font-display flex-grow pb-4 pt-3.5">
+          <h1 className="font-semibold font-display grow pb-4 pt-3.5">
             <RiAdminLine className="size-4 inline ml-1 mr-1 -mt-1" />
             User Settings
           </h1>
         </div>
 
         <div className="space-y-3 mt-2">
-          <div className="bg-cbgs dark:bg-dbgs rounded-md shadow p-6">
+          <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm p-6">
             <h2 className="text-lg font-semibold mb-4">Update Profile</h2>
             <form onSubmit={handleUpdateName} className="space-y-4 max-w-md">
               <div>
@@ -160,7 +160,7 @@ function Settings () {
             </form>
           </div>
 
-          <div className="bg-cbgs dark:bg-dbgs rounded-md shadow p-6">
+          <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm p-6">
             <h2 className="text-lg font-semibold mb-4">Change Password</h2>
             <form onSubmit={handleUpdatePassword} className="space-y-4 max-w-md">
               <div>

@@ -125,8 +125,8 @@ export const DashboardTooltip: React.FC<DashboardTooltipProps> = ({
           onMouseLeave={handleMouseLeave}
           onKeyDown={handleKeyDown}
           className={cx(
-            "shaper-tooltip-anchor shaper-tooltip-trigger inline-flex items-center justify-center shrink-0 cursor-pointer rounded text-ctext2 dark:text-dtext2 hover:text-ctext hover:dark:text-dtext transition-colors",
-            "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cring focus-visible:dark:ring-dring",
+            "shaper-tooltip-anchor shaper-tooltip-trigger inline-flex items-center justify-center shrink-0 cursor-pointer rounded-sm text-ctext2 dark:text-dtext2 hover:text-ctext hover:dark:text-dtext transition-colors",
+            "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-cring focus-visible:dark:ring-dring",
             "print:hidden",
             className,
           )}
@@ -169,7 +169,7 @@ export const DashboardTooltip: React.FC<DashboardTooltipProps> = ({
           className={cx(
             "shaper-tooltip shaper-tooltip-content z-50 max-w-xs sm:max-w-sm rounded-md px-3 py-2 text-xs leading-relaxed shadow-md",
             "text-ctexti dark:text-dtexti bg-cbgi dark:bg-dbgi",
-            "focus:outline-none select-text",
+            "focus:outline-hidden select-text",
             "will-change-[transform,opacity]",
             "data-[side=bottom]:animate-slideDownAndFade data-[side=left]:animate-slideLeftAndFade data-[side=right]:animate-slideRightAndFade data-[side=top]:animate-slideUpAndFade data-[state=closed]:animate-hide",
           )}

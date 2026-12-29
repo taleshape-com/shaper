@@ -5,8 +5,8 @@ import react from "@vitejs/plugin-react";
 import { visualizer } from "rollup-plugin-visualizer";
 import path from "path";
 import cssInjectedByJsPlugin from "vite-plugin-css-injected-by-js";
-import tailwindcss from "tailwindcss";
-import autoprefixer from "autoprefixer";
+import tailwindcss from "@tailwindcss/postcss";
+import { postcssShaperScope } from "./postcss-shaper-scope.ts";
 
 export default defineConfig({
   resolve: {
@@ -29,8 +29,8 @@ export default defineConfig({
   css: {
     postcss: {
       plugins: [
-        tailwindcss({ config: "ui/tailwind.config.js" }),
-        autoprefixer,
+        tailwindcss(),
+        postcssShaperScope(),
       ],
     },
   },

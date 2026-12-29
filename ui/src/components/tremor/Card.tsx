@@ -21,7 +21,7 @@ const Card = React.forwardRef<HTMLElement, CardProps>(
         ref={forwardedRef}
         className={cx(
           // base
-          "relative rounded-sm border",
+          "relative rounded-xs border",
           // background color
           "bg-cbg dark:bg-dbg",
           // border color

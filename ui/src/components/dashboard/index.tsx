@@ -91,7 +91,7 @@ const ErrorDisplay = function ({
       {menuButton}
       <div>
         <div className="p-4 z-50 flex justify-center items-center">
-          <div id="shaper-error-message" className="p-4 bg-red-100 text-red-700 h-fit rounded flex items-start gap-4">
+          <div id="shaper-error-message" className="p-4 bg-red-100 text-red-700 h-fit rounded-sm flex items-start gap-4">
             <span>{error.message}</span>
             <button
               onClick={handleCopy}
@@ -254,7 +254,7 @@ export function Dashboard ({
     </ErrorBoundary>
   ) : (
     <ChartHoverProvider>
-      <div className="w-full flex justify-center items-center flex-grow">
+      <div className="w-full flex justify-center items-center grow">
         <RiLoader3Fill className="size-7 fill-ctext dark:fill-dtext animate-spin" />
       </div>
     </ChartHoverProvider>
@@ -545,7 +545,7 @@ const DataView = ({
                   })}
                 >
                   <div
-                    className={cx("@sm:flex-grow flex items-center ml-1", {
+                    className={cx("@sm:grow flex items-center ml-1", {
                       "w-full @sm:w-fit": header.title || header.subtitle || header.tooltip,
                     })}
                   >
@@ -746,10 +746,10 @@ const DataView = ({
                       id={toCssId(`${keyPrefix}content${sectionIndex}-${cardCssId}`)}
                       className={cx(
                         "shaper-card",
-                        cardLink && "cursor-pointer [&_*]:cursor-pointer no-underline text-inherit transition-all duration-150 hover:border-cprimary dark:hover:border-dprimary hover:shadow-sm",
+                        cardLink && "cursor-pointer [&_*]:cursor-pointer no-underline text-inherit transition-all duration-150 hover:border-cprimary dark:hover:border-dprimary hover:shadow-xs",
                         queryTypeToCardCssClass(query.render.type),
                         query.render.class,
-                        "mr-4 mb-4 bg-cbg dark:bg-dbg border border-cbga rounded flex flex-col group",
+                        "mr-4 mb-4 bg-cbg dark:bg-dbg border border-cbga rounded-sm flex flex-col group",
                         isFullscreen ? cx(
                           "shaper-fullscreen-card visible absolute inset-0 z-[100] m-0 h-full w-full overflow-auto p-8 border-none",
                           query.render.type === "table" && !query.render.label && !query.render.subtitle && !query.render.tooltip && "pt-16",

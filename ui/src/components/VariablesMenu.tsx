@@ -93,7 +93,7 @@ function itemsToVariables (items: VariableItem[]): Variables {
 
 function renderReadOnlyValue (val: string) {
   return (
-    <div className="px-2.5 py-1.5 rounded bg-cbg dark:bg-dbg border border-cb dark:border-db font-mono text-xs text-ctext dark:text-dtext break-all select-text">
+    <div className="px-2.5 py-1.5 rounded-sm bg-cbg dark:bg-dbg border border-cb dark:border-db font-mono text-xs text-ctext dark:text-dtext break-all select-text">
       {val === "" ? (
         <span className="italic text-ctext2 dark:text-dtext2 font-sans">
           Empty string
@@ -335,7 +335,7 @@ export function VariablesMenu ({
               type="button"
               aria-label={isReadOnly ? `View variables (read-only): ${triggerLabel}` : `Edit variables: ${triggerLabel}`}
               className={cx(
-                "w-full flex items-center justify-between space-x-2 px-3 py-2 bg-cbgs dark:bg-dbgs hover:bg-cbga dark:hover:bg-dbga border rounded-md text-xs font-medium text-ctext dark:text-dtext transition-colors shadow-sm",
+                "w-full flex items-center justify-between space-x-2 px-3 py-2 bg-cbgs dark:bg-dbgs hover:bg-cbga dark:hover:bg-dbga border rounded-md text-xs font-medium text-ctext dark:text-dtext transition-colors shadow-xs",
                 triggerMissingVariables.length > 0
                   ? "border-cprimary dark:border-dprimary"
                   : "border-cb dark:border-db",
@@ -374,14 +374,14 @@ export function VariablesMenu ({
           </DialogHeader>
 
           {dialogMissingVariables.length > 0 && (
-            <div className="p-3 bg-cbgs dark:bg-dbgs border border-cprimary dark:border-dprimary rounded-md text-xs text-ctext dark:text-dtext flex items-center justify-between space-x-2 my-2 shadow-sm">
+            <div className="p-3 bg-cbgs dark:bg-dbgs border border-cprimary dark:border-dprimary rounded-md text-xs text-ctext dark:text-dtext flex items-center justify-between space-x-2 my-2 shadow-xs">
               <div className="flex items-start space-x-2">
                 <RiAlertLine aria-hidden="true" className="size-4 text-cprimary dark:text-dprimary shrink-0 mt-0.5" />
                 <div>
                   <span className="font-semibold block">Unset Variables Detected</span>
                   <span className="opacity-90">
                     SQL references:{" "}
-                    <code className="font-mono bg-cbg dark:bg-dbg px-1 py-0.5 rounded border border-cb dark:border-db">
+                    <code className="font-mono bg-cbg dark:bg-dbg px-1 py-0.5 rounded-sm border border-cb dark:border-db">
                       {dialogMissingVariables.join(", ")}
                     </code>
                   </span>
@@ -416,19 +416,19 @@ export function VariablesMenu ({
                 entries.map(([key, value]) => (
                   <div
                     key={key}
-                    className="p-3 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded-md space-y-2 text-xs shadow-sm"
+                    className="p-3 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded-md space-y-2 text-xs shadow-xs"
                   >
                     <div className="flex items-center justify-between space-x-2">
                       <span className="font-mono font-semibold text-ctext dark:text-dtext break-all select-text">
                         {key}
                       </span>
-                      <span className="px-2 py-0.5 rounded border border-cb dark:border-db bg-cbg dark:bg-dbg text-[11px] font-medium text-ctext2 dark:text-dtext2 shrink-0">
+                      <span className="px-2 py-0.5 rounded-sm border border-cb dark:border-db bg-cbg dark:bg-dbg text-[11px] font-medium text-ctext2 dark:text-dtext2 shrink-0">
                         {Array.isArray(value) ? "Array" : "String"}
                       </span>
                     </div>
                     {Array.isArray(value) ? (
                       value.length === 0 ? (
-                        <div className="px-2.5 py-1.5 rounded bg-cbg dark:bg-dbg border border-cb dark:border-db text-xs text-ctext2 dark:text-dtext2 italic">
+                        <div className="px-2.5 py-1.5 rounded-sm bg-cbg dark:bg-dbg border border-cb dark:border-db text-xs text-ctext2 dark:text-dtext2 italic">
                           Empty array
                         </div>
                       ) : (
@@ -456,7 +456,7 @@ export function VariablesMenu ({
                   items.map((item) => (
                     <div
                       key={item.id}
-                      className="p-3 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded-md space-y-2 text-xs shadow-sm"
+                      className="p-3 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded-md space-y-2 text-xs shadow-xs"
                     >
                       {/* Header Row: Key + Type Selector + Delete */}
                       <div className="flex items-center space-x-2">
@@ -465,7 +465,7 @@ export function VariablesMenu ({
                           aria-label="Variable key"
                           value={item.key}
                           onChange={(e) => handleKeyChange(item.id, e.target.value)}
-                          className="flex-grow text-xs py-1"
+                          className="grow text-xs py-1"
                         />
                         <div className="flex border border-cb dark:border-db rounded-md overflow-hidden shrink-0">
                           <button
@@ -498,7 +498,7 @@ export function VariablesMenu ({
                         <button
                           type="button"
                           onClick={() => handleRemoveVariable(item.id)}
-                          className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded shrink-0 transition-colors"
+                          className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded-sm shrink-0 transition-colors"
                           title="Delete variable"
                           aria-label="Delete variable"
                         >
@@ -520,7 +520,7 @@ export function VariablesMenu ({
                       ) : (
                         <div className="space-y-1.5 pl-1">
                           {item.arrayValues.length === 0 ? (
-                            <div className="px-2.5 py-1.5 rounded bg-cbg dark:bg-dbg border border-cb dark:border-db text-xs text-ctext2 dark:text-dtext2 italic">
+                            <div className="px-2.5 py-1.5 rounded-sm bg-cbg dark:bg-dbg border border-cb dark:border-db text-xs text-ctext2 dark:text-dtext2 italic">
                               Empty array
                             </div>
                           ) : (
@@ -540,12 +540,12 @@ export function VariablesMenu ({
                                       e.target.value,
                                     )
                                   }
-                                  className="flex-grow text-xs py-1"
+                                  className="grow text-xs py-1"
                                 />
                                 <button
                                   type="button"
                                   onClick={() => handleRemoveArrayItem(item.id, entry.id)}
-                                  className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded shrink-0 transition-colors"
+                                  className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded-sm shrink-0 transition-colors"
                                   title="Remove item"
                                   aria-label="Remove item"
                                 >
