@@ -9,6 +9,7 @@ import { RiSettings4Line } from "@remixicon/react";
 import { useQueryApi } from "../hooks/useQueryApi";
 import { useEffect, useState } from "react";
 import { getSystemConfig } from "../lib/system";
+import { NatsDeprecationBanner } from "../components/NatsDeprecationBanner";
 
 export const Route = createFileRoute("/admin")({
   loader: () => {
@@ -70,6 +71,8 @@ function Admin () {
             Admin Settings
           </h1>
         </div>
+
+        <NatsDeprecationBanner className="mt-2" />
 
         <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow flex flex-col mt-2">
           <div className="px-6 pt-6">
