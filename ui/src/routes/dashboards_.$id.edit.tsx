@@ -48,6 +48,7 @@ import {
 import { VariablesMenu } from "../components/VariablesMenu";
 import { PublicLink } from "../components/PublicLink";
 import { SqlEditor } from "../components/SqlEditor";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
 import { PreviewError } from "../components/PreviewError";
 import "../lib/editorInit";
 import { getSystemConfig } from "../lib/system";
@@ -66,7 +67,7 @@ export const Route = createFileRoute("/dashboards_/$id/edit")({
   },
   beforeLoad: ({ params, search }) => {
     const systemConfig = getSystemConfig();
-    if (!systemConfig.editEnabled) {
+    if (!systemConfig.editEnabled && !systemConfig.customSqlEnabled) {
       throw redirect({
         to: "/dashboards/$id",
         params: { id: params.id },
@@ -464,12 +465,12 @@ function DashboardEditor () {
   return (
     <MenuProvider currentPath={dashboard.path}>
       <Helmet>
-        <title>Edit Dashboard - {dashboard.name}</title>
+        <title>{systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - {dashboard.name}</title>
       </Helmet>
 
       <div className="h-dvh flex flex-col">
-        <div className="h-[42dvh] flex flex-col overflow-y-hidden max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none">
-          <div className="flex items-center p-2 border-b border-cb dark:border-none">
+        <ResizableEditorPane>
+          <div className="flex items-center p-2 border-b border-cb dark:border-none shrink-0">
             <MenuTrigger className="pr-2">
               <div className="mt-6 px-4">
                 <div className="text-sm font-medium text-ctext2 dark:text-dtext2 mb-2">
@@ -493,32 +494,40 @@ function DashboardEditor () {
                 </div>
               </div>
               <VariablesMenu onVariablesChange={previewDashboard} unsetVariables={unsetVariables} />
-              {(systemConfig.publicSharingEnabled ||
-                systemConfig.passwordProtectedSharingEnabled) && (
-                <div className="my-2 px-4">
-                  <Button
-                    onClick={handleOpenVisibilityDialog}
-                    variant="secondary"
-                    className="mt-4 capitalize"
-                  >
-                    {dashboard.visibility === "password-protected"
-                      ? "Password Protected"
-                      : dashboard.visibility || "private"}
-                    <RiArrowDownSLine className="size-4 inline ml-1.5 mt-0.5 fill-ctext2 dark:fill-dtext2" />
-                  </Button>
-                  {(dashboard.visibility === "public" ||
+              {systemConfig.editEnabled &&
+                (systemConfig.publicSharingEnabled ||
+                  systemConfig.passwordProtectedSharingEnabled) ? (
+                  <div className="my-2 px-4">
+                    <Button
+                      onClick={handleOpenVisibilityDialog}
+                      variant="secondary"
+                      className="mt-4 capitalize"
+                    >
+                      {dashboard.visibility === "password-protected"
+                        ? "Password Protected"
+                        : dashboard.visibility || "private"}
+                      <RiArrowDownSLine className="size-4 inline ml-1.5 mt-0.5 fill-ctext2 dark:fill-dtext2" />
+                    </Button>
+                    {(dashboard.visibility === "public" ||
                       dashboard.visibility === "password-protected") && (
+                      <PublicLink href={`../../view/${params.id}`} />
+                    )}
+                  </div>
+                ) : (dashboard.visibility === "public" ||
+                  dashboard.visibility === "password-protected") && (
+                  <div className="my-2 px-4">
                     <PublicLink href={`../../view/${params.id}`} />
-                  )}
-                </div>
+                  </div>
+                )}
+              {systemConfig.editEnabled && (
+                <Button
+                  onClick={() => setShowDeleteDialog(true)}
+                  variant="destructive"
+                  className="mt-4 mx-4"
+                >
+                  Delete Dashboard
+                </Button>
               )}
-              <Button
-                onClick={() => setShowDeleteDialog(true)}
-                variant="destructive"
-                className="mt-4 mx-4"
-              >
-                Delete Dashboard
-              </Button>
               <div className="text-xs text-ctext2 dark:text-dtext2 mt-4 mx-4 opacity-85">
                 {loadDuration ? (
                   <span>
@@ -533,7 +542,7 @@ function DashboardEditor () {
               </div>
             </MenuTrigger>
 
-            {editingName ? (
+            {systemConfig.editEnabled && editingName ? (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -580,19 +589,25 @@ function DashboardEditor () {
               </form>
             ) : (
               <div className="hidden sm:block flex-grow">
-                <Tooltip
-                  showArrow={false}
-                  asChild
-                  content="Click to edit dashboard name"
-                >
-                  <h1
-                    className="font-semibold font-display cursor-pointer hover:bg-cbga dark:hover:bg-dbga px-2 py-1 rounded inline-block"
-                    onClick={() => setEditingName(true)}
+                {systemConfig.editEnabled ? (
+                  <Tooltip
+                    showArrow={false}
+                    asChild
+                    content="Click to edit dashboard name"
                   >
+                    <h1
+                      className="font-semibold font-display cursor-pointer hover:bg-cbga dark:hover:bg-dbga px-2 py-1 rounded inline-block"
+                      onClick={() => setEditingName(true)}
+                    >
+                      {name}
+                      <RiPencilLine className="size-4 inline ml-1.5 mb-1" />
+                    </h1>
+                  </Tooltip>
+                ) : (
+                  <h1 className="font-semibold font-display px-2 py-1 inline-block">
                     {name}
-                    <RiPencilLine className="size-4 inline ml-1.5 mb-1" />
                   </h1>
-                </Tooltip>
+                )}
               </div>
             )}
 
@@ -618,19 +633,21 @@ function DashboardEditor () {
                   Discard
                 </Button>
               </Tooltip>
-              <Tooltip showArrow={false} asChild content="Save Dashboard">
-                <Button
-                  onClick={handleSave}
-                  className={cx("ml-2", {
-                    hidden: editorQuery === dashboard.content,
-                  })}
-                  disabled={saving || editorQuery === dashboard.content}
-                  isLoading={saving}
-                  variant="secondary"
-                >
-                  Save
-                </Button>
-              </Tooltip>
+              {systemConfig.editEnabled && (
+                <Tooltip showArrow={false} asChild content="Save Dashboard">
+                  <Button
+                    onClick={handleSave}
+                    className={cx("ml-2", {
+                      hidden: editorQuery === dashboard.content,
+                    })}
+                    disabled={saving || editorQuery === dashboard.content}
+                    isLoading={saving}
+                    variant="secondary"
+                  >
+                    Save
+                  </Button>
+                </Tooltip>
+              )}
               <Tooltip
                 showArrow={false}
                 asChild
@@ -647,16 +664,16 @@ function DashboardEditor () {
             </div>
           </div>
 
-          <div className="flex-grow">
+          <div className="flex-grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
               content={editorQuery}
             />
           </div>
-        </div>
+        </ResizableEditorPane>
 
-        <DashboardWrapper className="flex-grow overflow-y-auto relative">
+        <DashboardWrapper className="flex-grow min-h-0 overflow-y-auto relative">
           {previewError && <PreviewError>{previewError}</PreviewError>}
           <Dashboard
             id={previewId}

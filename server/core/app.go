@@ -48,6 +48,7 @@ type App struct {
 	AdminPassword          string
 	JWTSecret              []byte
 	JWTSecretStatic        bool
+	APIToken               string
 
 	JWTExp                     time.Duration
 	SessionExp                 time.Duration
@@ -56,6 +57,7 @@ type App struct {
 	NoPasswordProtectedSharing bool
 	NoTasks                    bool
 	NoEdit                     bool
+	NoCustomSQL                bool
 	NoAPIKeys                  bool
 	NoIngest                   bool
 	NoChromeSandbox            bool
@@ -86,10 +88,17 @@ type App struct {
 	TaskBroadcastSubject       string
 	TaskBroadcastSubscription  *nats.Subscription
 	TaskTimers                 map[string]*time.Timer
-	InternalDBName              string
-	NoPgSessionVars             bool
-	PgSessionVarsPrefix         string
-	AllowedSQLFunctions         []string
+	InternalDBName             string
+	NoPgSessionVars            bool
+	PgSessionVarsPrefix        string
+	AllowedSQLFunctions        []string
+	QueryTimeout               time.Duration
+	QueryMaxRows               int
+	QueryMaxBytes              int64
+	DashboardMaxBytes          int64
+	DownloadTimeout            time.Duration
+	DownloadMaxRows            int
+	DownloadMaxBytes           int64
 }
 
 func New(
@@ -114,6 +123,7 @@ func New(
 	noPasswordProtectedSharing bool,
 	noTasks bool,
 	noEdit bool,
+	noCustomSQL bool,
 	noAPIKeys bool,
 	noIngest bool,
 	noChromeSandbox bool,
@@ -135,6 +145,7 @@ func New(
 	taskBroadcastSubject string,
 	ssoLoginURL string,
 	jwtSecret string,
+	apiToken string,
 	adminEmail string,
 	adminPassword string,
 	noPgSessionVars bool,
@@ -152,6 +163,17 @@ func New(
 		addr, err := mail.ParseAddress(adminEmail)
 		if err != nil || addr.Address != adminEmail {
 			return nil, fmt.Errorf("admin-email must be a valid email address")
+		}
+	}
+	if apiToken != "" {
+		if strings.TrimSpace(apiToken) != apiToken {
+			return nil, fmt.Errorf("api-token must not contain leading or trailing whitespace")
+		}
+		if len(apiToken) < MinAPITokenLength {
+			return nil, fmt.Errorf("api-token must be at least %d characters long", MinAPITokenLength)
+		}
+		if ssoLoginURL == "" && (adminEmail == "" || adminPassword == "") {
+			return nil, fmt.Errorf("api-token requires either sso-login-url or both admin-email and admin-password to be set")
 		}
 	}
 
@@ -221,7 +243,7 @@ func New(
 	if err != nil {
 		return nil, err
 	}
-	if ssoLoginURL != "" || adminEmail != "" {
+	if ssoLoginURL != "" || adminEmail != "" || apiToken != "" {
 		loginRequired = true
 	}
 	if !loginRequired && ssoLoginURL == "" {
@@ -237,14 +259,20 @@ func New(
 	if noTasks {
 		logger.Info("Tasks functionality disabled.")
 	}
-	if noEdit {
-		logger.Info("Dashboard editing via UI disabled.")
+	if noCustomSQL {
+		noEdit = true
+		logger.Info("Running custom SQL disabled (editing also disabled).")
+	} else if noEdit {
+		logger.Info("Saving and editing via UI disabled.")
 	}
 	if noAPIKeys {
 		logger.Info("API keys disabled.")
 	}
 	if noIngest {
 		logger.Info("Data ingestion disabled.")
+	}
+	if apiToken != "" {
+		logger.Info("Static API token configured (SHAPER_API_TOKEN). Login is required.")
 	}
 	if noChromeSandbox {
 		logger.Info("Chrome sandbox disabled for PDF/PNG generation.")
@@ -306,6 +334,7 @@ func New(
 		AdminPassword:               adminPassword,
 		JWTSecret:                   []byte(jwtSecret),
 		JWTSecretStatic:             jwtSecret != "",
+		APIToken:                    apiToken,
 		JWTExp:                      jwtExp,
 		SessionExp:                  sessionExp,
 		InviteExp:                   inviteExp,
@@ -313,6 +342,7 @@ func New(
 		NoPasswordProtectedSharing:  noPasswordProtectedSharing,
 		NoTasks:                     noTasks,
 		NoEdit:                      noEdit,
+		NoCustomSQL:                 noCustomSQL,
 		NoAPIKeys:                   noAPIKeys,
 		NoIngest:                    noIngest,
 		NoChromeSandbox:             noChromeSandbox,
@@ -475,16 +505,26 @@ func (app *App) Init(nc *nats.Conn) error {
 		return fmt.Errorf("failed to setup streams and consumers: %w", err)
 	}
 
+	if !app.LoginRequired {
+		loginRequired, err := isLoginRequired(app.Sqlite)
+		if err != nil {
+			return fmt.Errorf("failed to re-check login requirement after stream replay: %w", err)
+		}
+		app.LoginRequired = loginRequired
+	}
+
 	if err := LoadJWTSecret(app); err != nil {
 		return fmt.Errorf("failed to load JWT secret: %w", err)
 	}
 
 	if app.AdminEmail != "" && app.AdminPassword != "" {
 		_, err := CreateAdminUser(app, context.Background(), app.AdminEmail, app.AdminPassword, "")
-		if err != nil && !errors.Is(err, ErrUserSetupCompleted) {
-			return fmt.Errorf("failed to create initial admin user: %w", err)
-		}
-		if err == nil {
+		if err != nil {
+			if !errors.Is(err, ErrUserSetupCompleted) {
+				return fmt.Errorf("failed to create initial admin user: %w", err)
+			}
+			logIgnoredAdminFlags(app, context.Background())
+		} else {
 			app.Logger.Info("Created initial admin user", slog.String("email", app.AdminEmail))
 		}
 	}
@@ -565,11 +605,13 @@ func (app *App) setupStreamAndConsumer() error {
 	app.DownloadsKv = downloadsKV
 
 	if !app.NoTasks {
-		taskBroadcastSub, err := app.NATSConn.Subscribe(app.TaskBroadcastSubject, app.HandleTaskBroadcast)
-		if err != nil {
-			return fmt.Errorf("failed to subscribe to task broadcast: %w", err)
+		if !app.NoEdit && !app.NoCustomSQL {
+			taskBroadcastSub, err := app.NATSConn.Subscribe(app.TaskBroadcastSubject, app.HandleTaskBroadcast)
+			if err != nil {
+				return fmt.Errorf("failed to subscribe to task broadcast: %w", err)
+			}
+			app.TaskBroadcastSubscription = taskBroadcastSub
 		}
-		app.TaskBroadcastSubscription = taskBroadcastSub
 
 		// Task run results are published to all nodes in the cluster via this stream to ensure all nodes have task state in the database and schedule tasks.
 		// We are not using the state stream for results since task results have different persistence requirements. Task results potentitally happen more frequently than state changes, but they do not need to be retained after each node processed them.
@@ -723,7 +765,6 @@ func isLoginRequired(sdb *sqlx.DB) (bool, error) {
 	err := sdb.Get(&count, `
 		SELECT count(*)
 		FROM users
-		WHERE deleted_at IS NULL
 	`)
 	return count > 0, err
 }

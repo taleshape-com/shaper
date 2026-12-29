@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useRef, useEffect } from "react";
+import { useRef, useEffect, useState } from "react";
 import { debounce } from "lodash";
 
 import * as echarts from "echarts/core";
@@ -22,12 +22,14 @@ import {
 import { LabelLayout, UniversalTransition } from "echarts/features";
 import { CanvasRenderer, SVGRenderer } from "echarts/renderers";
 import { getRenderMode } from "../../lib/utils";
+import { areChartFontsReady, waitForChartFonts } from "../../lib/chartUtils";
 
 interface EChartProps {
   option: echarts.EChartsCoreOption;
   events?: Record<string, (param: any) => void>;
   onChartReady?: (chart: echarts.ECharts) => void;
   onResize?: (chart: echarts.ECharts) => void;
+  onFontsReady?: () => void;
   [key: string]: any;
 }
 
@@ -77,16 +79,41 @@ export const EChart = ({
   events = {},
   onChartReady,
   onResize,
+  onFontsReady,
   ...props
 }: EChartProps) => {
   const chartRef = useRef<HTMLDivElement>(null);
   const prevEventKeysRef = useRef<string[]>([]);
+  const onFontsReadyRef = useRef(onFontsReady);
+  const [fontsVersion, setFontsVersion] = useState(0);
 
   useEffect(() => {
-    if (!chartRef.current) return;
+    onFontsReadyRef.current = onFontsReady;
+  }, [onFontsReady]);
+
+  useEffect(() => {
+    const el = chartRef.current;
+    if (!el) return;
+
+    // Wait for configured chart fonts (including custom --shaper-font / --shaper-display-font
+    // overrides) before initializing ECharts so ZRender's text-width cache is populated with
+    // real font metrics instead of fallback-font widths.
+    if (!areChartFontsReady(el)) {
+      let cancelled = false;
+      void waitForChartFonts(el).then(() => {
+        if (!cancelled) {
+          onFontsReadyRef.current?.();
+          setFontsVersion((v) => v + 1);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     // Use canvas renderer for Safari, SVG for other browsers
     const renderer = isSafari() ? "canvas" : "svg";
-    const chart = echarts.init(chartRef.current, null, { renderer });
+    const chart = echarts.init(el, null, { renderer });
     if (onChartReady) {
       onChartReady(chart);
     }
@@ -106,7 +133,7 @@ export const EChart = ({
     const resizeObserver = new ResizeObserver(() => {
       resizeChart();
     });
-    resizeObserver.observe(chartRef.current);
+    resizeObserver.observe(el);
 
     // TODO: I am not sure if this is needed and if it even does anything
     const handlePrint = () => {
@@ -123,18 +150,16 @@ export const EChart = ({
     window.addEventListener("beforeprint", handlePrint);
     window.addEventListener("afterprint", handlePrint);
 
-    const currentRef = chartRef.current;
     return () => {
       chart?.dispose();
+      prevEventKeysRef.current = [];
       resizeChart.cancel();
-      if (currentRef) {
-        resizeObserver.unobserve(currentRef);
-      }
+      resizeObserver.unobserve(el);
       resizeObserver.disconnect();
       window.removeEventListener("beforeprint", handlePrint);
       window.removeEventListener("afterprint", handlePrint);
     };
-  }, [onChartReady, onResize]);
+  }, [onChartReady, onResize, fontsVersion]);
 
   useEffect(() => {
     if (!chartRef.current) return;
@@ -157,19 +182,35 @@ export const EChart = ({
 
     // Update previous event keys
     prevEventKeysRef.current = currentEventKeys;
-  }, [events]);
+  }, [events, fontsVersion]);
 
   useEffect(() => {
-    if (!chartRef.current) return;
-    const chart = echarts.getInstanceByDom(chartRef.current);
-    if (chart) {
-      const isPdfMode = getRenderMode() === "pdf";
-      const effectiveOption: echarts.EChartsCoreOption = isPdfMode
-        ? { ...option, animation: false }
-        : option;
-      chart.setOption(effectiveOption, optionSettings);
+    const el = chartRef.current;
+    if (!el) return;
+    const chart = echarts.getInstanceByDom(el);
+    if (!chart) return;
+
+    // If --shaper-font / --shaper-display-font changed dynamically to an unloaded custom font,
+    // wait for it to load before measuring and rendering new options.
+    if (!areChartFontsReady(el)) {
+      let cancelled = false;
+      void waitForChartFonts(el).then(() => {
+        if (!cancelled) {
+          onFontsReadyRef.current?.();
+          setFontsVersion((v) => v + 1);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [option]);
+
+    const isPdfMode = getRenderMode() === "pdf";
+    const effectiveOption: echarts.EChartsCoreOption = isPdfMode
+      ? { ...option, animation: false }
+      : option;
+    chart.setOption(effectiveOption, optionSettings);
+  }, [option, fontsVersion]);
 
   return (
     <div

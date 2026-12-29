@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,6 +63,7 @@ func TestInitSQLConfigurationOption(t *testing.T) {
 		false,
 		false,
 		false,
+		false,
 		true,
 		"shaper.ingest.",
 		"shaper.state.",
@@ -79,6 +81,7 @@ func TestInitSQLConfigurationOption(t *testing.T) {
 		"shaper.task-results.",
 		0,
 		"broadcast",
+		"",
 		"",
 		"",
 		"",
@@ -141,6 +144,7 @@ func TestInitSQLConfigurationOptionMemoryMode(t *testing.T) {
 		false,
 		false,
 		false,
+		false,
 		true,
 		"shaper.ingest.",
 		"shaper.state.",
@@ -158,6 +162,7 @@ func TestInitSQLConfigurationOptionMemoryMode(t *testing.T) {
 		"shaper.task-results.",
 		0,
 		"broadcast",
+		"",
 		"",
 		"",
 		"",
@@ -228,6 +233,7 @@ func TestNewAdminEmailValidation(t *testing.T) {
 			false,
 			false,
 			false,
+			false,
 			true,
 			"shaper.ingest.",
 			"shaper.state.",
@@ -246,6 +252,7 @@ func TestNewAdminEmailValidation(t *testing.T) {
 			0,
 			"broadcast",
 			ssoLoginURL,
+			"",
 			"",
 			adminEmail,
 			adminPassword,
@@ -292,6 +299,118 @@ func TestNewAdminEmailValidation(t *testing.T) {
 	})
 }
 
+func TestNewAPITokenValidation(t *testing.T) {
+	validToken := "valid-static-api-token-123456"
+
+	newApp := func(t *testing.T, logBuf *strings.Builder, ssoLoginURL, apiToken, adminEmail, adminPassword string) (*App, error) {
+		t.Helper()
+		sdb, err := sqlx.Open("sqlite", ":memory:")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sdb.Close() })
+
+		ddb, err := sqlx.Open("duckdb", ":memory:")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ddb.Close() })
+
+		logger := slog.New(slog.NewTextHandler(logBuf, nil))
+		return New(
+			"test",
+			"node-1",
+			"dev",
+			sdb,
+			ddb,
+			":memory:",
+			"",
+			"",
+			"",
+			false,
+			"",
+			"_shaper",
+			logger,
+			"/",
+			15*time.Minute,
+			24*time.Hour,
+			7*24*time.Hour,
+			false,
+			false,
+			true,
+			false,
+			false,
+			false,
+			false,
+			true,
+			"shaper.ingest.",
+			"shaper.state.",
+			"state-stream",
+			0,
+			"config-bucket",
+			"dash-bucket",
+			24*time.Hour,
+			"dl-bucket",
+			10*time.Minute,
+			"tasks-stream",
+			"shaper.tasks.",
+			"task-consumer",
+			"results-stream",
+			"shaper.task-results.",
+			0,
+			"broadcast",
+			ssoLoginURL,
+			"",
+			apiToken,
+			adminEmail,
+			adminPassword,
+			false,
+			"",
+			"",
+			"",
+		)
+	}
+
+	t.Run("fails when apiToken is set without sso or admin credentials", func(t *testing.T) {
+		var logs strings.Builder
+		_, err := newApp(t, &logs, "", validToken, "", "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "api-token requires either sso-login-url or both admin-email and admin-password")
+	})
+
+	t.Run("fails when apiToken is too short", func(t *testing.T) {
+		var logs strings.Builder
+		_, err := newApp(t, &logs, "https://sso.example.com/login", "short", "", "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "at least")
+	})
+
+	t.Run("fails when apiToken has leading or trailing whitespace", func(t *testing.T) {
+		for _, bad := range []string{" " + validToken, validToken + " ", "                "} {
+			var logs strings.Builder
+			_, err := newApp(t, &logs, "https://sso.example.com/login", bad, "", "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "whitespace")
+		}
+	})
+
+	t.Run("succeeds with ssoLoginURL without logging auth-disabled warning", func(t *testing.T) {
+		var logs strings.Builder
+		app, err := newApp(t, &logs, "https://sso.example.com/login", validToken, "", "")
+		require.NoError(t, err)
+		require.NotNil(t, app)
+		assert.True(t, app.LoginRequired)
+		assert.Equal(t, validToken, app.APIToken)
+		assert.NotContains(t, logs.String(), "Authentication is disabled")
+	})
+
+	t.Run("succeeds with admin credentials without logging auth-disabled warning", func(t *testing.T) {
+		var logs strings.Builder
+		app, err := newApp(t, &logs, "", validToken, "admin@example.com", "secret-password")
+		require.NoError(t, err)
+		require.NotNil(t, app)
+		assert.True(t, app.LoginRequired)
+		assert.Equal(t, validToken, app.APIToken)
+		assert.NotContains(t, logs.String(), "Authentication is disabled")
+	})
+}
+
 func TestNewPgSessionVarsPrefixValidation(t *testing.T) {
 	sdb, err := sqlx.Open("sqlite", ":memory:")
 	require.NoError(t, err)
@@ -307,12 +426,12 @@ func TestNewPgSessionVarsPrefixValidation(t *testing.T) {
 			"test", "node-1", "dev", sdb, ddb, ":memory:",
 			"", "", "", false, "", "_shaper", logger, "/",
 			15*time.Minute, 24*time.Hour, 7*24*time.Hour,
-			false, false, true, false, false, false, true,
+			false, false, true, false, false, false, false, true,
 			"shaper.ingest.", "shaper.state.", "state-stream", 0,
 			"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 			"tasks-stream", "shaper.tasks.", "task-consumer",
 			"results-stream", "shaper.task-results.", 0, "broadcast",
-			"", "", "", "", false, prefix, "", "",
+			"", "", "", "", "", false, prefix, "", "",
 		)
 	}
 
@@ -347,12 +466,12 @@ func TestNewAllowedSQLFunctionsParsingAndWarning(t *testing.T) {
 		"test", "node-1", "dev", sdb, ddb, ":memory:",
 		"", "", "", false, "", "_shaper", logger, "/",
 		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
-		false, false, true, false, false, false, true,
+		false, false, true, false, false, false, false, true,
 		"shaper.ingest.", "shaper.state.", "state-stream", 0,
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
 		"results-stream", "shaper.task-results.", 0, "broadcast",
-		"", "", "", "", false, "", " Query , , postgres_query ", "",
+		"", "", "", "", "", false, "", " Query , , postgres_query ", "",
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"query", "postgres_query"}, app.AllowedSQLFunctions)
@@ -378,12 +497,12 @@ func TestNewBlockedDuckDBFunctionsParsing(t *testing.T) {
 		"test", "node-1", "dev", sdb, ddb, ":memory:",
 		"", "", "", false, "", "_shaper", logger, "/",
 		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
-		false, false, true, false, false, false, true,
+		false, false, true, false, false, false, false, true,
 		"shaper.ingest.", "shaper.state.", "state-stream", 0,
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
 		"results-stream", "shaper.task-results.", 0, "broadcast",
-		"", "", "", "", false, "", "", " Query_Table , read_text ",
+		"", "", "", "", "", false, "", "", " Query_Table , read_text ",
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"query_table", "read_text"}, app.BlockedDuckDBFunctions)
@@ -397,14 +516,41 @@ func TestNewBlockedDuckDBFunctionsParsing(t *testing.T) {
 		"test", "node-1", "dev", sdb, ddb2, ":memory:",
 		"", "", "", false, "", "_shaper", logger, "/",
 		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
-		false, false, true, false, false, false, true,
+		false, false, true, false, false, false, false, true,
 		"shaper.ingest.", "shaper.state.", "state-stream", 0,
 		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
 		"tasks-stream", "shaper.tasks.", "task-consumer",
 		"results-stream", "shaper.task-results.", 0, "broadcast",
-		"", "", "", "", false, "", "", "bad-func!",
+		"", "", "", "", "", false, "", "", "bad-func!",
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid --blocked-duckdb-functions")
 }
+func TestNewNoCustomSQLImpliesNoEdit(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
 
+	ddb, err := sqlx.Open("duckdb", ":memory:")
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	app, err := New(
+		"test", "node-1", "dev", sdb, ddb, ":memory:",
+		"", "", "", false, "", "_shaper", logger, "/",
+		15*time.Minute, 24*time.Hour, 7*24*time.Hour,
+		false, false, true, false, true, false, false, true,
+		"shaper.ingest.", "shaper.state.", "state-stream", 0,
+		"config-bucket", "dash-bucket", 24*time.Hour, "dl-bucket", 10*time.Minute,
+		"tasks-stream", "shaper.tasks.", "task-consumer",
+		"results-stream", "shaper.task-results.", 0, "broadcast",
+		"", "", "", "", "", false, "", "", "",
+	)
+	require.NoError(t, err)
+	assert.True(t, app.NoCustomSQL)
+	assert.True(t, app.NoEdit)
+	assert.Contains(t, logBuf.String(), "Running custom SQL disabled")
+}

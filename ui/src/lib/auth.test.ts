@@ -15,6 +15,7 @@ import {
   localStorageTokenKey,
   localStorageVariablesKey,
   extractAndClearTokenFromUrl,
+  applyUrlToken,
 } from "./auth";
 import { localStorageSystemConfigKey } from "./system";
 
@@ -24,6 +25,7 @@ describe("auth", () => {
     loginRequired: true,
     tasksEnabled: true,
     editEnabled: true,
+    customSqlEnabled: true,
     apiKeysEnabled: true,
     ingestEnabled: true,
     publicSharingEnabled: true,
@@ -188,6 +190,14 @@ describe("auth", () => {
     const emptyHash = extractAndClearTokenFromUrl("", "#token=&bar=2", "/dashboards");
     expect(emptyHash.token).toBeNull();
     expect(emptyHash.cleanUrl).toBe("/dashboards#bar=2");
+
+    const standaloneEmptyHash = extractAndClearTokenFromUrl("", "#token=", "/dashboards");
+    expect(standaloneEmptyHash.token).toBeNull();
+    expect(standaloneEmptyHash.cleanUrl).toBe("/dashboards");
+
+    const standaloneEmptySearch = extractAndClearTokenFromUrl("?token=", "", "/dashboards");
+    expect(standaloneEmptySearch.token).toBeNull();
+    expect(standaloneEmptySearch.cleanUrl).toBe("/dashboards");
   });
 
   it("getFinalSSORedirectUrl and getSafeRedirectPath strip smuggled token parameters and hashes", () => {
@@ -813,5 +823,318 @@ describe("auth", () => {
     expect(tokenCalls).toHaveLength(1);
     expect((tokenCalls[0].headers as Record<string, string>).Authorization).toBeUndefined();
     expect(storage.get(localStorageJwtKey)).toBe("fresh-jwt");
+  });
+
+  describe("applyUrlToken (login CSRF protection)", () => {
+    const futureExp = () => Math.floor(Date.now() / 1000) + 3600;
+    const pastExp = () => Math.floor(Date.now() / 1000) - 60;
+
+    it("rejects URL tokens in built-in auth mode (no ssoLoginUrl and no jwtSecretStatic) without touching storage or network", async () => {
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url.endsWith("api/system/config")) {
+          return new Response(JSON.stringify(systemConfig), { status: 200 });
+        }
+        throw new Error("unexpected token exchange in built-in auth mode");
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const { fetchSystemConfig } = await import("./system");
+      await fetchSystemConfig();
+
+      const attackerJwt = makeJwt({ userId: "attacker", exp: futureExp() });
+      storage.set(localStorageJwtKey, "victim-jwt");
+      storage.set(localStorageTokenKey, "shapersession.victim.secret");
+      storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "victim" }));
+
+      expect(await applyUrlToken(attackerJwt)).toBe(false);
+      expect(storage.get(localStorageJwtKey)).toBe("victim-jwt");
+      expect(storage.get(localStorageTokenKey)).toBe("shapersession.victim.secret");
+      expect(storage.get(localStorageVariablesKey)).toBe(JSON.stringify({ tenant: "victim" }));
+      expect(fetchMock).toHaveBeenCalledTimes(1); // only system config
+    });
+
+    it("rejects malformed, expired, scoped, non-user, and built-in-session URL tokens before network calls", async () => {
+      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const tokenCalls: unknown[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(ssoConfig), { status: 200 });
+          }
+          tokenCalls.push(url);
+          return new Response(JSON.stringify({ jwt: "should-not-happen" }), { status: 200 });
+        }),
+      );
+
+      const { fetchSystemConfig } = await import("./system");
+      await fetchSystemConfig();
+
+      const badTokens = [
+        "",
+        "not-a-jwt",
+        "shapersession.sess1.secret",
+        "eyJ.bad\nheader.sig",
+        makeJwt({ userId: "u1", exp: futureExp() }).replace(/\.[^.]+$/, "."), // empty signature
+        `${makeJwt({ userId: "u1", exp: futureExp() })} trailing-space`,
+        makeJwt({ userId: "u1", exp: pastExp() }),
+        makeJwt({ userId: "u1" }), // missing exp
+        makeJwt({ exp: futureExp() }), // missing userId
+        makeJwt({ userId: "u1", dashboardId: "dash-1", exp: futureExp() }),
+        makeJwt({ userId: "u1", longLived: true, exp: futureExp() }),
+        makeJwt({ userId: "u1", permissions: ["schema:read"], exp: futureExp() }),
+        makeJwt({ userId: "u1", apiToken: true, exp: futureExp() }),
+        makeJwt({ userId: "u1", apiKeyId: "key-1", exp: futureExp() }),
+        makeJwt({ userId: "u1", public: "public", exp: futureExp() }),
+        makeJwt({ userId: "u1", sessionId: "s1", pwdRev: "rev1", exp: futureExp() }),
+      ];
+
+      for (const bad of badTokens) {
+        expect(await applyUrlToken(bad)).toBe(false);
+        expect(storage.has(localStorageJwtKey)).toBe(false);
+      }
+      expect(tokenCalls).toEqual([]);
+
+      // Reject URL tokens when loginRequired is false even if jwtSecretStatic is true
+      const noAuthConfig = { ...systemConfig, loginRequired: false, jwtSecretStatic: true };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(noAuthConfig), { status: 200 });
+          }
+          tokenCalls.push(url);
+          return new Response(JSON.stringify({ jwt: "should-not-happen" }), { status: 200 });
+        }),
+      );
+      await fetchSystemConfig();
+      expect(await applyUrlToken(makeJwt({ userId: "u1", exp: futureExp() }))).toBe(false);
+      expect(tokenCalls).toEqual([]);
+
+      // Also reject sessionId JWTs when jwtSecretStatic is set without ssoLoginUrl
+      const staticConfig = { ...systemConfig, jwtSecretStatic: true };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(staticConfig), { status: 200 });
+          }
+          tokenCalls.push(url);
+          return new Response(JSON.stringify({ jwt: "should-not-happen" }), { status: 200 });
+        }),
+      );
+      await fetchSystemConfig();
+      expect(await applyUrlToken(makeJwt({ userId: "u1", sessionId: "s1", exp: futureExp() }))).toBe(false);
+      expect(tokenCalls).toEqual([]);
+    });
+
+    it("protects an active existing session without re-fetching system config", async () => {
+      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const victimJwt = makeJwt({ userId: "victim", exp: futureExp() });
+      const attackerJwt = makeJwt({ userId: "attacker", exp: futureExp() });
+      let configFetches = 0;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url.endsWith("api/system/config")) {
+            configFetches++;
+            return new Response(JSON.stringify(ssoConfig), { status: 200 });
+          }
+          const auth = (init?.headers as Record<string, string>)?.Authorization;
+          if (auth === `Bearer ${victimJwt}`) {
+            return new Response(JSON.stringify({ jwt: victimJwt }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ jwt: attackerJwt }), { status: 200 });
+        }),
+      );
+
+      const { fetchSystemConfig } = await import("./system");
+      await fetchSystemConfig();
+      storage.set(localStorageJwtKey, victimJwt);
+
+      expect(await applyUrlToken(attackerJwt)).toBe(false);
+      expect(storage.get(localStorageJwtKey)).toBe(victimJwt);
+      expect(configFetches).toBe(1); // applyUrlToken must not re-fetch /api/system/config
+    });
+
+    it("protects an active built-in session token in jwtSecretStatic mode", async () => {
+      const staticConfig = { ...systemConfig, jwtSecretStatic: true };
+      const expiredBuiltInJwt = makeJwt({ userId: "u-builtin", sessionId: "s1", pwdRev: "r1", exp: pastExp() });
+      const refreshedBuiltInJwt = makeJwt({ userId: "u-builtin", sessionId: "s1", pwdRev: "r1", exp: futureExp() });
+      const attackerExternalJwt = makeJwt({ userId: "attacker-ext", exp: futureExp() });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(staticConfig), { status: 200 });
+          }
+          const parsedBody = JSON.parse((init?.body as string) || "{}");
+          if (parsedBody.token === "shapersession.victim.secret") {
+            return new Response(JSON.stringify({ jwt: refreshedBuiltInJwt }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ jwt: attackerExternalJwt }), { status: 200 });
+        }),
+      );
+
+      const { fetchSystemConfig } = await import("./system");
+      await fetchSystemConfig();
+      storage.set(localStorageJwtKey, expiredBuiltInJwt);
+      storage.set(localStorageTokenKey, "shapersession.victim.secret");
+
+      expect(await applyUrlToken(attackerExternalJwt)).toBe(false);
+      expect(storage.get(localStorageJwtKey)).toBe(refreshedBuiltInJwt);
+      expect(storage.get(localStorageTokenKey)).toBe("shapersession.victim.secret");
+    });
+
+    it("does not overwrite an existing session when testLogin encounters a transient 500 or network error", async () => {
+      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const victimJwt = makeJwt({ userId: "victim", exp: futureExp() });
+      const attackerJwt = makeJwt({ userId: "attacker", exp: futureExp() });
+
+      // 1. HTTP 500 on existing session check
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(ssoConfig), { status: 200 });
+          }
+          const auth = (init?.headers as Record<string, string>)?.Authorization;
+          if (auth === `Bearer ${victimJwt}`) {
+            return new Response("server error", { status: 500 });
+          }
+          return new Response(JSON.stringify({ jwt: attackerJwt }), { status: 200 });
+        }),
+      );
+
+      const { fetchSystemConfig } = await import("./system");
+      await fetchSystemConfig();
+      storage.set(localStorageJwtKey, victimJwt);
+
+      expect(await applyUrlToken(attackerJwt)).toBe(false);
+      expect(storage.get(localStorageJwtKey)).toBe(victimJwt);
+
+      // 2. Rejected fetch promise (network error) on existing session check
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(ssoConfig), { status: 200 });
+          }
+          throw new TypeError("network down");
+        }),
+      );
+      expect(await applyUrlToken(attackerJwt)).toBe(false);
+      expect(storage.get(localStorageJwtKey)).toBe(victimJwt);
+    });
+
+    it("rejects server-invalid, malformed-response, or network-failing candidate URL tokens without writing to localStorage", async () => {
+      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const forgedJwt = makeJwt({ userId: "attacker", exp: futureExp() });
+
+      // 1. Server returns 401
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(ssoConfig), { status: 200 });
+          }
+          return new Response(JSON.stringify({ error: "Invalid token" }), { status: 401 });
+        }),
+      );
+
+      const { fetchSystemConfig } = await import("./system");
+      await fetchSystemConfig();
+
+      expect(await applyUrlToken(forgedJwt)).toBe(false);
+      expect(storage.has(localStorageJwtKey)).toBe(false);
+
+      // 2. Server returns 200 with non-JWT body
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(JSON.stringify({ jwt: "not-a-jwt" }), { status: 200 })),
+      );
+      expect(await applyUrlToken(forgedJwt)).toBe(false);
+      expect(storage.has(localStorageJwtKey)).toBe(false);
+
+      // 3. Server returns 200 with non-JSON body
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("<html>error</html>", { status: 200 })),
+      );
+      expect(await applyUrlToken(forgedJwt)).toBe(false);
+      expect(storage.has(localStorageJwtKey)).toBe(false);
+
+      // 4. Network error during candidate exchange
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          throw new TypeError("offline");
+        }),
+      );
+      expect(await applyUrlToken(forgedJwt)).toBe(false);
+      expect(storage.has(localStorageJwtKey)).toBe(false);
+    });
+
+    it("accepts server-validated external URL tokens in SSO mode (clean and IdP sessionId) and jwtSecretStatic mode", async () => {
+      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const staleJwt = makeJwt({ userId: "old-user", exp: futureExp() });
+      const freshSsoJwt = makeJwt({ userId: "sso-user", sessionId: "idp-sess-1", variables: { tenant: "acme" }, exp: futureExp() });
+      const verifiedJwt = makeJwt({ userId: "sso-user", sessionId: "idp-sess-1", variables: { tenant: "acme" }, exp: futureExp() + 60 });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(ssoConfig), { status: 200 });
+          }
+          const auth = (init?.headers as Record<string, string>)?.Authorization;
+          if (auth === `Bearer ${staleJwt}`) {
+            return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+          }
+          if (auth === `Bearer ${freshSsoJwt}`) {
+            return new Response(JSON.stringify({ jwt: verifiedJwt }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+        }),
+      );
+
+      const { fetchSystemConfig } = await import("./system");
+      await fetchSystemConfig();
+
+      // 1. Clean logged-out state with IdP sessionId (no pwdRev)
+      expect(await applyUrlToken(freshSsoJwt)).toBe(true);
+      expect(storage.get(localStorageJwtKey)).toBe(verifiedJwt);
+
+      // 2. Prior session revoked -> accepts fresh SSO token and clears stale variables
+      storage.set(localStorageJwtKey, staleJwt);
+      storage.set(localStorageVariablesKey, JSON.stringify({ stale: "1" }));
+      expect(await applyUrlToken(freshSsoJwt)).toBe(true);
+      expect(storage.get(localStorageJwtKey)).toBe(verifiedJwt);
+      expect(storage.has(localStorageTokenKey)).toBe(false);
+      expect(storage.has(localStorageVariablesKey)).toBe(false);
+
+      // 3. jwtSecretStatic-only mode accepts stateless external user JWT (no sessionId)
+      storage.clear();
+      const staticConfig = { ...systemConfig, jwtSecretStatic: true };
+      const extJwt = makeJwt({ userId: "ext-user", exp: futureExp() });
+      const verifiedExtJwt = makeJwt({ userId: "ext-user", exp: futureExp() + 60 });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url.endsWith("api/system/config")) {
+            return new Response(JSON.stringify(staticConfig), { status: 200 });
+          }
+          if ((init?.headers as Record<string, string>)?.Authorization === `Bearer ${extJwt}`) {
+            return new Response(JSON.stringify({ jwt: verifiedExtJwt }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+        }),
+      );
+      await fetchSystemConfig();
+      expect(await applyUrlToken(extJwt)).toBe(true);
+      expect(storage.get(localStorageJwtKey)).toBe(verifiedExtJwt);
+    });
   });
 });

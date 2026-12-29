@@ -224,7 +224,19 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 				}
 			}
 		},
-		onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+		onRenderQuery: func(queryIndex int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			var staticDownloadID string
+			if rInfo.Download == "pdf" && rInfo.DownloadIdIndex != nil {
+				for _, idIdx := range findAllColumnsByTag(colTypes, "ID") {
+					extracted, err := extractStaticDownloadPDFID(sqlString, idIdx, len(colTypes))
+					if err != nil {
+						return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+					}
+					if idIdx == *rInfo.DownloadIdIndex {
+						staticDownloadID = extracted
+					}
+				}
+			}
 			query := Query{Columns: []Column{}, Rows: queryRows}
 			var classValue *string
 			if exec.nextClass != "" {
@@ -297,10 +309,14 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 						if rInfo.DownloadIdIndex != nil {
 							v := query.Rows[0][*rInfo.DownloadIdIndex]
 							if v == nil {
-								id = ""
-							} else {
-								id = v.(duckdb.Union).Value.(string)
+								return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, ErrDynamicDownloadPDFID)
 							}
+							u, ok := v.(duckdb.Union)
+							runtimeID, strOk := u.Value.(string)
+							if !ok || !strOk || runtimeID != staticDownloadID {
+								return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, ErrDynamicDownloadPDFID)
+							}
+							id = staticDownloadID
 						}
 						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", id, url.QueryEscape(filename), rInfo.Download, queryString)
 					} else {
@@ -493,20 +509,38 @@ func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId 
 	found := false
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
-		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+		onRenderQuery: func(_ int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
 			if rInfo.Download == "pdf" {
-				id := sourceDashboardId
-				if rInfo.DownloadIdIndex != nil && len(queryRows) > 0 {
-					v := queryRows[0][*rInfo.DownloadIdIndex]
-					if v != nil {
-						id = v.(duckdb.Union).Value.(string)
-					} else {
-						id = ""
+				var staticDownloadID string
+				if rInfo.DownloadIdIndex != nil {
+					for _, idIdx := range findAllColumnsByTag(colTypes, "ID") {
+						extracted, err := extractStaticDownloadPDFID(sqlString, idIdx, len(colTypes))
+						if err != nil {
+							return false, err
+						}
+						if idIdx == *rInfo.DownloadIdIndex {
+							staticDownloadID = extracted
+						}
 					}
 				}
-				if id == targetDashboardId {
-					found = true
-					return true, nil
+				if len(queryRows) > 0 {
+					id := sourceDashboardId
+					if rInfo.DownloadIdIndex != nil {
+						v := queryRows[0][*rInfo.DownloadIdIndex]
+						if v == nil {
+							return false, ErrDynamicDownloadPDFID
+						}
+						u, ok := v.(duckdb.Union)
+						runtimeID, strOk := u.Value.(string)
+						if !ok || !strOk || runtimeID != staticDownloadID {
+							return false, ErrDynamicDownloadPDFID
+						}
+						id = staticDownloadID
+					}
+					if id == targetDashboardId {
+						found = true
+						return true, nil
+					}
 				}
 			}
 			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
@@ -1653,33 +1687,67 @@ func getAxisType(rows Rows, index int) (string, error) {
 	return "string", nil
 }
 
-func readSQLVariables(ctx context.Context, conn *sqlx.Conn, setMatches [][]string, sqlDefaultVars map[string]any) error {
+func readSQLVariables(app *App, ctx context.Context, conn *sqlx.Conn, setMatches [][]string, sqlDefaultVars map[string]any, remainingBudget int64) (int64, error) {
+	var totalBytes int64
+	maxVarBytes := app.queryMaxBytes()
 	for _, m := range setMatches {
 		if len(m) > 1 {
 			varName := strings.ToLower(m[1])
 			if !util.IsValidVariableName(varName) {
 				continue
 			}
-			rows, err := conn.QueryxContext(ctx, fmt.Sprintf("SELECT getvariable('%s');", util.EscapeSQLString(varName)))
+			queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
+			rows, err := conn.QueryxContext(queryCtx, fmt.Sprintf("SELECT getvariable('%s');", util.EscapeSQLString(varName)))
 			if err != nil {
-				return fmt.Errorf("failed to read variable %q: %w", varName, err)
+				err = wrapQueryTimeoutErr(queryCtx, ctx, err)
+				cancel()
+				return totalBytes, fmt.Errorf("failed to read variable %q: %w", varName, err)
 			}
 			if rows.Next() {
 				row, err := rows.SliceScan()
 				if err != nil {
+					err = wrapQueryTimeoutErr(queryCtx, ctx, err)
 					_ = rows.Close()
-					return fmt.Errorf("failed to scan variable %q: %w", varName, err)
+					cancel()
+					return totalBytes, fmt.Errorf("failed to scan variable %q: %w", varName, err)
 				}
 				if len(row) > 0 {
+					budget := maxVarBytes
+					if remainingBudget > 0 && (budget <= 0 || remainingBudget-totalBytes < budget) {
+						budget = remainingBudget - totalBytes
+						if budget < 0 {
+							budget = 0
+						}
+					}
+					valBytes, exceeded := estimateValueBytesBounded(row[0], budget)
+					if exceeded || (maxVarBytes > 0 && valBytes > maxVarBytes) {
+						_ = rows.Close()
+						cancel()
+						return totalBytes, fmt.Errorf("%w (%d bytes) reading variable %q", ErrQueryResultTooLarge, maxVarBytes, varName)
+					}
+					totalBytes += valBytes
+					if remainingBudget > 0 && totalBytes > remainingBudget {
+						_ = rows.Close()
+						cancel()
+						return totalBytes, fmt.Errorf("%w (%d bytes total across dashboard)", ErrQueryResultTooLarge, app.dashboardMaxBytes())
+					}
 					sqlDefaultVars[varName] = row[0]
 				}
 			}
-			if err := rows.Close(); err != nil {
-				return fmt.Errorf("failed to close rows for variable %q: %w", varName, err)
+			if err := rows.Err(); err != nil {
+				err = wrapQueryTimeoutErr(queryCtx, ctx, err)
+				_ = rows.Close()
+				cancel()
+				return totalBytes, fmt.Errorf("failed reading variable %q: %w", varName, err)
 			}
+			if err := rows.Close(); err != nil {
+				cancel()
+				return totalBytes, fmt.Errorf("failed to close rows for variable %q: %w", varName, err)
+			}
+			cancel()
 		}
 	}
-	return nil
+	return totalBytes, nil
 }
 
 func extractSQLDefaultString(val any) string {
@@ -2610,33 +2678,36 @@ func getSingleValue(rows Rows) string {
 }
 
 func (app *App) getDashboardConn(ctx context.Context, variables map[string]any) (*sqlx.Conn, bool, func(), error) {
-	db, dbCleanup, err := app.GetDuckDB(ctx)
+	setupCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
+	defer cancel()
+
+	db, dbCleanup, err := app.GetDuckDB(setupCtx)
 	if err != nil {
-		return nil, false, nil, fmt.Errorf("Error getting DB: %v", err)
+		return nil, false, nil, fmt.Errorf("Error getting DB: %w", wrapQueryTimeoutErr(setupCtx, ctx, err))
 	}
 
-	conn, err := db.Connx(ctx)
+	conn, err := db.Connx(setupCtx)
 	if err != nil {
 		dbCleanup()
-		return nil, false, nil, fmt.Errorf("Error getting conn: %v", err)
+		return nil, false, nil, fmt.Errorf("Error getting conn: %w", wrapQueryTimeoutErr(setupCtx, ctx, err))
 	}
 
 	if app.InternalDBName != "" {
 		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
-		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
+		if _, err := conn.ExecContext(setupCtx, searchPath); err != nil {
 			conn.Close()
 			dbCleanup()
-			return nil, false, nil, fmt.Errorf("Error setting search path: %v", err)
+			return nil, false, nil, fmt.Errorf("Error setting search path: %w", wrapQueryTimeoutErr(setupCtx, ctx, err))
 		}
 	}
 
 	inTransaction := false
 	if !app.NoPgSessionVars && variables != nil {
-		inTransaction, err = setupPgSessionVars(ctx, conn, app, variables)
+		inTransaction, err = setupPgSessionVars(setupCtx, conn, app, variables)
 		if err != nil {
 			conn.Close()
 			dbCleanup()
-			return nil, false, nil, fmt.Errorf("Error setting up PostgreSQL session variables: %v", err)
+			return nil, false, nil, fmt.Errorf("Error setting up PostgreSQL session variables: %w", wrapQueryTimeoutErr(setupCtx, ctx, err))
 		}
 	}
 
@@ -2655,56 +2726,115 @@ func (app *App) getDashboardConn(ctx context.Context, variables map[string]any) 
 }
 
 func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlString string, queryIndex int, dashboardID string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
+	rows, colTypes, _, err := app.runDashboardQueryWithBudget(ctx, conn, sqlString, queryIndex, dashboardID, singleVars, multiVars, 0)
+	return rows, colTypes, err
+}
+
+func (app *App) runDashboardQueryWithBudget(ctx context.Context, conn *sqlx.Conn, sqlString string, queryIndex int, dashboardID string, singleVars map[string]string, multiVars map[string][]string, remainingDashboardBytes int64) (Rows, []*sql.ColumnType, int64, error) {
+	queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
+	defer cancel()
+
 	varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
 	if varPrefix != "" {
-		if _, err := conn.ExecContext(ctx, varPrefix); err != nil {
+		if _, err := conn.ExecContext(queryCtx, varPrefix); err != nil {
+			err = wrapQueryTimeoutErr(queryCtx, ctx, err)
 			if varCleanup != "" {
-				_, _ = conn.ExecContext(ctx, varCleanup)
+				cCtx, cCancel := cleanupContext(ctx)
+				_, _ = conn.ExecContext(cCtx, varCleanup)
+				cCancel()
 			}
-			return nil, nil, fmt.Errorf("Error setting vars in query %d: %v", queryIndex, err)
+			return nil, nil, 0, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
 		}
 	}
-	rows, err := conn.QueryxContext(ctx, sqlString+";")
+	rows, err := conn.QueryxContext(queryCtx, sqlString+";")
+	if err != nil {
+		err = wrapQueryTimeoutErr(queryCtx, ctx, err)
+	}
 	if varCleanup != "" {
-		if _, cleanupErr := conn.ExecContext(ctx, varCleanup); cleanupErr != nil {
+		cCtx, cCancel := cleanupContext(ctx)
+		_, cleanupErr := conn.ExecContext(cCtx, varCleanup)
+		cCancel()
+		if cleanupErr != nil {
 			if rows != nil {
 				_ = rows.Close()
 			}
 			if err != nil {
-				return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, err)
+				return nil, nil, 0, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
 			}
-			return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %v", queryIndex, cleanupErr)
+			return nil, nil, 0, fmt.Errorf("Error cleaning up vars in query %d: %w", queryIndex, cleanupErr)
 		}
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, err)
+		return nil, nil, 0, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
 	}
 	defer rows.Close()
 
-	return app.scanDashboardRows(ctx, rows, queryIndex, dashboardID)
+	queryRows, colTypes, scannedBytes, scanErr := app.scanDashboardRowsWithBudget(queryCtx, rows, queryIndex, dashboardID, remainingDashboardBytes)
+	if scanErr != nil {
+		return nil, nil, scannedBytes, wrapQueryTimeoutErr(queryCtx, ctx, scanErr)
+	}
+	return queryRows, colTypes, scannedBytes, nil
 }
 
 func (app *App) scanDashboardRows(ctx context.Context, rows *sqlx.Rows, queryIndex int, dashboardID string) (Rows, []*sql.ColumnType, error) {
+	queryRows, colTypes, _, err := app.scanDashboardRowsWithBudget(ctx, rows, queryIndex, dashboardID, 0)
+	return queryRows, colTypes, err
+}
+
+func (app *App) scanDashboardRowsWithBudget(ctx context.Context, rows *sqlx.Rows, queryIndex int, dashboardID string, remainingDashboardBytes int64) (Rows, []*sql.ColumnType, int64, error) {
 	colTypes, err := rows.ColumnTypes()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
+
+	maxRows := app.queryMaxRows()
+	maxBytes := app.queryMaxBytes()
+	effectiveMaxBytes := maxBytes
+	dashboardBounded := false
+	if remainingDashboardBytes > 0 && (effectiveMaxBytes <= 0 || remainingDashboardBytes < effectiveMaxBytes) {
+		effectiveMaxBytes = remainingDashboardBytes
+		dashboardBounded = true
+	}
+
+	var totalBytes int64
+	truncatedByRows := false
 
 	queryRows := [][]any{}
 	for rows.Next() {
-		row, err := rows.SliceScan()
-		if err != nil {
-			return nil, nil, err
-		}
-		queryRows = append(queryRows, row)
-		if len(queryRows) > QUERY_MAX_ROWS {
-			if app.Logger != nil {
-				app.Logger.InfoContext(ctx, "Query result too large, truncating", "dashboard", dashboardID, "queryIndex", queryIndex, "maxRows", QUERY_MAX_ROWS)
+		if len(queryRows) >= maxRows {
+			truncatedByRows = true
+			if app != nil && app.Logger != nil {
+				app.Logger.InfoContext(ctx, "Query result too large, truncating", "dashboard", dashboardID, "queryIndex", queryIndex, "maxRows", maxRows)
 			}
 			break
 		}
+		row, err := rows.SliceScan()
+		if err != nil {
+			return nil, nil, totalBytes, err
+		}
+		var rowBudget int64
+		if effectiveMaxBytes > 0 {
+			rowBudget = effectiveMaxBytes - totalBytes
+			if rowBudget < 0 {
+				rowBudget = 0
+			}
+		}
+		rowBytes, exceeded := estimateRowBytesBounded(row, rowBudget)
+		totalBytes += rowBytes
+		if exceeded || (effectiveMaxBytes > 0 && totalBytes > effectiveMaxBytes) {
+			if dashboardBounded {
+				return nil, nil, totalBytes, fmt.Errorf("%w (%d bytes total across dashboard)", ErrQueryResultTooLarge, app.dashboardMaxBytes())
+			}
+			return nil, nil, totalBytes, fmt.Errorf("%w (%d bytes) in query %d", ErrQueryResultTooLarge, maxBytes, queryIndex+1)
+		}
+		queryRows = append(queryRows, row)
 	}
-	return queryRows, colTypes, nil
+	if !truncatedByRows {
+		if err := rows.Err(); err != nil {
+			return nil, nil, totalBytes, err
+		}
+	}
+	return queryRows, colTypes, totalBytes, nil
 }
 
 func lessThanTwoUniqueRangeValues(r []any) bool {

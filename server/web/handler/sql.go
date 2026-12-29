@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"shaper/server/core"
 	"shaper/server/util"
@@ -13,6 +14,13 @@ import (
 
 func ExecuteSQL(app *core.App) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		if app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden,
+				struct {
+					Error string `json:"error"`
+				}{Error: "Custom SQL is disabled"}, "  ")
+		}
+
 		var request struct {
 			SQL string `json:"sql"`
 		}
@@ -60,12 +68,19 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 		c.Response().Header().Set("X-Content-Type-Options", "nosniff")
 		c.Response().Header().Set("Transfer-Encoding", "chunked")
 
-		writer := c.Response().Writer
+		writer := c.Response()
 
 		err = core.StreamSQLToCSV(app, c.Request().Context(), queries[0]+";", writer)
 		if err != nil {
 			if !c.Response().Committed {
-				return c.JSONPretty(http.StatusBadRequest,
+				c.Response().Header().Del("Transfer-Encoding")
+				statusCode := http.StatusBadRequest
+				if errors.Is(err, core.ErrQueryTimeout) {
+					statusCode = http.StatusRequestTimeout
+				} else if errors.Is(err, core.ErrDownloadTooLarge) || errors.Is(err, core.ErrDownloadTooManyRows) {
+					statusCode = http.StatusRequestEntityTooLarge
+				}
+				return c.JSONPretty(statusCode,
 					struct {
 						Error string `json:"error"`
 					}{Error: err.Error()}, "  ")

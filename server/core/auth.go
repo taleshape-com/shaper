@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"shaper/server/util"
@@ -29,11 +30,12 @@ const ACTOR_CONTEXT_KEY contextKey = "actor"
 type ActorType string
 
 const (
-	ActorUser   ActorType = "user"
-	ActorAPIKey ActorType = "api_key"
-	ActorNoAuth ActorType = "no_auth"
-	ActorTask   ActorType = "task"
-	ActorPublic ActorType = "public"
+	ActorUser     ActorType = "user"
+	ActorAPIKey   ActorType = "api_key"
+	ActorAPIToken ActorType = "api_token"
+	ActorNoAuth   ActorType = "no_auth"
+	ActorTask     ActorType = "task"
+	ActorPublic   ActorType = "public"
 )
 
 type Actor struct {
@@ -64,8 +66,18 @@ func (a Actor) HasPermission(ctx context.Context, db *sqlx.DB, permission string
 	if a.Permissions != nil && !permissionsContain(a.Permissions, permission) {
 		return false
 	}
-	if a.Type != ActorAPIKey {
-		return true // Users and others have all permissions (within any token scope)
+	switch a.Type {
+	case ActorUser, ActorNoAuth, ActorTask, ActorAPIToken:
+		return true // Users and internal actors have all permissions (within any token scope)
+	case ActorPublic:
+		return permission == PermissionReadDashboard
+	case ActorAPIKey:
+		// Checked against stored API key permissions below.
+	default:
+		return false
+	}
+	if db == nil {
+		return false
 	}
 
 	var permissions *string
@@ -83,6 +95,16 @@ func (a Actor) HasPermission(ctx context.Context, db *sqlx.DB, permission string
 		return false
 	}
 	return permissionsContain(perms, permission)
+}
+
+// CanReadData reports whether this actor has permission to read arbitrary query
+// or dashboard data directly (excluding public single-dashboard tokens and unknown actor types).
+func (a Actor) CanReadData(ctx context.Context, db *sqlx.DB) bool {
+	if a.Type == ActorPublic {
+		return false
+	}
+	return a.HasPermission(ctx, db, PermissionQueryData) ||
+		a.HasPermission(ctx, db, PermissionReadDashboard)
 }
 
 func (a Actor) String() string {
@@ -124,6 +146,8 @@ func ContextWithActor(ctx context.Context, actor *Actor) context.Context {
 
 const SESSION_TOKEN_PREFIX = "shapersession."
 
+const MinAPITokenLength = 16
+
 type Session struct {
 	Hash      string    `db:"hash"`
 	Salt      string    `db:"salt"`
@@ -145,6 +169,7 @@ type DeleteSessionPayload struct {
 type AuthInfo struct {
 	Valid       bool
 	IsUser      bool
+	IsAPIToken  bool
 	UserID      string
 	UserEmail   string
 	UserName    string
@@ -159,6 +184,14 @@ func ComputePasswordRevision(passwordHash string) string {
 		return ""
 	}
 	h := sha256.Sum256([]byte(passwordHash))
+	return hex.EncodeToString(h[:16])
+}
+
+func ComputeAPITokenRevision(apiToken string) string {
+	if apiToken == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(apiToken))
 	return hex.EncodeToString(h[:16])
 }
 
@@ -204,6 +237,9 @@ func ValidateAPIKeyActor(app *App, ctx context.Context, apiKeyID string, dashboa
 	}
 	actor := Actor{Type: ActorAPIKey, ID: apiKeyID}
 	if strings.HasPrefix(dashboardID, TMP_DASHBOARD_PREFIX) {
+		if app.NoCustomSQL {
+			return false
+		}
 		return actor.HasPermission(ctx, app.Sqlite, PermissionGenerateJWT) ||
 			actor.HasPermission(ctx, app.Sqlite, PermissionReadDashboard) ||
 			actor.HasPermission(ctx, app.Sqlite, PermissionQueryData)
@@ -307,6 +343,29 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 		shareDashID, ok := rawShareDashID.(string)
 		if !ok || shareDashID == "" {
 			return nil
+		}
+	}
+
+	if rawAPIToken, hasAPIToken := claims["apiToken"]; hasAPIToken {
+		isAPIToken, ok := rawAPIToken.(bool)
+		if !ok || !isAPIToken || app.APIToken == "" {
+			return nil
+		}
+		dashboardID, _ := claims["dashboardId"].(string)
+		if dashboardID == "" {
+			return nil
+		}
+		if app.NoCustomSQL && strings.HasPrefix(dashboardID, TMP_DASHBOARD_PREFIX) {
+			return nil
+		}
+		tokenRev, _ := claims["tokenRev"].(string)
+		expectedRev := ComputeAPITokenRevision(app.APIToken)
+		if subtle.ConstantTimeCompare([]byte(expectedRev), []byte(tokenRev)) != 1 {
+			return nil
+		}
+		return &Actor{
+			Type:        ActorAPIToken,
+			Permissions: tokenPermissions,
 		}
 	}
 
@@ -469,12 +528,19 @@ func Logout(app *App, ctx context.Context, sessionID string) error {
 	return app.SubmitState(ctx, "delete_session", payload)
 }
 
+var ErrInvalidCredentials = errors.New("invalid email or password")
+
+// dummyPasswordHash is a valid bcrypt hash at bcrypt.DefaultCost (10) generated from
+// random bytes. Login compares against it when an email is not found (or has no stored
+// hash) so unknown-email and wrong-password attempts perform equivalent bcrypt work.
+var dummyPasswordHash = []byte("$2a$10$UL0N1zeEKo6.wMepln/6M.hQVMUSPRbUEja2ZxH2NKDYx/Rjb9yKm")
+
 func Login(app *App, ctx context.Context, email string, password string) (string, error) {
 	email = strings.TrimSpace(strings.ToLower(email))
 
 	var user struct {
-		ID           string `db:"id"`
-		PasswordHash string `db:"password_hash"`
+		ID           string         `db:"id"`
+		PasswordHash sql.NullString `db:"password_hash"`
 	}
 
 	err := app.Sqlite.GetContext(ctx, &user,
@@ -484,12 +550,26 @@ func Login(app *App, ctx context.Context, email string, password string) (string
 		 AND email = $1`,
 		email,
 	)
-	if err != nil {
+
+	hashToCompare := dummyPasswordHash
+	userFound := false
+	if err == nil {
+		if user.PasswordHash.Valid && user.PasswordHash.String != "" {
+			hashToCompare = []byte(user.PasswordHash.String)
+			userFound = true
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return "", fmt.Errorf("error finding user: %w", err)
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
-		return "", fmt.Errorf("invalid password")
+	compareErr := bcrypt.CompareHashAndPassword(hashToCompare, []byte(password))
+	if !userFound || compareErr != nil {
+		// If a stored hash was malformed and rejected before running Blowfish rounds,
+		// run a dummy comparison so timing remains uniform.
+		if userFound && compareErr != nil && !errors.Is(compareErr, bcrypt.ErrMismatchedHashAndPassword) {
+			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
+		}
+		return "", ErrInvalidCredentials
 	}
 
 	return CreateSessionForUser(app, ctx, user.ID)
@@ -598,9 +678,25 @@ func IsAPIKeyToken(token string) bool {
 	return strings.HasPrefix(token, API_KEY_PREFIX)
 }
 
+// ValidateAPIToken checks whether the given token matches the static API token
+// configured via --api-token / SHAPER_API_TOKEN using constant-time digest comparison.
+func ValidateAPIToken(app *App, token string) bool {
+	if app == nil || app.APIToken == "" || token == "" {
+		return false
+	}
+	tokenDigest := sha256.Sum256([]byte(token))
+	expectedDigest := sha256.Sum256([]byte(app.APIToken))
+	return subtle.ConstantTimeCompare(tokenDigest[:], expectedDigest[:]) == 1
+}
+
 func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
 	if !app.LoginRequired && (token == "" || strings.HasPrefix(token, SESSION_TOKEN_PREFIX)) {
 		return AuthInfo{Valid: true}, nil
+	}
+
+	// Check static API token (SHAPER_API_TOKEN)
+	if ValidateAPIToken(app, token) {
+		return AuthInfo{Valid: true, IsAPIToken: true}, nil
 	}
 
 	// Check session token first (only when built-in auth is active)

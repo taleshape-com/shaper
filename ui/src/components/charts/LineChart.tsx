@@ -98,6 +98,7 @@ const LineChart = (props: LineChartProps) => {
   const chartRef = useRef<ECharts | null>(null);
   const [chartWidth, setChartWidth] = React.useState(450);
   const [chartHeight, setChartHeight] = React.useState(300);
+  const [fontsReadyCount, setFontsReadyCount] = React.useState(0);
 
   const isTimestampData = isDatableType(indexType);
   const isNumericData = indexType === "number" || indexType === "percent";
@@ -145,7 +146,7 @@ const LineChart = (props: LineChartProps) => {
     isCategoryAxis ? dataCopy.length : (continuousXValues?.length ?? 0),
     chartWidth,
     chartHeight,
-    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, markLines],
+    [dataCopy, categories, valueFormatter, indexFormatter, showLegend, xAxisLabel, yAxisLabel, label, subtitle, markLines, fontsReadyCount],
     isCategoryAxis ? undefined : continuousXSpan,
   );
   const hoveredChartIdRef = useRef<string | null>(null);
@@ -177,6 +178,7 @@ const LineChart = (props: LineChartProps) => {
 
   // Memoize the chart options to prevent unnecessary re-renders
   const chartOptions = React.useMemo(() => {
+    void fontsReadyCount;
     // Get computed colors for theme
     const { borderColor, textColor, textColorSecondary, referenceLineColor, backgroundColorSecondary, textColorInverted, backgroundColorInverted } = getThemeColors(isDarkMode, chartId);
     const chartFont = getChartFont(chartId);
@@ -889,6 +891,7 @@ const LineChart = (props: LineChartProps) => {
     isCompletelyEmpty,
     categoryAxisLength,
     continuousXValues,
+    fontsReadyCount,
   ]);
 
   useEffect(() => {
@@ -970,6 +973,10 @@ const LineChart = (props: LineChartProps) => {
     setChartHeight(chart.getHeight());
   }, []);
 
+  const handleFontsReady = useCallback(() => {
+    setFontsReadyCount((c) => c + 1);
+  }, []);
+
   return (
     <div
       className={cx("h-full w-full relative select-none overflow-hidden", className)}
@@ -981,6 +988,7 @@ const LineChart = (props: LineChartProps) => {
         events={chartEvents}
         onChartReady={handleChartReady}
         onResize={handleChartResize}
+        onFontsReady={handleFontsReady}
         data-chart-id={chartId}
       />
     </div>

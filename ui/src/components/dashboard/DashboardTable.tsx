@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import * as TooltipPrimitives from "@radix-ui/react-tooltip";
 import { RiArrowRightUpLine, RiArrowRightDownLine, RiBarChartFill } from "@remixicon/react";
 import { Column } from "../../lib/types";
 import { formatValue, isJSONType, type DateFormatOptions } from "../../lib/render";
+import {
+  calculateColumnMaxChars,
+  measureVisibleText,
+  truncateVisibleText,
+  type TruncatedTextResult,
+} from "../../lib/tableTruncate";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { translate } from "../../lib/translate";
 import {
@@ -15,13 +22,57 @@ import {
   TableRoot,
   TableRow,
 } from "../tremor/Table";
-import { cx } from "../../lib/utils";
-import TextWithLinks from "../TextWithLinks";
+import { cx, getRenderMode } from "../../lib/utils";
+import TextWithLinks, { TextParts } from "../TextWithLinks";
 
 type TableProps = {
   headers: Column[];
   data: (string | number | boolean | Record<string, any>)[][];
 };
+
+function TruncatedCellTooltip ({
+  fullText,
+  isMono,
+  portalContainer,
+  children,
+}: {
+  fullText: string;
+  isMono: boolean;
+  portalContainer?: HTMLElement;
+  children: React.ReactElement;
+}) {
+  return (
+    <TooltipPrimitives.Root>
+      <TooltipPrimitives.Trigger asChild>
+        {children}
+      </TooltipPrimitives.Trigger>
+      <TooltipPrimitives.Portal container={portalContainer}>
+        <TooltipPrimitives.Content
+          side="top"
+          sideOffset={6}
+          collisionPadding={8}
+          className={cx(
+            "shaper-table-cell-tooltip visible z-[110] max-w-md select-text rounded-md text-xs leading-relaxed shadow-md",
+            "text-ctexti dark:text-dtexti bg-cbgi dark:bg-dbgi",
+            isMono && "font-mono",
+            "will-change-[transform,opacity]",
+            "data-[side=bottom]:animate-slideDownAndFade data-[side=left]:animate-slideLeftAndFade data-[side=right]:animate-slideRightAndFade data-[side=top]:animate-slideUpAndFade data-[state=closed]:animate-hide",
+          )}
+        >
+          <div className="max-h-64 overflow-y-auto px-3 py-2 whitespace-pre-wrap break-words">
+            <TextWithLinks text={fullText} />
+          </div>
+          <TooltipPrimitives.Arrow
+            className="border-none fill-cbgi dark:fill-dbgi -translate-y-px"
+            width={12}
+            height={8}
+            aria-hidden="true"
+          />
+        </TooltipPrimitives.Content>
+      </TooltipPrimitives.Portal>
+    </TooltipPrimitives.Root>
+  );
+}
 
 export function PivotedTable ({ entries }: { entries: [string, any][] }) {
   const dateFormats = useDateFormats();
@@ -93,67 +144,196 @@ export function PivotedTable ({ entries }: { entries: [string, any][] }) {
 
 function DashboardTable ({ headers, data }: TableProps) {
   const dateFormats = useDateFormats();
-  const isSmall = useMemo(() => {
-    return data.some((row) =>
-      row?.some((item, index) => isCellLong(item, headers[index], dateFormats)),
-    );
+  const tableRootRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | undefined>(undefined);
+  const [isPrinting, setIsPrinting] = useState(false);
+  const isPdf = getRenderMode() === "pdf";
+
+  useEffect(() => {
+    const node = tableRootRef.current;
+    if (!node) return;
+
+    let scope = node.closest(".shaper-scope") as HTMLElement | null;
+    if (!scope || scope === document.documentElement) {
+      scope = document.body;
+    }
+    setPortalContainer(scope);
+
+    let rafId: number | null = null;
+    const applyWidth = () => {
+      rafId = null;
+      const next = node.clientWidth;
+      setContainerWidth((prev) => (prev === next ? prev : next));
+    };
+    applyWidth();
+
+    if (typeof window.ResizeObserver === "undefined") {
+      return;
+    }
+    const ro = new window.ResizeObserver(() => {
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(applyWidth);
+      }
+    });
+    ro.observe(node);
+    return () => {
+      ro.disconnect();
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isPdf || typeof window === "undefined") {
+      return;
+    }
+    const handleBeforePrint = () => setIsPrinting(true);
+    const handleAfterPrint = () => setIsPrinting(false);
+    const mql = window.matchMedia?.("print");
+    const handleMediaChange = (e: MediaQueryListEvent) => setIsPrinting(e.matches);
+
+    window.addEventListener("beforeprint", handleBeforePrint);
+    window.addEventListener("afterprint", handleAfterPrint);
+    mql?.addEventListener?.("change", handleMediaChange);
+    return () => {
+      window.removeEventListener("beforeprint", handleBeforePrint);
+      window.removeEventListener("afterprint", handleAfterPrint);
+      mql?.removeEventListener?.("change", handleMediaChange);
+    };
+  }, [isPdf]);
+
+  const { isSmall, columnNaturalLengths, formattedRows } = useMemo(() => {
+    const naturalLengths = headers.map((h) => h.name.length);
+    const formatted: string[][] = new Array(data.length);
+    let small = false;
+
+    for (let r = 0; r < data.length; r++) {
+      const row = data[r];
+      const formattedRow: string[] = new Array(headers.length);
+      formatted[r] = formattedRow;
+      if (!row) continue;
+      for (let i = 0; i < headers.length; i++) {
+        const header = headers[i];
+        if (!header) {
+          formattedRow[i] = "";
+          continue;
+        }
+        const item = row[i];
+        if (header.tag === "trend" && typeof item === "number") {
+          formattedRow[i] = "";
+          if (8 > naturalLengths[i]) {
+            naturalLengths[i] = 8;
+          }
+          continue;
+        }
+        const formattedValue = formatValue(item, header.type, true, undefined, dateFormats).toString();
+        formattedRow[i] = formattedValue;
+        const { totalLength, maxLineLength } = measureVisibleText(formattedValue);
+        if (totalLength > 30) {
+          small = true;
+        }
+        if (maxLineLength > naturalLengths[i]) {
+          naturalLengths[i] = maxLineLength;
+        }
+      }
+    }
+
+    return { isSmall: small, columnNaturalLengths: naturalLengths, formattedRows: formatted };
   }, [data, headers, dateFormats]);
 
+  const columnMaxChars = useMemo(
+    () =>
+      isPdf || isPrinting
+        ? headers.map(() => null)
+        : calculateColumnMaxChars(headers, columnNaturalLengths, containerWidth, isSmall),
+    [isPdf, isPrinting, headers, columnNaturalLengths, containerWidth, isSmall],
+  );
+
+  const truncatedRows = useMemo(() => {
+    const hasTruncatedCol = columnMaxChars.some((limit) => limit !== null && limit > 0);
+    if (!hasTruncatedCol) {
+      return null;
+    }
+    return formattedRows.map((row) =>
+      row.map((val, colIndex) => {
+        const limit = columnMaxChars[colIndex];
+        if (!val || limit === null || limit <= 0) {
+          return null;
+        }
+        const res = truncateVisibleText(val, limit);
+        return res.truncated ? res : null;
+      }),
+    );
+  }, [formattedRows, columnMaxChars]);
+
   return (
-    <TableRoot className="h-full overflow-auto flex flex-col">
-      <Table className={cx(isSmall && "text-xs")}>
-        <TableHead className="z-10">
-          <TableRow>
-            {headers.map((header) => (
-              <TableHeaderCell
-                className={cx("text-ctext dark:text-dtext z-10 sticky top-0", {
-                  "text-right": alignRight(header),
-                  "text-xs": isSmall,
-                })}
-                key={header.name}
-              >{header.name}</TableHeaderCell>
-            ))}
-          </TableRow>
-        </TableHead>
-        {data.length > 0 && (
-          <TableBody>
-            {
-              data.map((items, index) => (
-                <TableRow key={index}>
-                  {items.map((item, index) => {
-                    const header = headers[index];
-                    return (
-                      <TableCell
-                        key={index}
-                        className={cx("text-ctext dark:text-dtext", {
-                          "text-right": alignRight(header),
-                          "text-xs": isSmall,
-                        })}
-                      >
-                        {renderCellContent(header, item, false, isSmall, dateFormats)}
-                      </TableCell>
-                    );
+    <TooltipPrimitives.Provider delayDuration={200} skipDelayDuration={300}>
+      <TableRoot ref={tableRootRef} className="h-full overflow-auto flex flex-col">
+        <Table className={cx(isSmall && "text-xs")}>
+          <TableHead className="z-10">
+            <TableRow>
+              {headers.map((header, colIndex) => (
+                <TableHeaderCell
+                  className={cx("text-ctext dark:text-dtext z-10 sticky top-0", {
+                    "text-right": alignRight(header),
+                    "text-xs": isSmall,
                   })}
-                </TableRow>
-              ))
-            }
-          </TableBody>
-        )}
-      </Table>
-      {data.length === 0 && (
-        <div className="sticky left-0 flex-1 min-h-[140px] flex items-center justify-center p-4 text-ctext2 dark:text-ctext2">
-          <div className="text-center">
-            <RiBarChartFill
-              className="mx-auto size-9"
-              aria-hidden={true}
-            />
-            <p className="mt-2 font-medium">
-              {translate("No Data")}
-            </p>
+                  key={`${header.name}-${colIndex}`}
+                >{header.name}</TableHeaderCell>
+              ))}
+            </TableRow>
+          </TableHead>
+          {data.length > 0 && (
+            <TableBody>
+              {
+                data.map((items, rowIndex) => (
+                  <TableRow key={rowIndex}>
+                    {items.map((item, colIndex) => {
+                      const header = headers[colIndex];
+                      return (
+                        <TableCell
+                          key={colIndex}
+                          className={cx("text-ctext dark:text-dtext", {
+                            "text-right": alignRight(header),
+                            "text-xs": isSmall,
+                          })}
+                        >
+                          {renderCellContent(
+                            header,
+                            item,
+                            false,
+                            isSmall,
+                            dateFormats,
+                            truncatedRows?.[rowIndex]?.[colIndex] ?? null,
+                            portalContainer,
+                            formattedRows[rowIndex]?.[colIndex],
+                          )}
+                        </TableCell>
+                      );
+                    })}
+                  </TableRow>
+                ))
+              }
+            </TableBody>
+          )}
+        </Table>
+        {data.length === 0 && (
+          <div className="sticky left-0 flex-1 min-h-[140px] flex items-center justify-center p-4 text-ctext2 dark:text-ctext2">
+            <div className="text-center">
+              <RiBarChartFill
+                className="mx-auto size-9"
+                aria-hidden={true}
+              />
+              <p className="mt-2 font-medium">
+                {translate("No Data")}
+              </p>
+            </div>
           </div>
-        </div>
-      )}
-    </TableRoot>
+        )}
+      </TableRoot>
+    </TooltipPrimitives.Provider>
   );
 }
 
@@ -167,7 +347,7 @@ const isCellLong = (
     return false;
   }
   const formattedValue = formatValue(item, header.type, true, undefined, dateFormats).toString();
-  return formattedValue.length > 30;
+  return measureVisibleText(formattedValue).totalLength > 30;
 };
 
 const renderCellContent = (
@@ -176,6 +356,9 @@ const renderCellContent = (
   isPivoted?: boolean,
   isSmall?: boolean,
   dateFormats?: DateFormatOptions,
+  truncation?: TruncatedTextResult | null,
+  portalContainer?: HTMLElement,
+  preformattedValue?: string,
 ) => {
   let percent = undefined;
   let percentDisplay = undefined;
@@ -203,7 +386,7 @@ const renderCellContent = (
   const formattedValue =
     percent !== undefined
       ? ""
-      : formatValue(item, header.type, true, undefined, dateFormats).toString();
+      : preformattedValue ?? formatValue(item, header.type, true, undefined, dateFormats).toString();
 
   if (percent !== undefined) {
     if (percent === 0) return "-";
@@ -227,18 +410,36 @@ const renderCellContent = (
     );
   }
 
+  const textClassName = cx({
+    "font-display": !isJSONType(header.type),
+    "font-mono":
+      isJSONType(header.type) ||
+      header.type === "number" ||
+      header.type === "boolean" ||
+      header.type === "percent",
+    "text-xs": isSmall,
+  });
+
+  if (truncation?.truncated) {
+    return (
+      <TruncatedCellTooltip
+        fullText={formattedValue}
+        isMono={isJSONType(header.type)}
+        portalContainer={portalContainer}
+      >
+        <span className={textClassName}>
+          {truncation.parts ? (
+            <TextParts parts={truncation.parts} />
+          ) : (
+            truncation.plainText
+          )}
+        </span>
+      </TruncatedCellTooltip>
+    );
+  }
+
   return (
-    <span
-      className={cx({
-        "font-display": !isJSONType(header.type),
-        "font-mono":
-          isJSONType(header.type) ||
-          header.type === "number" ||
-          header.type === "boolean" ||
-          header.type === "percent",
-        "text-xs": isSmall,
-      })}
-    >
+    <span className={textClassName}>
       <TextWithLinks text={formattedValue} />
     </span>
   );

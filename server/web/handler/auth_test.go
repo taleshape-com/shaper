@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"shaper/server/core"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestTokenAuth_DashboardIDRestriction(t *testing.T) {
@@ -685,6 +687,176 @@ func TestTokenAuth_DashboardIDRestriction(t *testing.T) {
 		if recNoEditDep.Code != http.StatusBadRequest {
 			t.Errorf("expected 400 requesting deploy when NoEdit=true, got %d: %s", recNoEditDep.Code, recNoEditDep.Body.String())
 		}
+
+		// 7. When NoCustomSQL=true, default omits deploy and dashboard:preview, and explicit dashboard:preview or deploy is rejected with 400
+		noSQLApp := *app
+		noSQLApp.NoCustomSQL = true
+
+		reqNoSQLDef := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		reqNoSQLDef.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoSQLDef.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoSQLDef := httptest.NewRecorder()
+		if err := TokenAuth(&noSQLApp)(e.NewContext(reqNoSQLDef, recNoSQLDef)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoSQLDef.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", recNoSQLDef.Code, recNoSQLDef.Body.String())
+		}
+		var noSQLRes struct {
+			JWT string `json:"jwt"`
+		}
+		_ = json.Unmarshal(recNoSQLDef.Body.Bytes(), &noSQLRes)
+		for _, p := range parseJWT(noSQLRes.JWT)["permissions"].([]any) {
+			if p == core.PermissionDeploy || p == core.PermissionDashboardPreview {
+				t.Errorf("expected deploy and dashboard:preview to be omitted when NoCustomSQL=true, got %v", parseJWT(noSQLRes.JWT)["permissions"])
+			}
+		}
+
+		previewBody, _ := json.Marshal(map[string]any{"longLived": true, "permissions": []string{core.PermissionDashboardPreview}})
+		reqNoSQLPrev := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(previewBody))
+		reqNoSQLPrev.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoSQLPrev.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoSQLPrev := httptest.NewRecorder()
+		if err := TokenAuth(&noSQLApp)(e.NewContext(reqNoSQLPrev, recNoSQLPrev)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoSQLPrev.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 requesting dashboard:preview when NoCustomSQL=true, got %d: %s", recNoSQLPrev.Code, recNoSQLPrev.Body.String())
+		}
+
+		reqNoSQLDep := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(deployBody))
+		reqNoSQLDep.Header.Set("Authorization", "Bearer "+userJWT)
+		reqNoSQLDep.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recNoSQLDep := httptest.NewRecorder()
+		if err := TokenAuth(&noSQLApp)(e.NewContext(reqNoSQLDep, recNoSQLDep)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if recNoSQLDep.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 requesting deploy when NoCustomSQL=true, got %d: %s", recNoSQLDep.Code, recNoSQLDep.Body.String())
+		}
+	})
+}
+
+func TestTokenAuth_APIToken(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+	app.APIToken = "test-api-token-value"
+	app.LoginRequired = true
+
+	parseJWT := func(tokenStr string) jwt.MapClaims {
+		token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+			return app.JWTSecret, nil
+		})
+		if err != nil || !token.Valid {
+			t.Fatalf("failed to parse returned token: %v", err)
+		}
+		return token.Claims.(jwt.MapClaims)
+	}
+
+	t.Run("API token with dashboardId returns JWT with apiToken claim", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"token":       "test-api-token-value",
+			"dashboardId": "dash-123",
+			"variables":   map[string]any{"region": "us"},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var res struct {
+			JWT string `json:"jwt"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		claims := parseJWT(res.JWT)
+		if claims["apiToken"] != true {
+			t.Errorf("expected apiToken claim to be true, got %v", claims["apiToken"])
+		}
+		if claims["tokenRev"] != core.ComputeAPITokenRevision(app.APIToken) {
+			t.Errorf("expected tokenRev %q, got %v", core.ComputeAPITokenRevision(app.APIToken), claims["tokenRev"])
+		}
+		if claims["dashboardId"] != "dash-123" {
+			t.Errorf("expected dashboardId dash-123, got %v", claims["dashboardId"])
+		}
+		vars, ok := claims["variables"].(map[string]any)
+		if !ok || vars["region"] != "us" {
+			t.Errorf("expected variables {region: us}, got %v", claims["variables"])
+		}
+		if claims["userId"] != nil {
+			t.Errorf("expected no userId claim, got %v", claims["userId"])
+		}
+		if claims["apiKeyId"] != nil {
+			t.Errorf("expected no apiKeyId claim, got %v", claims["apiKeyId"])
+		}
+		if actor := core.ValidateJWTClaims(app, t.Context(), claims); actor == nil || actor.Type != core.ActorAPIToken {
+			t.Errorf("expected ValidateJWTClaims to accept minted apiToken JWT, got %v", actor)
+		}
+		rotatedApp := *app
+		rotatedApp.APIToken = "rotated-api-token-value-9999"
+		if actor := core.ValidateJWTClaims(&rotatedApp, t.Context(), claims); actor != nil {
+			t.Errorf("expected ValidateJWTClaims to reject apiToken JWT after token rotation, got %v", actor)
+		}
+	})
+
+	t.Run("API token without dashboardId is rejected", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"token": "test-api-token-value",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("API token with longLived is rejected", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"token":       "test-api-token-value",
+			"dashboardId": "dash-123",
+			"longLived":   true,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("wrong API token is rejected", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"token":       "wrong-api-token",
+			"dashboardId": "dash-123",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/token", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		if err := TokenAuth(app)(c); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("expected 401, got %d: %s", rec.Code, rec.Body.String())
+		}
 	})
 }
 
@@ -1326,3 +1498,91 @@ func TestTokenAuth_SSOVariablesProtection(t *testing.T) {
 	})
 }
 
+func TestLogin_NoAccountEnumeration(t *testing.T) {
+	e := echo.New()
+	app := setupTestApp(t)
+
+	pwHash, err := bcrypt.GenerateFromPassword([]byte("CorrectPass123!"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatalf("failed to hash password: %v", err)
+	}
+	if _, err := app.Sqlite.Exec(`
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-enum-active', 'alice@example.com', 'Alice', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at, deleted_at)
+		VALUES ('u-enum-deleted', 'deleted@example.com', 'Deleted', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-enum-nopw', 'nopw@example.com', 'NoPW', NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+	`, string(pwHash), string(pwHash)); err != nil {
+		t.Fatalf("failed to seed users: %v", err)
+	}
+
+	h := Login(app, nil)
+	callLogin := func(email, password string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{
+			"email":    email,
+			"password": password,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewReader(body))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		rec := httptest.NewRecorder()
+		if err := h(e.NewContext(req, rec)); err != nil {
+			t.Fatalf("handler failed: %v", err)
+		}
+		return rec
+	}
+
+	longPassword := strings.Repeat("x", 100)
+	cases := []struct {
+		name     string
+		email    string
+		password string
+	}{
+		{"unknown email", "does-not-exist@example.com", "wrong-password"},
+		{"existing email wrong password", "alice@example.com", "wrong-password"},
+		{"existing email uppercase wrong password", "ALICE@EXAMPLE.COM", "wrong-password"},
+		{"existing email >72-byte password", "alice@example.com", longPassword},
+		{"unknown email >72-byte password", "does-not-exist@example.com", longPassword},
+		{"soft-deleted user right password", "deleted@example.com", "CorrectPass123!"},
+		{"null password_hash user", "nopw@example.com", "wrong-password"},
+		{"malformed password_hash user", "test@example.com", "wrong-password"},
+		{"existing email empty password", "alice@example.com", ""},
+		{"unknown email empty password", "does-not-exist@example.com", ""},
+	}
+
+	var expectedBody string
+	for _, tc := range cases {
+		rec := callLogin(tc.email, tc.password)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: expected 401, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+		var res map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("%s: failed to unmarshal response: %v", tc.name, err)
+		}
+		if res["error"] != "Invalid email or password" {
+			t.Errorf("%s: expected generic error message, got %q", tc.name, res["error"])
+		}
+		if expectedBody == "" {
+			expectedBody = rec.Body.String()
+		} else if rec.Body.String() != expectedBody {
+			t.Errorf("%s: response body %q differs from %q", tc.name, rec.Body.String(), expectedBody)
+		}
+	}
+
+	// Internal DB errors must return 500 with a generic message, never leaking raw SQL errors
+	if _, err := app.Sqlite.Exec(`DROP TABLE sessions; DROP TABLE users`); err != nil {
+		t.Fatalf("failed to drop users table: %v", err)
+	}
+	recErr := callLogin("alice@example.com", "wrong-password")
+	if recErr.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 on DB error, got %d: %s", recErr.Code, recErr.Body.String())
+	}
+	var errRes map[string]string
+	if err := json.Unmarshal(recErr.Body.Bytes(), &errRes); err != nil {
+		t.Fatalf("failed to unmarshal 500 response: %v", err)
+	}
+	if errRes["error"] != "Internal server error" {
+		t.Errorf("expected generic 500 error, got %q", errRes["error"])
+	}
+}

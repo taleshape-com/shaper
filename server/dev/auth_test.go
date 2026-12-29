@@ -443,3 +443,108 @@ func TestResolveAPIKeyAndCLIClient(t *testing.T) {
 	}
 }
 
+func TestCLI_NoCustomSQL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/system/config" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"loginRequired":false,"editEnabled":false,"customSqlEnabled":false}`))
+			return
+		}
+		t.Errorf("unexpected request to %s %s when custom SQL is disabled", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	dashFile := filepath.Join(tmpDir, "test.dashboard.sql")
+	if err := os.WriteFile(dashFile, []byte("-- shaperid:abc123\nSELECT 1;\n"), 0o600); err != nil {
+		t.Fatalf("failed to write dashboard file: %v", err)
+	}
+	cfgFile := filepath.Join(tmpDir, "shaper.json")
+	cfgContent := `{"url":"` + srv.URL + `","directory":"` + tmpDir + `"}`
+	if err := os.WriteFile(cfgFile, []byte(cfgContent), 0o600); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+	credsFile := filepath.Join(tmpDir, "credentials.json")
+
+	t.Run("validate fails clearly when custom SQL is disabled", func(t *testing.T) {
+		err := RunValidateCommand(context.Background(), cfgFile, "", credsFile, []string{dashFile})
+		if err == nil {
+			t.Fatal("expected error when custom SQL is disabled, got nil")
+		}
+		if !strings.Contains(err.Error(), "custom SQL is disabled") {
+			t.Errorf("expected error mentioning custom SQL is disabled, got: %v", err)
+		}
+	})
+
+	t.Run("preview fails clearly when custom SQL is disabled", func(t *testing.T) {
+		err := RunPreviewCommand(context.Background(), cfgFile, "", credsFile, true, dashFile)
+		if err == nil {
+			t.Fatal("expected error when custom SQL is disabled, got nil")
+		}
+		if !strings.Contains(err.Error(), "custom SQL is disabled") {
+			t.Errorf("expected error mentioning custom SQL is disabled, got: %v", err)
+		}
+	})
+
+	t.Run("dev fails clearly when custom SQL is disabled", func(t *testing.T) {
+		err := RunDevCommand(context.Background(), cfgFile, "", credsFile, true)
+		if err == nil {
+			t.Fatal("expected error when custom SQL is disabled, got nil")
+		}
+		if !strings.Contains(err.Error(), "custom SQL is disabled") {
+			t.Errorf("expected error mentioning custom SQL is disabled, got: %v", err)
+		}
+	})
+
+	t.Run("schema still succeeds when custom SQL is disabled", func(t *testing.T) {
+		schemaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/system/config":
+				_, _ = w.Write([]byte(`{"loginRequired":false,"editEnabled":false,"customSqlEnabled":false}`))
+			case "/api/schema":
+				_, _ = w.Write([]byte(`{"databases":[],"extensions":[],"secrets":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer schemaSrv.Close()
+
+		if err := RunSchemaCommand(context.Background(), cfgFile, schemaSrv.URL, credsFile); err != nil {
+			t.Fatalf("expected schema to succeed under --no-custom-sql, got: %v", err)
+		}
+	})
+
+	t.Run("validate and preview still work when server omits customSqlEnabled or only sets --no-edit", func(t *testing.T) {
+		for _, configJSON := range []string{
+			`{"loginRequired":false,"editEnabled":false}`,
+			`{"loginRequired":false,"editEnabled":false,"customSqlEnabled":true}`,
+		} {
+			compatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/system/config":
+					_, _ = w.Write([]byte(configJSON))
+				case "/api/validate":
+					_, _ = w.Write([]byte(`{"valid":true}`))
+				case "/api/dashboards":
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"id":"shaper-tmp.compat"}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			if err := RunValidateCommand(context.Background(), cfgFile, compatSrv.URL, credsFile, []string{dashFile}); err != nil {
+				compatSrv.Close()
+				t.Fatalf("validate failed for config %s: %v", configJSON, err)
+			}
+			if err := RunPreviewCommand(context.Background(), cfgFile, compatSrv.URL, credsFile, true, dashFile); err != nil {
+				compatSrv.Close()
+				t.Fatalf("preview failed for config %s: %v", configJSON, err)
+			}
+			compatSrv.Close()
+		}
+	})
+}
+

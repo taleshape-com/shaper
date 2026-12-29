@@ -6,6 +6,7 @@ import {
   RiMenuLine,
   RiLayoutLine,
   RiFileAddLine,
+  RiCodeSSlashFill,
   RiAdminLine,
   RiLogoutBoxRLine,
   RiBook2Line,
@@ -185,7 +186,7 @@ export function MenuProvider ({
               <span className={cx("w-full", { "hover:underline": !isHome })}>Browse</span>
             </Tooltip>
           </Link>
-          {config.editEnabled && (
+          {(config.editEnabled || config.customSqlEnabled) && (
             <Link
               to="/new"
               search={{ path: currentPath }}
@@ -195,8 +196,17 @@ export function MenuProvider ({
                 "bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb": isNewPage,
               })}
             >
-              <RiFileAddLine className="size-4 inline mr-1.5 mb-1" />
-              {config.tasksEnabled ? "New" : "New Dashboard"}
+              {config.editEnabled ? (
+                <>
+                  <RiFileAddLine className="size-4 inline mr-1.5 mb-1" />
+                  {config.tasksEnabled ? "New" : "New Dashboard"}
+                </>
+              ) : (
+                <>
+                  <RiCodeSSlashFill className="size-4 inline mr-1.5 mb-1" />
+                  Test SQL
+                </>
+              )}
             </Link>
           )}
           {extraContent}

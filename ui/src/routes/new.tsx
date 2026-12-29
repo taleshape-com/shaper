@@ -33,6 +33,7 @@ import { RiCodeSSlashFill, RiBarChart2Line, RiArrowRightSLine } from "@remixicon
 import { Input } from "../components/tremor/Input";
 import { VariablesMenu } from "../components/VariablesMenu";
 import { SqlEditor } from "../components/SqlEditor";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
 import { PreviewError } from "../components/PreviewError";
 import { TaskResults, TaskResult } from "../components/TaskResults";
 import {
@@ -113,7 +114,7 @@ export const Route = createFileRoute("/new")({
   }),
   beforeLoad: () => {
     const systemConfig = getSystemConfig();
-    if (!systemConfig.editEnabled) {
+    if (!systemConfig.editEnabled && !systemConfig.customSqlEnabled) {
       throw redirect({ to: "/" });
     }
   },
@@ -127,14 +128,14 @@ function NewDashboard () {
   const navigate = useNavigate({ from: "/new" });
   const systemConfig = getSystemConfig();
   const [appType, setAppType] = useState<"dashboard" | "task">(() =>
-    systemConfig.tasksEnabled ? getStoredAppType() : "dashboard",
+    systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard",
   );
   const [editorQuery, setEditorQuery] = useState(() => {
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new") : null;
+    const defaultAppType = systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard";
+    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new", defaultAppType) : null;
     if (unsavedContent) {
       return unsavedContent;
     }
-    const defaultAppType = systemConfig.tasksEnabled ? getStoredAppType() : "dashboard";
     return defaultAppType === "task" ? defaultTaskQuery : defaultDashboardQuery;
   });
   const [runningQuery, setRunningQuery] = useState(editorQuery);
@@ -143,7 +144,7 @@ function NewDashboard () {
   // Sync state with editorStorage/appType when appType changes in render phase
   if (appType !== prevAppType) {
     setPrevAppType(appType);
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new") : null;
+    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new", appType) : null;
     if (unsavedContent) {
       setEditorQuery(unsavedContent);
       setRunningQuery(unsavedContent);
@@ -271,9 +272,9 @@ function NewDashboard () {
 
     // Save to localStorage
     if (newQuery !== currentDefaultQuery && newQuery.trim() !== "") {
-      editorStorage.saveChanges("new", newQuery);
+      editorStorage.saveChanges("new", newQuery, appType);
     } else {
-      editorStorage.clearChanges("new");
+      editorStorage.clearChanges("new", appType);
     }
     setEditorQuery(newQuery);
   };
@@ -295,7 +296,7 @@ function NewDashboard () {
           },
         });
         // Clear localStorage after successful save
-        editorStorage.clearChanges("new");
+        editorStorage.clearChanges("new", appType);
         clearStoredAppType(); // Reset the app type preference
 
         // Navigate to the task edit page
@@ -314,7 +315,7 @@ function NewDashboard () {
           },
         });
         // Clear localStorage after successful save
-        editorStorage.clearChanges("new");
+        editorStorage.clearChanges("new", appType);
         clearStoredAppType(); // Reset the app type preference
 
         // Navigate to the dashboard edit page
@@ -337,7 +338,7 @@ function NewDashboard () {
       setCreating(false);
       setShowCreateDialog(false);
     }
-  }, [queryApi, editorQuery, navigate, vars, toast, dashboardName, appType, path]);
+  }, [queryApi, editorQuery, navigate, vars, toast, dashboardName, appType, path, setCreating, setShowCreateDialog]);
 
   const handleVarsChanged = useCallback(
     (newVars: any) => {
@@ -356,7 +357,7 @@ function NewDashboard () {
   const handleDiscardChanges = useCallback(() => {
     const defaultContent =
       appType === "task" ? defaultTaskQuery : defaultDashboardQuery;
-    editorStorage.clearChanges("new");
+    editorStorage.clearChanges("new", appType);
     setEditorQuery(defaultContent);
     setRunningQuery(defaultContent);
     setShowDiscardDialog(false);
@@ -365,7 +366,7 @@ function NewDashboard () {
     setTaskData(undefined);
     setPreviewError(null);
     setUnsetVariables([]);
-  }, [appType]);
+  }, [appType, setEditorQuery, setRunningQuery, setShowDiscardDialog, setPreviewId, setTaskData, setPreviewError, setUnsetVariables]);
 
   // Helper to check if content has been modified
   const hasUnsavedChanges = () => {
@@ -418,12 +419,18 @@ function NewDashboard () {
   return (
     <MenuProvider isNewPage currentPath={path || "/"} appType={appType}>
       <Helmet>
-        <title>{appType === "task" ? "New Task" : "New Dashboard"}</title>
+        <title>
+          {!systemConfig.editEnabled
+            ? "Test SQL"
+            : appType === "task"
+              ? "New Task"
+              : "New Dashboard"}
+        </title>
       </Helmet>
 
       <div className="h-dvh flex flex-col">
-        <div className="h-[42dvh] flex flex-col overflow-y-hidden max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none">
-          <div className="flex items-center px-2 border-b border-cb dark:border-none">
+        <ResizableEditorPane>
+          <div className="flex items-center px-2 border-b border-cb dark:border-none shrink-0">
             <MenuTrigger className="pr-2">
               {appType === "dashboard" && (
                 <VariablesMenu
@@ -476,33 +483,37 @@ function NewDashboard () {
                   className="size-4 text-ctext2 dark:text-dtext2 mr-0.5"
                   aria-hidden={true}
                 />
-                New
-                {systemConfig.tasksEnabled && systemConfig.editEnabled ? (
-                  <Select value={appType} onValueChange={handleTypeChange}>
-                    <SelectTrigger className="w-36">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="dashboard">
-                        <RiBarChart2Line
-                          className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 mr-1.5"
-                          aria-hidden={true}
-                        />
-                        Dashboard
-                      </SelectItem>
-                      <SelectItem value="task">
-                        <RiCodeSSlashFill
-                          className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 mr-2"
-                          aria-hidden={true}
-                        />
-                        Task
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                ) : systemConfig.tasksEnabled ? (
-                  " Task"
+                {systemConfig.editEnabled ? (
+                  <>
+                    New
+                    {systemConfig.tasksEnabled ? (
+                      <Select value={appType} onValueChange={handleTypeChange}>
+                        <SelectTrigger className="w-36">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="dashboard">
+                            <RiBarChart2Line
+                              className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 mr-1.5"
+                              aria-hidden={true}
+                            />
+                            Dashboard
+                          </SelectItem>
+                          <SelectItem value="task">
+                            <RiCodeSSlashFill
+                              className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 mr-2"
+                              aria-hidden={true}
+                            />
+                            Task
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      " Dashboard"
+                    )}
+                  </>
                 ) : (
-                  " Dashboard"
+                  "Test SQL"
                 )}
               </h1>
 
@@ -511,27 +522,29 @@ function NewDashboard () {
             <Tooltip showArrow={false} asChild content="Discard Changes">
               <Button
                 onClick={() => setShowDiscardDialog(true)}
-                className={cx("ml-4", { hidden: !hasUnsavedChanges() })}
+                className={cx("my-2 ml-4", { hidden: !hasUnsavedChanges() })}
                 disabled={!hasUnsavedChanges()}
                 variant="destructive"
               >
                 Discard
               </Button>
             </Tooltip>
-            <Tooltip
-              showArrow={false}
-              asChild
-              content={`Create ${appType === "task" ? "Task" : "Dashboard"}`}
-            >
-              <Button
-                onClick={() => setShowCreateDialog(true)}
-                disabled={creating}
-                variant="secondary"
-                className={cx("my-2", { "ml-2": hasUnsavedChanges(), "ml-4": !hasUnsavedChanges() })}
+            {systemConfig.editEnabled && (
+              <Tooltip
+                showArrow={false}
+                asChild
+                content={`Create ${appType === "task" ? "Task" : "Dashboard"}`}
               >
-                Create
-              </Button>
-            </Tooltip>
+                <Button
+                  onClick={() => setShowCreateDialog(true)}
+                  disabled={creating}
+                  variant="secondary"
+                  className={cx("my-2", { "ml-2": hasUnsavedChanges(), "ml-4": !hasUnsavedChanges() })}
+                >
+                  Create
+                </Button>
+              </Tooltip>
+            )}
             <Tooltip
               showArrow={false}
               asChild
@@ -541,23 +554,26 @@ function NewDashboard () {
                 onClick={handleRun}
                 disabled={isPreviewLoading}
                 isLoading={isPreviewLoading}
-                className="ml-2"
+                className={cx("my-2", {
+                  "ml-2": systemConfig.editEnabled || hasUnsavedChanges(),
+                  "ml-4": !systemConfig.editEnabled && !hasUnsavedChanges(),
+                })}
               >
                 Run
               </Button>
             </Tooltip>
           </div>
 
-          <div className="flex-grow">
+          <div className="flex-grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
               content={editorQuery}
             />
           </div>
-        </div>
+        </ResizableEditorPane>
 
-        <DashboardWrapper className="flex-grow overflow-y-auto relative">
+        <DashboardWrapper className="flex-grow min-h-0 overflow-y-auto relative">
           {previewError && <PreviewError>{previewError}</PreviewError>}
           {appType === "dashboard" ? (
             <Dashboard

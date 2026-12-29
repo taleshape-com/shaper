@@ -87,6 +87,7 @@ type Config struct {
 	NoPasswordProtectedSharing  bool
 	NoTasks                     bool
 	NoEdit                      bool
+	NoCustomSQL                 bool
 	NoAPIKeys                   bool
 	NoIngest                    bool
 	NodeIDFile                  string
@@ -129,6 +130,12 @@ type Config struct {
 	AllowedDuckDBExtensions     string
 	NoDuckDBCommunityExtensions bool
 	BlockedDuckDBFunctions      string
+	QueryTimeout                time.Duration
+	QueryMaxRows                int
+	QueryMaxBytes               int64
+	DownloadTimeout             time.Duration
+	DownloadMaxRows             int
+	DownloadMaxBytes            int64
 	InitSQL                     string
 	InitSQLFile                 string
 	SnapshotTime                string
@@ -145,6 +152,7 @@ type Config struct {
 	NoChromeSandbox             bool
 	SSOLoginURL                 string
 	JWTSecret                   string
+	APIToken                    string
 	AdminEmail                  string
 	AdminPassword               string
 	NoPgSessionVars             bool
@@ -421,7 +429,8 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	noPublicSharing := flags.BoolLong("no-public-sharing", "Disable public sharing of dashboards")
 	noPasswordProtectedSharing := flags.BoolLong("no-password-protected-sharing", "Disable sharing dashboards protected with a password")
 	noTasks := flags.BoolLong("no-tasks", "Disable task functionality")
-	noEdit := flags.BoolLong("no-edit", "Disable editing dashboards via the UI")
+	noEdit := flags.BoolLong("no-edit", "Disable saving and editing dashboards, tasks, and folders via the UI")
+	noCustomSQL := flags.BoolLong("no-custom-sql", "Disable running custom SQL (also disables editing)")
 	noAPIKeys := flags.BoolLong("no-api-keys", "Disable API keys")
 	noIngest := flags.BoolLong("no-ingest", "Disable data ingestion")
 	noPgSessionVars := flags.BoolLong("no-pg-session-vars", "Disable automatic PostgreSQL session variable propagation for RLS")
@@ -448,12 +457,19 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	allowedDuckDBExtensions := flags.StringLong("allowed-duckdb-extensions", "", "Comma-separated list of allowed DuckDB extensions (e.g. 'httpfs,parquet,json')")
 	noDuckDBCommunityExtensions := flags.BoolLong("no-duckdb-community-extensions", "Disable installing DuckDB community extensions")
 	blockedDuckDBFunctions := flags.StringLong("blocked-duckdb-functions", "", "Comma-separated list of DuckDB functions that dashboard SQL may not call (e.g. 'query_table,read_text')")
+	queryTimeout := flags.DurationLong("query-timeout", core.DefaultQueryTimeout, "Maximum execution time per dashboard query statement")
+	queryMaxRows := flags.IntLong("query-max-rows", core.QUERY_MAX_ROWS, "Maximum number of rows returned per dashboard render query")
+	queryMaxBytes := flags.Int64Long("query-max-bytes", core.DefaultQueryMaxBytes, "Maximum estimated result size in bytes per dashboard render query")
+	downloadTimeout := flags.DurationLong("download-timeout", core.DefaultDownloadTimeout, "Maximum execution time for download and /api/sql queries")
+	downloadMaxRows := flags.IntLong("download-max-rows", core.DefaultDownloadMaxRows, "Maximum number of rows returned by download and /api/sql queries (XLSX downloads are additionally capped at 100000 rows)")
+	downloadMaxBytes := flags.Int64Long("download-max-bytes", core.DefaultDownloadMaxBytes, "Maximum result size in bytes for download and /api/sql queries (XLSX cell data is additionally capped at 25 MiB)")
 	deprecatedSchema := flags.StringLong("schema", "_shaper", "DEPRECATED: Was used for system state in DuckDB, not used in Sqlite after data is migrated")
 	jwtExp := flags.DurationLong("jwtexp", 15*time.Minute, "JWT expiration duration")
 	ssoLoginURL := flags.StringLong("sso-login-url", "", "SSO Login URL to redirect users when authentication is missing or expired")
 	jwtSecret := flags.StringLong("jwt-secret", "", "Static shared secret for signing and validating JWTs")
-	adminEmail := flags.StringLong("admin-email", "", "Email address for the initial admin user to be automatically created on startup")
-	adminPassword := flags.StringLong("admin-password", "", "Password for the initial admin user to be automatically created on startup")
+	apiToken := flags.StringLong("api-token", "", "Static API token for server-to-server authentication (prefer setting via SHAPER_API_TOKEN env var). Acts as a pre-configured API key with all permissions, requires either --sso-login-url or --admin-email/--admin-password, and must be at least 16 characters")
+	adminEmail := flags.StringLong("admin-email", "", "Email address for the initial admin user created on first startup when no users exist yet. Ignored on subsequent startups and can be removed after setup.")
+	adminPassword := flags.StringLong("admin-password", "", "Password for the initial admin user created on first startup when no users exist yet. Ignored on subsequent startups and can be removed after setup.")
 	sessionExp := flags.DurationLong("sessionexp", 30*24*time.Hour, "Session expiration duration")
 	inviteExp := flags.DurationLong("inviteexp", 7*24*time.Hour, "Invite expiration duration")
 	streamPrefix := flags.StringLong("stream-prefix", "", "Prefix for NATS stream and KV bucket names. Must be a valid NATS subject name")
@@ -560,6 +576,36 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 				return fmt.Errorf("--admin-email must be a valid email address")
 			}
 		}
+		if *apiToken != "" {
+			if strings.TrimSpace(*apiToken) != *apiToken {
+				return fmt.Errorf("--api-token must not contain leading or trailing whitespace")
+			}
+			if len(*apiToken) < core.MinAPITokenLength {
+				return fmt.Errorf("--api-token must be at least %d characters long", core.MinAPITokenLength)
+			}
+			if *ssoLoginURL == "" && (*adminEmail == "" || *adminPassword == "") {
+				return fmt.Errorf("--api-token requires either --sso-login-url or both --admin-email and --admin-password to be set")
+			}
+		}
+
+		if *queryTimeout <= 0 {
+			return fmt.Errorf("--query-timeout must be greater than 0")
+		}
+		if *queryMaxRows <= 0 {
+			return fmt.Errorf("--query-max-rows must be greater than 0")
+		}
+		if *queryMaxBytes <= 0 {
+			return fmt.Errorf("--query-max-bytes must be greater than 0")
+		}
+		if *downloadTimeout <= 0 {
+			return fmt.Errorf("--download-timeout must be greater than 0")
+		}
+		if *downloadMaxRows <= 0 {
+			return fmt.Errorf("--download-max-rows must be greater than 0")
+		}
+		if *downloadMaxBytes <= 0 {
+			return fmt.Errorf("--download-max-bytes must be greater than 0")
+		}
 
 		tlsCacheDir := *tlsCache
 		if tlsCacheDir == "" {
@@ -619,6 +665,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			NoPasswordProtectedSharing:  *noPasswordProtectedSharing,
 			NoTasks:                     *noTasks,
 			NoEdit:                      *noEdit,
+			NoCustomSQL:                 *noCustomSQL,
 			NoAPIKeys:                   *noAPIKeys,
 			NoIngest:                    *noIngest,
 			NodeIDFile:                  *nodeIDFile,
@@ -661,6 +708,12 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			AllowedDuckDBExtensions:     *allowedDuckDBExtensions,
 			NoDuckDBCommunityExtensions: *noDuckDBCommunityExtensions,
 			BlockedDuckDBFunctions:      *blockedDuckDBFunctions,
+			QueryTimeout:                *queryTimeout,
+			QueryMaxRows:                *queryMaxRows,
+			QueryMaxBytes:               *queryMaxBytes,
+			DownloadTimeout:             *downloadTimeout,
+			DownloadMaxRows:             *downloadMaxRows,
+			DownloadMaxBytes:            *downloadMaxBytes,
 			InitSQL:                     *initSQL,
 			InitSQLFile:                 initSQLFilePath,
 			SnapshotTime:                *snapshotTime,
@@ -677,6 +730,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			NoChromeSandbox:             *noChromeSandbox,
 			SSOLoginURL:                 *ssoLoginURL,
 			JWTSecret:                   *jwtSecret,
+			APIToken:                    *apiToken,
 			AdminEmail:                  *adminEmail,
 			AdminPassword:               *adminPassword,
 			NoPgSessionVars:             *noPgSessionVars,
@@ -1217,6 +1271,7 @@ func Run(cfg Config) func(context.Context) {
 		cfg.NoPasswordProtectedSharing,
 		cfg.NoTasks,
 		cfg.NoEdit,
+		cfg.NoCustomSQL,
 		cfg.NoAPIKeys,
 		cfg.NoIngest,
 		cfg.NoChromeSandbox,
@@ -1238,6 +1293,7 @@ func Run(cfg Config) func(context.Context) {
 		cfg.TaskBroadcastSubject,
 		cfg.SSOLoginURL,
 		cfg.JWTSecret,
+		cfg.APIToken,
 		cfg.AdminEmail,
 		cfg.AdminPassword,
 		cfg.NoPgSessionVars,
@@ -1249,6 +1305,12 @@ func Run(cfg Config) func(context.Context) {
 		logger.Error("Failed to create application core", slog.Any("error", err))
 		os.Exit(1)
 	}
+	app.QueryTimeout = cfg.QueryTimeout
+	app.QueryMaxRows = cfg.QueryMaxRows
+	app.QueryMaxBytes = cfg.QueryMaxBytes
+	app.DownloadTimeout = cfg.DownloadTimeout
+	app.DownloadMaxRows = cfg.DownloadMaxRows
+	app.DownloadMaxBytes = cfg.DownloadMaxBytes
 
 	// TODO: refactor - comms should be part of core
 	c, err := comms.New(comms.Config{

@@ -8,6 +8,11 @@ import {
   getComputedCssValue,
   getChartFont,
   getDisplayFont,
+  formatFontFamilyForLoad,
+  getChartFontDescriptors,
+  areChartFontsReady,
+  waitForChartFonts,
+  resetChartFontLoadCache,
   getThemeColors,
   getNiceNumber,
   getNiceAxisRange,
@@ -1087,5 +1092,261 @@ describe("getSortedContinuousValues", () => {
       "2024-01-01T00:00:00Z",
       "2024-03-01T00:00:00Z",
     ]);
+  });
+});
+
+describe("chart font loading utilities", () => {
+  let originalDoc: any;
+  let originalWin: any;
+  let originalGetComputedStyle: any;
+
+  beforeEach(() => {
+    originalDoc = (global as any).document;
+    originalWin = (global as any).window;
+    originalGetComputedStyle = (global as any).getComputedStyle;
+    resetChartFontLoadCache();
+  });
+
+  afterEach(() => {
+    (global as any).document = originalDoc;
+    (global as any).window = originalWin;
+    (global as any).getComputedStyle = originalGetComputedStyle;
+    resetChartFontLoadCache();
+  });
+
+  it("formats font-family lists for document.fonts.load", () => {
+    expect(formatFontFamilyForLoad("DMSans")).toBe("\"DMSans\"");
+    expect(formatFontFamilyForLoad("Plus Jakarta Sans, sans-serif")).toBe("\"Plus Jakarta Sans\", sans-serif");
+    expect(formatFontFamilyForLoad("Exo 2, system-ui, sans-serif")).toBe("\"Exo 2\", system-ui, sans-serif");
+    expect(formatFontFamilyForLoad("'Inter', \"Helvetica Neue\", sans-serif")).toBe("'Inter', \"Helvetica Neue\", sans-serif");
+    expect(formatFontFamilyForLoad("\"Font, Inc\", serif")).toBe("\"Font, Inc\", serif");
+    expect(formatFontFamilyForLoad("sans-serif")).toBeNull();
+    expect(formatFontFamilyForLoad("ui-sans-serif, system-ui, sans-serif")).toBeNull();
+    expect(formatFontFamilyForLoad("   ")).toBeNull();
+  });
+
+  it("builds font load descriptors for custom --shaper-font and --shaper-display-font", () => {
+    const scopeEl = { closest: () => scopeEl };
+    (global as any).window = {};
+    (global as any).document = {
+      documentElement: scopeEl,
+      querySelector: () => scopeEl,
+    };
+    (global as any).getComputedStyle = () => ({
+      getPropertyValue: (prop: string) => {
+        if (prop === "--shaper-font") return "'Inter', sans-serif";
+        if (prop === "--shaper-display-font") return "Plus Jakarta Sans, sans-serif";
+        return "";
+      },
+    });
+
+    expect(getChartFontDescriptors()).toEqual([
+      "400 12px 'Inter', sans-serif",
+      "500 12px 'Inter', sans-serif",
+      "600 15px \"Plus Jakarta Sans\", sans-serif",
+    ]);
+  });
+
+  it("reports fonts ready immediately when document.fonts is unavailable", () => {
+    (global as any).window = {};
+    (global as any).document = { documentElement: {}, querySelector: () => null };
+    expect(areChartFontsReady()).toBe(true);
+  });
+
+  it("waits for document.fonts.ready and loads all weights for custom fonts, deduplicating concurrent calls", async () => {
+    const loadCalls: Array<[string, string | undefined]> = [];
+    const resolvers: Array<() => void> = [];
+    const scopeEl = { closest: () => scopeEl, querySelectorAll: () => [] };
+
+    (global as any).window = {};
+    (global as any).document = {
+      documentElement: scopeEl,
+      querySelector: () => scopeEl,
+      getElementById: () => null,
+      fonts: {
+        ready: Promise.resolve(),
+        load: (desc: string, text?: string) => {
+          loadCalls.push([desc, text]);
+          return new Promise<any[]>((resolve) => {
+            resolvers.push(() => resolve([]));
+          });
+        },
+      },
+    };
+    (global as any).getComputedStyle = () => ({
+      getPropertyValue: (prop: string) => {
+        if (prop === "--shaper-font") return "'BrandSans', sans-serif";
+        if (prop === "--shaper-display-font") return "'BrandDisplay', sans-serif";
+        return "";
+      },
+    });
+
+    expect(areChartFontsReady()).toBe(false);
+
+    const p1 = waitForChartFonts(undefined, 500);
+    const p2 = waitForChartFonts(undefined, 500);
+    // Allow fonts.ready microtask to settle
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(loadCalls).toEqual([
+      ["400 12px 'BrandSans', sans-serif", " 0a"],
+      ["500 12px 'BrandSans', sans-serif", " 0a"],
+      ["600 15px 'BrandDisplay', sans-serif", " 0a"],
+    ]);
+
+    resolvers.forEach((r) => r());
+    await Promise.all([p1, p2]);
+
+    expect(areChartFontsReady()).toBe(true);
+  });
+
+  it("waits for pending #shaper-custom-css before reading overridden --shaper-font", async () => {
+    let customCssLoaded = false;
+    let loadListener: (() => void) | null = null;
+    const loadCalls: string[] = [];
+
+    const linkEl = {
+      tagName: "LINK",
+      get sheet () {
+        return customCssLoaded ? {} : null;
+      },
+      addEventListener: (event: string, fn: () => void) => {
+        if (event === "load") loadListener = fn;
+      },
+      removeEventListener: () => {},
+    };
+
+    const scopeEl = { closest: () => scopeEl, querySelectorAll: () => [] };
+    (global as any).window = {};
+    (global as any).document = {
+      documentElement: scopeEl,
+      querySelector: () => scopeEl,
+      getElementById: (id: string) => (id === "shaper-custom-css" ? linkEl : null),
+      fonts: {
+        ready: Promise.resolve(),
+        load: (desc: string) => {
+          loadCalls.push(desc);
+          return Promise.resolve([]);
+        },
+      },
+    };
+    (global as any).getComputedStyle = () => ({
+      getPropertyValue: (prop: string) => {
+        if (prop === "--shaper-font") return customCssLoaded ? "'CustomFromCss', sans-serif" : "DMSans";
+        if (prop === "--shaper-display-font") return customCssLoaded ? "'CustomFromCss', sans-serif" : "SourceSansPro";
+        return "";
+      },
+    });
+
+    expect(areChartFontsReady()).toBe(false);
+
+    const waitPromise = waitForChartFonts(undefined, 500);
+    await Promise.resolve();
+    // Should not have read or loaded fonts before custom.css finished
+    expect(loadCalls).toEqual([]);
+
+    customCssLoaded = true;
+    loadListener!();
+    await waitPromise;
+
+    expect(loadCalls).toEqual([
+      "400 12px 'CustomFromCss', sans-serif",
+      "500 12px 'CustomFromCss', sans-serif",
+      "600 15px 'CustomFromCss', sans-serif",
+    ]);
+    expect(areChartFontsReady()).toBe(true);
+  });
+
+  it("waits for pending @import in scoped dashboard CSS and re-checks when style changes", async () => {
+    let importLoaded = false;
+    let resolveFontsReady!: () => void;
+    const fontsReadyPromise = new Promise<void>((resolve) => {
+      resolveFontsReady = resolve;
+    });
+    const loadCalls: string[] = [];
+
+    const styleEl: any = {
+      textContent: "@import url('https://example.com/theme.css');",
+      sheet: {
+        get cssRules () {
+          return [{ type: 3, styleSheet: importLoaded ? {} : null }];
+        },
+      },
+    };
+    const scopeEl = {
+      closest: () => scopeEl,
+      querySelectorAll: (sel: string) => (sel === "style" ? [styleEl] : []),
+    };
+
+    (global as any).window = {};
+    (global as any).document = {
+      documentElement: scopeEl,
+      querySelector: () => scopeEl,
+      getElementById: () => null,
+      fonts: {
+        ready: fontsReadyPromise,
+        load: (desc: string) => {
+          loadCalls.push(desc);
+          return Promise.resolve([]);
+        },
+      },
+    };
+    (global as any).getComputedStyle = () => ({
+      getPropertyValue: (prop: string) => {
+        if (prop === "--shaper-font") return importLoaded ? "'ImportedFont', sans-serif" : "DMSans";
+        return "";
+      },
+    });
+
+    expect(areChartFontsReady(scopeEl as any)).toBe(false);
+
+    const waitPromise = waitForChartFonts(scopeEl as any, 500);
+    await Promise.resolve();
+    expect(loadCalls).toEqual([]);
+
+    importLoaded = true;
+    resolveFontsReady();
+    await waitPromise;
+
+    expect(loadCalls).toEqual([
+      "400 12px 'ImportedFont', sans-serif",
+      "500 12px 'ImportedFont', sans-serif",
+    ]);
+    expect(areChartFontsReady(scopeEl as any)).toBe(true);
+
+    // Updating dashboard ::CSS to a new font marks it as not ready until loaded
+    styleEl.textContent = "@import url('https://example.com/theme2.css');";
+    importLoaded = false;
+    expect(areChartFontsReady(scopeEl as any)).toBe(false);
+  });
+
+  it("handles font load errors and timeouts without blocking", async () => {
+    const scopeEl = { closest: () => scopeEl, querySelectorAll: () => [] };
+    (global as any).window = {};
+    (global as any).document = {
+      documentElement: scopeEl,
+      querySelector: () => scopeEl,
+      getElementById: () => null,
+      fonts: {
+        ready: Promise.resolve(),
+        load: (desc: string) => {
+          if (desc.startsWith("400")) {
+            return Promise.reject(new Error("404"));
+          }
+          // Simulate hanging download for weight 500
+          return new Promise(() => {});
+        },
+      },
+    };
+    (global as any).getComputedStyle = () => ({
+      getPropertyValue: (prop: string) => {
+        if (prop === "--shaper-font") return "'BrokenFont', sans-serif";
+        return "";
+      },
+    });
+
+    await waitForChartFonts(undefined, 20);
+    expect(areChartFontsReady()).toBe(true);
   });
 });

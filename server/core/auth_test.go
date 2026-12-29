@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -515,6 +517,114 @@ func TestStateAwareValidationGuards(t *testing.T) {
 		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{123}}))
 		assert.Nil(t, ValidateJWTClaims(noLoginApp, t.Context(), map[string]any{"permissions": []any{""}}))
 	})
+
+	t.Run("ValidateAPIToken and ValidToken handle static API token", func(t *testing.T) {
+		assert.False(t, ValidateAPIToken(nil, "token"))
+		assert.False(t, ValidateAPIToken(&App{}, "token"))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, ""))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, "wrong"))
+		assert.False(t, ValidateAPIToken(&App{APIToken: "secret"}, "much-longer-wrong-token"))
+		assert.True(t, ValidateAPIToken(&App{APIToken: "secret"}, "secret"))
+
+		appWithToken := &App{
+			LoginRequired: true,
+			APIToken:      "my-api-token-value-1234",
+			SessionExp:    24 * time.Hour,
+			Sqlite:        sdb,
+		}
+		info, err := ValidToken(appWithToken, t.Context(), "my-api-token-value-1234")
+		require.NoError(t, err)
+		assert.True(t, info.Valid)
+		assert.True(t, info.IsAPIToken)
+		assert.False(t, info.IsUser)
+		assert.Empty(t, info.APIKeyID)
+
+		info, err = ValidToken(appWithToken, t.Context(), "wrong-token")
+		require.NoError(t, err)
+		assert.False(t, info.Valid)
+	})
+
+	t.Run("ValidateJWTClaims validates apiToken claim value, dashboardId, and tokenRev", func(t *testing.T) {
+		tokenVal := "configured-token-value-1234"
+		appWithToken := &App{
+			LoginRequired: true,
+			APIToken:      tokenVal,
+			Sqlite:        sdb,
+		}
+		rev := ComputeAPITokenRevision(tokenVal)
+
+		actor := ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    rev,
+		})
+		require.NotNil(t, actor)
+		assert.Equal(t, ActorAPIToken, actor.Type)
+
+		// Reject when APIToken is not configured
+		appNoToken := &App{
+			LoginRequired: true,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(appNoToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    rev,
+		}))
+
+		// Reject non-true apiToken values even if userId is also present
+		for _, badVal := range []any{false, "", nil, 1, "true"} {
+			assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+				"apiToken":    badVal,
+				"dashboardId": "dash-1",
+				"tokenRev":    rev,
+				"userId":      "user-1",
+			}), "expected nil for apiToken=%v", badVal)
+		}
+
+		// Reject apiToken JWT without dashboardId
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken": true,
+			"tokenRev": rev,
+		}))
+
+		// Reject apiToken JWT with missing or rotated tokenRev
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+		}))
+		assert.Nil(t, ValidateJWTClaims(appWithToken, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    ComputeAPITokenRevision("rotated-different-token-value"),
+		}))
+
+		// Reject apiToken JWT for temporary dashboard when NoCustomSQL is enabled
+		appNoCustomSQL := &App{
+			LoginRequired: true,
+			APIToken:      tokenVal,
+			NoCustomSQL:   true,
+			Sqlite:        sdb,
+		}
+		assert.Nil(t, ValidateJWTClaims(appNoCustomSQL, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": TMP_DASHBOARD_PREFIX + "123",
+			"tokenRev":    rev,
+		}))
+		assert.NotNil(t, ValidateJWTClaims(appNoCustomSQL, t.Context(), map[string]any{
+			"apiToken":    true,
+			"dashboardId": "dash-1",
+			"tokenRev":    rev,
+		}))
+	})
+
+	t.Run("ActorAPIToken has all permissions without DB lookup", func(t *testing.T) {
+		actor := Actor{Type: ActorAPIToken}
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionDeploy))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionReadMetrics))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionGenerateJWT))
+		assert.True(t, actor.HasPermission(t.Context(), sdb, PermissionQueryData))
+	})
 }
 
 func TestNormalizePermissions(t *testing.T) {
@@ -524,4 +634,152 @@ func TestNormalizePermissions(t *testing.T) {
 		NormalizePermissions([]string{PermissionReadSchema, PermissionDeployDryRunLegacy, PermissionDashboardPreview, PermissionDeployValidate}),
 	)
 	assert.True(t, IsAllowedCLIPermission(PermissionDeployDryRunLegacy))
+}
+
+func TestActorCanReadDataAndFailClosed(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	_, err = sdb.Exec(`CREATE TABLE api_keys (id TEXT PRIMARY KEY, permissions TEXT)`)
+	require.NoError(t, err)
+	_, err = sdb.Exec(`INSERT INTO api_keys (id, permissions) VALUES
+		('k-validate', '["deploy:validate"]'),
+		('k-query', '["data:query"]'),
+		('k-dash', '["dashboard:read"]')`)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+
+	// Unscoped privileged actors can read data
+	assert.True(t, (Actor{Type: ActorUser, ID: "u1"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorNoAuth}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorTask}).CanReadData(ctx, sdb))
+
+	// Scoped CLI user cannot read data
+	assert.False(t, (Actor{Type: ActorUser, ID: "u1", Permissions: CLIDevPermissions}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorUser, ID: "u1", Permissions: CLIFullPermissions}).CanReadData(ctx, sdb))
+
+	// Public actor can only read its dashboard, never arbitrary data or other permissions
+	pub := Actor{Type: ActorPublic}
+	assert.True(t, pub.HasPermission(ctx, sdb, PermissionReadDashboard))
+	assert.False(t, pub.HasPermission(ctx, sdb, PermissionQueryData))
+	assert.False(t, pub.HasPermission(ctx, sdb, PermissionDeployValidate))
+	assert.False(t, pub.CanReadData(ctx, sdb))
+
+	// Zero-value and unknown actor types fail closed
+	for _, unknown := range []Actor{{}, {Type: ActorType("unknown")}} {
+		assert.False(t, unknown.HasPermission(ctx, sdb, PermissionReadDashboard))
+		assert.False(t, unknown.HasPermission(ctx, sdb, PermissionQueryData))
+		assert.False(t, unknown.CanReadData(ctx, sdb))
+	}
+
+	// API key checks + nil DB guard
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-validate"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).CanReadData(ctx, sdb))
+	assert.True(t, (Actor{Type: ActorAPIKey, ID: "k-dash"}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query", Permissions: CLIDevPermissions}).CanReadData(ctx, sdb))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).HasPermission(ctx, nil, PermissionQueryData))
+	assert.False(t, (Actor{Type: ActorAPIKey, ID: "k-query"}).CanReadData(ctx, nil))
+}
+
+func TestLogin_AccountEnumerationProtection(t *testing.T) {
+	// Ensure dummyPasswordHash is a valid bcrypt hash matching bcrypt.DefaultCost
+	// and executes full Blowfish verification rounds.
+	cost, err := bcrypt.Cost(dummyPasswordHash)
+	require.NoError(t, err, "dummyPasswordHash must be a valid bcrypt hash")
+	assert.Equal(t, bcrypt.DefaultCost, cost, "dummyPasswordHash cost must match bcrypt.DefaultCost")
+	assert.ErrorIs(t, bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte("probe")), bcrypt.ErrMismatchedHashAndPassword)
+
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, InitSQLite(sdb))
+
+	pwHash, err := bcrypt.GenerateFromPassword([]byte("CorrectPassword123!"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	_, err = sdb.Exec(`
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-active', 'active@example.com', 'Active User', ?, ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at, deleted_at)
+		VALUES ('u-deleted', 'deleted@example.com', 'Deleted User', ?, ?, ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-nopw', 'nopw@example.com', 'No Password User', NULL, ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-emptypw', 'emptypw@example.com', 'Empty Password User', '', ?, ?);
+		INSERT INTO users (id, email, name, password_hash, created_at, updated_at)
+		VALUES ('u-badhash', 'badhash@example.com', 'Malformed Hash User', 'not-a-valid-bcrypt-hash', ?, ?);
+	`, string(pwHash), now, now, string(pwHash), now, now, now, now, now, now, now, now, now)
+	require.NoError(t, err)
+
+	app := &App{
+		LoginRequired: true,
+		Sqlite:        sdb,
+	}
+	ctx := t.Context()
+
+	longPassword := strings.Repeat("a", 100)
+
+	// All invalid credential scenarios must return identical ErrInvalidCredentials
+	cases := []struct {
+		name     string
+		email    string
+		password string
+	}{
+		{"unknown email", "nobody@example.com", "WrongPassword123!"},
+		{"existing email wrong password", "active@example.com", "WrongPassword123!"},
+		{"existing email >72-byte password", "active@example.com", longPassword},
+		{"unknown email >72-byte password", "nobody@example.com", longPassword},
+		{"soft-deleted email right password", "deleted@example.com", "CorrectPassword123!"},
+		{"user with null password_hash", "nopw@example.com", "WrongPassword123!"},
+		{"user with empty password_hash", "emptypw@example.com", "WrongPassword123!"},
+		{"user with malformed password_hash", "badhash@example.com", "WrongPassword123!"},
+	}
+
+	var firstErrMsg string
+	for _, tc := range cases {
+		tok, err := Login(app, ctx, tc.email, tc.password)
+		assert.Empty(t, tok, tc.name)
+		require.Error(t, err, tc.name)
+		assert.True(t, errors.Is(err, ErrInvalidCredentials), "%s: expected ErrInvalidCredentials, got %v", tc.name, err)
+		if firstErrMsg == "" {
+			firstErrMsg = err.Error()
+		} else {
+			assert.Equal(t, firstErrMsg, err.Error(), "%s: error string must match across all failure modes", tc.name)
+		}
+	}
+
+	// Verify unknown-email and malformed-hash logins perform equivalent bcrypt work
+	// (no fast-path timing gap). Interleaving samples avoids correlated CPU burst bias,
+	// and taking the minimum over 3 samples filters out OS scheduling jitter.
+	var minWrongPw, minUnknown, minBadHash time.Duration
+	for i := range 3 {
+		start := time.Now()
+		_, _ = Login(app, ctx, "active@example.com", "WrongPassword123!")
+		if d := time.Since(start); i == 0 || d < minWrongPw {
+			minWrongPw = d
+		}
+
+		start = time.Now()
+		_, _ = Login(app, ctx, "nobody@example.com", "WrongPassword123!")
+		if d := time.Since(start); i == 0 || d < minUnknown {
+			minUnknown = d
+		}
+
+		start = time.Now()
+		_, _ = Login(app, ctx, "badhash@example.com", "WrongPassword123!")
+		if d := time.Since(start); i == 0 || d < minBadHash {
+			minBadHash = d
+		}
+	}
+
+	assert.GreaterOrEqual(t, minUnknown, minWrongPw/3,
+		"unknown-email login (%v) was significantly faster than wrong-password login (%v)", minUnknown, minWrongPw)
+	assert.LessOrEqual(t, minUnknown, minWrongPw*3,
+		"unknown-email login (%v) was significantly slower than wrong-password login (%v)", minUnknown, minWrongPw)
+	assert.GreaterOrEqual(t, minBadHash, minWrongPw/3,
+		"malformed-hash login (%v) was significantly faster than wrong-password login (%v)", minBadHash, minWrongPw)
+	assert.LessOrEqual(t, minBadHash, minWrongPw*3,
+		"malformed-hash login (%v) was significantly slower than wrong-password login (%v)", minBadHash, minWrongPw)
 }

@@ -84,6 +84,9 @@ func usesDynamicCatalogLookup(sqlString string) bool {
 //     data-dependent errors, passing any failure through a fail-closed sanitizer
 //     so actual cell values can never appear in the returned error message.
 func ValidateDashboard(app *App, ctx context.Context, content string, opts ValidateOptions) error {
+	if app.NoCustomSQL {
+		return fmt.Errorf("custom SQL is disabled")
+	}
 	if !opts.RedactDataErrors && !opts.StaticOnly {
 		_, err := QueryDashboard(app, ctx, DashboardQuery{
 			Content: content,
@@ -112,11 +115,15 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			}
 			dynamicLookup := taintedByDynamicLookup
 
+			queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
+			defer cancel()
+
 			varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
 			if varPrefix != "" {
-				if _, err := conn.ExecContext(ctx, varPrefix); err != nil {
+				if _, err := conn.ExecContext(queryCtx, varPrefix); err != nil {
+					err = wrapQueryTimeoutErr(queryCtx, ctx, err)
 					if !opts.RedactDataErrors {
-						return nil, nil, fmt.Errorf("Error setting vars in query %d: %v", queryIndex, err)
+						return nil, nil, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
 					}
 					return nil, nil, &safeValidationError{
 						msg: fmt.Sprintf("Error in query %d: failed to initialize query variables (details redacted)", queryNum),
@@ -128,7 +135,9 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 				if varCleanup == "" {
 					return nil
 				}
-				_, err := conn.ExecContext(ctx, varCleanup)
+				cCtx, cCancel := cleanupContext(ctx)
+				defer cCancel()
+				_, err := conn.ExecContext(cCtx, varCleanup)
 				return err
 			}
 
@@ -136,11 +145,15 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			// Note: DuckDB cannot duckdb_prepare certain DDL/session statements
 			// (e.g. USE, CREATE TEMP MACRO) or CTAS containing dynamic PIVOT.
 			if !isNonPreparableSideEffect(sqlString) && !(isCreateTempRelation(sqlString) && usesPivot) {
-				stmt, prepErr := conn.PrepareContext(ctx, sqlString+";")
+				stmt, prepErr := conn.PrepareContext(queryCtx, sqlString+";")
 				if prepErr != nil {
+					prepErr = wrapQueryTimeoutErr(queryCtx, ctx, prepErr)
 					_ = cleanupVars()
 					if !opts.RedactDataErrors {
-						return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, prepErr)
+						return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, prepErr)
+					}
+					if errors.Is(prepErr, ErrQueryTimeout) {
+						return nil, nil, &safeValidationError{msg: sanitizeRuntimeError(queryNum, prepErr)}
 					}
 					return nil, nil, &safeValidationError{
 						msg: formatPhase1Error(queryNum, prepErr, sqlString, pivotSensitive, dynamicLookup),
@@ -162,7 +175,10 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			}
 
 			// Phase 2: Execute against live DuckDB/extensions/files to catch runtime errors.
-			rows, execErr := conn.QueryxContext(ctx, sqlString+";")
+			rows, execErr := conn.QueryxContext(queryCtx, sqlString+";")
+			if execErr != nil {
+				execErr = wrapQueryTimeoutErr(queryCtx, ctx, execErr)
+			}
 			if cleanupErr := cleanupVars(); cleanupErr != nil {
 				if rows != nil {
 					_ = rows.Close()
@@ -176,7 +192,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			}
 			if execErr != nil {
 				if !opts.RedactDataErrors {
-					return nil, nil, fmt.Errorf("Error querying DB in query %d: %v", queryIndex, execErr)
+					return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, execErr)
 				}
 				// A failure during execution may embed data-derived identifiers or
 				// values even when the statement could not be prepared in Phase 1,
@@ -185,8 +201,9 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			}
 			defer rows.Close()
 
-			queryRows, colTypes, scanErr := app.scanDashboardRows(ctx, rows, queryIndex, "validate")
+			queryRows, colTypes, scanErr := app.scanDashboardRows(queryCtx, rows, queryIndex, "validate")
 			if scanErr != nil {
+				scanErr = wrapQueryTimeoutErr(queryCtx, ctx, scanErr)
 				if !opts.RedactDataErrors {
 					return nil, nil, scanErr
 				}
@@ -437,6 +454,12 @@ func sanitizeRuntimeError(queryNum int, err error) string {
 	msg := strings.TrimSpace(err.Error())
 
 	switch {
+	case errors.Is(err, ErrQueryTimeout):
+		return fmt.Sprintf("Error in query %d: Query execution timed out", queryNum)
+
+	case errors.Is(err, ErrQueryResultTooLarge):
+		return fmt.Sprintf("Error in query %d: Query result exceeded maximum size limit", queryNum)
+
 	case hasDuckDBErrorPrefix(msg, "Conversion Error:"):
 		if m := conversionStringRegex.FindStringSubmatch(msg); len(m) > 1 {
 			target := strings.TrimSpace(m[1])
@@ -488,6 +511,10 @@ func sanitizeRuntimeError(queryNum int, err error) string {
 // processing), ensuring cell values embedded in Shaper's Go error messages are
 // never returned verbatim.
 func sanitizePostQueryError(err error) error {
+	if errors.Is(err, ErrDynamicDownloadPDFID) {
+		return err
+	}
+
 	msg := strings.TrimSpace(err.Error())
 
 	// Pre-execution / purely structural Shaper errors (never contain row values).
@@ -504,6 +531,8 @@ func sanitizePostQueryError(err error) error {
 		"invalid variable name ",
 		"unclosed ",
 		"unterminated ",
+		ErrQueryTimeout.Error(),
+		ErrQueryResultTooLarge.Error(),
 	}
 	for _, p := range safePrefixes {
 		if strings.HasPrefix(msg, p) {

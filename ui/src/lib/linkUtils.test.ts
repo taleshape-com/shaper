@@ -38,6 +38,8 @@ describe("isSafeUrl", () => {
     expect(isSafeUrl("http://")).toBe(false);
     expect(isSafeUrl("https://")).toBe(false);
     expect(isSafeUrl("https:// example.com")).toBe(false);
+    expect(isSafeUrl("https://trusted.example@attacker.example/path")).toBe(false);
+    expect(isSafeUrl("https://user:pass@example.com")).toBe(false);
     expect(isSafeUrl("javascript:void(0)")).toBe(false);
   });
 });
