@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 var defaultIPExtractor = echo.ExtractIPFromXFFHeader()
@@ -14,7 +14,7 @@ var defaultIPExtractor = echo.ExtractIPFromXFFHeader()
 // ExtractClientIP extracts the client IP address from echo.Context, handling reverse proxy headers with fallback to RemoteAddr.
 // If the Echo instance has an IPExtractor configured, it delegates to ctx.RealIP().
 // Otherwise, it uses a secure default extractor (ExtractIPFromXFFHeader) to prevent X-Forwarded-For spoofing.
-func ExtractClientIP(ctx echo.Context) string {
+func ExtractClientIP(ctx *echo.Context) string {
 	if ctx == nil {
 		return ""
 	}
@@ -52,7 +52,7 @@ func NormalizeBasePath(p string) string {
 // ResolveBasePath returns the effective base path for a request.
 // If X-Forwarded-Prefix header is present, it takes precedence.
 // Otherwise the configured basePath is used.
-func ResolveBasePath(c echo.Context, configuredBasePath string) string {
+func ResolveBasePath(c *echo.Context, configuredBasePath string) string {
 	if prefix := c.Request().Header.Get("X-Forwarded-Prefix"); prefix != "" {
 		return NormalizeBasePath(prefix)
 	}

@@ -7,8 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
+	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -116,12 +116,8 @@ func TestParseCORSDomains(t *testing.T) {
 func TestCORSMiddlewareIntegration(t *testing.T) {
 	setupEcho := func(corsDomains string) *echo.Echo {
 		e := echo.New()
-		allowOrigins := ParseCORSDomains(corsDomains)
-		e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-			AllowOrigins: allowOrigins,
-			AllowMethods: []string{http.MethodGet, http.MethodPut, http.MethodPost, http.MethodDelete},
-		}))
-		e.GET("/api/test", func(c echo.Context) error {
+		e.Use(middleware.CORSWithConfig(NewCORSConfig(corsDomains, nil)))
+		e.GET("/api/test", func(c *echo.Context) error {
 			return c.String(http.StatusOK, "ok")
 		})
 		return e
@@ -236,5 +232,49 @@ func TestCORSMiddlewareIntegration(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Empty(t, rec.Header().Get(echo.HeaderAccessControlAllowOrigin))
+
+		// Disallowed wildcard edge cases: apex, unexpected port, userinfo, path, malformed subdomain,
+		// trailing port colon, empty query/fragment delimiter, IPv6 zone-ID literal, non-DNS characters
+		for _, badOrigin := range []string{
+			"https://sub.org",
+			"https://foo.sub.org:8443",
+			"https://user@foo.sub.org",
+			"https://foo.sub.org/path",
+			"https://.sub.org",
+			"https://foo..sub.org",
+			"https://foo.sub.org:",
+			"https://foo.sub.org?",
+			"https://foo.sub.org#",
+			"https://[fe80::1%25.sub.org]",
+			"https://foo!bar.sub.org",
+			"https://-foo.sub.org",
+		} {
+			req = httptest.NewRequest(http.MethodGet, "/api/test", nil)
+			req.Header.Set(echo.HeaderOrigin, badOrigin)
+			rec = httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusOK, rec.Code, "origin=%s", badOrigin)
+			assert.Empty(t, rec.Header().Get(echo.HeaderAccessControlAllowOrigin), "origin=%s should be rejected", badOrigin)
+		}
+	})
+
+	t.Run("malformed corsDomains entries do not panic and fail closed", func(t *testing.T) {
+		for _, badConfig := range []string{
+			".",
+			"https://example.com/path",
+			"https://example.com?a=1",
+			"https://",
+		} {
+			assert.NotPanics(t, func() {
+				e := setupEcho(badConfig)
+				req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+				req.Header.Set(echo.HeaderOrigin, "https://example.com")
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				assert.Equal(t, http.StatusOK, rec.Code)
+				assert.Empty(t, rec.Header().Get(echo.HeaderAccessControlAllowOrigin))
+			}, "badConfig=%q", badConfig)
+		}
 	})
 }

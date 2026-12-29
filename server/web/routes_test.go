@@ -22,7 +22,7 @@ import (
 	_ "github.com/duckdb/duckdb-go/v2"
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/jmoiron/sqlx"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,7 +35,7 @@ func TestLoginRateLimiter_AllowsUpToBurst(t *testing.T) {
 	e := echo.New()
 	limiter := LoginRateLimiter()
 
-	e.POST("/api/login", func(c echo.Context) error {
+	e.POST("/api/login", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
 
@@ -75,7 +75,7 @@ func TestLoginRateLimiter_BlocksExcessRequests(t *testing.T) {
 	e := echo.New()
 	limiter := LoginRateLimiter()
 
-	e.POST("/api/login", func(c echo.Context) error {
+	e.POST("/api/login", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
 
@@ -107,7 +107,7 @@ func TestLoginRateLimiter_IndependentIPs(t *testing.T) {
 	e := echo.New()
 	limiter := LoginRateLimiter()
 
-	e.POST("/api/login", func(c echo.Context) error {
+	e.POST("/api/login", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
 
@@ -140,7 +140,7 @@ func TestLoginRateLimiterWithConfig_CustomLimits(t *testing.T) {
 	// Custom limiter with burst of 2
 	limiter := LoginRateLimiterWithConfig(rate.Limit(1.0/60.0), 2, time.Minute)
 
-	e.POST("/api/login", func(c echo.Context) error {
+	e.POST("/api/login", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
 
@@ -240,7 +240,7 @@ func TestPublicAuthRateLimiter(t *testing.T) {
 	e := echo.New()
 	limiter := PublicAuthRateLimiter()
 
-	e.POST("/api/auth/public", func(c echo.Context) error {
+	e.POST("/api/auth/public", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
 
@@ -288,10 +288,10 @@ func TestInviteRateLimiter_SharedAcrossEndpoints(t *testing.T) {
 	e := echo.New()
 	limiter := InviteRateLimiter()
 
-	e.GET("/api/invites/:code", func(c echo.Context) error {
+	e.GET("/api/invites/:code", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
-	e.POST("/api/invites/:code/claim", func(c echo.Context) error {
+	e.POST("/api/invites/:code/claim", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
 
@@ -336,7 +336,7 @@ func TestDownloadRateLimiter(t *testing.T) {
 	e := echo.New()
 	limiter := DownloadRateLimiter()
 
-	e.GET("/api/download/:key/:filename", func(c echo.Context) error {
+	e.GET("/api/download/:key/:filename", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
 
@@ -367,7 +367,7 @@ func TestDownloadRateLimiter_AuthenticatedActorsSeparateBuckets(t *testing.T) {
 	e := echo.New()
 	limiter := DownloadRateLimiter()
 
-	e.GET("/api/test-download", func(c echo.Context) error {
+	e.GET("/api/test-download", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 	}, limiter)
 
@@ -838,7 +838,7 @@ func TestSetActor_InvalidOrMissingJWT(t *testing.T) {
 	}
 
 	nextCalled := false
-	dummyNext := func(c echo.Context) error {
+	dummyNext := func(c *echo.Context) error {
 		nextCalled = true
 		return c.NoContent(http.StatusOK)
 	}
@@ -970,7 +970,7 @@ func TestRoutes_NoAPIKeys(t *testing.T) {
 
 	t.Run("key management and API-key-only endpoints are not registered", func(t *testing.T) {
 		registeredPaths := make(map[string]bool)
-		for _, r := range e.Routes() {
+		for _, r := range e.Router().Routes() {
 			registeredPaths[r.Method+" "+r.Path] = true
 		}
 		disabledRoutes := []string{
@@ -1878,7 +1878,7 @@ func TestRoutes_SSOModeStatelessJWTAndSessionRejection(t *testing.T) {
 
 	// Built-in /api/users management routes are not registered in SSO mode
 	registeredPaths := make(map[string]bool)
-	for _, r := range e.Routes() {
+	for _, r := range e.Router().Routes() {
 		registeredPaths[r.Method+" "+r.Path] = true
 	}
 	assert.False(t, registeredPaths[http.MethodGet+" /api/users"])
@@ -2151,10 +2151,10 @@ func TestRoutes_ScopedCLITokenAndPreviewAPIKey(t *testing.T) {
 func TestValidateRateLimiter(t *testing.T) {
 	e := echo.New()
 	limiter := ValidateRateLimiterWithConfig(1.0/60.0, 2, time.Minute)
-	e.POST("/api/validate", func(c echo.Context) error {
+	e.POST("/api/validate", func(c *echo.Context) error {
 		return c.NoContent(http.StatusOK)
 	}, func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			ctx := core.ContextWithActor(c.Request().Context(), &core.Actor{Type: core.ActorAPIKey, ID: "agent-key"})
 			c.SetRequest(c.Request().WithContext(ctx))
 			return next(c)
@@ -2177,10 +2177,10 @@ func TestValidateRateLimiter(t *testing.T) {
 func TestValidateRateLimiter_DefaultAllowsManyDashboards(t *testing.T) {
 	e := echo.New()
 	limiter := ValidateRateLimiter()
-	e.POST("/api/validate", func(c echo.Context) error {
+	e.POST("/api/validate", func(c *echo.Context) error {
 		return c.NoContent(http.StatusOK)
 	}, func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			ctx := core.ContextWithActor(c.Request().Context(), &core.Actor{
 				Type:        core.ActorUser,
 				ID:          "cli-user",
@@ -2228,10 +2228,10 @@ func TestSkipRateLimitForDataReaders(t *testing.T) {
 	makeEcho := func(actor *core.Actor) *echo.Echo {
 		e := echo.New()
 		limiter := skipRateLimitForDataReaders(app, ValidateRateLimiterWithConfig(1.0/60.0, 2, time.Minute))
-		e.POST("/api/validate", func(c echo.Context) error {
+		e.POST("/api/validate", func(c *echo.Context) error {
 			return c.NoContent(http.StatusOK)
 		}, func(next echo.HandlerFunc) echo.HandlerFunc {
-			return func(c echo.Context) error {
+			return func(c *echo.Context) error {
 				ctx := core.ContextWithActor(c.Request().Context(), actor)
 				c.SetRequest(c.Request().WithContext(ctx))
 				return next(c)
@@ -2496,7 +2496,7 @@ func TestRoutes_APIToken(t *testing.T) {
 		routes(eNoKeys, appNoKeys, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
 
 		registered := make(map[string]bool)
-		for _, r := range eNoKeys.Routes() {
+		for _, r := range eNoKeys.Router().Routes() {
 			registered[r.Method+" "+r.Path] = true
 		}
 
@@ -2581,7 +2581,7 @@ func TestRoutes_KeyAuthEdgeCases(t *testing.T) {
 	e := echo.New()
 	routes(e, app, mockFS, time.Now(), "", "", "http://localhost:8080", "2006-01-02")
 
-	t.Run("missing Authorization header on KeyAuth-only routes is rejected with 400", func(t *testing.T) {
+	t.Run("missing Authorization header on KeyAuth-only routes is rejected with 401", func(t *testing.T) {
 		for _, tc := range []struct {
 			method string
 			path   string
@@ -2596,7 +2596,7 @@ func TestRoutes_KeyAuthEdgeCases(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			e.ServeHTTP(rec, req)
-			assert.Equal(t, http.StatusBadRequest, rec.Code, "%s %s without Authorization", tc.method, tc.path)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s without Authorization", tc.method, tc.path)
 		}
 	})
 
@@ -2626,13 +2626,13 @@ func TestRoutes_KeyAuthEdgeCases(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		e.ServeHTTP(rec, req)
-		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
 
 		reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 		reqMetrics.Header.Set("Authorization", metricsKey)
 		recMetrics := httptest.NewRecorder()
 		e.ServeHTTP(recMetrics, reqMetrics)
-		assert.Equal(t, http.StatusBadRequest, recMetrics.Code)
+		assert.Equal(t, http.StatusUnauthorized, recMetrics.Code)
 	})
 
 	t.Run("lowercase bearer prefix is accepted on KeyAuth routes", func(t *testing.T) {
@@ -2699,6 +2699,25 @@ func TestRoutes_KeyAuthEdgeCases(t *testing.T) {
 		recSQL := httptest.NewRecorder()
 		eNoAuth.ServeHTTP(recSQL, reqSQL)
 		assert.Equal(t, http.StatusOK, recSQL.Code)
+	})
+
+	t.Run("multiple Authorization headers are rejected to prevent proxy desync", func(t *testing.T) {
+		// KeyAuth-only route
+		reqSQL := httptest.NewRequest(http.MethodPost, "/api/sql", strings.NewReader(`{"sql":"SELECT 1 AS a"}`))
+		reqSQL.Header.Add("Authorization", "shaperkey.dummy")
+		reqSQL.Header.Add("Authorization", "Bearer "+apiToken)
+		reqSQL.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recSQL := httptest.NewRecorder()
+		e.ServeHTTP(recSQL, reqSQL)
+		assert.Equal(t, http.StatusUnauthorized, recSQL.Code)
+
+		// Dual jwtOrAPIKeyMiddleware route
+		reqApps := httptest.NewRequest(http.MethodGet, "/api/apps", nil)
+		reqApps.Header.Add("Authorization", "shaperkey.dummy")
+		reqApps.Header.Add("Authorization", "Bearer "+apiToken)
+		recApps := httptest.NewRecorder()
+		e.ServeHTTP(recApps, reqApps)
+		assert.Equal(t, http.StatusUnauthorized, recApps.Code)
 	})
 }
 

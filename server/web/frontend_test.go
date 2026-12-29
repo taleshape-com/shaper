@@ -10,7 +10,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"shaper/server/core"
@@ -95,11 +95,11 @@ func TestIndexHTMLWithCache_Favicon(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                 string
-		basePath             string
-		favicon              string
-		expectedFaviconHref  string
-		expectedAssetsHref   string
+		name                string
+		basePath            string
+		favicon             string
+		expectedFaviconHref string
+		expectedAssetsHref  string
 	}{
 		{
 			name:                "default root without custom favicon",
