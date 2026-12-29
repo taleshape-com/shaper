@@ -6,7 +6,6 @@ import { ErrorComponent } from "../components/ErrorComponent";
 import type { ErrorComponentProps } from "@tanstack/react-router";
 import { RiPencilLine, RiFileCopyLine, RiCodeSSlashFill } from "@remixicon/react";
 import { Dashboard } from "../components/dashboard";
-import { Helmet } from "react-helmet";
 import { useNavigate } from "@tanstack/react-router";
 import {
   VarsParamSchema,
@@ -241,10 +240,8 @@ function DashboardViewComponent () {
 
   return (
     <MenuProvider currentPath={path}>
-      <Helmet>
-        <title>{title}</title>
-        <meta name="description" content={title} />
-      </Helmet>
+      <title>{title}</title>
+      <meta name="description" content={title} />
 
       <DashboardWrapper className="h-dvh relative">
         <Dashboard

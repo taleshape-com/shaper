@@ -11,6 +11,11 @@ import autoprefixer from "autoprefixer";
 // https://vite.dev/config/
 export default defineConfig({
   base: "./",
+  resolve: {
+    alias: {
+      "react-remove-scroll": path.join(import.meta.dirname, "src/lib/noRemoveScroll.tsx"),
+    },
+  },
   build: {
     modulePreload: false,
     outDir: path.join(import.meta.dirname, "../dist"),

@@ -9,7 +9,6 @@ import {
   redirect,
 } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Helmet } from "react-helmet";
 import { useAuth, getJwt } from "../lib/auth";
 import { Dashboard } from "../components/dashboard";
 import { isMac, varsParamSchema, cx } from "../lib/utils";
@@ -417,15 +416,13 @@ function NewDashboard () {
 
   return (
     <MenuProvider isNewPage currentPath={path || "/"} appType={appType}>
-      <Helmet>
-        <title>
-          {!systemConfig.editEnabled
-            ? "Test SQL"
-            : appType === "task"
-              ? "New Task"
-              : "New Dashboard"}
-        </title>
-      </Helmet>
+      <title>
+        {!systemConfig.editEnabled
+          ? "Test SQL"
+          : appType === "task"
+            ? "New Task"
+            : "New Dashboard"}
+      </title>
 
       <div className="h-dvh flex flex-col">
         <div className="h-[42dvh] flex flex-col overflow-y-hidden max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none">

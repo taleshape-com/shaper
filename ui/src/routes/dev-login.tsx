@@ -3,7 +3,6 @@
 import { useState } from "react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { z } from "zod";
-import { Helmet } from "react-helmet";
 
 import { MenuProvider } from "../components/providers/MenuProvider";
 import { MenuTrigger } from "../components/MenuTrigger";
@@ -134,13 +133,11 @@ function DevLoginPage () {
 
   return (
     <MenuProvider>
-      <Helmet>
-        <title>Shaper Dev Login</title>
-        <meta
-          name="description"
-          content="Authorize the shaper dev CLI to access your session."
-        />
-      </Helmet>
+      <title>Shaper Dev Login</title>
+      <meta
+        name="description"
+        content="Authorize the shaper dev CLI to access your session."
+      />
       <div className="px-4 pb-4 min-h-dvh flex flex-col">
         <div className="flex">
           <MenuTrigger className="pr-1.5 py-3 -ml-1.5" />

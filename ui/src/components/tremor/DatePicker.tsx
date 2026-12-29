@@ -622,7 +622,7 @@ const SingleDatePicker = ({
                 disabled={disabledDays}
                 enableYearNavigation={enableYearNavigation}
                 disableNavigation={disableNavigation}
-                initialFocus
+                autoFocus
                 {...props}
               />
               {showTimePicker && (
@@ -906,7 +906,7 @@ const RangeDatePicker = ({
                 disabled={disabledDays}
                 disableNavigation={disableNavigation}
                 enableYearNavigation={enableYearNavigation}
-                initialFocus
+                autoFocus
                 classNames={{
                   months:
                     "flex flex-row divide-x divide-cb dark:divide-db overflow-x-auto",

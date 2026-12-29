@@ -9,7 +9,6 @@ import {
   useRouter,
 } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
-import { Helmet } from "react-helmet";
 import {
   RiPencilLine,
   RiCloseLine,
@@ -463,9 +462,7 @@ function DashboardEditor () {
 
   return (
     <MenuProvider currentPath={dashboard.path}>
-      <Helmet>
-        <title>{systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - {dashboard.name}</title>
-      </Helmet>
+      <title>{`${systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - ${dashboard.name}`}</title>
 
       <div className="h-dvh flex flex-col">
         <div className="h-[42dvh] flex flex-col overflow-y-hidden max-h-[90dvh] min-h-[12dvh] resize-y shrink-0 shadow-sm dark:shadow-none">

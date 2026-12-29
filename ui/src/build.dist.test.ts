@@ -94,6 +94,11 @@ describe("built CSS contracts (main + embed)", () => {
     expect(embedCss.length).toBeGreaterThan(10_000);
   });
 
+  it("replaces react-remove-scroll with the no-op shim in dist/embed/shaper.js", () => {
+    const embedBundle = fs.readFileSync(EMBED_BUNDLE_PATH, "utf8");
+    expect(embedBundle).not.toContain("data-scroll-locked");
+  });
+
   it("scopes all visual rules and preflight resets inside .shaper-scope in embed CSS", () => {
     const unscopedVisualSelectors: string[] = [];
 
