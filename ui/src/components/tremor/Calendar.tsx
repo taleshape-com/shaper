@@ -24,6 +24,8 @@ import {
 import { cx, focusRing } from "../../lib/utils";
 import { formatValue } from "../../lib/render";
 
+const EnableYearNavigationContext = React.createContext<boolean>(false);
+
 interface NavigationButtonProps
   extends React.HTMLAttributes<HTMLButtonElement> {
   onClick: () => void;
@@ -87,6 +89,128 @@ type CalendarProps =
   | ({
     mode: "range";
   } & RangeProps);
+
+function CustomMonthCaption ({ calendarMonth, displayIndex }: MonthCaptionProps) {
+  const enableYearNavigation = React.useContext(EnableYearNavigationContext);
+  const {
+    goToMonth,
+    nextMonth,
+    previousMonth,
+    months,
+    dayPickerProps,
+  } = useDayPicker();
+
+  const disableNavigation = dayPickerProps.disableNavigation;
+  const currentMonth = months[0]?.date ?? calendarMonth.date;
+  const startBound =
+    dayPickerProps.startMonth ??
+    dayPickerProps.fromMonth ??
+    dayPickerProps.fromDate ??
+    (dayPickerProps.fromYear != null
+      ? new Date(dayPickerProps.fromYear, 0, 1)
+      : undefined);
+  const endBound =
+    dayPickerProps.endMonth ??
+    dayPickerProps.toMonth ??
+    dayPickerProps.toDate ??
+    (dayPickerProps.toYear != null
+      ? new Date(dayPickerProps.toYear, 11, 31)
+      : undefined);
+
+  const isFirst = displayIndex === 0;
+  const isLast = displayIndex === months.length - 1;
+
+  const hideNextButton = months.length > 1 && !isLast;
+  const hidePreviousButton = months.length > 1 && !isFirst;
+
+  const goToPreviousYear = () => {
+    const targetMonth = addYears(currentMonth, -1);
+    if (
+      previousMonth &&
+      (!startBound || targetMonth.getTime() >= startBound.getTime())
+    ) {
+      goToMonth(targetMonth);
+    }
+  };
+
+  const goToNextYear = () => {
+    const targetMonth = addYears(currentMonth, 1);
+    if (
+      nextMonth &&
+      (!endBound || targetMonth.getTime() <= endBound.getTime())
+    ) {
+      goToMonth(targetMonth);
+    }
+  };
+
+  const d = Date.UTC(
+    calendarMonth.date.getFullYear(),
+    calendarMonth.date.getMonth(),
+    calendarMonth.date.getDate(),
+  );
+
+  return (
+    <div className="flex items-center justify-between">
+      <div className="flex items-center gap-1">
+        {enableYearNavigation && !hidePreviousButton && (
+          <NavigationButton
+            disabled={
+              disableNavigation ||
+              !previousMonth ||
+              (startBound != null &&
+                addYears(currentMonth, -1).getTime() <
+                  startBound.getTime())
+            }
+            aria-label="Go to previous year"
+            onClick={goToPreviousYear}
+            icon={RiArrowLeftDoubleLine}
+          />
+        )}
+        {!hidePreviousButton && (
+          <NavigationButton
+            disabled={disableNavigation || !previousMonth}
+            aria-label="Go to previous month"
+            onClick={() => previousMonth && goToMonth(previousMonth)}
+            icon={RiArrowLeftSLine}
+          />
+        )}
+      </div>
+
+      <div
+        role="presentation"
+        aria-live="polite"
+        className="text-sm font-medium capitalize tabular-nums text-gray-900 dark:text-gray-50"
+      >
+        {formatValue(d, "month")}
+      </div>
+
+      <div className="flex items-center gap-1">
+        {!hideNextButton && (
+          <NavigationButton
+            disabled={disableNavigation || !nextMonth}
+            aria-label="Go to next month"
+            onClick={() => nextMonth && goToMonth(nextMonth)}
+            icon={RiArrowRightSLine}
+          />
+        )}
+        {enableYearNavigation && !hideNextButton && (
+          <NavigationButton
+            disabled={
+              disableNavigation ||
+              !nextMonth ||
+              (endBound != null &&
+                addYears(currentMonth, 1).getTime() >
+                  endBound.getTime())
+            }
+            aria-label="Go to next year"
+            onClick={goToNextYear}
+            icon={RiArrowRightDoubleLine}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
 
 function CustomDayButton ({
   day: _day,
@@ -168,6 +292,11 @@ function CustomDayButton ({
   );
 }
 
+const CALENDAR_COMPONENTS = {
+  MonthCaption: CustomMonthCaption,
+  DayButton: CustomDayButton,
+};
+
 const Calendar = ({
   mode = "single",
   weekStartsOn = 1,
@@ -177,157 +306,49 @@ const Calendar = ({
   locale,
   className,
   classNames,
+  startMonth,
+  endMonth,
+  fromDate,
+  toDate,
   ...props
 }: CalendarProps & { enableYearNavigation?: boolean }) => {
+  const mergedClassNames = React.useMemo(
+    () => ({
+      months: "flex space-y-0",
+      month: "space-y-4 p-3",
+      month_grid: "w-full border-collapse space-y-1",
+      weekday:
+        "w-9 font-medium text-sm @sm:text-xs text-center text-ctext2 dark:text-dtext2 pb-2",
+      week: "w-full mt-0.5",
+      day: cx(
+        "relative p-0 text-center focus-within:relative",
+        "text-ctext dark:text-dtext",
+      ),
+      hidden: "invisible",
+      ...classNames,
+    }),
+    [classNames],
+  );
+
   return (
-    <DayPicker
-      mode={mode}
-      weekStartsOn={weekStartsOn}
-      numberOfMonths={numberOfMonths}
-      locale={locale}
-      showOutsideDays={numberOfMonths === 1}
-      hideNavigation
-      className={cx(className)}
-      classNames={{
-        months: "flex space-y-0",
-        month: "space-y-4 p-3",
-        month_grid: "w-full border-collapse space-y-1",
-        weekday:
-          "w-9 font-medium text-sm @sm:text-xs text-center text-ctext2 dark:text-dtext2 pb-2",
-        week: "w-full mt-0.5",
-        day: cx(
-          "relative p-0 text-center focus-within:relative",
-          "text-ctext dark:text-dtext",
-        ),
-        hidden: "invisible",
-        ...classNames,
-      }}
-      components={{
-        MonthCaption: ({ calendarMonth, displayIndex }: MonthCaptionProps) => {
-          const {
-            goToMonth,
-            nextMonth,
-            previousMonth,
-            months,
-            dayPickerProps,
-          } = useDayPicker();
-
-          const currentMonth = months[0]?.date ?? calendarMonth.date;
-          const totalMonths = dayPickerProps.numberOfMonths ?? numberOfMonths;
-          const startBound =
-            dayPickerProps.startMonth ??
-            dayPickerProps.fromMonth ??
-            dayPickerProps.fromDate ??
-            (dayPickerProps.fromYear != null
-              ? new Date(dayPickerProps.fromYear, 0, 1)
-              : undefined);
-          const endBound =
-            dayPickerProps.endMonth ??
-            dayPickerProps.toMonth ??
-            dayPickerProps.toDate ??
-            (dayPickerProps.toYear != null
-              ? new Date(dayPickerProps.toYear, 11, 31)
-              : undefined);
-
-          const isFirst = displayIndex === 0;
-          const isLast = displayIndex === months.length - 1;
-
-          const hideNextButton = totalMonths > 1 && (isFirst || !isLast);
-          const hidePreviousButton = totalMonths > 1 && (isLast || !isFirst);
-
-          const goToPreviousYear = () => {
-            const targetMonth = addYears(currentMonth, -1);
-            if (
-              previousMonth &&
-              (!startBound || targetMonth.getTime() >= startBound.getTime())
-            ) {
-              goToMonth(targetMonth);
-            }
-          };
-
-          const goToNextYear = () => {
-            const targetMonth = addYears(currentMonth, 1);
-            if (
-              nextMonth &&
-              (!endBound || targetMonth.getTime() <= endBound.getTime())
-            ) {
-              goToMonth(targetMonth);
-            }
-          };
-
-          const d = Date.UTC(
-            calendarMonth.date.getFullYear(),
-            calendarMonth.date.getMonth(),
-            calendarMonth.date.getDate(),
-          );
-
-          return (
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1">
-                {enableYearNavigation && !hidePreviousButton && (
-                  <NavigationButton
-                    disabled={
-                      disableNavigation ||
-                      !previousMonth ||
-                      (startBound != null &&
-                        addYears(currentMonth, -1).getTime() <
-                          startBound.getTime())
-                    }
-                    aria-label="Go to previous year"
-                    onClick={goToPreviousYear}
-                    icon={RiArrowLeftDoubleLine}
-                  />
-                )}
-                {!hidePreviousButton && (
-                  <NavigationButton
-                    disabled={disableNavigation || !previousMonth}
-                    aria-label="Go to previous month"
-                    onClick={() => previousMonth && goToMonth(previousMonth)}
-                    icon={RiArrowLeftSLine}
-                  />
-                )}
-              </div>
-
-              <div
-                role="presentation"
-                aria-live="polite"
-                className="text-sm font-medium capitalize tabular-nums text-gray-900 dark:text-gray-50"
-              >
-                {formatValue(d, "month")}
-              </div>
-
-              <div className="flex items-center gap-1">
-                {!hideNextButton && (
-                  <NavigationButton
-                    disabled={disableNavigation || !nextMonth}
-                    aria-label="Go to next month"
-                    onClick={() => nextMonth && goToMonth(nextMonth)}
-                    icon={RiArrowRightSLine}
-                  />
-                )}
-                {enableYearNavigation && !hideNextButton && (
-                  <NavigationButton
-                    disabled={
-                      disableNavigation ||
-                      !nextMonth ||
-                      (endBound != null &&
-                        addYears(currentMonth, 1).getTime() >
-                          endBound.getTime())
-                    }
-                    aria-label="Go to next year"
-                    onClick={goToNextYear}
-                    icon={RiArrowRightDoubleLine}
-                  />
-                )}
-              </div>
-            </div>
-          );
-        },
-        DayButton: CustomDayButton,
-      }}
-      tremor-id="tremor-raw"
-      {...(props as any)}
-    />
+    <EnableYearNavigationContext.Provider value={enableYearNavigation}>
+      <DayPicker
+        mode={mode}
+        weekStartsOn={weekStartsOn}
+        numberOfMonths={numberOfMonths}
+        locale={locale}
+        disableNavigation={disableNavigation}
+        startMonth={startMonth ?? fromDate}
+        endMonth={endMonth ?? toDate}
+        showOutsideDays={numberOfMonths === 1}
+        hideNavigation
+        className={cx(className)}
+        classNames={mergedClassNames}
+        components={CALENDAR_COMPONENTS}
+        tremor-id="tremor-raw"
+        {...(props as any)}
+      />
+    </EnableYearNavigationContext.Provider>
   );
 };
 

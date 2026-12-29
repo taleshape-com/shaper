@@ -10,9 +10,12 @@ import autoprefixer from "autoprefixer";
 
 export default defineConfig({
   resolve: {
-    alias: {
-      "react-remove-scroll": path.resolve(import.meta.dirname, "src/lib/noRemoveScroll.tsx"),
-    },
+    alias: [
+      {
+        find: /^react-remove-scroll(\/.*)?$/,
+        replacement: path.resolve(import.meta.dirname, "src/lib/noRemoveScroll.tsx"),
+      },
+    ],
   },
   plugins: [
     react(),

@@ -53,9 +53,20 @@ const RemoveScrollBase = React.forwardRef<HTMLElement, NoRemoveScrollProps>(
     void _sideCar;
 
     if (forwardProps && React.isValidElement(children)) {
-      return React.cloneElement(children as React.ReactElement<any>, {
+      const child = children as React.ReactElement<any>;
+      const existingRef = child.props?.ref;
+      const mergedRef =
+        ref && existingRef
+          ? (node: HTMLElement | null) => {
+            if (typeof existingRef === "function") existingRef(node);
+            else if (existingRef && typeof existingRef === "object") existingRef.current = node;
+            if (typeof ref === "function") ref(node);
+            else if (ref && typeof ref === "object") ref.current = node;
+          }
+          : ref ?? existingRef;
+      return React.cloneElement(child, {
         ...rest,
-        ref,
+        ...(mergedRef !== undefined ? { ref: mergedRef } : {}),
       });
     }
 

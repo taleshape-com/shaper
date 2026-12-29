@@ -98,10 +98,13 @@ describe("DatePicker and Calendar", () => {
     const getCaption = () => getMonthCaptions()[0]?.textContent ?? "";
     expect(getCaption()).toMatch(/2025/);
 
-    // Next month
+    // Next month keeps focus on the navigation button (MonthCaption is not remounted)
     const initialCaption = getCaption();
-    fireEvent.click(screen.getByLabelText("Go to next month"));
+    const nextMonthButton = screen.getByLabelText("Go to next month");
+    nextMonthButton.focus();
+    fireEvent.click(nextMonthButton);
     expect(getCaption()).not.toBe(initialCaption);
+    expect(document.activeElement).toBe(nextMonthButton);
 
     // Previous month returns to original caption
     fireEvent.click(screen.getByLabelText("Go to previous month"));

@@ -5,9 +5,12 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   resolve: {
-    alias: {
-      "react-remove-scroll": path.resolve(import.meta.dirname, "ui/src/lib/noRemoveScroll.tsx"),
-    },
+    alias: [
+      {
+        find: /^react-remove-scroll(\/.*)?$/,
+        replacement: path.resolve(import.meta.dirname, "ui/src/lib/noRemoveScroll.tsx"),
+      },
+    ],
   },
   test: {
     server: {
