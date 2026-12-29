@@ -411,7 +411,7 @@ func HandleUpdateDashboardVisibility(app *App, data []byte) bool {
 		return false
 	}
 	if visibility != "public" {
-		app.InvalidateDashboardPreview(payload.ID)
+		app.InvalidateDashboardThumbnail(payload.ID)
 	}
 	return true
 }

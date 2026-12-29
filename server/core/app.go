@@ -24,10 +24,10 @@ import (
 const (
 	CONFIG_KEY_JWT_SECRET  = "jwt-secret"
 	CONFIG_KEY_SETUP_CLAIM = "setup-claim"
-	DefaultPreviewTTL      = 24 * time.Hour
+	DefaultThumbnailTTL    = 24 * time.Hour
 )
 
-type previewInvalidator struct {
+type thumbnailInvalidator struct {
 	fn atomic.Pointer[func(string)]
 }
 
@@ -102,36 +102,38 @@ type App struct {
 	QueryMaxRows               int
 	QueryMaxBytes              int64
 	DashboardMaxBytes          int64
-	DownloadTimeout              time.Duration
-	DownloadMaxRows              int
-	DownloadMaxBytes             int64
-	PreviewCacheDir    string
-	PreviewTTL         time.Duration
-	previewInvalidator *previewInvalidator
+	DownloadTimeout            time.Duration
+	DownloadMaxRows            int
+	DownloadMaxBytes           int64
+	ThumbnailCacheDir          string
+	ThumbnailTTL               time.Duration
+	thumbnailInvalidator       *thumbnailInvalidator
 }
 
-// SetOnDashboardPreviewInvalidate registers a thread-safe callback invoked when a dashboard's
-// cached preview screenshot should be invalidated (e.g. deleted or made non-public).
-func (app *App) SetOnDashboardPreviewInvalidate(fn func(dashboardID string)) {
+// SetOnDashboardThumbnailInvalidate registers a thread-safe callback invoked when a dashboard's
+// cached thumbnail screenshot should be invalidated (e.g. deleted or made non-public).
+// On App instances created directly as struct literals (outside core.New), call this during
+// initialization before concurrent state handlers run.
+func (app *App) SetOnDashboardThumbnailInvalidate(fn func(dashboardID string)) {
 	if app == nil {
 		return
 	}
-	if app.previewInvalidator == nil {
-		app.previewInvalidator = &previewInvalidator{}
+	if app.thumbnailInvalidator == nil {
+		app.thumbnailInvalidator = &thumbnailInvalidator{}
 	}
 	if fn == nil {
-		app.previewInvalidator.fn.Store(nil)
+		app.thumbnailInvalidator.fn.Store(nil)
 		return
 	}
-	app.previewInvalidator.fn.Store(&fn)
+	app.thumbnailInvalidator.fn.Store(&fn)
 }
 
-// InvalidateDashboardPreview invokes the registered preview invalidation callback, if any.
-func (app *App) InvalidateDashboardPreview(dashboardID string) {
-	if app == nil || dashboardID == "" || app.previewInvalidator == nil {
+// InvalidateDashboardThumbnail invokes the registered thumbnail invalidation callback, if any.
+func (app *App) InvalidateDashboardThumbnail(dashboardID string) {
+	if app == nil || dashboardID == "" || app.thumbnailInvalidator == nil {
 		return
 	}
-	if fnPtr := app.previewInvalidator.fn.Load(); fnPtr != nil && *fnPtr != nil {
+	if fnPtr := app.thumbnailInvalidator.fn.Load(); fnPtr != nil && *fnPtr != nil {
 		(*fnPtr)(dashboardID)
 	}
 }
@@ -402,8 +404,8 @@ func New(
 		NoPgSessionVars:             noPgSessionVars,
 		PgSessionVarsPrefix:         validPgPrefix,
 		AllowedSQLFunctions:         allowedSQLFuncs,
-		PreviewTTL:                  DefaultPreviewTTL,
-		previewInvalidator:          &previewInvalidator{},
+		ThumbnailTTL:                DefaultThumbnailTTL,
+		thumbnailInvalidator:        &thumbnailInvalidator{},
 	}
 	return app, nil
 }

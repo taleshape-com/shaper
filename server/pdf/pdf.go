@@ -32,8 +32,8 @@ var (
 	BROWSER_WIDTH         = 1020 // Matches print body width in index.css so charts are at correct size for print
 	BROWSER_HEIGHT        = 500  // Limit height so cards use min-height
 	PNG_BROWSER_WIDTH     = 670
-	PREVIEW_WIDTH         = 1200 // Standard Open Graph / Twitter summary_large_image width
-	PREVIEW_HEIGHT        = 630  // Standard 1.91:1 Open Graph aspect ratio
+	THUMBNAIL_WIDTH       = 1200 // Standard Open Graph / Twitter summary_large_image width
+	THUMBNAIL_HEIGHT      = 630  // Standard 1.91:1 Open Graph aspect ratio
 )
 
 var chromeExecutableCandidates = []string{
@@ -321,10 +321,10 @@ func StreamDashboardPng(
 	return err
 }
 
-// CaptureDashboardPreview renders the public interactive /view/:id page in headless Chrome
+// CaptureDashboardThumbnail renders the public interactive /view/:id page in headless Chrome
 // at a standard 1200x630 Open Graph viewport (non-print layout, keeping filters and UI intact)
 // and returns the PNG screenshot bytes. All browser traffic is routed through the SSRF proxy.
-func CaptureDashboardPreview(
+func CaptureDashboardThumbnail(
 	ctx context.Context,
 	logger *slog.Logger,
 	baseUrl string,
@@ -333,11 +333,11 @@ func CaptureDashboardPreview(
 ) ([]byte, error) {
 	proxy, err := startSSRFProxy(ctx, baseUrl, logger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to start preview proxy: %w", err)
+		return nil, fmt.Errorf("failed to start thumbnail proxy: %w", err)
 	}
 	defer proxy.Close()
 
-	opts := chromeAllocOptions(PREVIEW_WIDTH, PREVIEW_HEIGHT, proxy.Addr(), noChromeSandbox)
+	opts := chromeAllocOptions(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, proxy.Addr(), noChromeSandbox)
 	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
 	defer allocCancel()
 	chromeCtx, chromeCancel := chromedp.NewContext(allocCtx)
@@ -349,8 +349,8 @@ func CaptureDashboardPreview(
 	err = chromedp.Do(chromeCtx,
 		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
 			if _, err := cdp.Call(ctx, t, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{
-				Width:             int64(PREVIEW_WIDTH),
-				Height:            int64(PREVIEW_HEIGHT),
+				Width:             int64(THUMBNAIL_WIDTH),
+				Height:            int64(THUMBNAIL_HEIGHT),
 				DeviceScaleFactor: 1,
 				Mobile:            false,
 			}); err != nil {
@@ -413,10 +413,10 @@ func CaptureDashboardPreview(
 		}),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to capture dashboard preview: %w", err)
+		return nil, fmt.Errorf("failed to capture dashboard thumbnail: %w", err)
 	}
 	if len(screenshot) == 0 {
-		return nil, fmt.Errorf("captured empty dashboard preview")
+		return nil, fmt.Errorf("captured empty dashboard thumbnail")
 	}
 	return screenshot, nil
 }

@@ -152,8 +152,30 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 	}
 }
 
-func buildPublicPreviewURL(c echo.Context, configuredBasePath string, dashboardID string, version string) string {
-	relPath := "api/public/" + url.PathEscape(dashboardID) + "/preview.png?v=" + url.QueryEscape(version)
+func firstHeaderToken(val string) string {
+	if idx := strings.IndexByte(val, ','); idx >= 0 {
+		val = val[:idx]
+	}
+	return strings.TrimSpace(val)
+}
+
+func isValidForwardedHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.ContainsAny(host, "/?#@\\") {
+		return false
+	}
+	for _, r := range host {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func buildPublicThumbnailURL(c echo.Context, configuredBasePath string, dashboardID string, version string) string {
+	relPath := "api/public/" + url.PathEscape(dashboardID) + "/thumbnail.png?v=" + url.QueryEscape(version)
 
 	// If --basepath is configured as a full URL, treat it as authoritative and do not let
 	// request headers override its origin or path prefix.
@@ -174,13 +196,15 @@ func buildPublicPreviewURL(c echo.Context, configuredBasePath string, dashboardI
 	}
 
 	scheme := "http"
-	if req.TLS != nil || (trustedProxy && strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https")) {
+	if req.TLS != nil || (trustedProxy && strings.EqualFold(firstHeaderToken(req.Header.Get("X-Forwarded-Proto")), "https")) {
 		scheme = "https"
 	}
 
 	host := req.Host
 	if host == "" && trustedProxy {
-		host = req.Header.Get("X-Forwarded-Host")
+		if candidate := firstHeaderToken(req.Header.Get("X-Forwarded-Host")); isValidForwardedHost(candidate) {
+			host = candidate
+		}
 	}
 	if host == "" {
 		return bp + relPath
@@ -193,11 +217,10 @@ func buildPublicPreviewURL(c echo.Context, configuredBasePath string, dashboardI
 	return u.String() + bp + relPath
 }
 
-func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time, cssStore *CustomCSSStore, previewCache *PreviewCache) echo.HandlerFunc {
+func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time, cssStore *CustomCSSStore, thumbnailCache *ThumbnailCache) echo.HandlerFunc {
 	staticEtag := generateETag(modTime, int64(len(viewHTML)))
-	lastModified := modTime.UTC().Format(http.TimeFormat)
 	return func(c echo.Context) error {
-		c.Response().Header().Add("Vary", "Host, X-Forwarded-Proto, X-Forwarded-Prefix")
+		c.Response().Header().Add("Vary", "Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix")
 
 		dashboardID := c.Param("id")
 		var info *core.PublicDashboardInfo
@@ -206,24 +229,10 @@ func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time, cssStore 
 		}
 
 		if info == nil {
+			// Rely on ETag (and omit Last-Modified) so a client revalidating a previously-public
+			// dashboard that was revoked cannot receive a stale 304 via If-Modified-Since.
 			c.Response().Header().Set("ETag", `"`+staticEtag+`"`)
-			c.Response().Header().Set("Last-Modified", lastModified)
-
-			if match := c.Request().Header.Get("If-None-Match"); match != "" {
-				if strings.Contains(match, staticEtag) {
-					return c.NoContent(http.StatusNotModified)
-				}
-			}
-
-			if ifModifiedSince := c.Request().Header.Get("If-Modified-Since"); ifModifiedSince != "" {
-				if m, err := time.Parse(http.TimeFormat, ifModifiedSince); err == nil {
-					if modTime.Unix() <= m.Unix() {
-						return c.NoContent(http.StatusNotModified)
-					}
-				}
-			}
-
-			http.ServeContent(c.Response(), c.Request(), "view.html", modTime, bytes.NewReader(viewHTML))
+			http.ServeContent(c.Response(), c.Request(), "view.html", time.Time{}, bytes.NewReader(viewHTML))
 			return nil
 		}
 
@@ -233,17 +242,17 @@ func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time, cssStore 
 		metaTags.WriteString("\n    <meta property=\"og:title\" content=\"" + escapedTitle + "\" />")
 		metaTags.WriteString("\n    <meta property=\"og:type\" content=\"website\" />")
 
-		if previewCache != nil && previewCache.Enabled() {
-			version := previewCache.VersionHash(info)
-			previewURL := html.EscapeString(buildPublicPreviewURL(c, app.BasePath, info.ID, version))
-			metaTags.WriteString("\n    <meta property=\"og:image\" content=\"" + previewURL + "\" />")
-			metaTags.WriteString("\n    <meta property=\"og:image:width\" content=\"" + strconv.Itoa(pdf.PREVIEW_WIDTH) + "\" />")
-			metaTags.WriteString("\n    <meta property=\"og:image:height\" content=\"" + strconv.Itoa(pdf.PREVIEW_HEIGHT) + "\" />")
+		if thumbnailCache != nil && thumbnailCache.Enabled() {
+			version := thumbnailCache.VersionHash(info)
+			thumbnailURL := html.EscapeString(buildPublicThumbnailURL(c, app.BasePath, info.ID, version))
+			metaTags.WriteString("\n    <meta property=\"og:image\" content=\"" + thumbnailURL + "\" />")
+			metaTags.WriteString("\n    <meta property=\"og:image:width\" content=\"" + strconv.Itoa(pdf.THUMBNAIL_WIDTH) + "\" />")
+			metaTags.WriteString("\n    <meta property=\"og:image:height\" content=\"" + strconv.Itoa(pdf.THUMBNAIL_HEIGHT) + "\" />")
 			metaTags.WriteString("\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />")
 			metaTags.WriteString("\n    <meta name=\"twitter:title\" content=\"" + escapedTitle + "\" />")
-			metaTags.WriteString("\n    <meta name=\"twitter:image\" content=\"" + previewURL + "\" />")
+			metaTags.WriteString("\n    <meta name=\"twitter:image\" content=\"" + thumbnailURL + "\" />")
 
-			previewCache.Prewarm(info)
+			thumbnailCache.Prewarm(info)
 		}
 
 		content := bytes.Replace(viewHTML,
@@ -263,14 +272,6 @@ func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time, cssStore 
 
 		etag := generateContentETag(content)
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
-		c.Response().Header().Set("Last-Modified", effectiveModTime.UTC().Format(http.TimeFormat))
-
-		if match := c.Request().Header.Get("If-None-Match"); match != "" {
-			if strings.Contains(match, etag) {
-				return c.NoContent(http.StatusNotModified)
-			}
-		}
-
 		http.ServeContent(c.Response(), c.Request(), "view.html", effectiveModTime, bytes.NewReader(content))
 		return nil
 	}

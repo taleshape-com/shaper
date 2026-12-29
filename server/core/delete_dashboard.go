@@ -54,6 +54,6 @@ func HandleDeleteDashboard(app *App, data []byte) bool {
 		app.Logger.Error("failed to execute DELETE statement", slog.Any("error", err))
 		return false
 	}
-	app.InvalidateDashboardPreview(payload.ID)
+	app.InvalidateDashboardThumbnail(payload.ID)
 	return true
 }

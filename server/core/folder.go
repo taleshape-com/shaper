@@ -495,7 +495,7 @@ func HandleDeleteFolder(app *App, data []byte) bool {
 
 	for _, deleted := range deletedApps {
 		if deleted.Type == "dashboard" {
-			app.InvalidateDashboardPreview(deleted.ID)
+			app.InvalidateDashboardThumbnail(deleted.ID)
 		}
 	}
 

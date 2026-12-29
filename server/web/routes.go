@@ -335,15 +335,15 @@ func DownloadRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Durat
 	})
 }
 
-// PreviewRateLimiter returns an Echo middleware that rate limits public dashboard preview screenshot requests per client IP.
+// ThumbnailRateLimiter returns an Echo middleware that rate limits public dashboard thumbnail screenshot requests per client IP.
 // By default, it allows up to 30 requests per minute with a burst of 30 requests.
-func PreviewRateLimiter() echo.MiddlewareFunc {
-	return PreviewRateLimiterWithConfig(30.0/60.0, 30, 3*time.Minute)
+func ThumbnailRateLimiter() echo.MiddlewareFunc {
+	return ThumbnailRateLimiterWithConfig(30.0/60.0, 30, 3*time.Minute)
 }
 
-// PreviewRateLimiterWithConfig returns a preview rate limiting middleware with custom rate limit settings.
-func PreviewRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
-	return createRateLimiter(r, burst, expiresIn, "Too many preview requests, please try again later")
+// ThumbnailRateLimiterWithConfig returns a thumbnail rate limiting middleware with custom rate limit settings.
+func ThumbnailRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
+	return createRateLimiter(r, burst, expiresIn, "Too many thumbnail requests, please try again later")
 }
 
 // ValidateRateLimiter returns an Echo middleware that rate limits /api/validate requests
@@ -453,19 +453,19 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	inviteLimiter := InviteRateLimiter()
 	downloadLimiter := DownloadRateLimiter()
-	previewLimiter := PreviewRateLimiter()
+	thumbnailLimiter := ThumbnailRateLimiter()
 	validateLimiter := ValidateRateLimiter()
 	publicAuthLimiter := PublicAuthRateLimiterStore()
 	loginLimiter := LoginRateLimiter()
 	loginAccountLimiter := LoginAccountRateLimiterStore()
 
 	cssStore := resolveCustomCSSStore(customCSS, modTime)
-	previewCache := NewPreviewCache(app, cssStore, internalUrl)
+	thumbnailCache := NewThumbnailCache(app, cssStore, internalUrl)
 	if e.Server != nil {
-		e.Server.RegisterOnShutdown(previewCache.Close)
+		e.Server.RegisterOnShutdown(thumbnailCache.Close)
 	}
 	if e.TLSServer != nil {
-		e.TLSServer.RegisterOnShutdown(previewCache.Close)
+		e.TLSServer.RegisterOnShutdown(thumbnailCache.Close)
 	}
 
 	// API routes - no caching
@@ -494,8 +494,8 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	}
 	e.GET("/api/apps", handler.ListApps(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployValidate))
 	e.GET("/api/public/:id/status", handler.GetDashboardStatus(app))
-	e.GET("/api/public/:id/preview.png", previewCache.Handler(), previewLimiter)
-	e.HEAD("/api/public/:id/preview.png", previewCache.Handler(), previewLimiter)
+	e.GET("/api/public/:id/thumbnail.png", thumbnailCache.Handler(), thumbnailLimiter)
+	e.HEAD("/api/public/:id/thumbnail.png", thumbnailCache.Handler(), thumbnailLimiter)
 	apiWithAuth.GET("/version", handler.GetVersion(app))
 	if app.SSOLoginURL == "" {
 		apiWithAuth.POST("/logout", handler.Logout(app))
@@ -559,7 +559,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	e.GET("/embed/custom.css", serveCustomCSS(cssStore, modTime), revalidateCache)
 	e.GET("/embed/*", serveEmbedJS(frontendFS, modTime), revalidateCache)
-	e.GET("/view/:id", serveViewHTML(app, frontendFS, modTime, cssStore, previewCache), revalidateCache)
+	e.GET("/view/:id", serveViewHTML(app, frontendFS, modTime, cssStore, thumbnailCache), revalidateCache)
 	e.GET("/_internal/pdfview/:id", servePdfViewHTML(frontendFS, modTime), revalidateCache)
 
 	// Icon - moderate caching

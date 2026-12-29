@@ -25,7 +25,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func newTestPreviewApp(t *testing.T, cacheDir string) *core.App {
+func newTestThumbnailApp(t *testing.T, cacheDir string) *core.App {
 	t.Helper()
 	sdb, err := sqlx.Open("sqlite", ":memory:")
 	require.NoError(t, err)
@@ -35,10 +35,10 @@ func newTestPreviewApp(t *testing.T, cacheDir string) *core.App {
 	require.NoError(t, core.InitSQLite(sdb))
 
 	return &core.App{
-		Sqlite:          sdb,
-		BasePath:        "/",
-		PreviewCacheDir: cacheDir,
-		PreviewTTL:      core.DefaultPreviewTTL,
+		Sqlite:            sdb,
+		BasePath:          "/",
+		ThumbnailCacheDir: cacheDir,
+		ThumbnailTTL:      core.DefaultThumbnailTTL,
 	}
 }
 
@@ -51,22 +51,31 @@ func insertTestDashboard(t *testing.T, app *core.App, id, name string, visibilit
 	require.NoError(t, err)
 }
 
-func newMockPreviewCache(t *testing.T, app *core.App, cssStore *CustomCSSStore, chromeAvailable bool, captureFn func(ctx context.Context, id string) ([]byte, error)) *PreviewCache {
+func newMockThumbnailCache(t *testing.T, app *core.App, cssStore *CustomCSSStore, chromeAvailable bool, captureFn func(ctx context.Context, id string) ([]byte, error)) *ThumbnailCache {
 	t.Helper()
-	p := NewPreviewCache(app, cssStore, "http://localhost:5454")
-	t.Cleanup(p.Close)
-	p.chromeAvailable = chromeAvailable
+	tc := NewThumbnailCache(app, cssStore, "http://localhost:5454")
+	t.Cleanup(tc.Close)
+	tc.chromeAvailable = chromeAvailable
 	if captureFn != nil {
-		p.captureFn = captureFn
+		tc.captureFn = captureFn
 	}
-	return p
+	return tc
+}
+
+func waitForThumbnailCacheIdle(t *testing.T, tc *ThumbnailCache) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		tc.mu.Lock()
+		defer tc.mu.Unlock()
+		return len(tc.inFlight) == 0 && len(tc.flightsByDashboard) == 0
+	}, 3*time.Second, 10*time.Millisecond)
 }
 
 var fakePNG = []byte("\x89PNG\r\n\x1a\nfake-png-payload")
 
 func TestServeViewHTML_VisibilityAndOGTags(t *testing.T) {
 	cacheDir := t.TempDir()
-	app := newTestPreviewApp(t, cacheDir)
+	app := newTestThumbnailApp(t, cacheDir)
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 	pub := "public"
@@ -81,14 +90,14 @@ func TestServeViewHTML_VisibilityAndOGTags(t *testing.T) {
 	mockFS := fstest.MapFS{}
 	var prewarmCount atomic.Int32
 	prewarmDone := make(chan struct{}, 4)
-	pc := newMockPreviewCache(t, app, cssStore, true, func(ctx context.Context, id string) ([]byte, error) {
+	tc := newMockThumbnailCache(t, app, cssStore, true, func(ctx context.Context, id string) ([]byte, error) {
 		prewarmCount.Add(1)
 		defer func() { prewarmDone <- struct{}{} }()
 		return fakePNG, nil
 	})
 
 	e := echo.New()
-	e.GET("/view/:id", serveViewHTML(app, mockFS, now, cssStore, pc))
+	e.GET("/view/:id", serveViewHTML(app, mockFS, now, cssStore, tc))
 
 	t.Run("public dashboard emits title, Vary, and OG/Twitter image tags and prewarms once", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "http://dash.example.com/view/dash-public", nil)
@@ -103,17 +112,18 @@ func TestServeViewHTML_VisibilityAndOGTags(t *testing.T) {
 		assert.Contains(t, body, `<title>Sales Overview</title>`)
 		assert.Contains(t, body, `<meta property="og:title" content="Sales Overview" />`)
 		assert.Contains(t, body, `<meta property="og:type" content="website" />`)
-		assert.Contains(t, body, `<meta property="og:image" content="https://dash.example.com/api/public/dash-public/preview.png?v=`)
+		assert.Contains(t, body, `<meta property="og:image" content="https://dash.example.com/api/public/dash-public/thumbnail.png?v=`)
 		assert.Contains(t, body, `<meta property="og:image:width" content="1200" />`)
 		assert.Contains(t, body, `<meta property="og:image:height" content="630" />`)
 		assert.Contains(t, body, `<meta name="twitter:card" content="summary_large_image" />`)
-		assert.Contains(t, body, `<meta name="twitter:image" content="https://dash.example.com/api/public/dash-public/preview.png?v=`)
+		assert.Contains(t, body, `<meta name="twitter:image" content="https://dash.example.com/api/public/dash-public/thumbnail.png?v=`)
 
 		select {
 		case <-prewarmDone:
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for prewarm render")
 		}
+		waitForThumbnailCacheIdle(t, tc)
 		assert.Equal(t, int32(1), prewarmCount.Load())
 	})
 
@@ -132,6 +142,7 @@ func TestServeViewHTML_VisibilityAndOGTags(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for prewarm render")
 		}
+		waitForThumbnailCacheIdle(t, tc)
 	})
 
 	t.Run("If-Modified-Since returns 200 after dashboard updated_at advances", func(t *testing.T) {
@@ -152,6 +163,49 @@ func TestServeViewHTML_VisibilityAndOGTags(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for prewarm render")
 		}
+		waitForThumbnailCacheIdle(t, tc)
+	})
+
+	t.Run("revoking public dashboard does not return stale 304 on If-None-Match + If-Modified-Since", func(t *testing.T) {
+		insertTestDashboard(t, app, "dash-revoke-html", "Will Revoke", &pub, nil, now.Add(20*time.Minute))
+
+		reqPub := httptest.NewRequest(http.MethodGet, "http://dash.example.com/view/dash-revoke-html", nil)
+		recPub := httptest.NewRecorder()
+		e.ServeHTTP(recPub, reqPub)
+		require.Equal(t, http.StatusOK, recPub.Code)
+		pubETag := recPub.Header().Get("ETag")
+		pubLastMod := recPub.Header().Get("Last-Modified")
+		require.NotEmpty(t, pubETag)
+		require.NotEmpty(t, pubLastMod)
+		select {
+		case <-prewarmDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for prewarm render")
+		}
+		waitForThumbnailCacheIdle(t, tc)
+
+		// Revoke visibility to private
+		_, err := app.Sqlite.Exec(`UPDATE apps SET visibility = 'private' WHERE id = 'dash-revoke-html'`)
+		require.NoError(t, err)
+
+		// Revalidate with BOTH If-None-Match and If-Modified-Since -> must return 200 with stripped HTML.
+		reqBoth := httptest.NewRequest(http.MethodGet, "http://dash.example.com/view/dash-revoke-html", nil)
+		reqBoth.Header.Set("If-None-Match", pubETag)
+		reqBoth.Header.Set("If-Modified-Since", pubLastMod)
+		recBoth := httptest.NewRecorder()
+		e.ServeHTTP(recBoth, reqBoth)
+		require.Equal(t, http.StatusOK, recBoth.Code)
+		assert.Contains(t, recBoth.Body.String(), `<title>loading...</title>`)
+		assert.NotContains(t, recBoth.Body.String(), "Will Revoke")
+
+		// Revalidate with If-Modified-Since only -> must also return 200 with stripped HTML.
+		reqIMS := httptest.NewRequest(http.MethodGet, "http://dash.example.com/view/dash-revoke-html", nil)
+		reqIMS.Header.Set("If-Modified-Since", pubLastMod)
+		recIMS := httptest.NewRecorder()
+		e.ServeHTTP(recIMS, reqIMS)
+		require.Equal(t, http.StatusOK, recIMS.Code)
+		assert.Contains(t, recIMS.Body.String(), `<title>loading...</title>`)
+		assert.NotContains(t, recIMS.Body.String(), "Will Revoke")
 	})
 
 	t.Run("password-protected dashboard hides title and OG tags", func(t *testing.T) {
@@ -182,12 +236,14 @@ func TestServeViewHTML_VisibilityAndOGTags(t *testing.T) {
 	})
 
 	t.Run("NoPublicSharing hides public dashboard title and OG tags", func(t *testing.T) {
-		app.NoPublicSharing = true
-		defer func() { app.NoPublicSharing = false }()
+		noShareApp := *app
+		noShareApp.NoPublicSharing = true
+		eNoShare := echo.New()
+		eNoShare.GET("/view/:id", serveViewHTML(&noShareApp, mockFS, now, cssStore, tc))
 
 		req := httptest.NewRequest(http.MethodGet, "http://dash.example.com/view/dash-public", nil)
 		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, req)
+		eNoShare.ServeHTTP(rec, req)
 
 		require.Equal(t, http.StatusOK, rec.Code)
 		body := rec.Body.String()
@@ -197,9 +253,9 @@ func TestServeViewHTML_VisibilityAndOGTags(t *testing.T) {
 	})
 
 	t.Run("Chrome unavailable omits og:image but keeps title and og:title", func(t *testing.T) {
-		pcNoChrome := newMockPreviewCache(t, app, cssStore, false, nil)
+		tcNoChrome := newMockThumbnailCache(t, app, cssStore, false, nil)
 		eNoChrome := echo.New()
-		eNoChrome.GET("/view/:id", serveViewHTML(app, mockFS, now, cssStore, pcNoChrome))
+		eNoChrome.GET("/view/:id", serveViewHTML(app, mockFS, now, cssStore, tcNoChrome))
 
 		req := httptest.NewRequest(http.MethodGet, "http://dash.example.com/view/dash-public", nil)
 		rec := httptest.NewRecorder()
@@ -214,14 +270,14 @@ func TestServeViewHTML_VisibilityAndOGTags(t *testing.T) {
 	})
 }
 
-func TestBuildPublicPreviewURL(t *testing.T) {
+func TestBuildPublicThumbnailURL(t *testing.T) {
 	e := echo.New()
 
 	t.Run("direct request", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "http://localhost:5454/view/abc", nil)
 		req.RemoteAddr = "198.51.100.5:12345"
 		c := e.NewContext(req, httptest.NewRecorder())
-		assert.Equal(t, "http://localhost:5454/api/public/abc/preview.png?v=v1", buildPublicPreviewURL(c, "/", "abc", "v1"))
+		assert.Equal(t, "http://localhost:5454/api/public/abc/thumbnail.png?v=v1", buildPublicThumbnailURL(c, "/", "abc", "v1"))
 	})
 
 	t.Run("trusted reverse proxy with https and subpath basepath", func(t *testing.T) {
@@ -229,7 +285,7 @@ func TestBuildPublicPreviewURL(t *testing.T) {
 		req.RemoteAddr = "127.0.0.1:54321"
 		req.Header.Set("X-Forwarded-Proto", "https")
 		c := e.NewContext(req, httptest.NewRecorder())
-		assert.Equal(t, "https://analytics.example.com/shaper/api/public/abc/preview.png?v=v1", buildPublicPreviewURL(c, "/shaper/", "abc", "v1"))
+		assert.Equal(t, "https://analytics.example.com/shaper/api/public/abc/thumbnail.png?v=v1", buildPublicThumbnailURL(c, "/shaper/", "abc", "v1"))
 	})
 
 	t.Run("trusted proxy X-Forwarded-Prefix overrides configured path basepath", func(t *testing.T) {
@@ -238,7 +294,7 @@ func TestBuildPublicPreviewURL(t *testing.T) {
 		req.Header.Set("X-Forwarded-Proto", "https")
 		req.Header.Set("X-Forwarded-Prefix", "/bi")
 		c := e.NewContext(req, httptest.NewRecorder())
-		assert.Equal(t, "https://analytics.example.com/bi/api/public/abc/preview.png?v=v1", buildPublicPreviewURL(c, "/", "abc", "v1"))
+		assert.Equal(t, "https://analytics.example.com/bi/api/public/abc/thumbnail.png?v=v1", buildPublicThumbnailURL(c, "/", "abc", "v1"))
 	})
 
 	t.Run("untrusted client cannot spoof X-Forwarded-Proto or X-Forwarded-Prefix", func(t *testing.T) {
@@ -247,7 +303,7 @@ func TestBuildPublicPreviewURL(t *testing.T) {
 		req.Header.Set("X-Forwarded-Proto", "https")
 		req.Header.Set("X-Forwarded-Prefix", "/spoofed")
 		c := e.NewContext(req, httptest.NewRecorder())
-		assert.Equal(t, "http://analytics.example.com/api/public/abc/preview.png?v=v1", buildPublicPreviewURL(c, "/", "abc", "v1"))
+		assert.Equal(t, "http://analytics.example.com/api/public/abc/thumbnail.png?v=v1", buildPublicThumbnailURL(c, "/", "abc", "v1"))
 	})
 
 	t.Run("malicious X-Forwarded-Prefix URL/protocol-relative injection is rejected even from proxy", func(t *testing.T) {
@@ -264,8 +320,26 @@ func TestBuildPublicPreviewURL(t *testing.T) {
 			req.RemoteAddr = "127.0.0.1:12345"
 			req.Header.Set("X-Forwarded-Prefix", bad)
 			c := e.NewContext(req, httptest.NewRecorder())
-			assert.Equal(t, "http://analytics.example.com/api/public/abc/preview.png?v=v1", buildPublicPreviewURL(c, "/", "abc", "v1"), "prefix=%q", bad)
+			assert.Equal(t, "http://analytics.example.com/api/public/abc/thumbnail.png?v=v1", buildPublicThumbnailURL(c, "/", "abc", "v1"), "prefix=%q", bad)
 		}
+	})
+
+	t.Run("multi-hop X-Forwarded-Proto and validated X-Forwarded-Host fallback", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://localhost/view/abc", nil)
+		req.Host = ""
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-Proto", "https, http")
+		req.Header.Set("X-Forwarded-Host", "public.example.com, internal:5454")
+		c := e.NewContext(req, httptest.NewRecorder())
+		assert.Equal(t, "https://public.example.com/api/public/abc/thumbnail.png?v=v1", buildPublicThumbnailURL(c, "/", "abc", "v1"))
+
+		// Malicious X-Forwarded-Host is rejected
+		reqBad := httptest.NewRequest(http.MethodGet, "http://localhost/view/abc", nil)
+		reqBad.Host = ""
+		reqBad.RemoteAddr = "127.0.0.1:12345"
+		reqBad.Header.Set("X-Forwarded-Host", "evil.example/inject#")
+		cBad := e.NewContext(reqBad, httptest.NewRecorder())
+		assert.Equal(t, "/api/public/abc/thumbnail.png?v=v1", buildPublicThumbnailURL(cBad, "/", "abc", "v1"))
 	})
 
 	t.Run("full URL basepath is authoritative and ignores X-Forwarded-Prefix", func(t *testing.T) {
@@ -273,13 +347,13 @@ func TestBuildPublicPreviewURL(t *testing.T) {
 		req.RemoteAddr = "127.0.0.1:12345"
 		req.Header.Set("X-Forwarded-Prefix", "/other")
 		c := e.NewContext(req, httptest.NewRecorder())
-		assert.Equal(t, "https://bi.example.com/sub/api/public/abc/preview.png?v=v1", buildPublicPreviewURL(c, "https://bi.example.com/sub/", "abc", "v1"))
+		assert.Equal(t, "https://bi.example.com/sub/api/public/abc/thumbnail.png?v=v1", buildPublicThumbnailURL(c, "https://bi.example.com/sub/", "abc", "v1"))
 	})
 }
 
-func TestPreviewCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
+func TestThumbnailCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
 	cacheDir := t.TempDir()
-	app := newTestPreviewApp(t, cacheDir)
+	app := newTestThumbnailApp(t, cacheDir)
 	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 	pub := "public"
@@ -292,7 +366,7 @@ func TestPreviewCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
 	var payloadMu sync.Mutex
 	currentPayload := []byte("\x89PNG\r\n\x1a\nversion-1")
 
-	pc := newMockPreviewCache(t, app, cssStore, true, func(ctx context.Context, id string) ([]byte, error) {
+	tc := newMockThumbnailCache(t, app, cssStore, true, func(ctx context.Context, id string) ([]byte, error) {
 		renders.Add(1)
 		payloadMu.Lock()
 		defer payloadMu.Unlock()
@@ -302,18 +376,18 @@ func TestPreviewCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
 	})
 
 	e := echo.New()
-	e.GET("/api/public/:id/preview.png", pc.Handler())
-	e.HEAD("/api/public/:id/preview.png", pc.Handler())
+	e.GET("/api/public/:id/thumbnail.png", tc.Handler())
+	e.HEAD("/api/public/:id/thumbnail.png", tc.Handler())
 
 	// Password-protected returns 404 without calling Chrome.
 	recPW := httptest.NewRecorder()
-	e.ServeHTTP(recPW, httptest.NewRequest(http.MethodGet, "/api/public/dash-pw/preview.png", nil))
+	e.ServeHTTP(recPW, httptest.NewRequest(http.MethodGet, "/api/public/dash-pw/thumbnail.png", nil))
 	assert.Equal(t, http.StatusNotFound, recPW.Code)
 	assert.Equal(t, int32(0), renders.Load())
 
 	// First request renders and writes to disk.
 	rec1 := httptest.NewRecorder()
-	e.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/public/dash-1/preview.png", nil))
+	e.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/public/dash-1/thumbnail.png", nil))
 	require.Equal(t, http.StatusOK, rec1.Code)
 	assert.Equal(t, "image/png", rec1.Header().Get("Content-Type"))
 	assert.Equal(t, "public, max-age=0, must-revalidate", rec1.Header().Get("Cache-Control"))
@@ -324,7 +398,7 @@ func TestPreviewCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
 
 	// HEAD request succeeds with empty body and matching headers without re-rendering.
 	recHEAD := httptest.NewRecorder()
-	e.ServeHTTP(recHEAD, httptest.NewRequest(http.MethodHead, "/api/public/dash-1/preview.png", nil))
+	e.ServeHTTP(recHEAD, httptest.NewRequest(http.MethodHead, "/api/public/dash-1/thumbnail.png", nil))
 	require.Equal(t, http.StatusOK, recHEAD.Code)
 	assert.Equal(t, etag1, recHEAD.Header().Get("ETag"))
 	assert.Equal(t, "image/png", recHEAD.Header().Get("Content-Type"))
@@ -338,14 +412,14 @@ func TestPreviewCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
 
 	// Second request (even with arbitrary query vars) hits disk cache without re-rendering.
 	rec2 := httptest.NewRecorder()
-	e.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/public/dash-1/preview.png?region=us&random=123", nil))
+	e.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/public/dash-1/thumbnail.png?region=us&random=123", nil))
 	require.Equal(t, http.StatusOK, rec2.Code)
 	assert.Equal(t, etag1, rec2.Header().Get("ETag"))
 	assert.Equal(t, currentPayload, rec2.Body.Bytes())
 	assert.Equal(t, int32(1), renders.Load())
 
 	// Matching If-None-Match returns 304 Not Modified with no Content-Type or body.
-	req304 := httptest.NewRequest(http.MethodGet, "/api/public/dash-1/preview.png", nil)
+	req304 := httptest.NewRequest(http.MethodGet, "/api/public/dash-1/thumbnail.png", nil)
 	req304.Header.Set("If-None-Match", etag1)
 	rec304 := httptest.NewRecorder()
 	e.ServeHTTP(rec304, req304)
@@ -361,7 +435,7 @@ func TestPreviewCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
 	_, err = app.Sqlite.Exec(`UPDATE apps SET content = 'SELECT 2;', updated_at = $1 WHERE id = 'dash-1'`, t1)
 	require.NoError(t, err)
 
-	reqAfterEdit := httptest.NewRequest(http.MethodGet, "/api/public/dash-1/preview.png", nil)
+	reqAfterEdit := httptest.NewRequest(http.MethodGet, "/api/public/dash-1/thumbnail.png", nil)
 	reqAfterEdit.Header.Set("If-None-Match", etag1)
 	recAfterEdit := httptest.NewRecorder()
 	e.ServeHTTP(recAfterEdit, reqAfterEdit)
@@ -378,7 +452,7 @@ func TestPreviewCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
 	cssStore.Set("body { color: red; }", t1.Add(time.Minute))
 
 	recAfterCSS := httptest.NewRecorder()
-	e.ServeHTTP(recAfterCSS, httptest.NewRequest(http.MethodGet, "/api/public/dash-1/preview.png", nil))
+	e.ServeHTTP(recAfterCSS, httptest.NewRequest(http.MethodGet, "/api/public/dash-1/thumbnail.png", nil))
 	require.Equal(t, http.StatusOK, recAfterCSS.Code)
 	assert.Equal(t, int32(3), renders.Load())
 	assert.NotEqual(t, etag2, recAfterCSS.Header().Get("ETag"))
@@ -390,45 +464,45 @@ func TestPreviewCache_DiskCacheETagHEADAndInvalidation(t *testing.T) {
 	require.Len(t, entries, 1)
 }
 
-func TestPreviewCache_TTLZeroNeverExpires(t *testing.T) {
+func TestThumbnailCache_TTLZeroNeverExpires(t *testing.T) {
 	cacheDir := t.TempDir()
-	app := newTestPreviewApp(t, cacheDir)
-	app.PreviewTTL = 0
+	app := newTestThumbnailApp(t, cacheDir)
+	app.ThumbnailTTL = 0
 
 	pub := "public"
 	updatedAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	insertTestDashboard(t, app, "dash-nottl", "No TTL", &pub, nil, updatedAt)
 
 	var renders atomic.Int32
-	pc := newMockPreviewCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+	tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
 		renders.Add(1)
 		return fakePNG, nil
 	})
 
 	e := echo.New()
-	e.GET("/api/public/:id/preview.png", pc.Handler())
+	e.GET("/api/public/:id/thumbnail.png", tc.Handler())
 
 	rec1 := httptest.NewRecorder()
-	e.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/public/dash-nottl/preview.png", nil))
+	e.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/public/dash-nottl/thumbnail.png", nil))
 	require.Equal(t, http.StatusOK, rec1.Code)
 	info := core.GetPublicDashboardInfo(app, context.Background(), "dash-nottl")
-	assert.Equal(t, `"`+pc.VersionHash(info)+`"`, rec1.Header().Get("ETag"))
+	assert.Equal(t, `"`+tc.VersionHash(info)+`"`, rec1.Header().Get("ETag"))
 
 	// Backdate file mtime by 30 days -> still fresh when TTL == 0.
-	path := pc.filePath("dash-nottl", pc.VersionHash(info))
+	path := tc.filePath("dash-nottl", tc.VersionHash(info))
 	oldTime := time.Now().Add(-30 * 24 * time.Hour)
 	require.NoError(t, os.Chtimes(path, oldTime, oldTime))
 
 	rec2 := httptest.NewRecorder()
-	e.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/public/dash-nottl/preview.png", nil))
+	e.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/public/dash-nottl/thumbnail.png", nil))
 	require.Equal(t, http.StatusOK, rec2.Code)
 	assert.Equal(t, int32(1), renders.Load())
 }
 
-func TestPreviewCache_TTLStaleWhileRevalidate(t *testing.T) {
+func TestThumbnailCache_TTLStaleWhileRevalidate(t *testing.T) {
 	cacheDir := t.TempDir()
-	app := newTestPreviewApp(t, cacheDir)
-	app.PreviewTTL = 24 * time.Hour
+	app := newTestThumbnailApp(t, cacheDir)
+	app.ThumbnailTTL = 24 * time.Hour
 
 	pub := "public"
 	updatedAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
@@ -437,7 +511,7 @@ func TestPreviewCache_TTLStaleWhileRevalidate(t *testing.T) {
 	var renders atomic.Int32
 	refreshDone := make(chan struct{}, 2)
 
-	pc := newMockPreviewCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+	tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
 		n := renders.Add(1)
 		if n == 2 {
 			defer func() { refreshDone <- struct{}{} }()
@@ -447,11 +521,11 @@ func TestPreviewCache_TTLStaleWhileRevalidate(t *testing.T) {
 	})
 
 	e := echo.New()
-	e.GET("/api/public/:id/preview.png", pc.Handler())
+	e.GET("/api/public/:id/thumbnail.png", tc.Handler())
 
 	// Initial render
 	rec1 := httptest.NewRecorder()
-	e.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/public/dash-ttl/preview.png", nil))
+	e.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/public/dash-ttl/thumbnail.png", nil))
 	require.Equal(t, http.StatusOK, rec1.Code)
 	assert.Equal(t, []byte("\x89PNG\r\n\x1a\ninitial"), rec1.Body.Bytes())
 	assert.Equal(t, int32(1), renders.Load())
@@ -459,12 +533,12 @@ func TestPreviewCache_TTLStaleWhileRevalidate(t *testing.T) {
 	// Backdate cached file mtime by 25 hours -> stale-while-revalidate returns stale image
 	// immediately and refreshes in the background.
 	info := core.GetPublicDashboardInfo(app, context.Background(), "dash-ttl")
-	path := pc.filePath("dash-ttl", pc.VersionHash(info))
+	path := tc.filePath("dash-ttl", tc.VersionHash(info))
 	past := time.Now().Add(-25 * time.Hour)
 	require.NoError(t, os.Chtimes(path, past, past))
 
 	rec2 := httptest.NewRecorder()
-	e.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/public/dash-ttl/preview.png", nil))
+	e.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/public/dash-ttl/thumbnail.png", nil))
 	require.Equal(t, http.StatusOK, rec2.Code)
 	assert.Equal(t, []byte("\x89PNG\r\n\x1a\ninitial"), rec2.Body.Bytes())
 
@@ -477,18 +551,18 @@ func TestPreviewCache_TTLStaleWhileRevalidate(t *testing.T) {
 	// Subsequent request serves the refreshed image with a new ETag and does not re-render.
 	require.Eventually(t, func() bool {
 		rec3 := httptest.NewRecorder()
-		e.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/public/dash-ttl/preview.png", nil))
+		e.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/public/dash-ttl/thumbnail.png", nil))
 		return rec3.Code == http.StatusOK && string(rec3.Body.Bytes()) == "\x89PNG\r\n\x1a\nrefreshed"
 	}, 2*time.Second, 20*time.Millisecond)
 	assert.Equal(t, int32(2), renders.Load())
 }
 
-func TestPreviewCache_CleanupOnDeleteVisibilityAndFolderDelete(t *testing.T) {
+func TestThumbnailCache_CleanupOnDeleteVisibilityAndFolderDelete(t *testing.T) {
 	// Include glob metacharacters in directory name to verify os.ReadDir cleanup works safely.
-	cacheDir := filepath.Join(t.TempDir(), "[prod]-previews")
+	cacheDir := filepath.Join(t.TempDir(), "[prod]-thumbnails")
 	require.NoError(t, os.MkdirAll(cacheDir, 0o700))
 
-	app := newTestPreviewApp(t, cacheDir)
+	app := newTestThumbnailApp(t, cacheDir)
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 	pub := "public"
@@ -503,17 +577,17 @@ func TestPreviewCache_CleanupOnDeleteVisibilityAndFolderDelete(t *testing.T) {
 	childFolder := "f-child"
 	insertTestDashboard(t, app, "dash-in-folder", "Nested", &pub, &childFolder, now)
 
-	pc := newMockPreviewCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+	tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
 		return fakePNG, nil
 	})
 
 	e := echo.New()
-	e.GET("/api/public/:id/preview.png", pc.Handler())
+	e.GET("/api/public/:id/thumbnail.png", tc.Handler())
 
 	// Populate disk cache for all three dashboards
 	for _, id := range []string{"dash-del", "dash-vis", "dash-in-folder"} {
 		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/"+id+"/preview.png", nil))
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/"+id+"/thumbnail.png", nil))
 		require.Equal(t, http.StatusOK, rec.Code)
 	}
 	entries, err := os.ReadDir(cacheDir)
@@ -543,7 +617,7 @@ func TestPreviewCache_CleanupOnDeleteVisibilityAndFolderDelete(t *testing.T) {
 	require.Len(t, entries, 1)
 
 	recUnpub := httptest.NewRecorder()
-	e.ServeHTTP(recUnpub, httptest.NewRequest(http.MethodGet, "/api/public/dash-vis/preview.png", nil))
+	e.ServeHTTP(recUnpub, httptest.NewRequest(http.MethodGet, "/api/public/dash-vis/thumbnail.png", nil))
 	assert.Equal(t, http.StatusNotFound, recUnpub.Code)
 
 	// 3. Delete root folder -> cascading delete removes nested dashboard screenshot from disk
@@ -556,10 +630,10 @@ func TestPreviewCache_CleanupOnDeleteVisibilityAndFolderDelete(t *testing.T) {
 	assert.Empty(t, entries)
 }
 
-func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
+func TestThumbnailCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 	t.Run("revocation during in-flight render cancels capture and writes nothing to disk", func(t *testing.T) {
 		cacheDir := t.TempDir()
-		app := newTestPreviewApp(t, cacheDir)
+		app := newTestThumbnailApp(t, cacheDir)
 		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 		pub := "public"
@@ -567,7 +641,7 @@ func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 
 		started := make(chan struct{})
 		cancelled := make(chan struct{})
-		pc := newMockPreviewCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+		tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
 			close(started)
 			<-ctx.Done()
 			close(cancelled)
@@ -575,12 +649,12 @@ func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 		})
 
 		e := echo.New()
-		e.GET("/api/public/:id/preview.png", pc.Handler())
+		e.GET("/api/public/:id/thumbnail.png", tc.Handler())
 
 		done := make(chan int, 1)
 		go func() {
 			rec := httptest.NewRecorder()
-			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/dash-revoke/preview.png", nil))
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/dash-revoke/thumbnail.png", nil))
 			done <- rec.Code
 		}()
 
@@ -598,7 +672,7 @@ func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("expected in-flight render to be cancelled on visibility revocation")
 		}
-		<-done
+		assert.Equal(t, http.StatusNotFound, <-done)
 
 		entries, err := os.ReadDir(cacheDir)
 		require.NoError(t, err)
@@ -607,7 +681,7 @@ func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 
 	t.Run("slow v1 render finishing after fast v2 render does not clobber v2 on disk", func(t *testing.T) {
 		cacheDir := t.TempDir()
-		app := newTestPreviewApp(t, cacheDir)
+		app := newTestThumbnailApp(t, cacheDir)
 		t1 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 		t2 := t1.Add(time.Minute)
 
@@ -617,7 +691,7 @@ func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 		v1Started := make(chan struct{})
 		releaseV1 := make(chan struct{})
 		var calls atomic.Int32
-		pc := newMockPreviewCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+		tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
 			if calls.Add(1) == 1 {
 				close(v1Started)
 				<-releaseV1
@@ -627,12 +701,12 @@ func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 		})
 
 		e := echo.New()
-		e.GET("/api/public/:id/preview.png", pc.Handler())
+		e.GET("/api/public/:id/thumbnail.png", tc.Handler())
 
 		v1Done := make(chan int, 1)
 		go func() {
 			rec := httptest.NewRecorder()
-			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/dash-race/preview.png", nil))
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/dash-race/thumbnail.png", nil))
 			v1Done <- rec.Code
 		}()
 		<-v1Started
@@ -642,16 +716,16 @@ func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 		require.NoError(t, err)
 
 		recV2 := httptest.NewRecorder()
-		e.ServeHTTP(recV2, httptest.NewRequest(http.MethodGet, "/api/public/dash-race/preview.png", nil))
+		e.ServeHTTP(recV2, httptest.NewRequest(http.MethodGet, "/api/public/dash-race/thumbnail.png", nil))
 		require.Equal(t, http.StatusOK, recV2.Code)
 		assert.Equal(t, []byte("\x89PNG\r\n\x1a\nfresh-v2"), recV2.Body.Bytes())
 
-		// Now let slow v1 finish; it must NOT overwrite or delete v2.
+		// Now let slow v1 finish; it must NOT overwrite or delete v2, and returns 503 (not 404).
 		close(releaseV1)
-		<-v1Done
+		assert.Equal(t, http.StatusServiceUnavailable, <-v1Done)
 
 		recCheck := httptest.NewRecorder()
-		e.ServeHTTP(recCheck, httptest.NewRequest(http.MethodGet, "/api/public/dash-race/preview.png", nil))
+		e.ServeHTTP(recCheck, httptest.NewRequest(http.MethodGet, "/api/public/dash-race/thumbnail.png", nil))
 		require.Equal(t, http.StatusOK, recCheck.Code)
 		assert.Equal(t, []byte("\x89PNG\r\n\x1a\nfresh-v2"), recCheck.Body.Bytes())
 		assert.Equal(t, int32(2), calls.Load())
@@ -662,19 +736,19 @@ func TestPreviewCache_InFlightRevocationAndStaleVersionRace(t *testing.T) {
 	})
 }
 
-func TestPreviewCache_CleanupOrphanedOnStartup(t *testing.T) {
+func TestThumbnailCache_CleanupOrphanedOnStartup(t *testing.T) {
 	t.Run("removes deleted dashboards and stale tmp files while keeping active public and fresh tmp", func(t *testing.T) {
 		cacheDir := t.TempDir()
-		app := newTestPreviewApp(t, cacheDir)
+		app := newTestThumbnailApp(t, cacheDir)
 		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 		pub := "public"
 		insertTestDashboard(t, app, "dash-alive", "Alive", &pub, nil, now)
 
-		aliveFile := filepath.Join(cacheDir, previewIDHash("dash-alive")+"-abcdef0123456789.png")
-		orphanFile := filepath.Join(cacheDir, previewIDHash("dash-deleted")+"-abcdef0123456789.png")
-		staleTmp := filepath.Join(cacheDir, previewIDHash("dash-alive")+"-stale.tmp")
-		freshTmp := filepath.Join(cacheDir, previewIDHash("dash-alive")+"-fresh.tmp")
+		aliveFile := filepath.Join(cacheDir, thumbnailIDHash("dash-alive")+"-abcdef0123456789.png")
+		orphanFile := filepath.Join(cacheDir, thumbnailIDHash("dash-deleted")+"-abcdef0123456789.png")
+		staleTmp := filepath.Join(cacheDir, thumbnailIDHash("dash-alive")+"-stale.tmp")
+		freshTmp := filepath.Join(cacheDir, thumbnailIDHash("dash-alive")+"-fresh.tmp")
 
 		require.NoError(t, os.WriteFile(aliveFile, fakePNG, 0o644))
 		require.NoError(t, os.WriteFile(orphanFile, fakePNG, 0o644))
@@ -683,8 +757,8 @@ func TestPreviewCache_CleanupOrphanedOnStartup(t *testing.T) {
 		oldTime := time.Now().Add(-time.Hour)
 		require.NoError(t, os.Chtimes(staleTmp, oldTime, oldTime))
 
-		pc := NewPreviewCache(app, nil, "http://localhost:5454")
-		defer pc.Close()
+		tc := NewThumbnailCache(app, nil, "http://localhost:5454")
+		defer tc.Close()
 
 		_, err := os.Stat(aliveFile)
 		assert.NoError(t, err)
@@ -698,27 +772,27 @@ func TestPreviewCache_CleanupOrphanedOnStartup(t *testing.T) {
 
 	t.Run("removes all PNGs when NoPublicSharing is enabled", func(t *testing.T) {
 		cacheDir := t.TempDir()
-		app := newTestPreviewApp(t, cacheDir)
+		app := newTestThumbnailApp(t, cacheDir)
 		app.NoPublicSharing = true
 		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 		pub := "public"
 		insertTestDashboard(t, app, "dash-alive", "Alive", &pub, nil, now)
 
-		aliveFile := filepath.Join(cacheDir, previewIDHash("dash-alive")+"-abcdef0123456789.png")
+		aliveFile := filepath.Join(cacheDir, thumbnailIDHash("dash-alive")+"-abcdef0123456789.png")
 		require.NoError(t, os.WriteFile(aliveFile, fakePNG, 0o644))
 
-		pc := NewPreviewCache(app, nil, "http://localhost:5454")
-		defer pc.Close()
+		tc := NewThumbnailCache(app, nil, "http://localhost:5454")
+		defer tc.Close()
 
 		_, err := os.Stat(aliveFile)
 		assert.True(t, errors.Is(err, fs.ErrNotExist))
 	})
 }
 
-func TestPreviewCache_ConcurrentDedupClientCancelPanicAndErrorBackoff(t *testing.T) {
+func TestThumbnailCache_ConcurrentDedupClientCancelPanicAndErrorBackoff(t *testing.T) {
 	cacheDir := t.TempDir()
-	app := newTestPreviewApp(t, cacheDir)
+	app := newTestThumbnailApp(t, cacheDir)
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 	pub := "public"
@@ -727,10 +801,11 @@ func TestPreviewCache_ConcurrentDedupClientCancelPanicAndErrorBackoff(t *testing
 	insertTestDashboard(t, app, "dash-panic", "Panic", &pub, nil, now)
 
 	var concurrentCalls atomic.Int32
+	captureStarted := make(chan struct{}, 1)
 	gate := make(chan struct{})
 	var brokenCalls atomic.Int32
 
-	pc := newMockPreviewCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+	tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
 		switch id {
 		case "dash-broken":
 			brokenCalls.Add(1)
@@ -738,14 +813,16 @@ func TestPreviewCache_ConcurrentDedupClientCancelPanicAndErrorBackoff(t *testing
 		case "dash-panic":
 			panic("unexpected chrome panic")
 		default:
-			concurrentCalls.Add(1)
+			if concurrentCalls.Add(1) == 1 {
+				captureStarted <- struct{}{}
+			}
 			<-gate
 			return fakePNG, nil
 		}
 	})
 
 	e := echo.New()
-	e.GET("/api/public/:id/preview.png", pc.Handler())
+	e.GET("/api/public/:id/thumbnail.png", tc.Handler())
 
 	// 4 normal concurrent requests + 1 client that cancels early:
 	// should only trigger 1 Chrome capture, and the cancelled client must NOT delete the PNG.
@@ -756,21 +833,23 @@ func TestPreviewCache_ConcurrentDedupClientCancelPanicAndErrorBackoff(t *testing
 		go func(idx int) {
 			defer wg.Done()
 			rec := httptest.NewRecorder()
-			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/dash-concurrent/preview.png", nil))
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/dash-concurrent/thumbnail.png", nil))
 			codes[idx] = rec.Code
 		}(i)
 	}
 	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelReturned := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		req := httptest.NewRequest(http.MethodGet, "/api/public/dash-concurrent/preview.png", nil).WithContext(cancelCtx)
+		defer close(cancelReturned)
+		req := httptest.NewRequest(http.MethodGet, "/api/public/dash-concurrent/thumbnail.png", nil).WithContext(cancelCtx)
 		e.ServeHTTP(httptest.NewRecorder(), req)
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	<-captureStarted
 	cancel()
-	time.Sleep(20 * time.Millisecond)
+	<-cancelReturned
 	close(gate)
 	wg.Wait()
 
@@ -781,37 +860,111 @@ func TestPreviewCache_ConcurrentDedupClientCancelPanicAndErrorBackoff(t *testing
 
 	// File remains cached on disk after cancelled client left.
 	recCached := httptest.NewRecorder()
-	e.ServeHTTP(recCached, httptest.NewRequest(http.MethodGet, "/api/public/dash-concurrent/preview.png", nil))
+	e.ServeHTTP(recCached, httptest.NewRequest(http.MethodGet, "/api/public/dash-concurrent/thumbnail.png", nil))
 	assert.Equal(t, http.StatusOK, recCached.Code)
 	assert.Equal(t, int32(1), concurrentCalls.Load())
 
 	// Chrome error returns 503 with Cache-Control: no-store & Retry-After, and backs off retries.
 	recErr1 := httptest.NewRecorder()
-	e.ServeHTTP(recErr1, httptest.NewRequest(http.MethodGet, "/api/public/dash-broken/preview.png", nil))
+	e.ServeHTTP(recErr1, httptest.NewRequest(http.MethodGet, "/api/public/dash-broken/thumbnail.png", nil))
 	assert.Equal(t, http.StatusServiceUnavailable, recErr1.Code)
 	assert.Equal(t, "no-store", recErr1.Header().Get("Cache-Control"))
 	assert.Equal(t, "30", recErr1.Header().Get("Retry-After"))
 	assert.Equal(t, int32(1), brokenCalls.Load())
 
 	recErr2 := httptest.NewRecorder()
-	e.ServeHTTP(recErr2, httptest.NewRequest(http.MethodGet, "/api/public/dash-broken/preview.png", nil))
+	e.ServeHTTP(recErr2, httptest.NewRequest(http.MethodGet, "/api/public/dash-broken/thumbnail.png", nil))
 	assert.Equal(t, http.StatusServiceUnavailable, recErr2.Code)
 	assert.Equal(t, int32(1), brokenCalls.Load())
 
 	// Panic inside captureFn is recovered cleanly into 503 without crashing or leaking inFlight.
 	recPanic := httptest.NewRecorder()
-	e.ServeHTTP(recPanic, httptest.NewRequest(http.MethodGet, "/api/public/dash-panic/preview.png", nil))
+	e.ServeHTTP(recPanic, httptest.NewRequest(http.MethodGet, "/api/public/dash-panic/thumbnail.png", nil))
 	assert.Equal(t, http.StatusServiceUnavailable, recPanic.Code)
-	pc.mu.Lock()
-	assert.Empty(t, pc.inFlight)
-	assert.Empty(t, pc.flightsByDashboard)
-	pc.mu.Unlock()
+	tc.mu.Lock()
+	assert.Empty(t, tc.inFlight)
+	assert.Empty(t, tc.flightsByDashboard)
+	tc.mu.Unlock()
 
 	// No-Chrome graceful fallback returns 404.
-	pcDisabled := newMockPreviewCache(t, app, nil, false, nil)
+	tcDisabled := newMockThumbnailCache(t, app, nil, false, nil)
 	eDisabled := echo.New()
-	eDisabled.GET("/api/public/:id/preview.png", pcDisabled.Handler())
+	eDisabled.GET("/api/public/:id/thumbnail.png", tcDisabled.Handler())
 	recDisabled := httptest.NewRecorder()
-	eDisabled.ServeHTTP(recDisabled, httptest.NewRequest(http.MethodGet, "/api/public/dash-concurrent/preview.png", nil))
+	eDisabled.ServeHTTP(recDisabled, httptest.NewRequest(http.MethodGet, "/api/public/dash-concurrent/thumbnail.png", nil))
 	assert.Equal(t, http.StatusNotFound, recDisabled.Code)
+}
+
+func TestThumbnailCache_CloseAndQueueTimeoutDoesNotPoisonBackoff(t *testing.T) {
+	t.Run("Close cancels in-flight render", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		app := newTestThumbnailApp(t, cacheDir)
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		pub := "public"
+		insertTestDashboard(t, app, "dash-close", "Close", &pub, nil, now)
+
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+			close(started)
+			<-ctx.Done()
+			close(cancelled)
+			return nil, ctx.Err()
+		})
+
+		e := echo.New()
+		e.GET("/api/public/:id/thumbnail.png", tc.Handler())
+		done := make(chan int, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/dash-close/thumbnail.png", nil))
+			done <- rec.Code
+		}()
+
+		<-started
+		tc.Close()
+		select {
+		case <-cancelled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("expected Close() to cancel in-flight render")
+		}
+		assert.Equal(t, http.StatusServiceUnavailable, <-done)
+	})
+
+	t.Run("queue timeout returns 503 without poisoning error backoff", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		app := newTestThumbnailApp(t, cacheDir)
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		pub := "public"
+		insertTestDashboard(t, app, "dash-queued", "Queued", &pub, nil, now)
+
+		var calls atomic.Int32
+		tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+			calls.Add(1)
+			return fakePNG, nil
+		})
+		tc.queueTimeout = 30 * time.Millisecond
+
+		// Saturate all concurrency slots.
+		for range cap(tc.sem) {
+			tc.sem <- struct{}{}
+		}
+
+		e := echo.New()
+		e.GET("/api/public/:id/thumbnail.png", tc.Handler())
+
+		recTimeout := httptest.NewRecorder()
+		e.ServeHTTP(recTimeout, httptest.NewRequest(http.MethodGet, "/api/public/dash-queued/thumbnail.png", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, recTimeout.Code)
+		assert.Equal(t, int32(0), calls.Load())
+
+		// Release slots: immediate retry must succeed (not backed off in lastErr).
+		for range cap(tc.sem) {
+			<-tc.sem
+		}
+		recOK := httptest.NewRecorder()
+		e.ServeHTTP(recOK, httptest.NewRequest(http.MethodGet, "/api/public/dash-queued/thumbnail.png", nil))
+		assert.Equal(t, http.StatusOK, recOK.Code)
+		assert.Equal(t, int32(1), calls.Load())
+	})
 }

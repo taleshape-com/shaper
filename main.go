@@ -151,7 +151,7 @@ type Config struct {
 	NoSnapshots                 bool
 	NoAutoRestore               bool
 	NoChromeSandbox             bool
-	PreviewTTL                  time.Duration
+	ThumbnailTTL                time.Duration
 	SSOLoginURL                 string
 	JWTSecret                   string
 	APIToken                    string
@@ -428,7 +428,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	noSnapshots := flags.BoolLong("no-snapshots", "Disable automatic snapshots")
 	noAutoRestore := flags.BoolLong("no-auto-restore", "Disable automatic restore of latest snapshot on startup")
 	noChromeSandbox := flags.BoolLong("no-chrome-sandbox", "Disable Chrome sandbox for PDF/PNG generation")
-	publicPreviewTTL := flags.DurationLong("public-preview-ttl", core.DefaultPreviewTTL, "TTL for cached public dashboard preview screenshots on disk. Set to 0 to only refresh when a dashboard changes")
+	thumbnailTTL := flags.DurationLong("thumbnail-ttl", core.DefaultThumbnailTTL, "TTL for cached public dashboard thumbnail screenshots on disk. Set to 0 to only refresh when a dashboard changes")
 	noPublicSharing := flags.BoolLong("no-public-sharing", "Disable public sharing of dashboards")
 	noPasswordProtectedSharing := flags.BoolLong("no-password-protected-sharing", "Disable sharing dashboards protected with a password")
 	noTasks := flags.BoolLong("no-tasks", "Disable task functionality")
@@ -731,7 +731,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			NoSnapshots:                 *noSnapshots,
 			NoAutoRestore:               *noAutoRestore,
 			NoChromeSandbox:             *noChromeSandbox,
-			PreviewTTL:                  *publicPreviewTTL,
+			ThumbnailTTL:                *thumbnailTTL,
 			SSOLoginURL:                 *ssoLoginURL,
 			JWTSecret:                   *jwtSecret,
 			APIToken:                    *apiToken,
@@ -1315,8 +1315,8 @@ func Run(cfg Config) func(context.Context) {
 	app.DownloadTimeout = cfg.DownloadTimeout
 	app.DownloadMaxRows = cfg.DownloadMaxRows
 	app.DownloadMaxBytes = cfg.DownloadMaxBytes
-	app.PreviewCacheDir = filepath.Join(cfg.DataDir, "previews")
-	app.PreviewTTL = cfg.PreviewTTL
+	app.ThumbnailCacheDir = filepath.Join(cfg.DataDir, "thumbnails")
+	app.ThumbnailTTL = cfg.ThumbnailTTL
 
 	// TODO: refactor - comms should be part of core
 	c, err := comms.New(comms.Config{
