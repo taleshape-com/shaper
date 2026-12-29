@@ -25,6 +25,7 @@ export interface TaskResult {
   nextRunAt: number;
   success: boolean;
   totalQueries: number;
+  usesLegacySyntax?: boolean;
   queries: TaskQueryResult[];
 }
 

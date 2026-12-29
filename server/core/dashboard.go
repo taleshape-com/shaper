@@ -38,8 +38,9 @@ type GetResult struct {
 	HeaderImage    *string   `json:"headerImage,omitempty"`
 	FooterLink     *string   `json:"footerLink,omitempty"`
 	FooterLinkText *string   `json:"footerLinkText,omitempty"`
-	UnsetVariables []string  `json:"unsetVariables,omitempty"`
-	CSS            *string   `json:"css,omitempty"`
+	UnsetVariables   []string  `json:"unsetVariables,omitempty"`
+	CSS              *string   `json:"css,omitempty"`
+	UsesLegacySyntax bool      `json:"usesLegacySyntax,omitempty"`
 }
 
 type TabOption struct {

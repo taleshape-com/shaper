@@ -53,6 +53,8 @@ import { PreviewError } from "../components/PreviewError";
 import "../lib/editorInit";
 import { getSystemConfig } from "../lib/system";
 import { DashboardWrapper } from "../components/DashboardWrapper";
+import { EditorLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
+import { containsLegacyTypeTagSyntax } from "../lib/legacySyntax";
 import { redirect } from "@tanstack/react-router";
 import { useRecentApps } from "../hooks/useRecentApps";
 
@@ -132,6 +134,7 @@ function DashboardEditor () {
     dashboard.visibility || "private",
   );
   const [unsetVariables, setUnsetVariables] = useState<string[]>([]);
+  const [previewUsesLegacySyntax, setPreviewUsesLegacySyntax] = useState(false);
   const [password, setPassword] = useState<string>("");
   const [showPassword, setShowPassword] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
@@ -441,7 +444,16 @@ function DashboardEditor () {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
     setUnsetVariables(data.unsetVariables || []);
+    setPreviewUsesLegacySyntax(Boolean(data.usesLegacySyntax));
   }, [setIsPreviewLoading, setLoadEndTime]);
+
+  const showLegacySyntaxWarning = useMemo(
+    () =>
+      systemConfig.typeTagSyntaxEnabled !== false &&
+      (containsLegacyTypeTagSyntax(editorQuery) ||
+        (editorQuery === runningQuery && previewUsesLegacySyntax)),
+    [systemConfig.typeTagSyntaxEnabled, editorQuery, runningQuery, previewUsesLegacySyntax],
+  );
 
   const loadDuration = useMemo(() => {
     if (!loadStartTime || !loadEndTime) {
@@ -663,6 +675,10 @@ function DashboardEditor () {
               </Tooltip>
             </div>
           </div>
+
+          {showLegacySyntaxWarning && (
+            <EditorLegacySyntaxBanner type="dashboard" />
+          )}
 
           <div className="flex-grow min-h-0">
             <SqlEditor

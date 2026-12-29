@@ -75,6 +75,7 @@ type sqlExecRunner struct {
 	nextIsDownload         bool
 	nextMarkLines          []MarkLine
 	stopped                bool
+	usesLegacySyntax       bool
 	totalRenderBytes       int64
 }
 
@@ -341,6 +342,9 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 		cols, err := parseColumns(colTypes, r.app.allowTypeTagSyntax())
 		if err != nil {
 			return fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+		}
+		if hasLegacyTypeTagColumns(cols) {
+			r.usesLegacySyntax = true
 		}
 		if err := validateParsedColumns(cols, queryRows); err != nil {
 			return fmt.Errorf("Error in query %d: %w", queryIndex+1, err)

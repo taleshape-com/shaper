@@ -10,7 +10,7 @@ import {
 import { ErrorComponent } from "../components/ErrorComponent";
 import type { ErrorComponentProps } from "@tanstack/react-router";
 import { Helmet } from "react-helmet";
-import { IApp } from "../lib/types";
+import { DeprecatedSyntaxSummary, IApp } from "../lib/types";
 import {
   Table,
   TableBody,
@@ -34,6 +34,7 @@ import {
   RiArrowDownSLine,
   RiArrowUpSLine,
   RiFolderAddLine,
+  RiAlertLine,
 } from "@remixicon/react";
 
 import { useQueryApi } from "../hooks/useQueryApi";
@@ -55,9 +56,11 @@ import { useToast } from "../hooks/useToast";
 import { RelativeDate } from "../components/RelativeDate";
 import { cx } from "../lib/utils";
 import { getSystemConfig } from "../lib/system";
+import { AppsLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
 
 type DashboardListResponse = {
   apps: IApp[];
+  deprecatedSyntax?: DeprecatedSyntaxSummary;
 };
 
 export const Route = createFileRoute("/")({
@@ -627,7 +630,11 @@ function Index () {
           )}
         </div>
 
-        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow md:mt-2 md:mx-3 md:p-3 h-[calc(100%-4rem)]">
+        {data.deprecatedSyntax && (
+          <AppsLegacySyntaxBanner summary={data.deprecatedSyntax} />
+        )}
+
+        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow min-h-0 md:mt-2 md:mx-3 md:p-3">
           {data.apps.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center">
               <RiLayoutFill
@@ -863,6 +870,17 @@ function Index () {
                                   <RiUserSharedLine className="size-4 inline-block ml-2 -mt-0.5 fill-ctext dark:fill-dtext" />
                                 </Tooltip>
                               )
+                            )}
+                            {app.legacySyntax && (
+                              <Tooltip
+                                showArrow={false}
+                                content="Uses deprecated ::TYPE / ::SCHEDULE syntax. Migrate to #tag syntax before v1.0."
+                              >
+                                <RiAlertLine
+                                  className="size-4 inline-block ml-2 -mt-0.5 text-yellow-600 dark:text-yellow-500"
+                                  aria-label="Uses deprecated SQL syntax"
+                                />
+                              </Tooltip>
                             )}
                           </Link>
                         )}

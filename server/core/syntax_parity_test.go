@@ -87,7 +87,12 @@ func assertDashboardParity(
 	newRes, err := QueryDashboard(app, ctx, DashboardQuery{Content: newSQL, ID: "parity-dash"}, params, jwtVars)
 	require.NoError(t, err, "new #tag SQL failed")
 
-	legacyNorm := normalizeParityResult(t, legacyRes, stripLegacyCastNames)
+	assert.True(t, legacyRes.UsesLegacySyntax, "expected legacy SQL to flag UsesLegacySyntax")
+	assert.False(t, newRes.UsesLegacySyntax, "expected new #tag SQL not to flag UsesLegacySyntax")
+
+	legacyForParity := legacyRes
+	legacyForParity.UsesLegacySyntax = false
+	legacyNorm := normalizeParityResult(t, legacyForParity, stripLegacyCastNames)
 	newNorm := normalizeParityResult(t, newRes, false)
 	assert.Equal(t, legacyNorm, newNorm)
 	return legacyRes, newRes

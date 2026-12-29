@@ -22,6 +22,7 @@ func GetSystemConfig(app *core.App) echo.HandlerFunc {
 			"passwordProtectedSharingEnabled": !app.NoPasswordProtectedSharing,
 			"ssoLoginUrl":                     app.SSOLoginURL,
 			"jwtSecretStatic":                 app.JWTSecretStatic,
+			"typeTagSyntaxEnabled":            !app.NoTypeTagSyntax,
 		})
 	}
 }

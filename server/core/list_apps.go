@@ -247,6 +247,9 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			if opts.IncludeContent {
 				apps[i].Content = a.Content
 			}
+			if app.allowTypeTagSyntax() && (a.Type == "dashboard" || a.Type == "task") {
+				apps[i].LegacySyntax = ContainsLegacyTypeTagSyntax(a.Content)
+			}
 			apps[i].TaskInfo = &api.TaskInfo{
 				LastRunAt:       a.LastRunAt,
 				LastRunSuccess:  a.LastRunSuccess,
@@ -276,10 +279,16 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			page = (opts.Offset / pageSize) + 1
 		}
 
+		deprecatedSyntax, err := computeDeprecatedSyntaxSummary(app, ctx)
+		if err != nil {
+			return api.AppsResponse{}, fmt.Errorf("error checking deprecated syntax: %w", err)
+		}
+
 		return api.AppsResponse{
-			Apps:     apps,
-			Page:     page,
-			PageSize: pageSize,
+			Apps:             apps,
+			Page:             page,
+			PageSize:         pageSize,
+			DeprecatedSyntax: deprecatedSyntax,
 		}, nil
 	}
 
@@ -475,6 +484,9 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		if opts.IncludeContent {
 			apps[i].Content = a.Content
 		}
+		if app.allowTypeTagSyntax() && (a.Type == "dashboard" || a.Type == "task") {
+			apps[i].LegacySyntax = ContainsLegacyTypeTagSyntax(a.Content)
+		}
 		apps[i].TaskInfo = &api.TaskInfo{
 			LastRunAt:       a.LastRunAt,
 			LastRunSuccess:  a.LastRunSuccess,
@@ -505,9 +517,56 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		page = (opts.Offset / pageSize) + 1
 	}
 
+	var deprecatedSyntax *api.DeprecatedSyntaxSummary
+	if err == nil {
+		deprecatedSyntax, err = computeDeprecatedSyntaxSummary(app, ctx)
+		if err != nil {
+			err = fmt.Errorf("error checking deprecated syntax: %w", err)
+		}
+	}
+
 	return api.AppsResponse{
-		Apps:     apps,
-		Page:     page,
-		PageSize: pageSize,
+		Apps:             apps,
+		Page:             page,
+		PageSize:         pageSize,
+		DeprecatedSyntax: deprecatedSyntax,
 	}, err
+}
+
+func computeDeprecatedSyntaxSummary(app *App, ctx context.Context) (*api.DeprecatedSyntaxSummary, error) {
+	if !app.allowTypeTagSyntax() {
+		return nil, nil
+	}
+
+	type appContentRow struct {
+		Type    string `db:"type"`
+		Content string `db:"content"`
+	}
+	query := "SELECT type, content FROM apps WHERE type IN ('dashboard', 'task')"
+	if app.NoTasks {
+		query = "SELECT type, content FROM apps WHERE type = 'dashboard'"
+	}
+	var rows []appContentRow
+	if err := app.Sqlite.SelectContext(ctx, &rows, query); err != nil {
+		return nil, err
+	}
+
+	summary := &api.DeprecatedSyntaxSummary{
+		InitSQL: app.InitSQLUsesLegacySyntax,
+	}
+	for _, r := range rows {
+		if !ContainsLegacyTypeTagSyntax(r.Content) {
+			continue
+		}
+		switch r.Type {
+		case "dashboard":
+			summary.Dashboards++
+		case "task":
+			summary.Tasks++
+		}
+	}
+	if summary.Dashboards == 0 && summary.Tasks == 0 && !summary.InitSQL {
+		return nil, nil
+	}
+	return summary, nil
 }

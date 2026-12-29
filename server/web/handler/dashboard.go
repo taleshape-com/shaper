@@ -440,6 +440,11 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 				Error string `json:"error"`
 			}{Error: errMsg}, "  ")
 		}
+		// Do not expose internal syntax-deprecation metadata on embedded,
+		// public/password-protected shared views, or PDF export tokens.
+		if hasId && !strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
+			result.UsesLegacySyntax = false
+		}
 		return c.JSONPretty(http.StatusOK, result, "  ")
 	}
 }

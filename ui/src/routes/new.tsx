@@ -46,6 +46,8 @@ import {
 import "../lib/editorInit";
 import { getSystemConfig } from "../lib/system";
 import { DashboardWrapper } from "../components/DashboardWrapper";
+import { EditorLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
+import { containsLegacyTypeTagSyntax } from "../lib/legacySyntax";
 
 const defaultDashboardQuery = `SELECT 'Dashboard Title' AS "#section";
 
@@ -166,6 +168,8 @@ function NewDashboard () {
   const [loadStartTime, setLoadStartTime] = useState<number | null>(null);
   const [loadEndTime, setLoadEndTime] = useState<number | null>(null);
   const [unsetVariables, setUnsetVariables] = useState<string[]>([]);
+  const [previewUsesLegacySyntax, setPreviewUsesLegacySyntax] = useState(false);
+  const [lastRunTaskQuery, setLastRunTaskQuery] = useState<string | null>(null);
   const { toast } = useToast();
 
   const previewDashboard = useCallback(async () => {
@@ -205,6 +209,7 @@ function NewDashboard () {
           content: editorQuery,
         },
       });
+      setLastRunTaskQuery(editorQuery);
       setTaskData(data);
     } catch (err) {
       if (isRedirect(err)) {
@@ -256,6 +261,8 @@ function NewDashboard () {
       setTaskData(undefined);
       setPreviewError(null);
       setUnsetVariables([]);
+      setPreviewUsesLegacySyntax(false);
+      setLastRunTaskQuery(null);
 
       // Auto-run dashboard when switching to it
       if (type === "dashboard") {
@@ -387,7 +394,33 @@ function NewDashboard () {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
     setUnsetVariables(data.unsetVariables || []);
+    setPreviewUsesLegacySyntax(Boolean(data.usesLegacySyntax));
   }, [setIsPreviewLoading, setLoadEndTime]);
+
+  const showLegacySyntaxWarning = useMemo(() => {
+    if (systemConfig.typeTagSyntaxEnabled === false) {
+      return false;
+    }
+    if (containsLegacyTypeTagSyntax(editorQuery)) {
+      return true;
+    }
+    if (appType === "dashboard") {
+      return editorQuery === runningQuery && previewUsesLegacySyntax;
+    }
+    return (
+      lastRunTaskQuery !== null &&
+      editorQuery === lastRunTaskQuery &&
+      Boolean(taskData?.usesLegacySyntax)
+    );
+  }, [
+    systemConfig.typeTagSyntaxEnabled,
+    editorQuery,
+    appType,
+    runningQuery,
+    previewUsesLegacySyntax,
+    lastRunTaskQuery,
+    taskData?.usesLegacySyntax,
+  ]);
 
   const loadDuration = useMemo(() => {
     if (!loadStartTime || !loadEndTime) {
@@ -563,6 +596,10 @@ function NewDashboard () {
               </Button>
             </Tooltip>
           </div>
+
+          {showLegacySyntaxWarning && (
+            <EditorLegacySyntaxBanner type={appType} />
+          )}
 
           <div className="flex-grow min-h-0">
             <SqlEditor

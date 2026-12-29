@@ -22,9 +22,10 @@ const (
 )
 
 type ValidateResponse struct {
-	Valid    bool   `json:"valid"`
-	Duration int64  `json:"duration"`
-	Error    string `json:"error,omitempty"`
+	Valid    bool     `json:"valid"`
+	Duration int64    `json:"duration"`
+	Error    string   `json:"error,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func RunValidateCommand(ctx context.Context, configPath, urlOverride, credentialsFile string, args []string) error {
@@ -126,6 +127,7 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 
 	hasErrors := false
 	var errorsCount int
+	var warningsCount int
 
 	absConfigPath, err := resolveAbsolutePath(configPath)
 	if err != nil {
@@ -203,11 +205,18 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 			} else {
 				fmt.Printf("✅ %s\n", displayPath)
 			}
+			for _, w := range valResp.Warnings {
+				fmt.Printf("   ⚠️  Warning: %s\n", w)
+				warningsCount++
+			}
 		} else {
 			if valResp.Duration > 0 {
 				fmt.Printf("❌ %s (%dms)\n   Error: %s\n", displayPath, valResp.Duration, valResp.Error)
 			} else {
 				fmt.Printf("❌ %s\n   Error: %s\n", displayPath, valResp.Error)
+			}
+			for _, w := range valResp.Warnings {
+				fmt.Printf("   ⚠️  Warning: %s\n", w)
 			}
 			errorsCount++
 			hasErrors = true
@@ -218,7 +227,11 @@ func RunValidateCommand(ctx context.Context, configPath, urlOverride, credential
 		return fmt.Errorf("validation failed for %d dashboard(s)", errorsCount)
 	}
 
-	fmt.Println("\nAll dashboards are valid!")
+	if warningsCount > 0 {
+		fmt.Printf("\nAll dashboards are valid (%d deprecation warning(s)).\n", warningsCount)
+	} else {
+		fmt.Println("\nAll dashboards are valid!")
+	}
 	return nil
 }
 

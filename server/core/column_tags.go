@@ -139,20 +139,36 @@ var knownBaseTags map[string]bool
 var knownModifiers map[string]bool
 
 var (
-	tagSegmentRegex    = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:[a-z0-9])?$`)
-	arrayTypeSizeRegex = regexp.MustCompile(`^(.+)\[\d*\]$`)
-	matchDecimalFull   = regexp.MustCompile(`^DECIMAL\(\d+,\s*\d+\)$`)
+	tagSegmentRegex         = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:[a-z0-9])?$`)
+	arrayTypeSizeRegex      = regexp.MustCompile(`^(.+)\[\d*\]$`)
+	matchDecimalFull        = regexp.MustCompile(`^DECIMAL\(\d+,\s*\d+\)$`)
+	legacyColonTypeRegex    *regexp.Regexp
+	legacyCastOpenRegex     = regexp.MustCompile(`(?i)\b(?:TRY_)?CAST\s*\(`)
+	legacyCastAsSuffixRegex *regexp.Regexp
+	legacyBoxplotCallRegex  = regexp.MustCompile(`(?i)\bBOXPLOT\s*\(`)
 )
 
 func init() {
 	dbTypeByDefinition = make(map[string]string, len(dbTypes))
+	legacyNames := make([]string, 0, len(dbTypes))
 	for _, t := range dbTypes {
 		// BARCHART_PERCENT_STACKED shares the same UNION definition as BARCHART_STACKED_PERCENT;
 		// keep the canonical name (first occurrence).
 		if _, exists := dbTypeByDefinition[t.Definition]; !exists {
 			dbTypeByDefinition[t.Definition] = t.Name
 		}
+		legacyNames = append(legacyNames, t.Name)
 	}
+	sort.Slice(legacyNames, func(i, j int) bool {
+		if len(legacyNames[i]) != len(legacyNames[j]) {
+			return len(legacyNames[i]) > len(legacyNames[j])
+		}
+		return legacyNames[i] < legacyNames[j]
+	})
+	joinedNames := strings.Join(legacyNames, "|")
+	legacyColonTypeRegex = regexp.MustCompile(`(?i)::\s*(?:` + joinedNames + `)\b`)
+	legacyCastAsSuffixRegex = regexp.MustCompile(`(?i)\bAS\s+(?:` + joinedNames + `)\s*$`)
+
 	knownBaseTags = make(map[string]bool)
 	knownModifiers = make(map[string]bool)
 	for k := range columnTagCanonicalMap {
@@ -162,6 +178,50 @@ func init() {
 			knownModifiers[mod] = true
 		}
 	}
+}
+
+// ContainsLegacyTypeTagSyntax reports whether sqlString uses any deprecated Shaper
+// SQL type-tag syntax (::TYPE, CAST(... AS TYPE), TRY_CAST(... AS TYPE), or BOXPLOT(...)).
+// SQL comments and quoted string/identifier literals are ignored.
+func ContainsLegacyTypeTagSyntax(sqlString string) bool {
+	if strings.TrimSpace(sqlString) == "" {
+		return false
+	}
+	stripped := stripSQLQuotes(util.StripSQLComments(sqlString), false)
+	if legacyColonTypeRegex.MatchString(stripped) {
+		return true
+	}
+	if legacyBoxplotCallRegex.MatchString(stripped) {
+		return true
+	}
+	for _, loc := range legacyCastOpenRegex.FindAllStringIndex(stripped, -1) {
+		openIdx := loc[1] - 1
+		depth := 1
+		for i := openIdx + 1; i < len(stripped); i++ {
+			switch stripped[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					if legacyCastAsSuffixRegex.MatchString(stripped[openIdx+1 : i]) {
+						return true
+					}
+					i = len(stripped)
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasLegacyTypeTagColumns(cols []parsedColumn) bool {
+	for _, pc := range cols {
+		if pc.FromTypeTag {
+			return true
+		}
+	}
+	return false
 }
 
 // isColumnTagCandidate reports whether a column name begins a lowercase Shaper tag.

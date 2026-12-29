@@ -23,9 +23,10 @@ type ValidateRequest struct {
 }
 
 type ValidateResponse struct {
-	Valid    bool   `json:"valid"`
-	Duration int64  `json:"duration,omitempty"`
-	Error    string `json:"error,omitempty"`
+	Valid    bool     `json:"valid"`
+	Duration int64    `json:"duration,omitempty"`
+	Error    string   `json:"error,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func Validate(app *core.App) echo.HandlerFunc {
@@ -78,17 +79,24 @@ func Validate(app *core.App) echo.HandlerFunc {
 			duration = time.Since(start).Milliseconds()
 		}
 
+		var warnings []string
+		if !app.NoTypeTagSyntax && core.ContainsLegacyTypeTagSyntax(req.SQL) {
+			warnings = append(warnings, "Deprecated SQL type-tag syntax (::TYPE / BOXPLOT) detected. Migrate to #tag column-name syntax before v1.0 (https://taleshape.com/shaper/docs/dashboard-sql-reference/).")
+		}
+
 		if err != nil {
 			return c.JSON(http.StatusOK, ValidateResponse{
 				Valid:    false,
 				Error:    err.Error(),
 				Duration: duration,
+				Warnings: warnings,
 			})
 		}
 
 		return c.JSON(http.StatusOK, ValidateResponse{
 			Valid:    true,
 			Duration: duration,
+			Warnings: warnings,
 		})
 	}
 }

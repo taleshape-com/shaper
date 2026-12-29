@@ -12,6 +12,13 @@ export interface IApp {
   visibility?: "public" | "private" | "password-protected";
   type: "dashboard" | "task" | "_folder";
   taskInfo?: ITaskInfo;
+  legacySyntax?: boolean;
+}
+
+export interface DeprecatedSyntaxSummary {
+  dashboards: number;
+  tasks: number;
+  initSql: boolean;
 }
 
 interface ITaskInfo {
@@ -226,5 +233,6 @@ export type Result = {
   footerLinkText?: string;
   unsetVariables?: string[];
   css?: string;
+  usesLegacySyntax?: boolean;
   sections: DashboardSection[];
 };

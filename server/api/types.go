@@ -45,15 +45,24 @@ type App struct {
 	CreatedBy  *string   `json:"createdBy,omitempty"`
 	UpdatedBy  *string   `json:"updatedBy,omitempty"`
 	Visibility *string   `json:"visibility,omitempty"`
-	TaskInfo   *TaskInfo `json:"taskInfo,omitempty"`
-	Type       string    `json:"type"`
+	TaskInfo     *TaskInfo `json:"taskInfo,omitempty"`
+	Type         string    `json:"type"`
+	LegacySyntax bool      `json:"legacySyntax,omitempty"`
+}
+
+// DeprecatedSyntaxSummary summarizes deprecated SQL type-tag syntax usage across the instance.
+type DeprecatedSyntaxSummary struct {
+	Dashboards int  `json:"dashboards"`
+	Tasks      int  `json:"tasks"`
+	InitSQL    bool `json:"initSql"`
 }
 
 // AppsResponse represents a paginated response containing apps.
 type AppsResponse struct {
-	Apps     []App `json:"apps"`
-	Page     int   `json:"page"`
-	PageSize int   `json:"pageSize"`
+	Apps             []App                    `json:"apps"`
+	Page             int                      `json:"page"`
+	PageSize         int                      `json:"pageSize"`
+	DeprecatedSyntax *DeprecatedSyntaxSummary `json:"deprecatedSyntax,omitempty"`
 }
 
 // SchemaResponse represents the database schema.

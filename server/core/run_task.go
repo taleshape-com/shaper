@@ -25,12 +25,13 @@ type TaskQueryResult struct {
 }
 
 type TaskResult struct {
-	StartedAt    int64             `json:"startedAt"`
-	NextRunAt    int64             `json:"nextRunAt,omitempty"`
-	Success      bool              `json:"success"`
-	TotalQueries int               `json:"totalQueries"`
-	ScheduleType string            `json:"scheduleType,omitempty"`
-	Queries      []TaskQueryResult `json:"queries"`
+	StartedAt        int64             `json:"startedAt"`
+	NextRunAt        int64             `json:"nextRunAt,omitempty"`
+	Success          bool              `json:"success"`
+	TotalQueries     int               `json:"totalQueries"`
+	ScheduleType     string            `json:"scheduleType,omitempty"`
+	UsesLegacySyntax bool              `json:"usesLegacySyntax,omitempty"`
+	Queries          []TaskQueryResult `json:"queries"`
 }
 
 func getScheduleColumn(app *App, columns []*sql.ColumnType, rows Rows) ([]parsedColumn, string, bool, error) {
@@ -81,6 +82,10 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 	result := TaskResult{
 		StartedAt: time.Now().UnixMilli(),
 		Queries:   []TaskQueryResult{},
+	}
+
+	if app.allowTypeTagSyntax() && ContainsLegacyTypeTagSyntax(content) {
+		result.UsesLegacySyntax = true
 	}
 
 	cleanContent := util.StripSQLComments(content)
@@ -211,6 +216,9 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 		}
 
 		schedCols, scheduleType, isSchedule, schedErr := getScheduleColumn(app, colTypes, queryResult.ResultRows)
+		if hasLegacyTypeTagColumns(schedCols) {
+			result.UsesLegacySyntax = true
+		}
 		if schedErr != nil {
 			errMsg := schedErr.Error()
 			queryResult.Error = &errMsg

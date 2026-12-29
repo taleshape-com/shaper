@@ -528,6 +528,7 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 		joined := strings.Join(customCSS, "\n")
 		result.CSS = &joined
 	}
+	result.UsesLegacySyntax = exec.usesLegacySyntax
 	return result, nil
 }
 

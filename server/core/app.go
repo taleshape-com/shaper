@@ -39,8 +39,9 @@ type App struct {
 	NoDuckDBCommunityExtensions bool
 	// BlockedDuckDBFunctions are additional functions dashboards may not call.
 	BlockedDuckDBFunctions []string
-	InitSQL                string
-	Logger                 *slog.Logger
+	InitSQL                 string
+	InitSQLUsesLegacySyntax bool
+	Logger                  *slog.Logger
 	LoginRequired          bool
 	BasePath               string
 	SSOLoginURL            string
@@ -189,6 +190,12 @@ func New(
 		return nil, err
 	}
 
+	initSQLUsesLegacySyntax := false
+	if initSQL != "" && !noTypeTagSyntax && ContainsLegacyTypeTagSyntax(initSQL) {
+		initSQLUsesLegacySyntax = true
+		logger.Warn("Deprecated SQL type-tag syntax (::TYPE / BOXPLOT) detected in init-sql; migrate to #tag column-name syntax before v1.0")
+	}
+
 	internalDBName := ""
 	if duckDBDSN != ":memory:" {
 		if !noTypeTagSyntax {
@@ -333,6 +340,7 @@ func New(
 		NoDuckDBCommunityExtensions: noDuckDBCommunityExtensions,
 		BlockedDuckDBFunctions:      blockedSQLFuncs,
 		InitSQL:                     initSQL,
+		InitSQLUsesLegacySyntax:     initSQLUsesLegacySyntax,
 		Logger:                      logger,
 		LoginRequired:               loginRequired,
 		BasePath:                    baseURL,

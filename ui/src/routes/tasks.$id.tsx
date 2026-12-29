@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { createFileRoute, isRedirect, redirect, useNavigate, useRouter } from "@tanstack/react-router";
-import { useCallback, useState, useEffect } from "react";
+import { useCallback, useMemo, useState, useEffect } from "react";
 import { Helmet } from "react-helmet";
 import { RiPencilLine, RiCloseLine } from "@remixicon/react";
 import {
@@ -28,6 +28,8 @@ import { SqlEditor } from "../components/SqlEditor";
 import { ResizableEditorPane } from "../components/ResizableEditorPane";
 import { PreviewError } from "../components/PreviewError";
 import { TaskResults, TaskResult } from "../components/TaskResults";
+import { EditorLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
+import { containsLegacyTypeTagSyntax } from "../lib/legacySyntax";
 import { RelativeDate } from "../components/RelativeDate";
 import { getSystemConfig } from "../lib/system";
 import { useRecentApps } from "../hooks/useRecentApps";
@@ -90,6 +92,7 @@ function TaskEdit () {
   }
   const [saving, setSaving] = useState(false);
   const [taskData, setTaskData] = useState<TaskResult | undefined>(undefined);
+  const [lastRunQuery, setLastRunQuery] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
@@ -117,6 +120,7 @@ function TaskEdit () {
           content: editorQuery,
         },
       });
+      setLastRunQuery(editorQuery);
       setTaskData(data);
     } catch (err) {
       if (isRedirect(err)) {
@@ -232,6 +236,16 @@ function TaskEdit () {
     setEditorQuery(task.content);
     setShowDiscardDialog(false);
   };
+
+  const showLegacySyntaxWarning = useMemo(
+    () =>
+      systemConfig.typeTagSyntaxEnabled !== false &&
+      (containsLegacyTypeTagSyntax(editorQuery) ||
+        (lastRunQuery !== null &&
+          editorQuery === lastRunQuery &&
+          Boolean(taskData?.usesLegacySyntax))),
+    [systemConfig.typeTagSyntaxEnabled, editorQuery, lastRunQuery, taskData?.usesLegacySyntax],
+  );
 
   return (
     <MenuProvider currentPath={task.path}>
@@ -404,6 +418,10 @@ function TaskEdit () {
               )}
             </div>
           </div>
+
+          {showLegacySyntaxWarning && (
+            <EditorLegacySyntaxBanner type="task" />
+          )}
 
           <div className="flex-grow min-h-0">
             <SqlEditor
