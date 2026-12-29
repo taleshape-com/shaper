@@ -14,7 +14,7 @@ import (
 
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/jmoiron/sqlx"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func TestExecuteSQL(t *testing.T) {
@@ -239,7 +239,8 @@ func TestExecuteSQL(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected mid-stream error, got nil")
 		}
-		if !c.Response().Committed {
+		resp, unwrapErr := echo.UnwrapResponse(c.Response())
+		if unwrapErr != nil || !resp.Committed {
 			t.Errorf("expected response to be marked Committed after streaming started")
 		}
 		if strings.Contains(rec.Body.String(), `"error"`) {

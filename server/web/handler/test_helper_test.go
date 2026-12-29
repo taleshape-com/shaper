@@ -12,7 +12,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/jmoiron/sqlx"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	_ "modernc.org/sqlite"
 )
 
@@ -84,7 +84,7 @@ func signToken(token *jwt.Token, secret []byte) string {
 	return str
 }
 
-func newContextWithUser(e *echo.Echo, req *http.Request, rec *httptest.ResponseRecorder, token *jwt.Token) echo.Context {
+func newContextWithUser(e *echo.Echo, req *http.Request, rec *httptest.ResponseRecorder, token *jwt.Token) *echo.Context {
 	actor := &core.Actor{Type: core.ActorUser, ID: "test-user-id"}
 	req = req.WithContext(core.ContextWithActor(req.Context(), actor))
 	c := e.NewContext(req, rec)

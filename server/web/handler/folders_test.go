@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func TestFolders_DashboardIDRestriction(t *testing.T) {
@@ -58,8 +58,7 @@ func TestFolders_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/folders/", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: ""}})
 
 			h := DeleteFolder(app)
 			if err := h(c); err != nil {
@@ -75,8 +74,7 @@ func TestFolders_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/folders/", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: ""}})
 
 			h := DeleteFolder(app)
 			if err := h(c); err != nil {
@@ -98,8 +96,7 @@ func TestFolders_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: ""}})
 
 			h := RenameFolder(app)
 			if err := h(c); err != nil {
@@ -116,8 +113,7 @@ func TestFolders_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: ""}})
 
 			h := RenameFolder(app)
 			if err := h(c); err != nil {

@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 //go:embed view.html
@@ -52,7 +52,7 @@ func serveFavicon(frontendFS fs.FS, favicon string, modTime time.Time) echo.Hand
 		fmt.Printf("Error creating favicon filesystem: %v\n", err)
 		os.Exit(1)
 	}
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		var file fs.File
 		var err error
 		if favicon != "" {
@@ -80,7 +80,7 @@ func serveCustomCSS(customCSS any, modTime time.Time) echo.HandlerFunc {
 		store = NewCustomCSSStore("", "", "", modTime, nil)
 	}
 
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		content, etag, currentModTime, lastModified := store.Get()
 
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
@@ -118,7 +118,7 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 		"pdfview.js": pdfViewJS,
 	}
 
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		filename := path.Base(c.Request().URL.Path)
 		if content, ok := embeddedScripts[filename]; ok {
 			etag := generateETag(modTime, int64(len(content)))
@@ -184,7 +184,7 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 	staticEtag := generateETag(modTime, int64(len(viewHTML)))
 	lastModified := modTime.UTC().Format(http.TimeFormat)
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		dashboardID := c.Param("id")
 		title := ""
 		if dashboardID != "" {
@@ -237,7 +237,7 @@ func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time) echo.Hand
 func servePdfViewHTML(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 	etag := generateETag(modTime, int64(len(pdfViewHTML)))
 	lastModified := modTime.UTC().Format(http.TimeFormat)
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
 		c.Response().Header().Set("Last-Modified", lastModified)
 
@@ -323,7 +323,7 @@ func indexHTMLWithCache(frontendFS fs.FS, modTime time.Time, basePath string, fa
 	staticEtag := generateETag(modTime, int64(len(staticHTML)))
 	lastModified := modTime.UTC().Format(http.TimeFormat)
 
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		effectivePath := webutil.ResolveBasePath(c, basePath)
 
 		var html string

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func TestDashboard_DashboardIDRestriction(t *testing.T) {
@@ -62,8 +62,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-1/info", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := GetDashboardInfo(app)
 			if err := h(c); err != nil {
@@ -79,8 +78,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-1/info", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := GetDashboardInfo(app)
 			if err := h(c); err != nil {
@@ -105,8 +103,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-secret-info/info", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-secret-info")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-secret-info"}})
 
 			h := GetDashboardInfo(app)
 			if err := h(c); err != nil {
@@ -131,8 +128,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := SaveDashboardName(app)
 			if err := h(c); err != nil {
@@ -149,8 +145,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := SaveDashboardName(app)
 			if err := h(c); err != nil {
@@ -172,8 +167,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := SaveDashboardVisibility(app)
 			if err := h(c); err != nil {
@@ -190,8 +184,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := SaveDashboardVisibility(app)
 			if err := h(c); err != nil {
@@ -210,8 +203,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := SaveDashboardPassword(app)
 			if err := h(c); err != nil {
@@ -228,8 +220,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := SaveDashboardPassword(app)
 			if err := h(c); err != nil {
@@ -251,8 +242,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id", "query_id")
-			c.SetParamValues("dash-1", "1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}, {Name: "query_id", Value: "1"}})
 
 			h := SaveDashboardQuery(app)
 			if err := h(c); err != nil {
@@ -269,8 +259,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id", "query_id")
-			c.SetParamValues("dash-1", "1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}, {Name: "query_id", Value: "1"}})
 
 			h := SaveDashboardQuery(app)
 			if err := h(c); err != nil {
@@ -291,8 +280,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/dashboards/dash-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := DeleteDashboard(app)
 			if err := h(c); err != nil {
@@ -308,8 +296,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/dashboards/dash-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-1"}})
 
 			h := DeleteDashboard(app)
 			if err := h(c); err != nil {
@@ -327,8 +314,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-other", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-other")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-other"}})
 
 			h := GetDashboard(app)
 			if err := h(c); err != nil {
@@ -344,8 +330,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-allowed", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-allowed")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-allowed"}})
 
 			h := GetDashboard(app)
 			if err := h(c); err != nil {
@@ -361,8 +346,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-allowed", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("dash-allowed")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-allowed"}})
 
 			h := GetDashboard(app)
 			if err := h(c); err != nil {
@@ -380,8 +364,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-other/download/report.csv", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id", "filename")
-			c.SetParamValues("dash-other", "report.csv")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-other"}, {Name: "filename", Value: "report.csv"}})
 
 			h := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")
 			if err := h(c); err != nil {
@@ -397,8 +380,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-allowed/download/report.csv", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id", "filename")
-			c.SetParamValues("dash-allowed", "report.csv")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-allowed"}, {Name: "filename", Value: "report.csv"}})
 
 			h := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")
 			if err := h(c); err != nil {
@@ -414,8 +396,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-other/download/report.csv", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id", "filename")
-			c.SetParamValues("dash-other", "report.csv")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-other"}, {Name: "filename", Value: "report.csv"}})
 
 			h := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")
 			if err := h(c); err != nil {
@@ -444,8 +425,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/download/dl-key-1/report.csv", nil)
 			rec := httptest.NewRecorder()
 			c := e.NewContext(req, rec)
-			c.SetParamNames("key", "filename")
-			c.SetParamValues("dl-key-1", "report.csv")
+			c.SetPathValues(echo.PathValues{{Name: "key", Value: "dl-key-1"}, {Name: "filename", Value: "report.csv"}})
 
 			h := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")
 			if err := h(c); err != nil {
@@ -472,8 +452,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/download/dl-key-2/report.csv", nil)
 			rec := httptest.NewRecorder()
 			c := e.NewContext(req, rec)
-			c.SetParamNames("key", "filename")
-			c.SetParamValues("dl-key-2", "report.csv")
+			c.SetPathValues(echo.PathValues{{Name: "key", Value: "dl-key-2"}, {Name: "filename", Value: "report.csv"}})
 
 			h := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")
 			if err := h(c); err != nil {
@@ -500,8 +479,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/download/dl-key-3/report.csv", nil)
 			rec := httptest.NewRecorder()
 			c := e.NewContext(req, rec)
-			c.SetParamNames("key", "filename")
-			c.SetParamValues("dl-key-3", "report.csv")
+			c.SetPathValues(echo.PathValues{{Name: "key", Value: "dl-key-3"}, {Name: "filename", Value: "report.csv"}})
 
 			h := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")
 			if err := h(c); err != nil {
@@ -542,8 +520,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 				req := httptest.NewRequest(http.MethodGet, "/api/download/"+key+"/report.csv", nil)
 				rec := httptest.NewRecorder()
 				c := e.NewContext(req, rec)
-				c.SetParamNames("key", "filename")
-				c.SetParamValues(key, "report.csv")
+				c.SetPathValues(echo.PathValues{{Name: "key", Value: key}, {Name: "filename", Value: "report.csv"}})
 
 				if err := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
 					t.Fatalf("handler failed: %v", err)
@@ -561,8 +538,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			reqGet := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-nonexistent", nil)
 			recGet := httptest.NewRecorder()
 			cGet := newContextWithUser(e, reqGet, recGet, tokNullVars)
-			cGet.SetParamNames("id")
-			cGet.SetParamValues("dash-nonexistent")
+			cGet.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-nonexistent"}})
 			if err := GetDashboard(app)(cGet); err != nil {
 				t.Fatalf("GetDashboard failed: %v", err)
 			}
@@ -577,8 +553,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			reqDl := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-other/download/report.pdf", nil)
 			recDl := httptest.NewRecorder()
 			cDl := newContextWithUser(e, reqDl, recDl, tokBadID)
-			cDl.SetParamNames("id", "filename")
-			cDl.SetParamValues("dash-other", "report.pdf")
+			cDl.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-other"}, {Name: "filename", Value: "report.pdf"}})
 			if err := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")(cDl); err != nil {
 				t.Fatalf("RequestDashboardDownload failed: %v", err)
 			}
@@ -600,8 +575,7 @@ func TestDashboard_DashboardIDRestriction(t *testing.T) {
 			reqStream := httptest.NewRequest(http.MethodGet, "/api/download/dl-null-vars/report.csv", nil)
 			recStream := httptest.NewRecorder()
 			cStream := e.NewContext(reqStream, recStream)
-			cStream.SetParamNames("key", "filename")
-			cStream.SetParamValues("dl-null-vars", "report.csv")
+			cStream.SetPathValues(echo.PathValues{{Name: "key", Value: "dl-null-vars"}, {Name: "filename", Value: "report.csv"}})
 			if err := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")(cStream); err != nil {
 				t.Fatalf("DownloadFileByKey failed: %v", err)
 			}
@@ -633,8 +607,7 @@ func TestDashboard_RenderModeVariable(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-render-mode", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, tok)
-		c.SetParamNames("id")
-		c.SetParamValues("dash-render-mode")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-render-mode"}})
 
 		if err := GetDashboard(app)(c); err != nil {
 			t.Fatalf("GetDashboard failed: %v", err)
@@ -663,8 +636,7 @@ func TestDashboard_RenderModeVariable(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-render-mode", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, tok)
-		c.SetParamNames("id")
-		c.SetParamValues("dash-render-mode")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-render-mode"}})
 
 		if err := GetDashboard(app)(c); err != nil {
 			t.Fatalf("GetDashboard failed: %v", err)
@@ -692,8 +664,7 @@ func TestDashboard_RenderModeVariable(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-render-mode/download/report.pdf?mode=url", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, tok)
-		c.SetParamNames("id", "filename")
-		c.SetParamValues("dash-render-mode", "report.pdf")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-render-mode"}, {Name: "filename", Value: "report.pdf"}})
 
 		if err := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
 			t.Fatalf("RequestDashboardDownload failed: %v", err)
@@ -735,8 +706,7 @@ func TestDashboard_RenderModeVariable(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-render-mode/download/report.csv", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, tok)
-		c.SetParamNames("id", "filename")
-		c.SetParamValues("dash-render-mode", "report.csv")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-render-mode"}, {Name: "filename", Value: "report.csv"}})
 
 		if err := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
 			t.Fatalf("RequestDashboardDownload failed: %v", err)
@@ -791,8 +761,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, token)
-		c.SetParamNames("id")
-		c.SetParamValues("shaper-tmp.abc")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "shaper-tmp.abc"}})
 
 		if err := SaveDashboardQuery(app)(c); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -806,8 +775,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/shaper-tmp.abc", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, token)
-		c.SetParamNames("id")
-		c.SetParamValues("shaper-tmp.abc")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "shaper-tmp.abc"}})
 
 		if err := GetDashboard(app)(c); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -821,8 +789,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/shaper-tmp.abc/info", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, token)
-		c.SetParamNames("id")
-		c.SetParamValues("shaper-tmp.abc")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "shaper-tmp.abc"}})
 
 		if err := GetDashboardInfo(app)(c); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -836,8 +803,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/shaper-tmp.abc/download/report.csv", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, token)
-		c.SetParamNames("id", "filename")
-		c.SetParamValues("shaper-tmp.abc", "report.csv")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "shaper-tmp.abc"}, {Name: "filename", Value: "report.csv"}})
 
 		if err := RequestDashboardDownload(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -852,8 +818,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, token)
-		c.SetParamNames("filename")
-		c.SetParamValues("report.csv")
+		c.SetPathValues(echo.PathValues{{Name: "filename", Value: "report.csv"}})
 
 		if err := DownloadSQL(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -867,8 +832,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/public/shaper-tmp.abc/status", nil)
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
-		c.SetParamNames("id")
-		c.SetParamValues("shaper-tmp.abc")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "shaper-tmp.abc"}})
 
 		if err := GetDashboardStatus(app)(c); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -883,8 +847,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/shaper-tmp.abc", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, scopedTok)
-		c.SetParamNames("id")
-		c.SetParamValues("shaper-tmp.abc")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "shaper-tmp.abc"}})
 
 		if err := GetDashboard(app)(c); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -913,8 +876,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/download/valid-tmp-key/out.csv", nil)
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
-		c.SetParamNames("key", "filename")
-		c.SetParamValues("valid-tmp-key", "out.csv")
+		c.SetPathValues(echo.PathValues{{Name: "key", Value: "valid-tmp-key"}, {Name: "filename", Value: "out.csv"}})
 
 		if err := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")(c); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -940,8 +902,7 @@ func TestDashboard_NoCustomSQL(t *testing.T) {
 		reqExp := httptest.NewRequest(http.MethodGet, "/api/download/expired-tmp-key/out.csv", nil)
 		recExp := httptest.NewRecorder()
 		cExp := e.NewContext(reqExp, recExp)
-		cExp.SetParamNames("key", "filename")
-		cExp.SetParamValues("expired-tmp-key", "out.csv")
+		cExp.SetPathValues(echo.PathValues{{Name: "key", Value: "expired-tmp-key"}, {Name: "filename", Value: "out.csv"}})
 
 		if err := DownloadFileByKey(app, "http://localhost:8080", "2006-01-02")(cExp); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -982,8 +943,7 @@ func TestDashboard_NoEditAllowsTemporaryDashboards(t *testing.T) {
 		reqUpd.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		recUpd := httptest.NewRecorder()
 		cUpd := newContextWithUser(e, reqUpd, recUpd, token)
-		cUpd.SetParamNames("id")
-		cUpd.SetParamValues(created.ID)
+		cUpd.SetPathValues(echo.PathValues{{Name: "id", Value: created.ID}})
 
 		if err := SaveDashboardQuery(app)(cUpd); err != nil {
 			t.Fatalf("handler failed: %v", err)
@@ -1030,8 +990,7 @@ func TestDashboard_QueryResultSizeAndTimeLimits(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-big", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, createDashboardScopedToken("dash-big"))
-		c.SetParamNames("id")
-		c.SetParamValues("dash-big")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-big"}})
 
 		if err := GetDashboard(&limited)(c); err != nil {
 			t.Fatalf("GetDashboard failed: %v", err)
@@ -1048,8 +1007,7 @@ func TestDashboard_QueryResultSizeAndTimeLimits(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-slow", nil)
 		rec := httptest.NewRecorder()
 		c := newContextWithUser(e, req, rec, createDashboardScopedToken("dash-slow"))
-		c.SetParamNames("id")
-		c.SetParamValues("dash-slow")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-slow"}})
 
 		if err := GetDashboard(&timed)(c); err != nil {
 			t.Fatalf("GetDashboard failed: %v", err)
@@ -1082,8 +1040,7 @@ func TestDashboard_QueryResultSizeAndTimeLimits(t *testing.T) {
 				req := httptest.NewRequest(http.MethodGet, "/api/dashboards/"+tc.dashID+"/download/"+tc.filename, nil)
 				rec := httptest.NewRecorder()
 				c := newContextWithUser(e, req, rec, createDashboardScopedToken(tc.dashID))
-				c.SetParamNames("id", "filename")
-				c.SetParamValues(tc.dashID, tc.filename)
+				c.SetPathValues(echo.PathValues{{Name: "id", Value: tc.dashID}, {Name: "filename", Value: tc.filename}})
 
 				if err := RequestDashboardDownload(&limited, "http://localhost:8080", "2006-01-02")(c); err != nil {
 					t.Fatalf("RequestDashboardDownload failed: %v", err)
@@ -1110,14 +1067,14 @@ func TestDashboard_QueryResultSizeAndTimeLimits(t *testing.T) {
 				req := httptest.NewRequest(http.MethodGet, "/api/dashboards/"+tc.dashID+"/download/"+tc.filename, nil)
 				rec := httptest.NewRecorder()
 				c := newContextWithUser(e, req, rec, createDashboardScopedToken(tc.dashID))
-				c.SetParamNames("id", "filename")
-				c.SetParamValues(tc.dashID, tc.filename)
+				c.SetPathValues(echo.PathValues{{Name: "id", Value: tc.dashID}, {Name: "filename", Value: tc.filename}})
 
 				err := RequestDashboardDownload(&limited, "http://localhost:8080", "2006-01-02")(c)
 				if err == nil {
 					t.Fatalf("%s: expected mid-stream error, got nil", tc.name)
 				}
-				if !c.Response().Committed {
+				resp, unwrapErr := echo.UnwrapResponse(c.Response())
+				if unwrapErr != nil || !resp.Committed {
 					t.Errorf("%s: expected response to be marked Committed after streaming started", tc.name)
 				}
 				if bytes.Contains(rec.Body.Bytes(), []byte(`"error"`)) {
