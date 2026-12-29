@@ -120,11 +120,13 @@ func NewPreviewCache(app *core.App, cssStore *CustomCSSStore, internalUrl string
 		lastErr:            make(map[string]time.Time),
 	}
 	p.captureFn = func(ctx context.Context, dashboardID string) ([]byte, error) {
+		var logger *slog.Logger
 		var noSandbox bool
 		if app != nil {
+			logger = app.Logger
 			noSandbox = app.NoChromeSandbox
 		}
-		return pdf.CaptureDashboardPreview(ctx, internalUrl, dashboardID, noSandbox)
+		return pdf.CaptureDashboardPreview(ctx, logger, internalUrl, dashboardID, noSandbox)
 	}
 
 	if app != nil && dir != "" {
