@@ -533,6 +533,9 @@ func sanitizePostQueryError(err error, sqlContent string, tainted bool) error {
 		"Disallowed SQL statement in query ",
 		"Multiple RELOAD queries",
 		"maximum tab nesting depth",
+		"#tab queries must declare",
+		"#tab.end must be written",
+		"#tab.end follows a query that may produce",
 		"missing TAB column",
 		"missing value column",
 		"missing datepicker column",
@@ -577,21 +580,6 @@ func sanitizePostQueryError(err error, sqlContent string, tainted bool) error {
 			}
 		}
 		return fmt.Errorf("%sinvalid variable name (name redacted)", queryPrefix)
-	}
-
-	// Unknown column tag errors: unconditionally redact when tainted by PIVOT/dynamic
-	// lookup; otherwise preserve the tag name only when it appears as an actual
-	// top-level SELECT alias (never matching SQL comments or string literals).
-	const unknownTagPrefix = "unknown column tag #"
-	if strings.HasPrefix(inner, unknownTagPrefix) {
-		if tainted {
-			return fmt.Errorf("%sunknown column tag (name redacted)", queryPrefix)
-		}
-		tagName := strings.TrimSpace(strings.TrimPrefix(inner, unknownTagPrefix))
-		if tagName != "" && sqlHasLiteralTagBase(sqlContent, tagName) {
-			return err
-		}
-		return fmt.Errorf("%sunknown column tag (name redacted)", queryPrefix)
 	}
 
 	if strings.HasPrefix(msg, "unsupported type: ") {

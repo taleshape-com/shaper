@@ -206,6 +206,20 @@ func TestExtractStaticDownloadPDFID(t *testing.T) {
 			want:     "target-dash",
 		},
 		{
+			name:     "DuckDB prefix alias #id",
+			sql:      `SELECT 'Report' AS "#download.pdf", "#id": 'abc'`,
+			idIdx:    1,
+			colCount: 2,
+			want:     "abc",
+		},
+		{
+			name:     "DuckDB prefix alias #id parenthesized",
+			sql:      `SELECT "#id": ('abc'), 'Report' AS "#download.pdf"`,
+			idIdx:    0,
+			colCount: 2,
+			want:     "abc",
+		},
+		{
 			name:     "UNION type cast in WHERE clause",
 			sql:      "SELECT 'Report'::DOWNLOAD_PDF, 'target-dash'::ID WHERE x = 'a'::UNION(a VARCHAR)",
 			idIdx:    1,
@@ -228,6 +242,24 @@ func TestExtractStaticDownloadPDFID(t *testing.T) {
 		idIdx    int
 		colCount int
 	}{
+		{
+			name:     "DuckDB prefix alias #id with dynamic value",
+			sql:      `SELECT 'Report' AS "#download.pdf", "#id": getvariable('tid')`,
+			idIdx:    1,
+			colCount: 2,
+		},
+		{
+			name:     "DuckDB prefix alias combined with trailing alias",
+			sql:      `SELECT 'Report' AS "#download.pdf", "x": 'abc' AS "#id"`,
+			idIdx:    1,
+			colCount: 2,
+		},
+		{
+			name:     "stray single colon",
+			sql:      `SELECT 'Report' AS "#download.pdf", 'a' : 'abc' AS "#id"`,
+			idIdx:    1,
+			colCount: 2,
+		},
 		{
 			name:     "getvariable double-colon cast",
 			sql:      "SELECT getvariable('target_id')::ID, 'Download'::DOWNLOAD_PDF",

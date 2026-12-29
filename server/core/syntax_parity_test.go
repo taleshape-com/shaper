@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"shaper/server/util"
+	"strings"
 	"testing"
 	"time"
 
@@ -845,9 +847,10 @@ func TestSecurityRegressionsColumnTags(t *testing.T) {
 		`, opts)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), secret)
-		assert.Contains(t, err.Error(), "name redacted")
+		assert.Contains(t, err.Error(), "#tab queries must declare")
 
-		// 3. PIVOT + SQL comment dictionary oracle for unknown column tag
+		// 3/4. Unknown `#name` columns are plain columns, so PIVOT-generated names
+		// produce no error and therefore no error-message oracle.
 		err = ValidateDashboard(app, ctx, `
 			-- #a73 #a74 #a75
 			PIVOT (
@@ -855,11 +858,8 @@ func TestSecurityRegressionsColumnTags(t *testing.T) {
 				FROM sec_tbl LIMIT 1
 			) ON k USING sum(v);
 		`, opts)
-		require.Error(t, err)
-		assert.NotContains(t, err.Error(), "a73")
-		assert.Contains(t, err.Error(), "unknown column tag (name redacted)")
+		require.NoError(t, err)
 
-		// 4. CREATE TEMP TABLE with PIVOT must taint subsequent queries even with comment oracle
 		err = ValidateDashboard(app, ctx, `
 			CREATE TEMP TABLE t_piv_oracle AS (
 				PIVOT (SELECT '#a' || lower(substr(hex(secret), 1, 2)) AS k, 1 AS v FROM sec_tbl LIMIT 1) ON k USING sum(v)
@@ -867,9 +867,7 @@ func TestSecurityRegressionsColumnTags(t *testing.T) {
 			-- #a73
 			SELECT * FROM t_piv_oracle;
 		`, opts)
-		require.Error(t, err)
-		assert.NotContains(t, err.Error(), "a73")
-		assert.Contains(t, err.Error(), "unknown column tag (name redacted)")
+		require.NoError(t, err)
 
 		// 5. Legitimate non-PIVOT invalid variable name in literal SQL still gives helpful error
 		err = ValidateDashboard(app, ctx, `SELECT 'x' AS "#dropdown:bad var!";`, opts)
@@ -933,6 +931,78 @@ func TestSecurityRegressionsColumnTags(t *testing.T) {
 		err = StreamQueryCSV(app, ctx, "dl-jwt-bypass", url.Values{}, 1, jwtVars, &csvBuf)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not active")
+	})
+
+	t.Run("nested tabs only visible at runtime cannot close an outer JWT-protected tab", func(t *testing.T) {
+		nestedForms := map[string]string{
+			"column reference": `
+				CREATE TEMP TABLE sub_tabs AS SELECT 'Audit' AS "#tab:sub";
+				SELECT "#tab:sub" FROM sub_tabs;`,
+			"select star subquery": `
+				SELECT * FROM (SELECT 'Audit' AS "#tab:sub");`,
+			"from-first subquery": `
+				FROM (SELECT 'Audit' AS "#tab:sub");`,
+		}
+		for name, nested := range nestedForms {
+			t.Run(name, func(t *testing.T) {
+				content := `
+					SELECT 'User' AS "#tab:role";
+						SELECT 'safe_user_view' AS "OK";
+					SELECT 'Admin' AS "#tab:role";
+						` + nested + `
+						SELECT 'admin_nested_secret' AS "Leak";
+						SELECT '' AS "#tab.end";
+						SELECT 'ADMIN_SECRET_AFTER_NESTED' AS "Leak";
+				`
+				// Inactive outer tab: must fail closed rather than leak.
+				res, err := QueryDashboard(app, ctx, DashboardQuery{Content: content, ID: "d-rt-tab"}, url.Values{}, map[string]any{"role": "User"})
+				if err == nil {
+					b, mErr := json.Marshal(res)
+					require.NoError(t, mErr)
+					assert.NotContains(t, string(b), "ADMIN_SECRET_AFTER_NESTED")
+					assert.NotContains(t, string(b), "admin_nested_secret")
+				} else {
+					assert.Contains(t, err.Error(), "#tab")
+				}
+
+				// Active outer tab: runtime-only tab is rejected.
+				_, err = QueryDashboard(app, ctx, DashboardQuery{Content: content, ID: "d-rt-tab"}, url.Values{}, map[string]any{"role": "Admin"})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "#tab queries must declare")
+
+				// Download of the trailing secret must not succeed for the User viewer.
+				appID := "dl-rt-tab-" + strings.ReplaceAll(name, " ", "-")
+				_, err = app.Sqlite.Exec(`INSERT INTO apps (id, type, name, content, created_at, updated_at)
+					VALUES (?, 'dashboard', 'RT Tab', ?, datetime('now'), datetime('now'))`, appID, content)
+				require.NoError(t, err)
+				var csvBuf bytes.Buffer
+				queries, splitErr := util.SplitSQLQueries(content)
+				require.NoError(t, splitErr)
+				lastIdx := len(queries) - 1
+				_ = StreamQueryCSV(app, ctx, appID, url.Values{}, lastIdx, map[string]any{"role": "User"}, &csvBuf)
+				assert.NotContains(t, csvBuf.String(), "ADMIN_SECRET_AFTER_NESTED")
+			})
+		}
+	})
+
+	t.Run("unknown #name columns are plain columns", func(t *testing.T) {
+		res, err := QueryDashboard(app, ctx, DashboardQuery{
+			Content: `SELECT 42 AS "#orders", 'x' AS "#id_old";`,
+			ID:      "d-plain-hash",
+		}, url.Values{}, nil)
+		require.NoError(t, err)
+		b, err := json.Marshal(res)
+		require.NoError(t, err)
+		assert.Contains(t, string(b), "#orders")
+		assert.Contains(t, string(b), "#id_old")
+	})
+
+	t.Run("static PDF #id with DuckDB prefix alias", func(t *testing.T) {
+		_, err := QueryDashboard(app, ctx, DashboardQuery{
+			Content: `SELECT 'Report' AS "#download.pdf", "#id": 'abc';`,
+			ID:      "d-prefix-id",
+		}, url.Values{}, nil)
+		require.NoError(t, err)
 	})
 
 	t.Run("static PDF #id edge cases: implicit alias and parens allowed; CTE/UNION/variable rejected", func(t *testing.T) {

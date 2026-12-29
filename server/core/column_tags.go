@@ -139,9 +139,9 @@ var knownBaseTags map[string]bool
 var knownModifiers map[string]bool
 
 var (
-	tagSegmentRegex     = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:[a-z0-9])?$`)
-	arrayTypeSizeRegex  = regexp.MustCompile(`^(.+)\[\d*\]$`)
-	matchDecimalFull    = regexp.MustCompile(`^DECIMAL\(\d+,\s*\d+\)$`)
+	tagSegmentRegex    = regexp.MustCompile(`^[a-z][a-z0-9-]*(?:[a-z0-9])?$`)
+	arrayTypeSizeRegex = regexp.MustCompile(`^(.+)\[\d*\]$`)
+	matchDecimalFull   = regexp.MustCompile(`^DECIMAL\(\d+,\s*\d+\)$`)
 )
 
 func init() {
@@ -188,6 +188,17 @@ func parseColumnTagName(name string) (canonical string, baseTag string, modifier
 	}
 
 	spec, afterColon, _ := strings.Cut(name[1:], ":")
+
+	// Only names whose base segment is a known tag are treated as tags. Any other
+	// `#name` (e.g. `#orders`, `#id_old`) is an ordinary column name so existing
+	// dashboards and tables with `#`-prefixed columns keep working.
+	baseEnd := strings.IndexAny(spec, ".=()")
+	if baseEnd < 0 {
+		baseEnd = len(spec)
+	}
+	if !knownBaseTags[spec[:baseEnd]] {
+		return "", "", nil, name, false, nil
+	}
 	displayName = afterColon
 
 	// Reserve `=` and parentheses for future parameterized modifiers.
@@ -197,12 +208,6 @@ func parseColumnTagName(name string) (canonical string, baseTag string, modifier
 
 	parts := strings.Split(spec, ".")
 	baseTag = parts[0]
-	if !tagSegmentRegex.MatchString(baseTag) {
-		return "", "", nil, "", true, fmt.Errorf("invalid column tag name: tags must be lowercase alphanumeric")
-	}
-	if !knownBaseTags[baseTag] {
-		return "", "", nil, "", true, fmt.Errorf("unknown column tag #%s", baseTag)
-	}
 
 	mods := parts[1:]
 	seenMods := make(map[string]bool, len(mods))
@@ -1386,29 +1391,6 @@ func extractQuotedTabVarName(sqlString string) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// sqlHasLiteralTagBase reports whether sqlContent contains a top-level SELECT
-// alias whose raw `#<base>...` base tag equals tagName (ignoring SQL comments).
-func sqlHasLiteralTagBase(sqlContent string, tagName string) bool {
-	clean := util.StripSQLComments(sqlContent)
-	queries, err := util.SplitSQLQueries(clean)
-	if err != nil {
-		return false
-	}
-	for _, q := range queries {
-		for _, p := range extractTopLevelSelectProjections(q) {
-			if !p.has || !isColumnTagCandidate(p.alias) {
-				continue
-			}
-			spec, _, _ := strings.Cut(p.alias[1:], ":")
-			base, _, _ := strings.Cut(spec, ".")
-			if base == tagName {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // sqlHasLiteralVarName reports whether sqlContent contains a top-level SELECT

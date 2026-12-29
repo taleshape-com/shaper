@@ -3,6 +3,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -169,6 +170,32 @@ func extractTabVarNameFromSQL(sqlString string, allowTypeTags bool) string {
 	return DefaultTabVarName
 }
 
+// checkTabScannerParity fails closed when a query produces a `#tab` or `#tab.end`
+// result at runtime that the pre-execution scanner (isTabQuery / isTabEndQuery)
+// would not recognize. Skipping inside inactive (e.g. JWT-protected) tabs relies
+// solely on the scanner, so a tab that only becomes visible at runtime (such as
+// `SELECT "#tab:x" FROM t` or `SELECT * FROM (SELECT ... AS "#tab")`) would make
+// a later `#tab.end` close the wrong tab group and expose protected content.
+func checkTabScannerParity(cols []parsedColumn, sqlString string, allowTypeTags bool) error {
+	fromColName := false
+	for _, c := range cols {
+		if c.FromColName && (c.Canonical == "TAB" || c.Canonical == "TAB_END") {
+			fromColName = true
+			break
+		}
+	}
+	if !fromColName {
+		return nil
+	}
+	if isTabEnd(cols) && !isTabEndQuery(sqlString, allowTypeTags) {
+		return errors.New(`#tab.end must be written as a top-level alias, e.g. SELECT '' AS "#tab.end"`)
+	}
+	if isTab(cols) && !isTabQuery(sqlString, allowTypeTags) {
+		return errors.New(`#tab queries must declare every column as an explicit top-level alias, e.g. SELECT 'A' AS "#tab:var"`)
+	}
+	return nil
+}
+
 func isTab(columns []parsedColumn) bool {
 	if len(columns) == 0 {
 		return false
@@ -308,6 +335,11 @@ type tabGroupState struct {
 	firstTabEndIdx        int
 	skippedNestedDepth    int
 	skippedNestedVarLower string
+	// skippedPossibleTab is set when a query skipped inside this inactive group
+	// mentions `#tab` without being recognized as a tab query by the scanner, so
+	// it might have opened a nested tab group at runtime. A following `#tab.end`
+	// is then ambiguous and fails closed.
+	skippedPossibleTab bool
 }
 
 func newTabGroupState(varName string, queryParams url.Values, protectedVariables map[string]any, sqlDefaultVars map[string]any) *tabGroupState {
@@ -356,6 +388,9 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowType
 
 	if top.skippedNestedDepth > 0 {
 		if isTabEndQuery(sqlString, allowTypeTags) {
+			if top.skippedPossibleTab {
+				return false, errAmbiguousSkippedTab
+			}
 			top.skippedNestedDepth--
 			if top.skippedNestedDepth == 0 {
 				top.skippedNestedVarLower = ""
@@ -368,6 +403,7 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowType
 				// Outer sibling tab implicitly closes skipped nested tab group
 				top.skippedNestedDepth = 0
 				top.skippedNestedVarLower = ""
+				top.skippedPossibleTab = false
 				return false, nil
 			}
 			if varLower == top.skippedNestedVarLower {
@@ -376,16 +412,21 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowType
 			}
 			return false, fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
 		}
+		markPossibleTab(top, sqlString)
 		return true, nil
 	}
 
 	// top is inactive and we are directly at top's depth
 	if isTabEndQuery(sqlString, allowTypeTags) {
+		if top.skippedPossibleTab {
+			return false, errAmbiguousSkippedTab
+		}
 		return false, nil
 	}
 	if isTabQuery(sqlString, allowTypeTags) {
 		varLower := extractTabVarNameFromSQL(sqlString, allowTypeTags)
 		if varLower == top.varNameLower {
+			top.skippedPossibleTab = false
 			return false, nil
 		}
 		// Sibling of an enclosing outer tab implicitly closes top
@@ -400,7 +441,19 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowType
 		top.skippedNestedVarLower = varLower
 		return true, nil
 	}
+	markPossibleTab(top, sqlString)
 	return true, nil
+}
+
+var errAmbiguousSkippedTab = errors.New(`#tab.end follows a query that may produce a #tab column but is not written as a top-level alias; nested #tab queries must declare every column as an explicit alias, e.g. SELECT 'A' AS "#tab:var"`)
+
+// markPossibleTab flags top when a skipped (not executed) query mentions `#tab`
+// and could therefore open a nested tab group at runtime, e.g.
+// `SELECT "#tab:x" FROM t` or `SELECT * FROM (SELECT 'A' AS "#tab:x")`.
+func markPossibleTab(top *tabGroupState, sqlString string) {
+	if strings.Contains(util.StripSQLComments(sqlString), "#tab") {
+		top.skippedPossibleTab = true
+	}
 }
 
 // applyTabOptions updates a tabGroupState with options from a ::TAB query at queryIndex.

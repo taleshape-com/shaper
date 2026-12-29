@@ -346,6 +346,10 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			return fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
 		}
 
+		if err := checkTabScannerParity(cols, sqlString, allowTypeTags); err != nil {
+			return fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+		}
+
 		if isTabEnd(cols) {
 			if err := r.handleTabEnd(queryIndex); err != nil {
 				return err

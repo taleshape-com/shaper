@@ -98,6 +98,7 @@ func TestParseColumnTagName(t *testing.T) {
 			"##label",
 			"col#label",
 		}
+		literals = append(literals, "#barchrat", "#unknown:Label", "#orders", "#id_old", "#foo(bar)", "#foo.bar")
 		for _, lit := range literals {
 			t.Run(lit, func(t *testing.T) {
 				canon, _, _, display, isTag, err := parseColumnTagName(lit)
@@ -114,8 +115,6 @@ func TestParseColumnTagName(t *testing.T) {
 			input       string
 			errContains string
 		}{
-			{"#barchrat", "unknown column tag"},
-			{"#unknown:Label", "unknown column tag"},
 			{"#barchart.STACKED", "lowercase"},
 			{"#barchart.stacked.stacked", "duplicate modifier"},
 			{"#barchart.", "empty modifier"},
@@ -546,7 +545,6 @@ func TestColumnTagSyntaxEndToEnd(t *testing.T) {
 					sql         string
 					errContains string
 				}{
-					{`SELECT 1 AS "#barchrat";`, "unknown column tag #barchrat"},
 					{`SELECT 1 AS "#barchart.decimals=2";`, "reserved"},
 					{`SELECT 'not-a-number' AS "#linechart", 1 AS "#xaxis";`, "incompatible type for column tag #linechart"},
 					{`SELECT 'not-a-date' AS "#datepicker:d";`, "incompatible value for column tag #datepicker"},
@@ -745,16 +743,12 @@ func TestValidateDashboardRedactedWithColumnTags(t *testing.T) {
 
 	opts := ValidateOptions{RedactDataErrors: true}
 
-	// Literal user typo in SQL is surfaced clearly
-	err = ValidateDashboard(app, ctx, `SELECT 1 AS "#barchrat";`, opts)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unknown column tag #barchrat")
-
-	// Dynamic PIVOT-generated unknown tag name must NOT leak cell data
+	// Unknown `#name` columns are plain columns (backward compatible), including
+	// PIVOT-generated names, so no error (and no data-bearing message) is produced.
+	err = ValidateDashboard(app, ctx, `SELECT 1 AS "#orders";`, opts)
+	require.NoError(t, err)
 	err = ValidateDashboard(app, ctx, `PIVOT pivot_secrets ON k USING sum(v);`, opts)
-	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "secretval999")
-	assert.Contains(t, err.Error(), "unknown column tag (name redacted)")
+	require.NoError(t, err)
 
 	// Incompatible type and boxplot errors surface cleanly
 	err = ValidateDashboard(app, ctx, `SELECT 'abc' AS "#linechart", 1 AS "#xaxis";`, opts)

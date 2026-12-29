@@ -416,6 +416,7 @@ const (
 	idTokDoubleColon
 	idTokLParen
 	idTokRParen
+	idTokColon
 )
 
 type idExprToken struct {
@@ -447,7 +448,11 @@ func tokenizeStaticIDExpr(s string) ([]idExprToken, bool) {
 				i += 2
 				continue
 			}
-			return nil, false
+			// Single colon: only valid as a DuckDB prefix alias (`"#id": 'abc'`),
+			// which parseStaticIDProjection checks positionally.
+			tokens = append(tokens, idExprToken{kind: idTokColon, val: ":"})
+			i++
+			continue
 		}
 		if c == '\'' {
 			// Reject DuckDB E'...' escape strings to avoid escape-sequence ambiguity.
@@ -553,23 +558,40 @@ func parseStaticIDProjection(expr string) (string, bool) {
 		return "", false
 	}
 
-	// Strip optional trailing column alias (`... AS <ident|'alias'>` or `... <ident>`).
 	var alias string
 	hasAlias := false
-	if len(tokens) >= 2 && (isIdentToken(tokens[len(tokens)-1]) || tokens[len(tokens)-1].kind == idTokString) &&
-		tokens[len(tokens)-2].kind == idTokWord && strings.EqualFold(tokens[len(tokens)-2].val, "AS") {
-		alias = tokens[len(tokens)-1].val
+
+	// Strip optional DuckDB prefix alias (`<ident>: <expr>`).
+	if len(tokens) >= 3 && isIdentToken(tokens[0]) && tokens[1].kind == idTokColon {
+		alias = tokens[0].val
 		hasAlias = true
-		tokens = tokens[:len(tokens)-2]
-	} else if len(tokens) >= 2 && isIdentToken(tokens[len(tokens)-1]) {
-		if tokens[len(tokens)-2].kind == idTokRParen || tokens[len(tokens)-2].kind == idTokString {
+		tokens = tokens[2:]
+	}
+	// A single colon anywhere else is not part of a static ID expression.
+	for _, tok := range tokens {
+		if tok.kind == idTokColon {
+			return "", false
+		}
+	}
+
+	// Strip optional trailing column alias (`... AS <ident|'alias'>` or `... <ident>`).
+	// Prefix and trailing aliases cannot be combined.
+	if !hasAlias {
+		if len(tokens) >= 2 && (isIdentToken(tokens[len(tokens)-1]) || tokens[len(tokens)-1].kind == idTokString) &&
+			tokens[len(tokens)-2].kind == idTokWord && strings.EqualFold(tokens[len(tokens)-2].val, "AS") {
 			alias = tokens[len(tokens)-1].val
 			hasAlias = true
-			tokens = tokens[:len(tokens)-1]
-		} else if len(tokens) >= 3 && isIDTypeToken(tokens[len(tokens)-2]) && tokens[len(tokens)-3].kind == idTokDoubleColon {
-			alias = tokens[len(tokens)-1].val
-			hasAlias = true
-			tokens = tokens[:len(tokens)-1]
+			tokens = tokens[:len(tokens)-2]
+		} else if len(tokens) >= 2 && isIdentToken(tokens[len(tokens)-1]) {
+			if tokens[len(tokens)-2].kind == idTokRParen || tokens[len(tokens)-2].kind == idTokString {
+				alias = tokens[len(tokens)-1].val
+				hasAlias = true
+				tokens = tokens[:len(tokens)-1]
+			} else if len(tokens) >= 3 && isIDTypeToken(tokens[len(tokens)-2]) && tokens[len(tokens)-3].kind == idTokDoubleColon {
+				alias = tokens[len(tokens)-1].val
+				hasAlias = true
+				tokens = tokens[:len(tokens)-1]
+			}
 		}
 	}
 
