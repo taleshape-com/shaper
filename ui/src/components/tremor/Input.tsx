@@ -2,7 +2,7 @@
 
 import React from "react";
 import { RiEyeFill, RiEyeOffFill, RiSearchLine } from "@remixicon/react";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "tailwind-variants/lite";
 
 import { cx, focusInput, focusRing, hasErrorInput } from "../../lib/utils";
 
