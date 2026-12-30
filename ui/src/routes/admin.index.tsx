@@ -399,7 +399,7 @@ function UsersManagement () {
             {inviteCode ? (
               <div className="space-y-4">
                 <div className="flex items-center gap-2 mt-4">
-                  <code className="bg-cbga dark:bg-dbga p-2 rounded flex-grow overflow-hidden text-ellipsis">
+                  <code className="bg-cbga dark:bg-dbga p-2 rounded-sm grow overflow-hidden text-ellipsis">
                     {getInviteLink(inviteCode.code)}
                   </code>
                   <Button

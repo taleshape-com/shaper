@@ -14,7 +14,7 @@ import (
 	"net/mail"
 	"os"
 	"os/signal"
-	"path"
+	"path/filepath"
 	"reflect"
 	"shaper/server/comms"
 	"shaper/server/core"
@@ -150,6 +150,7 @@ type Config struct {
 	NoSnapshots                 bool
 	NoAutoRestore               bool
 	NoChromeSandbox             bool
+	ThumbnailTTL                time.Duration
 	SSOLoginURL                 string
 	JWTSecret                   string
 	APIToken                    string
@@ -412,7 +413,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	version := flags.Bool('v', "version", "show version")
 	logLevel := flags.StringLong("log-level", "info", "log level: debug, info, warn, error")
 	addr := flags.StringLong("addr", "localhost:5454", "HTTP server address. Not used if --tls-domain is set. In that case, server is automatically listening on the ports 80 and 443.")
-	dataDir := flags.String('d', "dir", path.Join(homeDir, ".shaper"), "directory to store data, by default set to /data in docker container)")
+	dataDir := flags.String('d', "dir", filepath.Join(homeDir, ".shaper"), "directory to store data, by default set to /data in docker container)")
 	customCSS := flags.StringLong("css", "", "CSS string to inject into the frontend")
 	customCSSFile := flags.StringLong("css-file", "", "Path to CSS file to inject into the frontend (can be reloaded at runtime by sending SIGHUP)")
 	favicon := flags.StringLong("favicon", "", "path to override favicon. Must end .svg or .ico. When not set and basepath is set, the top-level /favicon.ico is used")
@@ -427,6 +428,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	noSnapshots := flags.BoolLong("no-snapshots", "Disable automatic snapshots")
 	noAutoRestore := flags.BoolLong("no-auto-restore", "Disable automatic restore of latest snapshot on startup")
 	noChromeSandbox := flags.BoolLong("no-chrome-sandbox", "Disable Chrome sandbox for PDF/PNG generation")
+	thumbnailTTL := flags.DurationLong("thumbnail-ttl", core.DefaultThumbnailTTL, "TTL for cached public dashboard thumbnail screenshots on disk. Set to 0 to only refresh when a dashboard changes")
 	noPublicSharing := flags.BoolLong("no-public-sharing", "Disable public sharing of dashboards")
 	noPasswordProtectedSharing := flags.BoolLong("no-password-protected-sharing", "Disable sharing dashboards protected with a password")
 	noTasks := flags.BoolLong("no-tasks", "Disable task functionality")
@@ -463,8 +465,8 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	queryMaxRows := flags.IntLong("query-max-rows", core.QUERY_MAX_ROWS, "Maximum number of rows returned per dashboard render query")
 	queryMaxBytes := flags.Int64Long("query-max-bytes", core.DefaultQueryMaxBytes, "Maximum estimated result size in bytes per dashboard render query")
 	downloadTimeout := flags.DurationLong("download-timeout", core.DefaultDownloadTimeout, "Maximum execution time for download and /api/sql queries")
-	downloadMaxRows := flags.IntLong("download-max-rows", core.DefaultDownloadMaxRows, "Maximum number of rows returned by download and /api/sql queries (XLSX downloads are additionally capped at 100000 rows)")
-	downloadMaxBytes := flags.Int64Long("download-max-bytes", core.DefaultDownloadMaxBytes, "Maximum result size in bytes for download and /api/sql queries (XLSX cell data is additionally capped at 25 MiB)")
+	downloadMaxRows := flags.IntLong("download-max-rows", core.DefaultDownloadMaxRows, fmt.Sprintf("Maximum number of rows returned by download and /api/sql queries (XLSX downloads are additionally capped at %d rows)", core.DefaultXLSXMaxRows))
+	downloadMaxBytes := flags.Int64Long("download-max-bytes", core.DefaultDownloadMaxBytes, fmt.Sprintf("Maximum result size in bytes for download and /api/sql queries (XLSX cell data is additionally capped at %d MiB)", core.DefaultXLSXMaxBytes/(1024*1024)))
 	deprecatedSchema := flags.StringLong("schema", "_shaper", "DEPRECATED: Was used for system state in DuckDB, not used in Sqlite after data is migrated")
 	jwtExp := flags.DurationLong("jwtexp", 15*time.Minute, "JWT expiration duration")
 	ssoLoginURL := flags.StringLong("sso-login-url", "", "SSO Login URL to redirect users when authentication is missing or expired")
@@ -611,7 +613,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 
 		tlsCacheDir := *tlsCache
 		if tlsCacheDir == "" {
-			tlsCacheDir = path.Join(*dataDir, "letsencrypt-cache")
+			tlsCacheDir = filepath.Join(*dataDir, "letsencrypt-cache")
 		}
 
 		maxStore, err := strconv.ParseInt(*natsMaxStore, 10, 64)
@@ -626,7 +628,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			}
 		}
 
-		natsDir := path.Join(*dataDir, "nats")
+		natsDir := filepath.Join(*dataDir, "nats")
 		if *natsJSDir != "" {
 			natsDir = *natsJSDir
 		}
@@ -645,7 +647,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			bpath += "/"
 		}
 
-		initSQLFilePath := path.Join(*dataDir, "init.sql")
+		initSQLFilePath := filepath.Join(*dataDir, "init.sql")
 		if *initSQLFile != "" {
 			initSQLFilePath = *initSQLFile
 		}
@@ -730,6 +732,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			NoSnapshots:                 *noSnapshots,
 			NoAutoRestore:               *noAutoRestore,
 			NoChromeSandbox:             *noChromeSandbox,
+			ThumbnailTTL:                *thumbnailTTL,
 			SSOLoginURL:                 *ssoLoginURL,
 			JWTSecret:                   *jwtSecret,
 			APIToken:                    *apiToken,
@@ -1121,12 +1124,12 @@ func Run(cfg Config) func(context.Context) {
 	// connect to SQLite
 	sqliteDBxFile := cfg.SQLiteDB
 	if cfg.SQLiteDB == "" {
-		sqliteDBxFile = path.Join(cfg.DataDir, "shaper_internal.sqlite")
+		sqliteDBxFile = filepath.Join(cfg.DataDir, "shaper_internal.sqlite")
 	}
 
 	duckDBFile := cfg.DuckDB
 	if cfg.DuckDB == "" {
-		duckDBFile = path.Join(cfg.DataDir, "shaper.duckdb")
+		duckDBFile = filepath.Join(cfg.DataDir, "shaper.duckdb")
 	}
 
 	// Attempt to restore snapshots if databases don't exist and snapshots are configured
@@ -1315,6 +1318,8 @@ func Run(cfg Config) func(context.Context) {
 	app.DownloadTimeout = cfg.DownloadTimeout
 	app.DownloadMaxRows = cfg.DownloadMaxRows
 	app.DownloadMaxBytes = cfg.DownloadMaxBytes
+	app.ThumbnailCacheDir = filepath.Join(cfg.DataDir, "thumbnails")
+	app.ThumbnailTTL = cfg.ThumbnailTTL
 
 	// TODO: refactor - comms should be part of core
 	c, err := comms.New(comms.Config{
@@ -1377,7 +1382,7 @@ func Run(cfg Config) func(context.Context) {
 		os.Exit(1)
 	}
 
-	e := web.Start(
+	stopWeb := web.Start(
 		cfg.Address,
 		app,
 		frontendFS,
@@ -1397,14 +1402,14 @@ func Run(cfg Config) func(context.Context) {
 		_ = cssStore.Reload()
 	})
 
-	metrics.Init()
+	metrics.Init(cfg.DataDir)
 
 	return func(ctx context.Context) {
 		logger.Info("Initiating shutdown...")
 		stopHUP()
 		s.Stop()
 		logger.Info("Stopping web server...")
-		if err := e.Shutdown(ctx); err != nil {
+		if err := stopWeb(ctx); err != nil {
 			logger.ErrorContext(ctx, "Error stopping server", slog.Any("error", err))
 		}
 		logger.Info("Stopping NATS...")
@@ -1414,7 +1419,10 @@ func Run(cfg Config) func(context.Context) {
 		c.Close()
 		logger.Info("Closing DB connections...")
 		if err := duckdbSqlxDb.Close(); err != nil {
-			logger.ErrorContext(ctx, "Error closing database connection", slog.Any("error", err))
+			logger.ErrorContext(ctx, "Error closing DuckDB connection", slog.Any("error", err))
+		}
+		if err := sqliteDbx.Close(); err != nil {
+			logger.ErrorContext(ctx, "Error closing SQLite connection", slog.Any("error", err))
 		}
 	}
 }
@@ -1434,7 +1442,7 @@ func getExecutableModTime() (time.Time, error) {
 func getOrGenerateNodeID(dataDir, nameFile, defaultFileName string) string {
 	fileName := nameFile
 	if fileName == "" {
-		fileName = path.Join(dataDir, defaultFileName)
+		fileName = filepath.Join(dataDir, defaultFileName)
 	}
 	name := ""
 	if _, err := os.Stat(fileName); err == nil {
@@ -1462,7 +1470,7 @@ func getOrGenerateNodeID(dataDir, nameFile, defaultFileName string) string {
 func getOrGenerateConsumerName(dataDir, nameFile, defaultFileName, prefix, nodeID string) string {
 	fileName := nameFile
 	if fileName == "" {
-		fileName = path.Join(dataDir, defaultFileName)
+		fileName = filepath.Join(dataDir, defaultFileName)
 	}
 	name := ""
 	if _, err := os.Stat(fileName); err == nil {

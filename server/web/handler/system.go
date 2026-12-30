@@ -6,11 +6,11 @@ import (
 	"net/http"
 	"shaper/server/core"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func GetSystemConfig(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]any{
 			"loginRequired":                   app.LoginRequired,
 			"tasksEnabled":                    !app.NoTasks,
@@ -28,7 +28,7 @@ func GetSystemConfig(app *core.App) echo.HandlerFunc {
 }
 
 func GetVersion(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]string{
 			"version": app.Version,
 		})

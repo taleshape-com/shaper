@@ -33,7 +33,7 @@ export function EditorLegacySyntaxBanner ({
       className="flex items-center gap-2 px-3 py-1.5 text-xs bg-yellow-50 dark:bg-yellow-950/70 text-yellow-900 dark:text-yellow-500 border-b border-yellow-200 dark:border-yellow-900/50 shrink-0"
     >
       <RiAlertLine className="size-4 shrink-0" aria-hidden="true" />
-      <p className="flex-grow">
+      <p className="grow">
         This {type} uses deprecated{" "}
         <code className="font-mono font-semibold">{syntaxLabel}</code> syntax.
         Migrate to{" "}
@@ -88,7 +88,7 @@ export function AppsLegacySyntaxBanner ({
           onClick={handleDismiss}
           aria-label="Dismiss deprecation warning"
           className={cx(
-            "absolute top-2.5 right-2.5 p-1 rounded hover:bg-yellow-200/60 dark:hover:bg-yellow-900/50 transition-colors",
+            "absolute top-2.5 right-2.5 p-1 rounded-sm hover:bg-yellow-200/60 dark:hover:bg-yellow-900/50 transition-colors",
             focusRing,
           )}
         >

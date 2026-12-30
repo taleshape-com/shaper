@@ -9,7 +9,6 @@ import {
   useRouter,
 } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
-import { Helmet } from "react-helmet";
 import {
   RiPencilLine,
   RiCloseLine,
@@ -480,9 +479,7 @@ function DashboardEditor () {
 
   return (
     <MenuProvider currentPath={dashboard.path}>
-      <Helmet>
-        <title>{systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - {dashboard.name}</title>
-      </Helmet>
+      <title>{`${systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - ${dashboard.name}`}</title>
 
       <div className="h-dvh flex flex-col">
         <ResizableEditorPane>
@@ -496,14 +493,14 @@ function DashboardEditor () {
                   <code
                     ref={dashboardIdRef}
                     onClick={handleDashboardIdClick}
-                    className="flex-grow px-2 py-1.5 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded text-xs font-mono text-ctext dark:text-dtext overflow-hidden text-ellipsis whitespace-nowrap cursor-pointer hover:bg-cbga dark:hover:bg-dbga transition-colors"
+                    className="grow px-2 py-1.5 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded-sm text-xs font-mono text-ctext dark:text-dtext overflow-hidden text-ellipsis whitespace-nowrap cursor-pointer hover:bg-cbga dark:hover:bg-dbga transition-colors"
                   >
                     {params.id}
                   </code>
                   <Button
                     onClick={handleCopyDashboardId}
                     variant="secondary"
-                    className="px-2 py-1.5 flex-shrink-0"
+                    className="px-2 py-1.5 shrink-0"
                   >
                     <RiFileCopyLine className="size-4" />
                   </Button>
@@ -567,15 +564,15 @@ function DashboardEditor () {
                     handleSaveName(name);
                   }
                 }}
-                className="flex flex-grow"
+                className="flex grow"
               >
                 <input
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   className={cx(
-                    "text-lg font-semibold font-display px-2 py-0.5 border rounded",
-                    "bg-cbgs dark:bg-dbgs border-cb dark:border-db shadow-sm outline-none ring-0 rounded-md w-96 max-w-[calc(100%-2rem)]",
+                    "text-lg font-semibold font-display px-2 py-0.5 border rounded-sm",
+                    "bg-cbgs dark:bg-dbgs border-cb dark:border-db shadow-xs outline-hidden ring-0 rounded-md w-96 max-w-[calc(100%-2rem)]",
                     focusRing,
                   )}
                   autoFocus
@@ -604,7 +601,7 @@ function DashboardEditor () {
                 </Button>
               </form>
             ) : (
-              <div className="hidden sm:block flex-grow">
+              <div className="hidden sm:block grow">
                 {systemConfig.editEnabled ? (
                   <Tooltip
                     showArrow={false}
@@ -612,7 +609,7 @@ function DashboardEditor () {
                     content="Click to edit dashboard name"
                   >
                     <h1
-                      className="font-semibold font-display cursor-pointer hover:bg-cbga dark:hover:bg-dbga px-2 py-1 rounded inline-block"
+                      className="font-semibold font-display cursor-pointer hover:bg-cbga dark:hover:bg-dbga px-2 py-1 rounded-sm inline-block"
                       onClick={() => setEditingName(true)}
                     >
                       {name}
@@ -631,7 +628,7 @@ function DashboardEditor () {
               to="/dashboards/$id"
               params={{ id: params.id }}
               search={() => ({ vars })}
-              className="text-sm text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext hover:underline transition-colors duration-200 flex-grow sm:grow-0"
+              className="text-sm text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext hover:underline transition-colors duration-200 grow sm:grow-0"
             >
               View Dashboard
             </Link>
@@ -684,7 +681,7 @@ function DashboardEditor () {
             <EditorLegacySyntaxBanner type="dashboard" />
           )}
 
-          <div className="flex-grow min-h-0">
+          <div className="grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
@@ -693,7 +690,7 @@ function DashboardEditor () {
           </div>
         </ResizableEditorPane>
 
-        <DashboardWrapper className="flex-grow min-h-0 overflow-y-auto relative">
+        <DashboardWrapper className="grow min-h-0 overflow-y-auto relative">
           {previewError && <PreviewError>{previewError}</PreviewError>}
           <Dashboard
             id={previewId}
@@ -794,7 +791,7 @@ function DashboardEditor () {
                       onChange={(e) => setSelectedVisibility(e.target.value)}
                       className="mt-1"
                     />
-                    <div className="flex-grow">
+                    <div className="grow">
                       <div className="font-medium">Password Protected</div>
                       <div className="text-sm text-ctext2 dark:text-dtext2">
                         Anyone with the link and password can access
@@ -805,7 +802,7 @@ function DashboardEditor () {
                   {selectedVisibility === "password-protected" && (
                     <div className="ml-6 space-y-3">
                       <div className="flex items-center space-x-2">
-                        <div className="relative flex-grow">
+                        <div className="relative grow">
                           <input
                             type={showPassword ? "text" : "password"}
                             value={password}
@@ -943,7 +940,7 @@ function DashboardEditor () {
             <div className="space-y-2">
               <label className="text-sm font-medium">Password</label>
               <div className="flex items-center space-x-2">
-                <div className="relative flex-grow">
+                <div className="relative grow">
                   <input
                     type={showSuccessPassword ? "text" : "password"}
                     value={password}
@@ -989,7 +986,7 @@ function DashboardEditor () {
                   value={`${window.location.origin}${window.shaper.defaultBaseUrl}view/${params.id}`}
                   readOnly
                   className={cx(
-                    "flex-grow px-3 py-2 border rounded-md bg-gray-50 dark:bg-gray-800 border-cb dark:border-db",
+                    "grow px-3 py-2 border rounded-md bg-gray-50 dark:bg-gray-800 border-cb dark:border-db",
                     "text-sm",
                   )}
                 />

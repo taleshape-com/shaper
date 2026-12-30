@@ -9,7 +9,6 @@ import {
 } from "@tanstack/react-router";
 import { ErrorComponent } from "../components/ErrorComponent";
 import type { ErrorComponentProps } from "@tanstack/react-router";
-import { Helmet } from "react-helmet";
 import { DeprecatedSyntaxSummary, IApp } from "../lib/types";
 import {
   Table,
@@ -570,18 +569,16 @@ function Index () {
 
   return (
     <MenuProvider isHome currentPath={path}>
-      <Helmet>
-        <title>Browse</title>
-        <meta
-          name="description"
-          content="Show a list of all dashboards and tasks"
-        />
-      </Helmet>
+      <title>Browse</title>
+      <meta
+        name="description"
+        content="Show a list of all dashboards and tasks"
+      />
 
       <div className="pb-3 h-dvh flex flex-col">
         <div className="flex pl-1 pr-1 md:px-2 shrink-0">
           <MenuTrigger className="pr-1.5 py-3 ml-1" />
-          <div className="flex-grow flex pb-3 pt-2.5 gap-2 overflow-x-auto">
+          <div className="grow flex pb-3 pt-2.5 gap-2 overflow-x-auto">
             <nav className="flex items-center gap-1 font-semibold font-display">
               {generateBreadcrumbs().map((breadcrumb, index) => (
                 <div key={breadcrumb.path} className="flex items-center gap-1">
@@ -599,7 +596,7 @@ function Index () {
                         : { path: breadcrumb.path }
                     }
                     className={cx(
-                      "hover:text-cprimary dark:hover:text-dprimary transition-colors duration-200 px-2 py-1 -mx-1 rounded",
+                      "hover:text-cprimary dark:hover:text-dprimary transition-colors duration-200 px-2 py-1 -mx-1 rounded-sm",
                       "whitespace-nowrap",
                       {
                         "outline-2 outline-dashed -outline-offset-2 outline-cprimary dark:outline-dprimary":
@@ -642,7 +639,7 @@ function Index () {
           <AppsLegacySyntaxBanner summary={data.deprecatedSyntax} />
         )}
 
-        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow min-h-0 md:mt-2 md:mx-3 md:p-3">
+        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm grow min-h-0 md:mt-2 md:mx-3 md:p-3">
           {data.apps.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center">
               <RiLayoutFill
@@ -738,13 +735,13 @@ function Index () {
                         }
                         : {})}
                     >
-                      <TableCell className="font-medium text-ctext dark:text-dtext !p-0 group-hover:underline">
+                      <TableCell className="font-medium text-ctext dark:text-dtext p-0! group-hover:underline">
                         {app.type === "_folder" ? (
                           <Link
                             to={"/"}
                             search={{ path: app.path + app.name + "/" }}
                             className={cx(
-                              "p-4 block w-full text-left rounded transition-colors duration-200",
+                              "p-4 block w-full text-left rounded-sm transition-colors duration-200",
                               {
                                 "bg-blue-100 dark:bg-blue-900":
                                   dragOverTarget === app.path,
@@ -794,13 +791,13 @@ function Index () {
                           </Link>
                         )}
                       </TableCell>
-                      <TableCell className="font-medium text-ctext dark:text-dtext !p-0">
+                      <TableCell className="font-medium text-ctext dark:text-dtext p-0!">
                         {app.type === "_folder" ? (
                           <Link
                             to={"/"}
                             search={{ path: app.path + app.name + "/" }}
                             className={cx(
-                              "p-4 block w-full text-left rounded transition-colors duration-200",
+                              "p-4 block w-full text-left rounded-sm transition-colors duration-200",
                               {
                                 "bg-blue-100 dark:bg-blue-900":
                                   dragOverTarget === app.path,
@@ -832,7 +829,7 @@ function Index () {
                                   nextRunAt={app.taskInfo.nextRunAt}
                                   nextRunType={app.taskInfo.nextRunType}
                                 >
-                                  <span className="bg-cerr dark:bg-derr text-ctextb dark:text-dtextb text-xs rounded p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
+                                  <span className="bg-cerr dark:bg-derr text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
                                     Task Error
                                   </span>
                                 </RuntimeTooltip>
@@ -842,7 +839,7 @@ function Index () {
                                     lastRunAt={app.taskInfo.lastRunAt}
                                     nextRunType={app.taskInfo.nextRunType}
                                   >
-                                    <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
+                                    <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
                                       Init Task
                                     </span>
                                   </RuntimeTooltip>
@@ -850,7 +847,7 @@ function Index () {
                                   <RuntimeTooltip
                                     lastRunAt={app.taskInfo.lastRunAt}
                                   >
-                                    <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
+                                    <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
                                       Next Run:{" "}
                                       <RelativeDate
                                         refresh
@@ -899,7 +896,7 @@ function Index () {
                             to={"/"}
                             search={{ path: app.path + app.name + "/" }}
                             className={cx(
-                              "p-4 block w-full text-left rounded transition-colors duration-200",
+                              "p-4 block w-full text-left rounded-sm transition-colors duration-200",
                               {
                                 "bg-blue-100 dark:bg-blue-900":
                                   dragOverTarget === app.path,
@@ -938,7 +935,7 @@ function Index () {
                             to={"/"}
                             search={{ path: app.path + app.name + "/" }}
                             className={cx(
-                              "p-4 block w-full text-left rounded transition-colors duration-200",
+                              "p-4 block w-full text-left rounded-sm transition-colors duration-200",
                               {
                                 "bg-blue-100 dark:bg-blue-900":
                                   dragOverTarget === app.path,

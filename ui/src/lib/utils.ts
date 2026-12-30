@@ -20,7 +20,7 @@ export const focusInput = [
 
 export const focusRing = [
   // base
-  "outline outline-offset-0 outline-0 focus-visible:outline-2",
+  "outline outline-offset-0 outline-0 focus-visible:outline-2 focus-visible:outline-solid",
   // outline color
   "outline-cprimary dark:outline-dprimary",
 ];

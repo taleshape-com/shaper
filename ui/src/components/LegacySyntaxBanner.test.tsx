@@ -60,6 +60,8 @@ describe("LegacySyntaxBanner", () => {
       />,
     );
     expect(container.textContent).toContain("1 dashboard still uses deprecated");
+    // Alert icon inside Callout + close icon on dismiss button
+    expect(container.querySelectorAll("svg")).toHaveLength(2);
 
     fireEvent.click(getByLabelText("Dismiss deprecation warning"));
     expect(container.textContent).toBe("");

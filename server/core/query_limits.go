@@ -15,18 +15,18 @@ import (
 
 const (
 	// Render path defaults
-	DefaultQueryTimeout      = 30 * time.Second
-	DefaultQueryMaxBytes     = 10 * 1024 * 1024 // 10 MiB per query
-	DefaultDashboardMaxBytes = 25 * 1024 * 1024 // 25 MiB cumulative per dashboard render
+	DefaultQueryTimeout      = 5 * time.Minute
+	DefaultQueryMaxBytes     = 25 * 1024 * 1024 // 25 MiB per query
+	DefaultDashboardMaxBytes = 50 * 1024 * 1024 // 50 MiB cumulative per dashboard render
 
 	// Download path defaults (CSV, JSON, /api/sql)
-	DefaultDownloadTimeout  = 2 * time.Minute
-	DefaultDownloadMaxRows  = 1_000_000
-	DefaultDownloadMaxBytes = 100 * 1024 * 1024 // 100 MiB
+	DefaultDownloadTimeout  = 15 * time.Minute
+	DefaultDownloadMaxRows  = 10_000_000
+	DefaultDownloadMaxBytes = 1024 * 1024 * 1024 // 1 GiB
 
 	// XLSX files are built entirely in memory by excelize, so cap them more tightly
-	DefaultXLSXMaxRows  = 100_000
-	DefaultXLSXMaxBytes = 25 * 1024 * 1024 // 25 MiB of cell data
+	DefaultXLSXMaxRows  = 1_000_000
+	DefaultXLSXMaxBytes = 250 * 1024 * 1024 // 250 MiB of cell data
 
 	varCleanupTimeout = 5 * time.Second
 )

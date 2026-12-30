@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import "./lib/initBaseUrl";
 import "./index.css";
 import { StrictMode } from "react";
 import ReactDOM from "react-dom/client";
-import { RemoveScroll } from "react-remove-scroll/UI";
 import { createRouter } from "@tanstack/react-router";
 import { AuthProvider } from "./components/providers/AuthProvider";
 import { App } from "./App";
@@ -14,16 +14,6 @@ import { ErrorComponent } from "./components/ErrorComponent";
 import { fetchSystemConfig, loadSystemConfig } from "./lib/system";
 import { waitForChartFonts } from "./lib/chartUtils";
 import { applyUrlToken, extractAndClearTokenFromUrl } from "./lib/auth";
-import "./lib/globals";
-
-// Polyfill container queries
-const supportsContainerQueries = "container" in document.documentElement.style;
-if (!supportsContainerQueries) {
-  // @ts-expect-error - This is a dynamic import
-  import("https://cdn.skypack.dev/container-query-polyfill");
-}
-
-(RemoveScroll.defaultProps ?? {}).enabled = false;
 
 // Create a new router instance
 const router = createRouter({

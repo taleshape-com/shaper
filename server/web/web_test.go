@@ -21,7 +21,7 @@ import (
 
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/jmoiron/sqlx"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -96,14 +96,14 @@ func TestWebMiddlewareStack(t *testing.T) {
 	e := newEcho("127.0.0.1:0", app, mockFS, time.Now(), "", "", "", "2006-01-02", "")
 
 	// Register helper test routes on the full production middleware stack
-	e.POST("/test/echo-size", func(c echo.Context) error {
+	e.POST("/test/echo-size", func(c *echo.Context) error {
 		data, err := io.ReadAll(c.Request().Body)
 		if err != nil {
 			return err
 		}
 		return c.JSON(http.StatusOK, map[string]int{"bytes": len(data)})
 	})
-	e.GET("/test/panic", func(c echo.Context) error {
+	e.GET("/test/panic", func(c *echo.Context) error {
 		panic("boom in test handler")
 	})
 
@@ -134,7 +134,10 @@ func TestWebMiddlewareStack(t *testing.T) {
 		assert.Equal(t, http.StatusRequestEntityTooLarge, recTooBig.Code)
 	})
 
-	t.Run("Recover middleware catches panics and returns 500", func(t *testing.T) {
+	t.Run("Recover middleware catches panics, returns 500, and logs at info level on non-API routes", func(t *testing.T) {
+		logLevel.Set(slog.LevelInfo)
+		logBuf.Reset()
+
 		req := httptest.NewRequest(http.MethodGet, "/test/panic", nil)
 		rec := httptest.NewRecorder()
 
@@ -142,6 +145,8 @@ func TestWebMiddlewareStack(t *testing.T) {
 			e.ServeHTTP(rec, req)
 		})
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Contains(t, logBuf.String(), "/test/panic")
+		assert.Contains(t, logBuf.String(), "boom in test handler")
 	})
 
 	t.Run("Gzip middleware compresses responses when accepted", func(t *testing.T) {
@@ -301,7 +306,7 @@ func TestWebStart_AndGracefulShutdown(t *testing.T) {
 	require.NoError(t, ln.Close())
 
 	app, mockFS := newTestWebApp(t, "shaper_web_lifecycle_test", nil)
-	e := Start(addr, app, mockFS, time.Now(), "", "", "", "", "", "", "2006-01-02", "")
+	stopWeb := Start(addr, app, mockFS, time.Now(), "", "", "", "", "", "", "2006-01-02", "")
 
 	client := &http.Client{Timeout: 2 * time.Second}
 	healthURL := "http://" + addr + "/health"
@@ -319,9 +324,40 @@ func TestWebStart_AndGracefulShutdown(t *testing.T) {
 	// Graceful shutdown must complete cleanly
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, e.Shutdown(shutdownCtx))
+	require.NoError(t, stopWeb(shutdownCtx))
 
 	// Subsequent requests must fail once stopped
 	_, err = client.Get(healthURL)
 	assert.Error(t, err)
+}
+
+func TestHTTPSRedirectHandler(t *testing.T) {
+	h := newHTTPSRedirectHandler("shaper.example.com")
+
+	t.Run("redirects matching host to HTTPS preserving path and query", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://shaper.example.com/view/dash-1?foo=bar", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+		assert.Equal(t, "https://shaper.example.com/view/dash-1?foo=bar", rec.Header().Get("Location"))
+	})
+
+	t.Run("rejects mismatched Host header to prevent open redirect", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://attacker.com/phish", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusMisdirectedRequest, rec.Code)
+		assert.Empty(t, rec.Header().Get("Location"))
+	})
+
+	t.Run("sanitizes protocol-relative request URI", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://shaper.example.com//attacker.com/phish", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusMovedPermanently, rec.Code)
+		assert.Equal(t, "https://shaper.example.com/", rec.Header().Get("Location"))
+	})
 }

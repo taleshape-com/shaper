@@ -62,7 +62,7 @@ function getVariantStyles (tabVariant: TabsListVariant) {
   case "line":
     return cx(
       // base
-      "-mb-px items-center justify-center whitespace-nowrap border-b-2 border-transparent px-3 py-2 rounded-t text-sm font-semibold transition-all",
+      "-mb-px items-center justify-center whitespace-nowrap border-b-2 border-transparent px-3 py-2 rounded-t-sm text-sm font-semibold transition-all",
       // text color
       "text-ctext2 dark:text-dtext2",
       // hover
@@ -72,7 +72,7 @@ function getVariantStyles (tabVariant: TabsListVariant) {
       // selected
       "data-[state=active]:bg-cprimary data-[state=active]:text-ctextb",
       "data-[state=active]:dark:bg-dprimary data-[state=active]:dark:text-dtextb",
-      "data-[state=active]:first:rounded-bl",
+      "data-[state=active]:first:rounded-bl-sm",
       // disabled
       "data-[disabled]:pointer-events-none",
       "data-[disabled]:text-gray-300 data-[disabled]:dark:text-gray-700",
@@ -80,7 +80,7 @@ function getVariantStyles (tabVariant: TabsListVariant) {
   case "solid":
     return cx(
       // base
-      "inline-flex items-center justify-center whitespace-nowrap rounded px-3 py-1 text-sm font-medium ring-1 ring-inset transition-all",
+      "inline-flex items-center justify-center whitespace-nowrap rounded-sm px-3 py-1 text-sm font-medium ring-1 ring-inset transition-all",
       // text color
       "text-gray-500 dark:text-gray-400",
       // hover
@@ -88,7 +88,7 @@ function getVariantStyles (tabVariant: TabsListVariant) {
       // ring
       "ring-transparent",
       // selected
-      "data-[state=active]:bg-white data-[state=active]:text-gray-900 data-[state=active]:shadow",
+      "data-[state=active]:bg-white data-[state=active]:text-gray-900 data-[state=active]:shadow-sm",
       "data-[state=active]:dark:bg-gray-950 data-[state=active]:dark:text-gray-50",
       // disabled
       "data-[disabled]:pointer-events-none data-[disabled]:text-gray-400 data-[disabled]:opacity-50 data-[disabled]:dark:text-gray-600",
@@ -120,7 +120,7 @@ const TabsContent = React.forwardRef<
 >(({ className, ...props }, forwardedRef) => (
   <TabsPrimitives.Content
     ref={forwardedRef}
-    className={cx("outline-none", focusRing, className)}
+    className={cx("outline-hidden", focusRing, className)}
     {...props}
   />
 ));

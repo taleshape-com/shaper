@@ -13,14 +13,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jmoiron/sqlx"
-	"github.com/labstack/echo/v4"
 	_ "github.com/duckdb/duckdb-go/v2"
+	"github.com/jmoiron/sqlx"
+	"github.com/labstack/echo/v5"
 )
 
 func TestValidate(t *testing.T) {
 	e := echo.New()
-	
+
 	db, err := sqlx.Open("duckdb", "")
 	if err != nil {
 		t.Fatalf("failed to open duckdb: %v", err)
@@ -28,7 +28,7 @@ func TestValidate(t *testing.T) {
 	defer db.Close()
 
 	app := &core.App{DuckDB: db}
-	
+
 	t.Run("valid dashboard", func(t *testing.T) {
 		reqBody, _ := json.Marshal(ValidateRequest{
 			Type: "dashboard",
@@ -227,7 +227,6 @@ func TestValidate_RedactsDataAndTimingForScopedActor(t *testing.T) {
 		t.Errorf("response leaked secret value: %s", rec.Body.String())
 	}
 }
-
 
 // Regression test: string literals that the statement splitter did not
 // understand (E'\'...' escape strings and $tag$...$tag$ dollar quotes) hid

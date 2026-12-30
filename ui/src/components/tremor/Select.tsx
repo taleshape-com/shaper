@@ -138,7 +138,7 @@ const SelectContent = React.forwardRef<
           // widths
           "min-w-[calc(var(--radix-select-trigger-width)-2px)] max-w-[95vw]",
           // heights
-          "max-h-[--radix-select-content-available-height]",
+          "max-h-(--radix-select-content-available-height)",
           // background color
           "bg-cbg dark:bg-dbg",
           // text color
@@ -203,7 +203,7 @@ const SelectItem = React.forwardRef<
       ref={forwardedRef}
       className={cx(
         // base
-        "grid cursor-pointer grid-cols-[1fr_20px] gap-x-2 rounded px-3 py-2 outline-none transition-colors data-[state=checked]:font-semibold @sm:text-sm",
+        "grid cursor-pointer grid-cols-[1fr_20px] gap-x-2 rounded-sm px-3 py-2 outline-hidden transition-colors data-[state=checked]:font-semibold @sm:text-sm",
         // text color
         "text-ctext dark:text-dtext",
         // disabled

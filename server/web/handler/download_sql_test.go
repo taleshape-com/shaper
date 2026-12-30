@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jmoiron/sqlx"
-	"github.com/labstack/echo/v4"
-	"github.com/nats-io/nats.go/jetstream"
 	_ "github.com/duckdb/duckdb-go/v2"
+	"github.com/jmoiron/sqlx"
+	"github.com/labstack/echo/v5"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // MockKV implements jetstream.KeyValue for testing
@@ -36,12 +36,13 @@ func (m *MockKV) Put(ctx context.Context, key string, value []byte) (uint64, err
 type mockEntry struct {
 	value []byte
 }
-func (e *mockEntry) Bucket() string { return "" }
-func (e *mockEntry) Key() string { return "" }
-func (e *mockEntry) Value() []byte { return e.value }
-func (e *mockEntry) Revision() uint64 { return 0 }
-func (e *mockEntry) Created() time.Time { return time.Now() }
-func (e *mockEntry) Delta() uint64 { return 0 }
+
+func (e *mockEntry) Bucket() string                  { return "" }
+func (e *mockEntry) Key() string                     { return "" }
+func (e *mockEntry) Value() []byte                   { return e.value }
+func (e *mockEntry) Revision() uint64                { return 0 }
+func (e *mockEntry) Created() time.Time              { return time.Now() }
+func (e *mockEntry) Delta() uint64                   { return 0 }
 func (e *mockEntry) Operation() jetstream.KeyValueOp { return jetstream.KeyValuePut }
 
 func (m *MockKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
@@ -53,7 +54,7 @@ func (m *MockKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, 
 
 func TestDownloadSQL(t *testing.T) {
 	e := echo.New()
-	
+
 	db, err := sqlx.Open("duckdb", "")
 	if err != nil {
 		t.Fatalf("failed to open duckdb: %v", err)
@@ -93,8 +94,7 @@ func TestDownloadSQL(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
-		c.SetParamNames("filename")
-		c.SetParamValues("test.csv")
+		c.SetPathValues(echo.PathValues{{Name: "filename", Value: "test.csv"}})
 
 		// Set actor
 		actor := &core.Actor{Type: core.ActorAPIKey, ID: "test-key"}
@@ -124,8 +124,7 @@ func TestDownloadSQL(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
-		c.SetParamNames("filename")
-		c.SetParamValues("test.csv")
+		c.SetPathValues(echo.PathValues{{Name: "filename", Value: "test.csv"}})
 
 		// Set actor
 		actor := &core.Actor{Type: core.ActorAPIKey, ID: "test-key"}
@@ -161,8 +160,7 @@ func TestDownloadSQL(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
-		c.SetParamNames("filename")
-		c.SetParamValues("test.exe")
+		c.SetPathValues(echo.PathValues{{Name: "filename", Value: "test.exe"}})
 
 		// Set actor
 		actor := &core.Actor{Type: core.ActorAPIKey, ID: "test-key"}
@@ -177,7 +175,7 @@ func TestDownloadSQL(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("expected status 400, got %d", rec.Code)
 		}
-		
+
 		if !strings.Contains(rec.Body.String(), "Invalid file type") {
 			t.Errorf("unexpected error message: %s", rec.Body.String())
 		}
@@ -195,8 +193,7 @@ func TestDownloadSQL(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
-		c.SetParamNames("filename")
-		c.SetParamValues("test.csv")
+		c.SetPathValues(echo.PathValues{{Name: "filename", Value: "test.csv"}})
 
 		actor := &core.Actor{Type: core.ActorAPIToken}
 		ctx := core.ContextWithActor(req.Context(), actor)
@@ -225,8 +222,7 @@ func TestDownloadSQL(t *testing.T) {
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
-		c.SetParamNames("filename")
-		c.SetParamValues("test.csv")
+		c.SetPathValues(echo.PathValues{{Name: "filename", Value: "test.csv"}})
 
 		// Set actor
 		actor := &core.Actor{Type: core.ActorAPIKey, ID: "test-key"}
@@ -241,7 +237,7 @@ func TestDownloadSQL(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("expected status 400, got %d", rec.Code)
 		}
-		
+
 		if !strings.Contains(rec.Body.String(), "SQL is required") {
 			t.Errorf("unexpected error message: %s", rec.Body.String())
 		}

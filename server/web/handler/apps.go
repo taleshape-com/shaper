@@ -9,11 +9,11 @@ import (
 	"strconv"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func ListApps(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		ctxUser := c.Get("user")
 		if ctxUser != nil {
 			claims := ctxUser.(*jwt.Token).Claims.(jwt.MapClaims)

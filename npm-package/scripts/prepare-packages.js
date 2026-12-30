@@ -24,6 +24,12 @@ const TARGETS = [
     dirName: 'shaper-linux-x64',
     binarySource: 'shaper-linux-amd64',
   },
+  {
+    packageName: '@taleshape/shaper-win32-x64',
+    dirName: 'shaper-win32-x64',
+    binarySource: 'shaper-windows-amd64.exe',
+    binaryName: 'shaper.exe',
+  },
 ];
 
 function main() {
@@ -97,10 +103,13 @@ function main() {
         fs.mkdirSync(targetBinDir, { recursive: true });
       }
 
-      const destBinary = path.join(targetBinDir, 'shaper');
+      const destBinaryName = target.binaryName || 'shaper';
+      const destBinary = path.join(targetBinDir, destBinaryName);
       if (fs.existsSync(srcBinary)) {
         fs.copyFileSync(srcBinary, destBinary);
-        fs.chmodSync(destBinary, 0o755);
+        if (!destBinaryName.endsWith('.exe')) {
+          fs.chmodSync(destBinary, 0o755);
+        }
         console.log(`Copied ${srcBinary} -> ${destBinary}`);
       } else {
         console.error(`Error: Binary source ${srcBinary} not found!`);

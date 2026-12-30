@@ -461,8 +461,7 @@ func TestCLI_NoCustomSQL(t *testing.T) {
 		t.Fatalf("failed to write dashboard file: %v", err)
 	}
 	cfgFile := filepath.Join(tmpDir, "shaper.json")
-	cfgContent := `{"url":"` + srv.URL + `","directory":"` + tmpDir + `"}`
-	if err := os.WriteFile(cfgFile, []byte(cfgContent), 0o600); err != nil {
+	if err := SaveConfig(cfgFile, Config{URL: srv.URL, Directory: tmpDir}); err != nil {
 		t.Fatalf("failed to write config file: %v", err)
 	}
 	credsFile := filepath.Join(tmpDir, "credentials.json")

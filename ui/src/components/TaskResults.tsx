@@ -62,14 +62,14 @@ export function TaskResults ({ data, loading }: TaskResultsProps) {
     <div className="p-4 space-y-4 flex flex-col h-full">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2 text-sm text-ctext2 dark:text-dtext2">
-          <span className={`px-2 py-1 rounded text-sm font-medium ${data.success
+          <span className={`px-2 py-1 rounded-sm text-sm font-medium ${data.success
             ? "text-cprimary dark:text-dprimary"
             : "bg-cerr text-ctexti dark:bg-derra dark:text-dtexti"
           }`}>
             {data.success ? "Success" : "Failed"}
           </span>
           {data.nextRunAt && data.nextRunAt != 0 && (
-            <span className="bg-cprimary dark:bg-dprimary text-ctexti dark:text-dtexti px-2 py-1 rounded">
+            <span className="bg-cprimary dark:bg-dprimary text-ctexti dark:text-dtexti px-2 py-1 rounded-sm">
               {data.nextRunAt === -1 ? (
                 "If task is saved, it will run on system startup"
               ) : (
@@ -97,7 +97,7 @@ export function TaskResults ({ data, loading }: TaskResultsProps) {
               <div className="flex items-center gap-2 text-xs text-ctext2 dark:text-dtext2">
                 <span>{query.duration}ms</span>
                 {query.error && (
-                  <span className="px-2 py-1 bg-cerr text-ctexti dark:bg-derr dark:text-dtexti rounded">
+                  <span className="px-2 py-1 bg-cerr text-ctexti dark:bg-derr dark:text-dtexti rounded-sm">
                     Error
                   </span>
                 )}
@@ -120,7 +120,7 @@ export function TaskResults ({ data, loading }: TaskResultsProps) {
                   <span>SQL</span>
                 </AccordionTrigger>
                 <AccordionContent className="pt-1">
-                  <pre className="text-xs bg-cbgs dark:bg-dbgs p-2 rounded border border-cb dark:border-db overflow-x-auto">
+                  <pre className="text-xs bg-cbgs dark:bg-dbgs p-2 rounded-sm border border-cb dark:border-db overflow-x-auto">
                     <code>{query.sql}</code>
                   </pre>
                 </AccordionContent>
@@ -128,7 +128,7 @@ export function TaskResults ({ data, loading }: TaskResultsProps) {
             </Accordion>
 
             {query.error ? (
-              <div className="p-2 bg-cerr dark:bg-derr rounded">
+              <div className="p-2 bg-cerr dark:bg-derr rounded-sm">
                 <p className="text-sm text-ctexti dark:text-dtexti">
                   <strong>Error:</strong> {query.error}
                 </p>
@@ -177,7 +177,7 @@ export function TaskResults ({ data, loading }: TaskResultsProps) {
           </div>
         </Card>
       )) : (
-        <p className="text-ctext2 dark:text-dtext2 p-4 bg-cbgs dark:bg-dbgs rounded flex-grow flex items-center justify-center">
+        <p className="text-ctext2 dark:text-dtext2 p-4 bg-cbgs dark:bg-dbgs rounded-sm grow flex items-center justify-center">
           Task empty. Add some queries to see results here.
         </p>
       )}

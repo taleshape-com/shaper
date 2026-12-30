@@ -5,12 +5,13 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"shaper/server/core"
@@ -82,7 +83,7 @@ func TestIndexHTMLWithCache_Favicon(t *testing.T) {
 <head>
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/assets/main.css" />
-  <script>window.shaper = { defaultBaseUrl: '/' }</script>
+  <meta name="shaper-base-url" content="/" />
 </head>
 <body></body>
 </html>`
@@ -95,11 +96,11 @@ func TestIndexHTMLWithCache_Favicon(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                 string
-		basePath             string
-		favicon              string
-		expectedFaviconHref  string
-		expectedAssetsHref   string
+		name                string
+		basePath            string
+		favicon             string
+		expectedFaviconHref string
+		expectedAssetsHref  string
 	}{
 		{
 			name:                "default root without custom favicon",
@@ -383,7 +384,7 @@ func TestIndexHTMLWithCache_XForwardedPrefix(t *testing.T) {
 <head>
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/assets/main.css" />
-  <script>window.shaper = { defaultBaseUrl: '/' }</script>
+  <meta name="shaper-base-url" content="/" />
 </head>
 <body></body>
 </html>`
@@ -395,11 +396,12 @@ func TestIndexHTMLWithCache_XForwardedPrefix(t *testing.T) {
 		},
 	}
 
-	t.Run("uses X-Forwarded-Prefix when present", func(t *testing.T) {
+	t.Run("uses X-Forwarded-Prefix from trusted reverse proxy", func(t *testing.T) {
 		e := echo.New()
 		handler := indexHTMLWithCache(mockFS, time.Now(), "/", "")
 
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
 		req.Header.Set("X-Forwarded-Prefix", "/dynamic/")
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
@@ -410,8 +412,47 @@ func TestIndexHTMLWithCache_XForwardedPrefix(t *testing.T) {
 
 		body := rec.Body.String()
 		assert.Contains(t, body, `href="/dynamic/assets/main.css"`)
-		assert.Contains(t, body, `defaultBaseUrl: "/dynamic/"`)
+		assert.Contains(t, body, `<meta name="shaper-base-url" content="/dynamic/" />`)
 		assert.Contains(t, body, `href="/dynamic/embed/custom.css"`)
+		assert.NotContains(t, body, `<script>`)
+	})
+
+	t.Run("ignores X-Forwarded-Prefix from untrusted public client", func(t *testing.T) {
+		e := echo.New()
+		handler := indexHTMLWithCache(mockFS, time.Now(), "/", "")
+
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "198.51.100.5:12345"
+		req.Header.Set("X-Forwarded-Prefix", "/evil/")
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		err := handler(c)
+		require.NoError(t, err)
+
+		body := rec.Body.String()
+		assert.Contains(t, body, `href="/assets/main.css"`)
+		assert.Contains(t, body, `<meta name="shaper-base-url" content="/" />`)
+		assert.NotContains(t, body, `/evil/`)
+	})
+
+	t.Run("rejects protocol-relative and absolute X-Forwarded-Prefix even from trusted proxy", func(t *testing.T) {
+		e := echo.New()
+		handler := indexHTMLWithCache(mockFS, time.Now(), "/", "")
+
+		for _, bad := range []string{"//evil.com/", "https://evil.com/", "http://evil.com/"} {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "127.0.0.1:54321"
+			req.Header.Set("X-Forwarded-Prefix", bad)
+			rec := httptest.NewRecorder()
+			c := e.NewContext(req, rec)
+
+			err := handler(c)
+			require.NoError(t, err)
+			body := rec.Body.String()
+			assert.NotContains(t, body, "evil.com")
+			assert.Contains(t, body, `<meta name="shaper-base-url" content="/" />`)
+		}
 	})
 
 	t.Run("falls back to configured basepath without header", func(t *testing.T) {
@@ -427,14 +468,15 @@ func TestIndexHTMLWithCache_XForwardedPrefix(t *testing.T) {
 
 		body := rec.Body.String()
 		assert.Contains(t, body, `href="/static/assets/main.css"`)
-		assert.Contains(t, body, `defaultBaseUrl: "/static/"`)
+		assert.Contains(t, body, `<meta name="shaper-base-url" content="/static/" />`)
 	})
 
-	t.Run("header overrides configured basepath", func(t *testing.T) {
+	t.Run("header from trusted proxy overrides configured basepath", func(t *testing.T) {
 		e := echo.New()
 		handler := indexHTMLWithCache(mockFS, time.Now(), "/static/", "")
 
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
 		req.Header.Set("X-Forwarded-Prefix", "/override/")
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
@@ -444,7 +486,7 @@ func TestIndexHTMLWithCache_XForwardedPrefix(t *testing.T) {
 
 		body := rec.Body.String()
 		assert.Contains(t, body, `href="/override/assets/main.css"`)
-		assert.Contains(t, body, `defaultBaseUrl: "/override/"`)
+		assert.Contains(t, body, `<meta name="shaper-base-url" content="/override/" />`)
 	})
 
 	t.Run("header value is normalized", func(t *testing.T) {
@@ -452,6 +494,7 @@ func TestIndexHTMLWithCache_XForwardedPrefix(t *testing.T) {
 		handler := indexHTMLWithCache(mockFS, time.Now(), "/", "")
 
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
 		req.Header.Set("X-Forwarded-Prefix", "no-slash")
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
@@ -461,7 +504,7 @@ func TestIndexHTMLWithCache_XForwardedPrefix(t *testing.T) {
 
 		body := rec.Body.String()
 		assert.Contains(t, body, `href="/no-slash/assets/main.css"`)
-		assert.Contains(t, body, `defaultBaseUrl: "/no-slash/"`)
+		assert.Contains(t, body, `<meta name="shaper-base-url" content="/no-slash/" />`)
 	})
 
 	t.Run("different prefixes produce different etags", func(t *testing.T) {
@@ -470,19 +513,65 @@ func TestIndexHTMLWithCache_XForwardedPrefix(t *testing.T) {
 		handler := indexHTMLWithCache(mockFS, modTime, "/", "")
 
 		req1 := httptest.NewRequest(http.MethodGet, "/", nil)
+		req1.RemoteAddr = "127.0.0.1:54321"
 		req1.Header.Set("X-Forwarded-Prefix", "/prefix-a/")
 		rec1 := httptest.NewRecorder()
 		c1 := e.NewContext(req1, rec1)
 		require.NoError(t, handler(c1))
 
 		req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+		req2.RemoteAddr = "127.0.0.1:54321"
 		req2.Header.Set("X-Forwarded-Prefix", "/prefix-b/")
 		rec2 := httptest.NewRecorder()
 		c2 := e.NewContext(req2, rec2)
 		require.NoError(t, handler(c2))
 
 		assert.NotEqual(t, rec1.Header().Get("ETag"), rec2.Header().Get("ETag"))
+		assert.Contains(t, rec1.Header().Values("Vary"), "X-Forwarded-Prefix")
+
+		// Mismatched If-None-Match must NOT fall through to If-Modified-Since 304
+		req3 := httptest.NewRequest(http.MethodGet, "/", nil)
+		req3.RemoteAddr = "127.0.0.1:54321"
+		req3.Header.Set("X-Forwarded-Prefix", "/prefix-b/")
+		req3.Header.Set("If-None-Match", rec1.Header().Get("ETag"))
+		req3.Header.Set("If-Modified-Since", rec1.Header().Get("Last-Modified"))
+		rec3 := httptest.NewRecorder()
+		require.NoError(t, handler(e.NewContext(req3, rec3)))
+		assert.Equal(t, http.StatusOK, rec3.Code)
+		assert.Contains(t, rec3.Body.String(), `content="/prefix-b/"`)
 	})
+}
+
+func TestCSPReadiness_NoInlineScriptsAndEmbeddedBootScripts(t *testing.T) {
+	inlineScriptRe := regexp.MustCompile(`(?i)<script(?:\s+[^>]*)?>\s*[^<\s]`)
+
+	assert.False(t, inlineScriptRe.Match(viewHTML), "view.html must not contain inline scripts")
+	assert.Contains(t, string(viewHTML), `<script src="../embed/view.js"></script>`)
+
+	assert.False(t, inlineScriptRe.Match(pdfViewHTML), "pdfview.html must not contain inline scripts")
+	assert.Contains(t, string(pdfViewHTML), `<script src="/embed/pdfview.js"></script>`)
+
+	modTime := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	mockFS := fstest.MapFS{"dist/embed/shaper.js": &fstest.MapFile{Data: []byte("console.log('embed');"), ModTime: modTime}}
+	e := echo.New()
+	h := serveEmbedJS(mockFS, modTime)
+
+	for _, name := range []string{"view.js", "pdfview.js"} {
+		req := httptest.NewRequest(http.MethodGet, "/embed/"+name, nil)
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+		require.NoError(t, h(c))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.NotEmpty(t, rec.Header().Get("ETag"))
+		assert.Contains(t, rec.Header().Get("Content-Type"), "javascript")
+		assert.Contains(t, rec.Body.String(), "window.shaper.dashboard")
+
+		req304 := httptest.NewRequest(http.MethodGet, "/embed/"+name, nil)
+		req304.Header.Set("If-None-Match", rec.Header().Get("ETag"))
+		rec304 := httptest.NewRecorder()
+		require.NoError(t, h(e.NewContext(req304, rec304)))
+		assert.Equal(t, http.StatusNotModified, rec304.Code)
+	}
 }
 
 func TestEmbedAndCustomCSSRoutes_CacheControl(t *testing.T) {

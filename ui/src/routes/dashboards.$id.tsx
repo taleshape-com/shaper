@@ -6,7 +6,6 @@ import { ErrorComponent } from "../components/ErrorComponent";
 import type { ErrorComponentProps } from "@tanstack/react-router";
 import { RiPencilLine, RiFileCopyLine, RiCodeSSlashFill } from "@remixicon/react";
 import { Dashboard } from "../components/dashboard";
-import { Helmet } from "react-helmet";
 import { useNavigate } from "@tanstack/react-router";
 import {
   VarsParamSchema,
@@ -210,14 +209,14 @@ function DashboardViewComponent () {
               <code
                 ref={dashboardIdRef}
                 onClick={handleDashboardIdClick}
-                className="flex-grow px-2 py-1.5 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded text-xs font-mono text-ctext dark:text-dtext overflow-hidden text-ellipsis whitespace-nowrap cursor-pointer hover:bg-cbga dark:hover:bg-dbga transition-colors"
+                className="grow px-2 py-1.5 bg-cbgs dark:bg-dbgs border border-cb dark:border-db rounded-sm text-xs font-mono text-ctext dark:text-dtext overflow-hidden text-ellipsis whitespace-nowrap cursor-pointer hover:bg-cbga dark:hover:bg-dbga transition-colors"
               >
                 {params.id}
               </code>
               <Button
                 onClick={handleCopyDashboardId}
                 variant="secondary"
-                className="px-2 py-1.5 flex-shrink-0"
+                className="px-2 py-1.5 shrink-0"
               >
                 <RiFileCopyLine className="size-4" />
               </Button>
@@ -241,10 +240,8 @@ function DashboardViewComponent () {
 
   return (
     <MenuProvider currentPath={path}>
-      <Helmet>
-        <title>{title}</title>
-        <meta name="description" content={title} />
-      </Helmet>
+      <title>{title}</title>
+      <meta name="description" content={title} />
 
       <DashboardWrapper className="h-dvh relative">
         <Dashboard

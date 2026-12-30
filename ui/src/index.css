@@ -1,8 +1,146 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@layer theme, base, components, utilities;
+
+@import "tailwindcss/theme" layer(theme);
+@import "tailwindcss/utilities" layer(utilities);
+
+@plugin "tailwindcss-scoped-preflight" {
+  isolation-strategy: inside;
+  selector: .shaper-scope;
+}
+
+@source "../index.html";
+@source "./";
+@source "../../server/web/view.html";
+@source "../../server/web/pdfview.html";
+
+/* Custom container query breakpoints matching Tailwind viewport breakpoints.
+ * Defined via @custom-variant rather than @theme --container-* so Tailwind v4's
+ * default max-w-sm/md/lg/xl/2xl container scale (24rem..42rem) is preserved. */
+@custom-variant @sm (@container (width >= 640px));
+@custom-variant @md (@container (width >= 768px));
+@custom-variant @lg (@container (width >= 1024px));
+@custom-variant @xl (@container (width >= 1280px));
+@custom-variant @2xl (@container (width >= 1536px));
+@custom-variant @4xl (@container (width >= 1948px));
+
+/* Use @theme inline for var(--shaper-*) tokens so utilities reference the CSS
+ * custom properties directly at runtime, keeping per-dashboard scoped CSS
+ * overrides (scopeDashboardCSS) and /embed/custom.css working. */
+@theme inline {
+  --color-cprimary: var(--shaper-primary-color);
+  --color-cprimarya: var(--shaper-primary-color-alternate);
+  --color-ctwo: var(--shaper-color-two);
+  --color-cthree: var(--shaper-color-three);
+  --color-cfour: var(--shaper-color-four);
+  --color-cfive: var(--shaper-color-five);
+  --color-csix: var(--shaper-color-six);
+  --color-cseven: var(--shaper-color-seven);
+  --color-ctext: var(--shaper-text-color);
+  --color-ctext2: var(--shaper-text-color-secondary);
+  --color-ctexti: var(--shaper-text-color-invert);
+  --color-ctextb: var(--shaper-text-color-button);
+  --color-cbg: var(--shaper-background-color);
+  --color-cbgs: var(--shaper-background-color-secondary);
+  --color-cbga: var(--shaper-background-color-alternate);
+  --color-cbgi: var(--shaper-background-color-invert);
+  --color-cb: var(--shaper-border-color);
+  --color-cerr: var(--shaper-error-color);
+  --color-cerra: var(--shaper-error-color-alternate);
+  --color-dprimary: var(--shaper-dark-mode-primary-color);
+  --color-dprimarya: var(--shaper-dark-mode-primary-color-alternate);
+  --color-dtext: var(--shaper-dark-mode-text-color);
+  --color-dtext2: var(--shaper-dark-mode-text-color-secondary);
+  --color-dtexti: var(--shaper-dark-mode-text-color-invert);
+  --color-dtextb: var(--shaper-dark-mode-text-color-button);
+  --color-dbg: var(--shaper-dark-mode-background-color);
+  --color-dbgs: var(--shaper-dark-mode-background-color-secondary);
+  --color-dbga: var(--shaper-dark-mode-background-color-alternate);
+  --color-dbgi: var(--shaper-dark-mode-background-color-invert);
+  --color-db: var(--shaper-dark-mode-border-color);
+  --color-derr: var(--shaper-dark-mode-error-color);
+  --color-derra: var(--shaper-dark-mode-error-color-alternate);
+
+  --font-sans: var(--shaper-font), ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --font-display: var(--shaper-display-font), ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --font-mono: var(--shaper-mono-font), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+@theme {
+  --breakpoint-4xl: 1948px;
+
+  /* Animations used by Tremor components and dashboard loading bar */
+  --animate-hide: hide 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-slideDownAndFade: slideDownAndFade 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-slideLeftAndFade: slideLeftAndFade 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-slideUpAndFade: slideUpAndFade 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-slideRightAndFade: slideRightAndFade 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-accordionOpen: accordionOpen 150ms cubic-bezier(0.87, 0, 0.13, 1);
+  --animate-accordionClose: accordionClose 150ms cubic-bezier(0.87, 0, 0.13, 1);
+  --animate-dialogOverlayShow: dialogOverlayShow 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-dialogContentShow: dialogContentShow 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-drawerSlideLeftAndFade: drawerSlideLeftAndFade 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-drawerSlideRightAndFade: drawerSlideRightAndFade 150ms ease-in;
+  --animate-loadingBar: loadingBar 1.2s ease-in-out infinite;
+
+  @keyframes hide {
+    from { opacity: 1; }
+    to { opacity: 0; }
+  }
+  @keyframes slideDownAndFade {
+    from { opacity: 0; transform: translateY(-6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes slideLeftAndFade {
+    from { opacity: 0; transform: translateX(6px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  @keyframes slideUpAndFade {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes slideRightAndFade {
+    from { opacity: 0; transform: translateX(-6px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  @keyframes accordionOpen {
+    from { height: 0px; }
+    to { height: var(--radix-accordion-content-height); }
+  }
+  @keyframes accordionClose {
+    from { height: var(--radix-accordion-content-height); }
+    to { height: 0px; }
+  }
+  @keyframes dialogOverlayShow {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes dialogContentShow {
+    from { opacity: 0; transform: translate(-50%, -45%) scale(0.95); }
+    to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  }
+  @keyframes drawerSlideLeftAndFade {
+    from { opacity: 0; transform: translateX(100%); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  @keyframes drawerSlideRightAndFade {
+    from { opacity: 1; transform: translateX(0); }
+    to { opacity: 0; transform: translateX(100%); }
+  }
+  @keyframes loadingBar {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(300%); }
+  }
+}
+
+/* Preserve v3 pointer cursor on interactive buttons inside .shaper-scope
+ * with low (0,1,0) specificity so .shaper-scope .cursor-* utilities win. */
+@layer base {
+  :where(button, [role="button"]):not(:disabled):where(.shaper-scope, .shaper-scope *) {
+    cursor: pointer;
+  }
+}
 
 @font-face {
   font-family: 'DMSans';
@@ -86,7 +224,6 @@
 
   --shaper-dark-mode-primary-color: #4f6dcc;
   --shaper-dark-mode-primary-color-alternate: #657fd3;
-  --shaper-dark-mode-background-color-secondary: #28252e;
   --shaper-dark-mode-text-color: rgb(239, 240, 244);
   --shaper-dark-mode-text-color-secondary: rgb(215, 216, 221);
   --shaper-dark-mode-text-color-invert: #171924;
@@ -101,7 +238,7 @@
 }
 
 .shaper-scope {
-  position: relative
+  position: relative;
 }
 
 .shaper-scope .\@container {
@@ -129,4 +266,3 @@
     container-type: unset;
   }
 }
-

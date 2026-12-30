@@ -9,7 +9,6 @@ import {
   redirect,
 } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Helmet } from "react-helmet";
 import { useAuth, getJwt } from "../lib/auth";
 import { Dashboard } from "../components/dashboard";
 import { isMac, varsParamSchema, cx } from "../lib/utils";
@@ -450,15 +449,13 @@ function NewDashboard () {
 
   return (
     <MenuProvider isNewPage currentPath={path || "/"} appType={appType}>
-      <Helmet>
-        <title>
-          {!systemConfig.editEnabled
-            ? "Test SQL"
-            : appType === "task"
-              ? "New Task"
-              : "New Dashboard"}
-        </title>
-      </Helmet>
+      <title>
+        {!systemConfig.editEnabled
+          ? "Test SQL"
+          : appType === "task"
+            ? "New Task"
+            : "New Dashboard"}
+      </title>
 
       <div className="h-dvh flex flex-col">
         <ResizableEditorPane>
@@ -486,7 +483,7 @@ function NewDashboard () {
               )}
             </MenuTrigger>
 
-            <div className="flex-grow flex pb-2 pt-2 gap-2 overflow-x-auto">
+            <div className="grow flex pb-2 pt-2 gap-2 overflow-x-auto">
               <nav className="flex items-center gap-1 font-semibold font-display">
                 {generateBreadcrumbs().map((breadcrumb, index) => (
                   <div key={breadcrumb.path} className="flex items-center gap-1">
@@ -503,7 +500,7 @@ function NewDashboard () {
                           ? undefined
                           : { path: breadcrumb.path }
                       }
-                      className="hover:text-cprimary dark:hover:text-dprimary transition-colors duration-200 px-2 py-1 -mx-1 rounded whitespace-nowrap"
+                      className="hover:text-cprimary dark:hover:text-dprimary transition-colors duration-200 px-2 py-1 -mx-1 rounded-sm whitespace-nowrap"
                     >
                       {breadcrumb.name}
                     </Link>
@@ -600,7 +597,7 @@ function NewDashboard () {
             <EditorLegacySyntaxBanner type={appType} />
           )}
 
-          <div className="flex-grow min-h-0">
+          <div className="grow min-h-0">
             <SqlEditor
               onChange={handleQueryChange}
               onRun={handleRun}
@@ -609,7 +606,7 @@ function NewDashboard () {
           </div>
         </ResizableEditorPane>
 
-        <DashboardWrapper className="flex-grow min-h-0 overflow-y-auto relative">
+        <DashboardWrapper className="grow min-h-0 overflow-y-auto relative">
           {previewError && <PreviewError>{previewError}</PreviewError>}
           {appType === "dashboard" ? (
             <Dashboard

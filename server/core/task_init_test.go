@@ -185,6 +185,270 @@ func TestGetNextTaskRun(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, 0, exists)
 	})
+
+	t.Run("Supports SET VARIABLE before SCHEDULE", func(t *testing.T) {
+		content := `
+			SET VARIABLE run_interval = INTERVAL '2 hours';
+			SELECT getvariable('run_interval')::SCHEDULE;
+			CREATE TABLE should_not_exist_var (val INT);
+		`
+		before := time.Now()
+		nextRun, runType, err := getNextTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.Equal(t, "single", runType)
+		if assert.NotNil(t, nextRun) {
+			assert.True(t, nextRun.After(before.Add(time.Hour)), "expected nextRun > 1h from now, got %v", nextRun)
+		}
+
+		// Persistent DDL after SCHEDULE must not have run
+		var exists int
+		err = app.DuckDB.Get(&exists, "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'should_not_exist_var'")
+		assert.NoError(t, err)
+		assert.Equal(t, 0, exists)
+
+		// Session variable must not leak onto pooled DuckDB connection
+		var leaked any
+		err = app.DuckDB.Get(&leaked, "SELECT getvariable('run_interval')")
+		assert.NoError(t, err)
+		assert.Nil(t, leaked)
+	})
+
+	t.Run("Cleans up quoted SET VARIABLE names with special characters", func(t *testing.T) {
+		content := `
+			SET VARIABLE "my-schedule-interval" = INTERVAL '1 hour';
+			SELECT getvariable('my-schedule-interval')::SCHEDULE;
+		`
+		nextRun, runType, err := getNextTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.Equal(t, "single", runType)
+		assert.NotNil(t, nextRun)
+
+		var leaked any
+		err = app.DuckDB.Get(&leaked, `SELECT getvariable('my-schedule-interval')`)
+		assert.NoError(t, err)
+		assert.Nil(t, leaked)
+	})
+
+	t.Run("Rejects parenthesized transaction control statements as schedule candidates", func(t *testing.T) {
+		assert.False(t, isScheduleQueryCandidate("(SELECT 'a' AS schedule) UNION (COMMIT)"))
+		assert.False(t, isScheduleQueryCandidate("(COMMIT)"))
+		assert.True(t, isScheduleQueryCandidate("(SELECT (INTERVAL '1 hour')::SCHEDULE)"))
+	})
+
+	t.Run("Supports SET VARIABLE with init and SCHEDULE_ALL", func(t *testing.T) {
+		initContent := `
+			SET VARIABLE mode = 'init';
+			SELECT getvariable('mode')::SCHEDULE;
+		`
+		nextRun, runType, err := getNextTaskRun(app, ctx, initContent)
+		assert.NoError(t, err)
+		assert.Nil(t, nextRun)
+		assert.Equal(t, "init", runType)
+
+		allContent := `
+			SET VARIABLE step = INTERVAL '30 minutes';
+			SELECT getvariable('step')::SCHEDULE_ALL;
+		`
+		nextRun, runType, err = getNextTaskRun(app, ctx, allContent)
+		assert.NoError(t, err)
+		assert.NotNil(t, nextRun)
+		assert.Equal(t, "all", runType)
+	})
+
+	t.Run("Supports RESET VARIABLE before SCHEDULE", func(t *testing.T) {
+		content := `
+			SET VARIABLE step = INTERVAL '1 hour';
+			RESET VARIABLE step;
+			SELECT getvariable('step')::SCHEDULE;
+		`
+		nextRun, runType, err := getNextTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.Nil(t, nextRun)
+		assert.Equal(t, "single", runType)
+	})
+
+	t.Run("Supports CREATE TEMP TABLE, VIEW, and MACRO before SCHEDULE without leaking", func(t *testing.T) {
+		content := `
+			CREATE TEMP TABLE sched_cfg AS SELECT INTERVAL '45 minutes' AS freq;
+			CREATE TEMP VIEW sched_view AS SELECT freq FROM sched_cfg;
+			CREATE TEMP MACRO next_sched(i) AS (now() + i);
+			SELECT next_sched((SELECT freq FROM sched_view))::SCHEDULE;
+		`
+		nextRun, runType, err := getNextTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.Equal(t, "single", runType)
+		assert.NotNil(t, nextRun)
+
+		// Temp table must not persist after getNextTaskRun rolls back / closes conn
+		var exists int
+		err = app.DuckDB.Get(&exists, "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = 'sched_cfg'")
+		assert.NoError(t, err)
+		assert.Equal(t, 0, exists)
+	})
+
+	t.Run("Returns error when SCHEDULE query fails instead of silently swallowing it", func(t *testing.T) {
+		content := `
+			SELECT (SELECT next_ts FROM missing_schedule_table)::SCHEDULE;
+		`
+		nextRun, runType, err := getNextTaskRun(app, ctx, content)
+		assert.Error(t, err)
+		assert.Nil(t, nextRun)
+		assert.Equal(t, "single", runType)
+	})
+
+	t.Run("Ignores failing unrelated setup or false-positive candidate before real SCHEDULE", func(t *testing.T) {
+		content := `
+			CREATE TABLE not_yet_created (x INT);
+			SET VARIABLE unrelated_binder = (SELECT max(x) FROM not_yet_created);
+			SET VARIABLE unrelated_runtime = (SELECT CAST('not_a_number' AS INT));
+			SELECT * FROM not_yet_created WHERE 'SCHEDULE' = 'SCHEDULE';
+			SET VARIABLE actual_interval = INTERVAL '1 hour';
+			SELECT getvariable('actual_interval')::SCHEDULE;
+		`
+		nextRun, runType, err := getNextTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.Equal(t, "single", runType)
+		assert.NotNil(t, nextRun)
+	})
+
+	t.Run("Does not execute WITH DML containing SCHEDULE", func(t *testing.T) {
+		_, err := app.DuckDB.Exec("CREATE TABLE with_dml_schedule_probe (val INT)")
+		assert.NoError(t, err)
+
+		content := `
+			WITH cte AS (SELECT 1 AS val)
+			INSERT INTO with_dml_schedule_probe SELECT val FROM cte;
+		`
+		nextRun, runType, err := getNextTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.Nil(t, nextRun)
+		assert.Equal(t, "single", runType)
+
+		var count int
+		err = app.DuckDB.Get(&count, "SELECT COUNT(*) FROM with_dml_schedule_probe")
+		assert.NoError(t, err)
+		assert.Equal(t, 0, count)
+	})
+
+	t.Run("ManualTaskRun still succeeds when false-positive candidate references table created in task", func(t *testing.T) {
+		content := `
+			CREATE TABLE manual_schedules (val INT);
+			INSERT INTO manual_schedules VALUES (7);
+			SELECT val FROM manual_schedules;
+		`
+		res, err := ManualTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.True(t, res.Success)
+		if assert.Len(t, res.Queries, 3) && assert.Len(t, res.Queries[2].ResultRows, 1) {
+			assert.Equal(t, int32(7), res.Queries[2].ResultRows[0][0])
+		}
+	})
+
+	t.Run("scheduleAndTrackNextTaskRun schedules task whose SCHEDULE depends on SET VARIABLE", func(t *testing.T) {
+		taskID := "t_var_sched"
+		content := `
+			SET VARIABLE freq = INTERVAL '1 hour';
+			SELECT getvariable('freq')::SCHEDULE;
+			SELECT 1;
+		`
+		_, err := app.Sqlite.Exec(
+			`INSERT INTO apps (id, type, name, content, created_at, updated_at) VALUES (?, 'task', 'var_sched_task', ?, datetime('now'), datetime('now'))`,
+			taskID, content,
+		)
+		assert.NoError(t, err)
+
+		scheduleAndTrackNextTaskRun(app, ctx, taskID, content)
+		defer unscheduleTask(app, taskID)
+
+		_, hasTimer := app.TaskTimers[taskID]
+		assert.True(t, hasTimer)
+
+		var nextRunAt *time.Time
+		var nextRunType string
+		err = app.Sqlite.QueryRow(`SELECT next_run_at, next_run_type FROM task_runs WHERE task_id = ?`, taskID).Scan(&nextRunAt, &nextRunType)
+		assert.NoError(t, err)
+		assert.NotNil(t, nextRunAt)
+		assert.Equal(t, "single", nextRunType)
+	})
+}
+
+func TestResolveNextTaskRun(t *testing.T) {
+	app, cleanup := setupTestApp(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	t.Run("Preserves schedule when earlier statement stops execution with false", func(t *testing.T) {
+		content := `
+			SET VARIABLE freq = INTERVAL '1 hour';
+			SELECT false;
+			SELECT getvariable('freq')::SCHEDULE;
+		`
+		runResult, err := RunTask(app, ctx, content)
+		assert.NoError(t, err)
+		assert.True(t, runResult.Success)
+		assert.Equal(t, int64(0), runResult.NextRunAt)
+		assert.Equal(t, "", runResult.ScheduleType)
+
+		nextRunAt, scheduleType := resolveNextTaskRun(app, ctx, "t_early_stop", content, runResult)
+		assert.NotNil(t, nextRunAt)
+		assert.Equal(t, "single", scheduleType)
+	})
+
+	t.Run("Preserves schedule when earlier statement fails before SCHEDULE", func(t *testing.T) {
+		content := `
+			SET VARIABLE freq = INTERVAL '1 hour';
+			SELECT * FROM nonexistent_table_before_schedule;
+			SELECT getvariable('freq')::SCHEDULE;
+		`
+		runResult, err := RunTask(app, ctx, content)
+		assert.NoError(t, err)
+		assert.False(t, runResult.Success)
+		assert.Equal(t, int64(0), runResult.NextRunAt)
+		assert.Equal(t, "", runResult.ScheduleType)
+
+		nextRunAt, scheduleType := resolveNextTaskRun(app, ctx, "t_early_fail", content, runResult)
+		assert.NotNil(t, nextRunAt)
+		assert.Equal(t, "single", scheduleType)
+	})
+
+	t.Run("Respects NULL::SCHEDULE when schedule query ran", func(t *testing.T) {
+		content := `
+			SELECT NULL::SCHEDULE;
+			SELECT 1;
+		`
+		runResult, err := RunTask(app, ctx, content)
+		assert.NoError(t, err)
+		assert.True(t, runResult.Success)
+		assert.Equal(t, int64(0), runResult.NextRunAt)
+		assert.Equal(t, "single", runResult.ScheduleType)
+
+		nextRunAt, scheduleType := resolveNextTaskRun(app, ctx, "t_null_sched", content, runResult)
+		assert.Nil(t, nextRunAt)
+		assert.Equal(t, "single", scheduleType)
+	})
+
+	t.Run("Preserves init schedule type", func(t *testing.T) {
+		content := `SELECT 'init'::SCHEDULE; SELECT 1;`
+		runResult, err := RunTask(app, ctx, content)
+		assert.NoError(t, err)
+		assert.True(t, runResult.Success)
+
+		nextRunAt, scheduleType := resolveNextTaskRun(app, ctx, "t_init", content, runResult)
+		assert.Nil(t, nextRunAt)
+		assert.Equal(t, "init", scheduleType)
+	})
+
+	t.Run("Returns nil for unscheduled task", func(t *testing.T) {
+		content := `SELECT 1;`
+		runResult, err := RunTask(app, ctx, content)
+		assert.NoError(t, err)
+		assert.True(t, runResult.Success)
+
+		nextRunAt, scheduleType := resolveNextTaskRun(app, ctx, "t_unsched", content, runResult)
+		assert.Nil(t, nextRunAt)
+		assert.Equal(t, "single", scheduleType)
+	})
 }
 
 func TestScheduleExistingInitTasks(t *testing.T) {
@@ -497,5 +761,39 @@ func TestRemoveTaskSchedule(t *testing.T) {
 		err = app.DuckDB.Get(&exists, "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'should_not_run_on_restart'")
 		assert.NoError(t, err)
 		assert.Equal(t, 0, exists)
+	})
+}
+
+func TestGetNextTaskRunWithColumnNameScheduleAndSetupReplay(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SET VARIABLE and CREATE TEMP TABLE replay across failing earlier candidate with NoTypeTagSyntax", func(t *testing.T) {
+		app, cleanup := setupTestApp(t)
+		defer cleanup()
+		app.NoTypeTagSyntax = true
+
+		content := `
+			SET VARIABLE sched_interval = INTERVAL '10 minutes';
+			CREATE TEMP TABLE sched_cfg AS SELECT getvariable('sched_interval') AS iv;
+			SELECT * FROM nonexistent_schedule_probe;
+			SELECT iv AS "#schedule" FROM sched_cfg;
+		`
+		nextRun, schedType, err := getNextTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.Equal(t, "single", schedType)
+		if assert.NotNil(t, nextRun) {
+			delta := time.Until(*nextRun)
+			assert.Greater(t, delta, 9*time.Minute)
+			assert.Less(t, delta, 11*time.Minute)
+		}
+	})
+
+	t.Run("Multi-row #schedule query is rejected cleanly", func(t *testing.T) {
+		app, cleanup := setupTestApp(t)
+		defer cleanup()
+
+		content := `SELECT INTERVAL '5 minutes' AS "#schedule" FROM range(2);`
+		_, _, err := getNextTaskRun(app, ctx, content)
+		assert.ErrorContains(t, err, "invalid #schedule query")
 	})
 }

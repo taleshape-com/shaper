@@ -393,7 +393,7 @@ const renderCellContent = (
     return (
       <div
         className={cx(
-          "rounded px-1.5 py-1 font-medium flex flex-nowrap items-center justify-center text-ctexti bg-cbgi dark:text-dtexti dark:bg-dbgi opacity-55",
+          "rounded-sm px-1.5 py-1 font-medium flex flex-nowrap items-center justify-center text-ctexti bg-cbgi dark:text-dtexti dark:bg-dbgi opacity-55",
           isSmall ? "text-xs" : "text-sm",
           isPivoted ? "inline-flex w-fit -my-0.5" : "ml-2 -my-1 max-w-28 ml-auto",
         )}

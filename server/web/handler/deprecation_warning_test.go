@@ -18,7 +18,7 @@ import (
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/jmoiron/sqlx"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -155,8 +155,7 @@ func TestGetDashboardHidesUsesLegacySyntaxOnScopedTokens(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboards/dash-legacy", nil)
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
-		c.SetParamNames("id")
-		c.SetParamValues("dash-legacy")
+		c.SetPathValues(echo.PathValues{{Name: "id", Value: "dash-legacy"}})
 		c.Set("user", jwt.NewWithClaims(jwt.SigningMethodHS256, claims))
 		require.NoError(t, GetDashboard(app)(c))
 		require.Equal(t, http.StatusOK, rec.Code)

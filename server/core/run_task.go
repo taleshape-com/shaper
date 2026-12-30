@@ -34,11 +34,7 @@ type TaskResult struct {
 	Queries          []TaskQueryResult `json:"queries"`
 }
 
-func getScheduleColumn(app *App, columns []*sql.ColumnType, rows Rows) ([]parsedColumn, string, bool, error) {
-	parsedCols, err := parseTaskColumns(columns, app.allowTypeTagSyntax())
-	if err != nil {
-		return nil, "", false, err
-	}
+func validateScheduleColumn(parsedCols []parsedColumn, rows Rows) ([]parsedColumn, string, bool, error) {
 	scheduleType := "single"
 	col, _ := findParsedColumnByTag(parsedCols, "SCHEDULE")
 	if col == nil {
@@ -58,6 +54,14 @@ func getScheduleColumn(app *App, columns []*sql.ColumnType, rows Rows) ([]parsed
 		return nil, "", false, err
 	}
 	return parsedCols, scheduleType, true, nil
+}
+
+func getScheduleColumn(app *App, columns []*sql.ColumnType, rows Rows) ([]parsedColumn, string, bool, error) {
+	parsedCols, err := parseTaskColumns(columns, app.allowTypeTagSyntax())
+	if err != nil {
+		return nil, "", false, err
+	}
+	return validateScheduleColumn(parsedCols, rows)
 }
 
 func needsNoTransaction(sql string) bool {

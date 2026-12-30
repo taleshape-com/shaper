@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -62,15 +63,105 @@ func GetInitTasks(app *App, ctx context.Context) ([]InitTask, error) {
 	return tasks, err
 }
 
+// Session-local setup statements that may precede a SCHEDULE query without
+// causing persistent database side effects when evaluating the next run time.
+var scheduleSetupSQLStatements = [][]string{
+	{"USE"},
+	{"SET", "VARIABLE"},
+	{"RESET", "VARIABLE"},
+	{"CREATE", "TEMPORARY", "TABLE"},
+	{"CREATE", "TEMPORARY", "VIEW"},
+	{"CREATE", "TEMP", "TABLE"},
+	{"CREATE", "TEMP", "VIEW"},
+	{"CREATE", "OR", "REPLACE", "TEMPORARY", "TABLE"},
+	{"CREATE", "OR", "REPLACE", "TEMPORARY", "VIEW"},
+	{"CREATE", "OR", "REPLACE", "TEMP", "TABLE"},
+	{"CREATE", "OR", "REPLACE", "TEMP", "VIEW"},
+	{"CREATE", "TEMP", "MACRO"},
+	{"CREATE", "TEMP", "FUNCTION"},
+	{"CREATE", "TEMPORARY", "MACRO"},
+	{"CREATE", "TEMPORARY", "FUNCTION"},
+	{"CREATE", "OR", "REPLACE", "TEMP", "MACRO"},
+	{"CREATE", "OR", "REPLACE", "TEMP", "FUNCTION"},
+	{"CREATE", "OR", "REPLACE", "TEMPORARY", "MACRO"},
+	{"CREATE", "OR", "REPLACE", "TEMPORARY", "FUNCTION"},
+}
+
+func isScheduleSetupStatement(sqlString string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	for _, stmt := range scheduleSetupSQLStatements {
+		if matchesPrefix(upper, stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractSetVariableName extracts the variable name from a SET VARIABLE statement,
+// supporting both unquoted and double-quoted identifiers.
+func extractSetVariableName(sqlString string) (string, bool) {
+	trimmed := strings.TrimSpace(sqlString)
+	upper := strings.ToUpper(trimmed)
+	if !matchesPrefix(upper, []string{"SET", "VARIABLE"}) {
+		return "", false
+	}
+	rest := strings.TrimSpace(trimmed[len("SET"):])
+	rest = strings.TrimSpace(rest[len("VARIABLE"):])
+	name, _, err := readToken(rest)
+	if err != nil || name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+func isScheduleQueryStart(sqlString string) bool {
+	cur := strings.TrimSpace(sqlString)
+	for cur != "" {
+		unwrapped, ok := unwrapLeadingParens(cur, false)
+		if !ok {
+			return false
+		}
+		cur = strings.TrimSpace(unwrapped)
+		if matchesPrefix(cur, []string{"SELECT"}) ||
+			matchesPrefix(cur, []string{"FROM"}) ||
+			matchesPrefix(cur, []string{"VALUES"}) {
+			return true
+		}
+		if matchesPrefix(cur, []string{"WITH"}) {
+			remaining, _, err := splitWithStatement(cur)
+			if err != nil {
+				return false
+			}
+			cur = strings.TrimSpace(remaining)
+			continue
+		}
+		return false
+	}
+	return false
+}
+
 func isScheduleQueryCandidate(sqlString string) bool {
 	trimmed := strings.TrimSpace(sqlString)
 	if !strings.Contains(strings.ToUpper(trimmed), "SCHEDULE") {
 		return false
 	}
-	return matchesPrefix(trimmed, []string{"SELECT"}) ||
-		matchesPrefix(trimmed, []string{"WITH"}) ||
-		matchesPrefix(trimmed, []string{"FROM"}) ||
-		strings.HasPrefix(trimmed, "(")
+	if isTransactionControlStatement(trimmed) {
+		return false
+	}
+	return isScheduleQueryStart(trimmed)
+}
+
+func execTxStatement(ctx context.Context, tx *sqlx.Tx, sqlString string) error {
+	// Use QueryxContext consistently with executeTaskOnDB (tasks intentionally
+	// execute validated user-authored DuckDB SQL).
+	rows, err := tx.QueryxContext(ctx, sqlString)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+	}
+	return rows.Err()
 }
 
 func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, string, error) {
@@ -83,14 +174,14 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		return nil, "", fmt.Errorf("no SQL queries found in task content")
 	}
 
-	var candidateSQLs []string
-	for _, sqlString := range sqls {
+	lastCandidateIdx := -1
+	for i, sqlString := range sqls {
 		if isScheduleQueryCandidate(sqlString) {
-			candidateSQLs = append(candidateSQLs, strings.TrimSpace(sqlString))
+			lastCandidateIdx = i
 		}
 	}
 
-	if len(candidateSQLs) == 0 {
+	if lastCandidateIdx == -1 {
 		return nil, "single", nil
 	}
 
@@ -106,39 +197,201 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 	defer conn.Close()
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
-	for _, sqlString := range candidateSQLs {
+
+	var appliedSetups []string
+	definedVars := make(map[string]bool)
+	usedSchemaSwitch := false
+
+	var tx *sqlx.Tx
+	startTx := func() error {
+		var err error
+		tx, err = conn.BeginTxx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("failed to begin transaction: %w", err)
+		}
+		if varPrefix != "" {
+			if _, err := tx.ExecContext(ctx, varPrefix); err != nil {
+				_ = tx.Rollback()
+				tx = nil
+				return fmt.Errorf("failed to initialize session: %w", err)
+			}
+		}
+		return nil
+	}
+	recoverTx := func() error {
+		if tx != nil {
+			_ = tx.Rollback()
+			tx = nil
+		}
+		if err := startTx(); err != nil {
+			return err
+		}
+		for _, setupSQL := range appliedSetups {
+			setupCtx, setupCancel := withQueryTimeout(ctx, app.queryTimeout())
+			err := execTxStatement(setupCtx, tx, setupSQL)
+			err = wrapQueryTimeoutErr(setupCtx, ctx, err)
+			setupCancel()
+			if err != nil {
+				return fmt.Errorf("failed to replay setup statement during schedule detection: %w", err)
+			}
+		}
+		return nil
+	}
+
+	if err := startTx(); err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+		// Use a fresh context for session cleanup so pooled connections are reset
+		// even if the caller's ctx was cancelled or timed out.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for varName := range definedVars {
+			_, _ = conn.ExecContext(cleanupCtx, fmt.Sprintf(`RESET VARIABLE "%s";`, util.EscapeSQLIdentifier(varName)))
+		}
+		if usedSchemaSwitch {
+			if varPrefix != "" {
+				_, _ = conn.ExecContext(cleanupCtx, varPrefix)
+			} else {
+				_, _ = conn.ExecContext(cleanupCtx, "RESET search_path;")
+			}
+		}
+	}()
+
+	evalSQLs := sqls[:lastCandidateIdx+1]
+	var lastCandidateErr error
+	for i, sqlString := range evalSQLs {
+		sqlString = strings.TrimSpace(sqlString)
+		if sqlString == "" {
+			continue
+		}
+
+		isSetup := isScheduleSetupStatement(sqlString)
+		isCandidate := isScheduleQueryCandidate(sqlString)
+		if !isSetup && !isCandidate {
+			continue
+		}
+
 		if err := ValidateTaskStatement(app, sqlString); err != nil {
 			return nil, "", err
 		}
-		queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
-		rows, err := conn.QueryxContext(queryCtx, varPrefix+sqlString)
-		if err != nil {
-			cancel()
-			if app != nil && app.Logger != nil {
-				app.Logger.WithGroup("tasks").Debug("Skipping schedule candidate query due to execution error", slog.Any("error", err))
+
+		if isSetup {
+			setupCtx, setupCancel := withQueryTimeout(ctx, app.queryTimeout())
+			err := execTxStatement(setupCtx, tx, sqlString)
+			err = wrapQueryTimeoutErr(setupCtx, ctx, err)
+			setupCancel()
+			if err != nil {
+				if app.Logger != nil {
+					app.Logger.WithGroup("tasks").Debug("Setup statement failed during schedule detection", slog.Any("error", err))
+				}
+				if i < len(evalSQLs)-1 {
+					if recErr := recoverTx(); recErr != nil {
+						return nil, "", recErr
+					}
+				}
+			} else {
+				appliedSetups = append(appliedSetups, sqlString)
+				if varName, ok := extractSetVariableName(sqlString); ok {
+					definedVars[varName] = true
+				}
+				if matchesPrefix(sqlString, []string{"USE"}) {
+					usedSchemaSwitch = true
+				}
 			}
 			continue
 		}
+
+		queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
+		rows, err := tx.QueryxContext(queryCtx, sqlString)
+		if err != nil {
+			lastCandidateErr = wrapQueryTimeoutErr(queryCtx, ctx, err)
+			cancel()
+			if i < len(evalSQLs)-1 {
+				if recErr := recoverTx(); recErr != nil {
+					return nil, "", recErr
+				}
+			}
+			continue
+		}
+
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
+			_ = rows.Close()
+			lastCandidateErr = wrapQueryTimeoutErr(queryCtx, ctx, err)
+			cancel()
+			if i < len(evalSQLs)-1 {
+				if recErr := recoverTx(); recErr != nil {
+					return nil, "", recErr
+				}
+			}
+			continue
+		}
+
+		// Skip scanning rows unless the query actually returns a single schedule column.
+		parsedCols, parseErr := parseTaskColumns(colTypes, app.allowTypeTagSyntax())
+		if parseErr != nil {
+			_ = rows.Close()
+			cancel()
+			return nil, "", parseErr
+		}
+		schedCol, _ := findParsedColumnByTag(parsedCols, "SCHEDULE")
+		if schedCol == nil {
+			schedCol, _ = findParsedColumnByTag(parsedCols, "SCHEDULE_ALL")
+		}
+		if schedCol == nil {
 			_ = rows.Close()
 			cancel()
 			continue
 		}
-		// A schedule query must return at most 1 row; scan at most 2 rows so we
-		// can detect multi-row queries without buffering large tables in memory.
+		if len(parsedCols) != 1 {
+			_ = rows.Close()
+			cancel()
+			if schedCol.FromColName {
+				return nil, "", fmt.Errorf("invalid #schedule query: must return a single column and at most one row")
+			}
+			continue
+		}
+
+		// Only at most 1 row is valid for a SCHEDULE query; cap scanning at 2 rows.
 		result := [][]any{}
+		var scanErr error
 		for len(result) < 2 && rows.Next() {
 			row, err := rows.SliceScan()
 			if err != nil {
+				scanErr = err
 				break
 			}
 			result = append(result, row)
 		}
+		rowsErr := rows.Err()
 		_ = rows.Close()
+		if scanErr != nil {
+			lastCandidateErr = wrapQueryTimeoutErr(queryCtx, ctx, scanErr)
+			cancel()
+			if i < len(evalSQLs)-1 {
+				if recErr := recoverTx(); recErr != nil {
+					return nil, "", recErr
+				}
+			}
+			continue
+		}
+		if rowsErr != nil {
+			lastCandidateErr = wrapQueryTimeoutErr(queryCtx, ctx, rowsErr)
+			cancel()
+			if i < len(evalSQLs)-1 {
+				if recErr := recoverTx(); recErr != nil {
+					return nil, "", recErr
+				}
+			}
+			continue
+		}
 		cancel()
 
-		schedCols, scheduleType, isSchedule, schedErr := getScheduleColumn(app, colTypes, result)
+		schedCols, scheduleType, isSchedule, schedErr := validateScheduleColumn(parsedCols, result)
 		if schedErr != nil {
 			return nil, "", schedErr
 		}
@@ -158,7 +411,40 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		}
 	}
 
+	if lastCandidateErr != nil {
+		return nil, "single", fmt.Errorf("failed to evaluate schedule query: %w", lastCandidateErr)
+	}
+
 	return nil, "single", nil
+}
+
+func resolveNextTaskRun(app *App, ctx context.Context, taskID string, content string, runResult TaskResult) (*time.Time, string) {
+	if runResult.ScheduleType != "" {
+		if runResult.NextRunAt == -1 {
+			return nil, "init"
+		}
+		if runResult.NextRunAt > 0 {
+			t := time.UnixMilli(runResult.NextRunAt)
+			return &t, runResult.ScheduleType
+		}
+		// Schedule query ran and returned NULL / no next run
+		return nil, runResult.ScheduleType
+	}
+
+	// Schedule query was not reached during execution (e.g. an earlier statement
+	// failed or returned false for early termination). Fall back to evaluating
+	// the schedule query so the task does not lose its schedule.
+	nextRunAt, scheduleType, err := getNextTaskRun(app, ctx, content)
+	if err != nil {
+		if app.Logger != nil {
+			app.Logger.WithGroup("tasks").Error("Error getting next task run after task execution", slog.String("task", taskID), slog.Any("error", err))
+		}
+		return nil, "single"
+	}
+	if scheduleType == "" {
+		scheduleType = "single"
+	}
+	return nextRunAt, scheduleType
 }
 
 func scheduleAndTrackNextTaskRun(app *App, ctx context.Context, taskID string, content string) {
@@ -297,24 +583,18 @@ func (app *App) HandleTask(msg jetstream.Msg) {
 		app.Logger.WithGroup("tasks").Error("Error acking message", slog.Any("error", err))
 		return
 	}
-	var nextRunAt *time.Time
-	scheduleType := runResult.ScheduleType
-	if scheduleType == "" {
-		scheduleType = "single"
-	}
-	if runResult.NextRunAt == -1 {
-		scheduleType = "init"
-	} else if runResult.NextRunAt > 0 {
-		t := time.UnixMilli(runResult.NextRunAt)
-		nextRunAt = &t
-	}
+	nextRunAt, scheduleType := resolveNextTaskRun(app, ctx, taskID, task.Content, runResult)
 	var totalDuration time.Duration
 	for _, queryResult := range runResult.Queries {
 		totalDuration += time.Duration(queryResult.Duration) * time.Millisecond
 	}
+	startedAt := time.UnixMilli(runResult.StartedAt)
+	if runResult.StartedAt == 0 {
+		startedAt = time.Now()
+	}
 	err = publishTaskRunResult(app, ctx, msgID, TaskResultPayload{
 		TaskID:        taskID,
-		StartedAt:     time.UnixMilli(runResult.StartedAt),
+		StartedAt:     startedAt,
 		Success:       runResult.Success,
 		TotalDuration: totalDuration,
 		NextRunAt:     nextRunAt,
@@ -338,26 +618,19 @@ func runAll(app *App, taskID string, runTime time.Time) {
 	runResult, err := RunTask(app, ctx, task.Content)
 	if err != nil {
 		app.Logger.WithGroup("tasks").Error("Error running task", slog.String("task", taskID), slog.Any("error", err))
-		return
 	}
-	var nextRunAt *time.Time
-	scheduleType := runResult.ScheduleType
-	if scheduleType == "" {
-		scheduleType = "single"
-	}
-	if runResult.NextRunAt == -1 {
-		scheduleType = "init"
-	} else if runResult.NextRunAt > 0 {
-		t := time.UnixMilli(runResult.NextRunAt)
-		nextRunAt = &t
-	}
+	nextRunAt, scheduleType := resolveNextTaskRun(app, ctx, taskID, task.Content, runResult)
 	var totalDuration time.Duration
 	for _, queryResult := range runResult.Queries {
 		totalDuration += time.Duration(queryResult.Duration) * time.Millisecond
 	}
+	startedAt := time.UnixMilli(runResult.StartedAt)
+	if runResult.StartedAt == 0 {
+		startedAt = time.Now()
+	}
 	err = publishTaskRunResult(app, ctx, msgID, TaskResultPayload{
 		TaskID:        taskID,
-		StartedAt:     time.UnixMilli(runResult.StartedAt),
+		StartedAt:     startedAt,
 		Success:       runResult.Success,
 		TotalDuration: totalDuration,
 		NextRunAt:     nextRunAt,
@@ -539,9 +812,10 @@ func ManualTaskRun(app *App, ctx context.Context, content string) (TaskResult, e
 	}
 	_, scheduleType, err := getNextTaskRun(app, ctx, content)
 	if err != nil {
-		return TaskResult{}, fmt.Errorf("failed to get next task run: %w", err)
-	}
-	if scheduleType == "all" || scheduleType == "init" {
+		if app.Logger != nil {
+			app.Logger.WithGroup("tasks").Warn("Error getting next task run before manual execution", slog.Any("error", err))
+		}
+	} else if scheduleType == "all" || scheduleType == "init" {
 		broadcastManualTask(app, content)
 	}
 	return RunTask(app, ctx, content)

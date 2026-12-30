@@ -72,8 +72,13 @@ func restoreSQLiteSnapshot(ctx context.Context, localPath string, config Config)
 	startTime := time.Now()
 	config.Logger.Info("Downloading SQLite snapshot", slog.String("snapshot", latestSnapshot))
 
-	// Create temporary file for safe restore
-	tempFile := filepath.Join(os.TempDir(), fmt.Sprintf("shaper-sqlite-restore-%s.db", cuid2.Generate()))
+	// Create temporary file in the same directory as localPath so os.Rename
+	// stays on the same filesystem/drive (required on Windows and cross-mount Linux).
+	targetDir := filepath.Dir(localPath)
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create SQLite directory: %w", err)
+	}
+	tempFile := filepath.Join(targetDir, fmt.Sprintf(".shaper-sqlite-restore-%s.db.tmp", cuid2.Generate()))
 	defer os.Remove(tempFile) // Cleanup temp file on exit
 
 	// Download snapshot from S3
@@ -83,8 +88,8 @@ func restoreSQLiteSnapshot(ctx context.Context, localPath string, config Config)
 	}
 	defer obj.Close()
 
-	// Create temporary file
-	file, err := os.Create(tempFile)
+	// Create temporary file exclusively with owner-only permissions
+	file, err := os.OpenFile(tempFile, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to create temporary SQLite file: %w", err)
 	}
@@ -96,8 +101,10 @@ func restoreSQLiteSnapshot(ctx context.Context, localPath string, config Config)
 		return fmt.Errorf("failed to write SQLite snapshot to temp file: %w", err)
 	}
 
-	// Close the file before moving
-	file.Close()
+	// Close the file before moving (required on Windows)
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close temporary SQLite file: %w", err)
+	}
 
 	// Atomically move temp file to final location
 	err = os.Rename(tempFile, localPath)
@@ -134,15 +141,32 @@ func restoreDuckDBSnapshot(ctx context.Context, duckdbPath string, config Config
 	startTime := time.Now()
 	config.Logger.Info("Restoring DuckDB snapshot", slog.String("snapshot", latestSnapshot))
 
-	// Create temporary DuckDB file for safe restore
-	tempFile := filepath.Join(os.TempDir(), fmt.Sprintf("shaper-duckdb-restore-%s.db", cuid2.Generate()))
+	// Create temporary DuckDB file in the same directory as duckdbPath so os.Rename
+	// stays on the same filesystem/drive (required on Windows and cross-mount Linux).
+	targetDir := filepath.Dir(duckdbPath)
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create DuckDB directory: %w", err)
+	}
+	tempFile := filepath.Join(targetDir, fmt.Sprintf(".shaper-duckdb-restore-%s.db.tmp", cuid2.Generate()))
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tempFile)
+			_ = os.Remove(tempFile + ".wal")
+		}
+	}()
 
 	// Connect to temporary DuckDB database
 	tempDB, err := sqlx.Connect("duckdb", tempFile)
 	if err != nil {
-		os.Remove(tempFile)
 		return fmt.Errorf("failed to connect to temporary DuckDB: %w", err)
 	}
+	tempDBClosed := false
+	defer func() {
+		if !tempDBClosed {
+			_ = tempDB.Close()
+		}
+	}()
 
 	if config.DuckDBExtDir != "" {
 		_, err := tempDB.Exec("SET extension_directory = ?", config.DuckDBExtDir)
@@ -177,20 +201,7 @@ func restoreDuckDBSnapshot(ctx context.Context, duckdbPath string, config Config
 			return fmt.Errorf("failed to prepare init-sql: %w", err)
 		}
 		if sql != "" {
-			conn, err := tempDB.Conn(ctx)
-			if err != nil {
-				return fmt.Errorf("failed to get connection for init-sql: %w", err)
-			}
-			defer conn.Close()
-
-			getenv := &util.GetEnvFunc{}
-			getenv.Enable()
-			if err := duckdb.RegisterScalarUDF(conn, "getenv", getenv); err != nil {
-				return fmt.Errorf("failed to register getenv UDF: %w", err)
-			}
-			_, err = conn.ExecContext(ctx, sql)
-			getenv.Disable()
-			if err != nil {
+			if err := execRestoreInitSQL(ctx, tempDB, sql); err != nil {
 				return fmt.Errorf("failed to execute init-sql: %w", err)
 			}
 		}
@@ -207,20 +218,7 @@ func restoreDuckDBSnapshot(ctx context.Context, duckdbPath string, config Config
 				return fmt.Errorf("failed to prepare init-sql-file: %w", err)
 			}
 			if len(sql) != 0 {
-				conn, err := tempDB.Conn(ctx)
-				if err != nil {
-					return fmt.Errorf("failed to get connection for init-sql-file: %w", err)
-				}
-				defer conn.Close()
-
-				getenv := &util.GetEnvFunc{}
-				getenv.Enable()
-				if err := duckdb.RegisterScalarUDF(conn, "getenv", getenv); err != nil {
-					return fmt.Errorf("failed to register getenv UDF: %w", err)
-				}
-				_, err = conn.ExecContext(ctx, sql)
-				getenv.Disable()
-				if err != nil {
+				if err := execRestoreInitSQL(ctx, tempDB, sql); err != nil {
 					return fmt.Errorf("failed to execute init-sql-file: %w", err)
 				}
 			}
@@ -238,19 +236,21 @@ func restoreDuckDBSnapshot(ctx context.Context, duckdbPath string, config Config
 	importSQL := fmt.Sprintf("IMPORT DATABASE '%s'; CHECKPOINT;", s3Path)
 	_, err = tempDB.ExecContext(ctx, importSQL)
 	if err != nil {
-		tempDB.Close()
-		os.Remove(tempFile)
 		return fmt.Errorf("failed to import DuckDB from S3: %w", err)
 	}
 
-	// Close the temporary database connection
-	tempDB.Close()
+	// Close the temporary database connection before moving (required on Windows)
+	tempDBClosed = true
+	if err := tempDB.Close(); err != nil {
+		return fmt.Errorf("failed to close temporary DuckDB: %w", err)
+	}
 
 	// Atomically move temp file to final location
 	err = os.Rename(tempFile, duckdbPath)
 	if err != nil {
 		return fmt.Errorf("failed to move DuckDB snapshot to final location: %w", err)
 	}
+	renamed = true
 
 	duration := time.Since(startTime)
 	config.Logger.Info("DuckDB snapshot restored successfully", slog.String("snapshot", latestSnapshot), slog.Duration("duration", duration))
@@ -342,4 +342,23 @@ func prepSQL(sql string, logger *slog.Logger) (string, error) {
 		logger.Warn("Using environment variables in init-sql via $VAR or ${VAR} is deprecated. Use the getenv() SQL function instead.")
 	}
 	return expanded, nil
+}
+
+// execRestoreInitSQL runs init SQL on a scoped connection and closes it before returning
+// so the DuckDB file handle is released before tempDB.Close() and os.Rename() on Windows.
+func execRestoreInitSQL(ctx context.Context, db *sqlx.DB, sql string) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get connection: %w", err)
+	}
+	defer conn.Close()
+
+	getenv := &util.GetEnvFunc{}
+	getenv.Enable()
+	defer getenv.Disable()
+	if err := duckdb.RegisterScalarUDF(conn, "getenv", getenv); err != nil {
+		return fmt.Errorf("failed to register getenv UDF: %w", err)
+	}
+	_, err = conn.ExecContext(ctx, sql)
+	return err
 }

@@ -3,11 +3,8 @@
 import "./index.css";
 import ReactDOM from "react-dom/client";
 import { EmbedComponent, type EmbedProps } from "./components/Embed";
-import { RemoveScroll } from "react-remove-scroll/UI";
 import { waitForChartFonts } from "./lib/chartUtils";
 import "./lib/globals";
-
-(RemoveScroll.defaultProps ?? {}).enabled = false;
 
 // Function to auto-detect base URL from document.currentScript or matching script tags
 function getScriptBaseUrl (): string {
