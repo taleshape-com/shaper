@@ -336,6 +336,17 @@ func DownloadRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Durat
 	})
 }
 
+// ThumbnailRateLimiter returns an Echo middleware that rate limits public dashboard thumbnail screenshot requests per client IP.
+// By default, it allows up to 30 requests per minute with a burst of 30 requests.
+func ThumbnailRateLimiter() echo.MiddlewareFunc {
+	return ThumbnailRateLimiterWithConfig(30.0/60.0, 30, 3*time.Minute)
+}
+
+// ThumbnailRateLimiterWithConfig returns a thumbnail rate limiting middleware with custom rate limit settings.
+func ThumbnailRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
+	return createRateLimiter(r, burst, expiresIn, "Too many thumbnail requests, please try again later")
+}
+
 // ValidateRateLimiter returns an Echo middleware that rate limits /api/validate requests
 // per authenticated actor (or client IP) to mitigate side-channel probing.
 // By default, it allows 300 requests per minute (5 req/s) with a burst of 500 requests
@@ -373,7 +384,7 @@ func skipRateLimitForDataReaders(app *core.App, limiter echo.MiddlewareFunc) ech
 	}
 }
 
-func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, customCSS any, favicon string, internalUrl string, pdfDateFormat string) {
+func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, customCSS any, favicon string, internalUrl string, pdfDateFormat string) func() {
 	jwtMiddleware := echojwt.WithConfig(echojwt.Config{
 		TokenLookup: "header:Authorization",
 		// Custom token parsing to handle with and without bearer prefix to support outdated shaper cli clients that don't send bearer prefix
@@ -451,10 +462,14 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	inviteLimiter := InviteRateLimiter()
 	downloadLimiter := DownloadRateLimiter()
+	thumbnailLimiter := ThumbnailRateLimiter()
 	validateLimiter := ValidateRateLimiter()
 	publicAuthLimiter := PublicAuthRateLimiterStore()
 	loginLimiter := LoginRateLimiter()
 	loginAccountLimiter := LoginAccountRateLimiterStore()
+
+	cssStore := resolveCustomCSSStore(customCSS, modTime)
+	thumbnailCache := NewThumbnailCache(app, cssStore, internalUrl)
 
 	// API routes - no caching
 	e.GET("/api/system/config", handler.GetSystemConfig(app))
@@ -482,6 +497,8 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	}
 	e.GET("/api/apps", handler.ListApps(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployValidate))
 	e.GET("/api/public/:id/status", handler.GetDashboardStatus(app))
+	e.GET("/api/public/:id/thumbnail.png", thumbnailCache.Handler(), thumbnailLimiter)
+	e.HEAD("/api/public/:id/thumbnail.png", thumbnailCache.Handler(), thumbnailLimiter)
 	apiWithAuth.GET("/version", handler.GetVersion(app))
 	if app.SSOLoginURL == "" {
 		apiWithAuth.POST("/logout", handler.Logout(app))
@@ -543,9 +560,9 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		MustRevalidate: true,
 	})
 
-	e.GET("/embed/custom.css", serveCustomCSS(customCSS, modTime), revalidateCache)
+	e.GET("/embed/custom.css", serveCustomCSS(cssStore, modTime), revalidateCache)
 	e.GET("/embed/*", serveEmbedJS(frontendFS, modTime), revalidateCache)
-	e.GET("/view/:id", serveViewHTML(app, frontendFS, modTime), revalidateCache)
+	e.GET("/view/:id", serveViewHTML(app, frontendFS, modTime, cssStore, thumbnailCache), revalidateCache)
 	e.GET("/_internal/pdfview/:id", servePdfViewHTML(frontendFS, modTime), revalidateCache)
 
 	// Icon - moderate caching
@@ -565,6 +582,8 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	// Index HTML - light caching with revalidation
 	e.GET("/*", indexHTMLWithCache(frontendFS, modTime, app.BasePath, favicon))
+
+	return thumbnailCache.Close
 }
 
 func jwtOrAPIKeyMiddleware(app *core.App, jwtMiddleware echo.MiddlewareFunc, setActorMid echo.MiddlewareFunc, keyAuthMiddleware echo.MiddlewareFunc, apiKeyActorMid echo.MiddlewareFunc) echo.MiddlewareFunc {

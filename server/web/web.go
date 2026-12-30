@@ -42,6 +42,21 @@ func newEcho(
 	pdfDateFormat,
 	corsDomains string,
 ) *echo.Echo {
+	e, _ := newEchoWithCleanup(addr, app, frontendFS, modTime, customCSS, favicon, tlsDomain, pdfDateFormat, corsDomains)
+	return e
+}
+
+func newEchoWithCleanup(
+	addr string,
+	app *core.App,
+	frontendFS fs.FS,
+	modTime time.Time,
+	customCSS any,
+	favicon,
+	tlsDomain,
+	pdfDateFormat,
+	corsDomains string,
+) (*echo.Echo, func()) {
 	logger := app.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -109,9 +124,9 @@ func newEcho(
 	}
 
 	// Routes
-	routes(e, app, frontendFS, modTime, customCSS, favicon, getInternalUrl(addr, tlsDomain), pdfDateFormat)
+	cleanup := routes(e, app, frontendFS, modTime, customCSS, favicon, getInternalUrl(addr, tlsDomain), pdfDateFormat)
 
-	return e
+	return e, cleanup
 }
 
 // newHTTPSRedirectHandler returns an http.Handler for port 80 in AutoTLS mode that only
@@ -153,7 +168,7 @@ func Start(
 	if logger == nil {
 		logger = slog.Default()
 	}
-	e := newEcho(addr, app, frontendFS, modTime, customCSS, favicon, tlsDomain, pdfDateFormat, corsDomains)
+	e, cleanup := newEchoWithCleanup(addr, app, frontendFS, modTime, customCSS, favicon, tlsDomain, pdfDateFormat, corsDomains)
 	errorLog := slog.NewLogLogger(e.Logger.Handler(), slog.LevelError)
 
 	var servers []*http.Server
@@ -244,6 +259,9 @@ func Start(
 	}
 
 	return func(ctx context.Context) error {
+		if cleanup != nil {
+			cleanup()
+		}
 		var wg sync.WaitGroup
 		errs := make([]error, len(servers))
 		for i, srv := range servers {

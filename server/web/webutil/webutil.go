@@ -131,6 +131,15 @@ func ResolveBasePath(c *echo.Context, configuredBasePath string) string {
 	return configuredBasePath
 }
 
+// IsTrustedProxy reports whether the immediate peer IP (r.RemoteAddr) belongs to a
+// trusted loopback or RFC1918/ULA private reverse proxy network.
+func IsTrustedProxy(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return isTrustedProxyRemoteAddr(r.RemoteAddr)
+}
+
 // GetRequestURL reconstructs the full URL, honoring X-Forwarded-* headers only
 // when the immediate peer is a trusted loopback/private reverse proxy.
 func GetRequestURL(r *http.Request) *url.URL {
