@@ -9,9 +9,11 @@ import {
   getChartFont,
   getDisplayFont,
   toSingleLine,
+  CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
+import { useChartExport } from "../../contexts/ChartExportContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column } from "../../lib/types";
 import { formatValue, echartsEncode } from "../../lib/render";
@@ -58,7 +60,10 @@ const PieChart = (props: PieChartProps) => {
   const otherLabel = translate("Other");
   const breakdownLabel = translate("Breakdown");
 
-  const chartOptions = React.useMemo(() => {
+  const buildChartOptions = React.useCallback((
+    chartWidth: number,
+    chartHeight: number,
+  ) => {
     void fontsReadyCount;
     const theme = getThemeColors(isDarkMode, chartId);
     const chartFont = getChartFont(chartId);
@@ -276,8 +281,6 @@ const PieChart = (props: PieChartProps) => {
   }, [
     data,
     isDarkMode,
-    chartWidth,
-    chartHeight,
     label,
     subtitle,
     valueFormatter,
@@ -291,6 +294,18 @@ const PieChart = (props: PieChartProps) => {
     dateFormats,
     fontsReadyCount,
   ]);
+
+  const chartOptions = React.useMemo(
+    () => buildChartOptions(chartWidth, chartHeight),
+    [buildChartOptions, chartWidth, chartHeight],
+  );
+
+  const exportConfig = React.useMemo(() => ({
+    ...CHART_EXPORT_SIZES.compact,
+    buildOption: buildChartOptions,
+  }), [buildChartOptions]);
+
+  useChartExport(chartId, exportConfig);
 
   const handleChartReady = useCallback((chart: ECharts) => {
     chartRef.current = chart;

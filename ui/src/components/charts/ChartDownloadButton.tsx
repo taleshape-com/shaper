@@ -8,6 +8,7 @@ import { downloadChartAsImage } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
 import { translate } from "../../lib/translate";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
+import { ChartExportContext } from "../../contexts/ChartExportContext";
 
 interface ChartDownloadButtonProps {
   chartId: string;
@@ -23,6 +24,7 @@ export const ChartDownloadButton: React.FC<ChartDownloadButtonProps> = ({
   id,
 }) => {
   const { isDarkMode } = React.useContext(DarkModeContext);
+  const { getChartExport } = React.useContext(ChartExportContext);
   const handleDownload = React.useCallback(async () => {
     let chart: ECharts | null = null;
     const chartElement = document.querySelector(`[data-chart-id="${chartId}"]`) as HTMLElement;
@@ -33,11 +35,12 @@ export const ChartDownloadButton: React.FC<ChartDownloadButtonProps> = ({
       }
     }
     if (chart) {
-      await downloadChartAsImage(chart, isDarkMode, chartId, label);
+      const exportConfig = getChartExport(chartId);
+      await downloadChartAsImage(chart, isDarkMode, chartId, label, exportConfig);
       return;
     }
     console.warn(`Could not find chart element with id: ${chartId}`);
-  }, [chartId, label, isDarkMode]);
+  }, [chartId, label, isDarkMode, getChartExport]);
 
   return (
     <div className="absolute inset-0 pointer-events-none print:hidden">

@@ -3,38 +3,55 @@
 package dev
 
 import (
+	"fmt"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
 )
 
-// Credit to: https://gist.github.com/sevkin/9798d67b2cb9d07cb05f89f14ba682f8?permalink_comment_id=5558221#gistcomment-5558221
-// openURL opens the specified URL in the default browser of the user.
-func OpenURL(url string) error {
-	var cmd string
-	var args []string
-
-	switch runtime.GOOS {
-	case "windows":
-		cmd = "rundll32"
-		args = []string{"url.dll,FileProtocolHandler", url}
-	case "darwin":
-		cmd = "open"
-		args = []string{url}
-	default:
-		if isWSL() {
-			cmd = "cmd.exe"
-			args = []string{"/c", "start", url}
-		} else {
-			cmd = "xdg-open"
-			args = []string{url}
-		}
+// OpenURL opens the specified HTTP(S) URL in the default browser of the user.
+func OpenURL(rawURL string) error {
+	if err := validateBrowserURL(rawURL); err != nil {
+		return err
 	}
-	if len(args) > 1 {
-		// args[0] is used for 'start' command argument, to prevent issues with URLs starting with a quote
-		args = append(args[:1], append([]string{""}, args[1:]...)...)
-	}
+	cmd, args := browserCommand(runtime.GOOS, isWSL(), rawURL)
 	return exec.Command(cmd, args...).Start()
+}
+
+func validateBrowserURL(rawURL string) error {
+	if strings.ContainsAny(rawURL, "\x00\r\n") {
+		return fmt.Errorf("invalid browser URL: contains control characters")
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid browser URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported browser URL scheme %q (only http and https are allowed)", parsed.Scheme)
+	}
+	if parsed.Host == "" {
+		return fmt.Errorf("invalid browser URL: missing host")
+	}
+	return nil
+}
+
+func browserCommand(goos string, wsl bool, targetURL string) (string, []string) {
+	switch goos {
+	case "windows":
+		return "rundll32", []string{"url.dll,FileProtocolHandler", targetURL}
+	case "darwin":
+		return "open", []string{targetURL}
+	default:
+		if wsl {
+			// Use rundll32.exe directly instead of cmd.exe /c start so query strings
+			// containing '&' (e.g. dev-login?port=...&state=...) are not interpreted
+			// as shell command separators.
+			return "rundll32.exe", []string{"url.dll,FileProtocolHandler", targetURL}
+		}
+		return "xdg-open", []string{targetURL}
+	}
 }
 
 // isWSL checks if the Go program is running inside Windows Subsystem for Linux

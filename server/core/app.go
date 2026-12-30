@@ -12,6 +12,7 @@ import (
 	"shaper/server/util"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -23,7 +24,12 @@ import (
 const (
 	CONFIG_KEY_JWT_SECRET  = "jwt-secret"
 	CONFIG_KEY_SETUP_CLAIM = "setup-claim"
+	DefaultThumbnailTTL    = 24 * time.Hour
 )
+
+type thumbnailInvalidator struct {
+	fn atomic.Pointer[func(string)]
+}
 
 // TODO: Rename App struct + file to Core to not confuse with apps data type
 type App struct {
@@ -99,6 +105,37 @@ type App struct {
 	DownloadTimeout            time.Duration
 	DownloadMaxRows            int
 	DownloadMaxBytes           int64
+	ThumbnailCacheDir          string
+	ThumbnailTTL               time.Duration
+	thumbnailInvalidator       *thumbnailInvalidator
+}
+
+// SetOnDashboardThumbnailInvalidate registers a thread-safe callback invoked when a dashboard's
+// cached thumbnail screenshot should be invalidated (e.g. deleted or made non-public).
+// On App instances created directly as struct literals (outside core.New), call this during
+// initialization before concurrent state handlers run.
+func (app *App) SetOnDashboardThumbnailInvalidate(fn func(dashboardID string)) {
+	if app == nil {
+		return
+	}
+	if app.thumbnailInvalidator == nil {
+		app.thumbnailInvalidator = &thumbnailInvalidator{}
+	}
+	if fn == nil {
+		app.thumbnailInvalidator.fn.Store(nil)
+		return
+	}
+	app.thumbnailInvalidator.fn.Store(&fn)
+}
+
+// InvalidateDashboardThumbnail invokes the registered thumbnail invalidation callback, if any.
+func (app *App) InvalidateDashboardThumbnail(dashboardID string) {
+	if app == nil || dashboardID == "" || app.thumbnailInvalidator == nil {
+		return
+	}
+	if fnPtr := app.thumbnailInvalidator.fn.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(dashboardID)
+	}
 }
 
 func New(
@@ -367,6 +404,8 @@ func New(
 		NoPgSessionVars:             noPgSessionVars,
 		PgSessionVarsPrefix:         validPgPrefix,
 		AllowedSQLFunctions:         allowedSQLFuncs,
+		ThumbnailTTL:                DefaultThumbnailTTL,
+		thumbnailInvalidator:        &thumbnailInvalidator{},
 	}
 	return app, nil
 }

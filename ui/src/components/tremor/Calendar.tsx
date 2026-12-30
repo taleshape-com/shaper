@@ -310,8 +310,22 @@ const Calendar = ({
   endMonth,
   fromDate,
   toDate,
+  disabled,
   ...props
 }: CalendarProps & { enableYearNavigation?: boolean }) => {
+  // react-day-picker v9 dropped `fromDate`/`toDate`; `startMonth`/`endMonth`
+  // only bound navigation, so disable days outside the range explicitly.
+  const mergedDisabled = React.useMemo(() => {
+    const matchers: Matcher[] = [];
+    if (disabled !== undefined) {
+      if (Array.isArray(disabled)) matchers.push(...disabled);
+      else matchers.push(disabled);
+    }
+    if (fromDate) matchers.push({ before: fromDate });
+    if (toDate) matchers.push({ after: toDate });
+    return matchers.length ? matchers : undefined;
+  }, [disabled, fromDate, toDate]);
+
   const mergedClassNames = React.useMemo(
     () => ({
       months: "flex space-y-0",
@@ -329,7 +343,6 @@ const Calendar = ({
     }),
     [classNames],
   );
-
   return (
     <EnableYearNavigationContext.Provider value={enableYearNavigation}>
       <DayPicker
@@ -340,6 +353,7 @@ const Calendar = ({
         disableNavigation={disableNavigation}
         startMonth={startMonth ?? fromDate}
         endMonth={endMonth ?? toDate}
+        disabled={mergedDisabled}
         showOutsideDays={numberOfMonths === 1}
         hideNavigation
         className={cx(className)}

@@ -11,43 +11,6 @@
     <div id="dashboard-container" class="h-screen"></div>
 
     <script src="/embed/shaper.js"></script>
-
-    <script>
-      function getVarsFromQuery() {
-        const urlParams = new URLSearchParams(window.location.search);
-        const varsParam = urlParams.get('vars');
-        if (!varsParam) {
-          return {};
-        }
-        try {
-          const decodedVars = atob(varsParam);
-          return JSON.parse(decodedVars);
-        } catch (e) {
-          console.warn('Failed to decode vars parameter:', e);
-          return {};
-        }
-      }
-
-      function getJwtFromQuery() {
-        const hashParams = new URLSearchParams(window.location.hash.substring(1));
-        return hashParams.get('jwt') || '';
-      }
-
-      const { pathname } = window.location;
-      const parts = pathname.split("/")
-      const dashboardId = parts[parts.length - (pathname.endsWith("/") ? 2 : 1)];
-
-      const dashboard = shaper.dashboard({
-        baseUrl: "/",
-        renderMode: "pdf",
-        container: document.getElementById("dashboard-container"),
-        dashboardId,
-        vars: getVarsFromQuery(),
-        getJwt: () => getJwtFromQuery(),
-        onTitleChanged(newTitle) {
-          document.title = newTitle;
-        },
-      });
-    </script>
+    <script src="/embed/pdfview.js"></script>
   </body>
 </html>
