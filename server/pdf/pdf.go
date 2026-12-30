@@ -33,7 +33,7 @@ var (
 	PDF_SCALE             = 0.8341
 	BROWSER_WIDTH         = 1020 // Matches print body width in index.css so charts are at correct size for print
 	BROWSER_HEIGHT        = 500  // Limit height so cards use min-height
-	PNG_BROWSER_WIDTH     = 670
+	PNG_BROWSER_WIDTH     = 670  // Headless browser viewport width; actual PNG dimensions come from client-side chart export sizes
 	THUMBNAIL_WIDTH       = 1200 // Standard Open Graph / Twitter summary_large_image width
 	THUMBNAIL_HEIGHT      = 630  // Standard 1.91:1 Open Graph aspect ratio
 )
