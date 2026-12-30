@@ -16,7 +16,7 @@ function compressDir (dir) {
       compressDir(fullPath);
       continue;
     }
-    if (!COMPRESSIBLE_EXTS.has(path.extname(entry.name))) {
+    if (!entry.isFile() || !COMPRESSIBLE_EXTS.has(path.extname(entry.name))) {
       continue;
     }
     const raw = fs.readFileSync(fullPath);

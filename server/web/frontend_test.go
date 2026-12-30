@@ -758,10 +758,25 @@ func TestPrecompressedAssetsAndEmbedJS(t *testing.T) {
 	})
 
 	t.Run("does not expose raw .gz files directly under /assets", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/assets/index-abc.js.gz", nil)
-		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, req)
+		for _, p := range []string{"/assets/index-abc.js.gz", "/assets/index-abc.js.GZ"} {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
 
-		assert.Equal(t, http.StatusNotFound, rec.Code)
+			assert.Equal(t, http.StatusNotFound, rec.Code)
+		}
+	})
+
+	t.Run("rejects malformed or out-of-range Accept-Encoding q-values", func(t *testing.T) {
+		for _, hdr := range []string{"gzip;q=+Inf", "gzip;q=NaN", "gzip;q=2", "gzip;q=invalid"} {
+			req := httptest.NewRequest(http.MethodGet, "/assets/index-abc.js", nil)
+			req.Header.Set("Accept-Encoding", hdr)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusOK, rec.Code, "header %q", hdr)
+			assert.Empty(t, rec.Header().Get("Content-Encoding"), "header %q", hdr)
+			assert.Equal(t, assetJS, rec.Body.String(), "header %q", hdr)
+		}
 	})
 }

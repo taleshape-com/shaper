@@ -24,6 +24,7 @@ import (
 	"shaper/server/web/webutil"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v5"
@@ -87,7 +88,7 @@ func acceptsGzip(r *http.Request) bool {
 					}
 				}
 			}
-			return q > 0
+			return q > 0 && q <= 1
 		}
 	}
 	return false
@@ -137,13 +138,47 @@ func openStaticFile(fsys fs.FS, relPath string) (fs.File, fs.FileInfo, bool, err
 	return nil, nil, false, fs.ErrNotExist
 }
 
+// maxDecompressedAssetBytes bounds gunzip output as defense-in-depth against
+// malformed or corrupted embedded .gz payloads.
+const maxDecompressedAssetBytes = 32 * 1024 * 1024
+
 func gunzipFile(f fs.File) ([]byte, error) {
 	gr, err := gzip.NewReader(f)
 	if err != nil {
 		return nil, err
 	}
 	defer gr.Close()
-	return io.ReadAll(gr)
+	data, err := io.ReadAll(io.LimitReader(gr, maxDecompressedAssetBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxDecompressedAssetBytes {
+		return nil, errors.New("decompressed asset exceeds maximum allowed size")
+	}
+	return data, nil
+}
+
+type decompressedEntry struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// decompressedAssetCache caches gunzipped bytes for existing static files so
+// repeated or concurrent requests without Accept-Encoding: gzip cannot cause
+// per-request heap/CPU amplification DoS. Keys are only inserted after the
+// corresponding .gz file has already been opened from the static fs.FS.
+type decompressedAssetCache struct {
+	entries sync.Map // map[string]*decompressedEntry
+}
+
+func (c *decompressedAssetCache) get(key string, f fs.File) ([]byte, error) {
+	val, _ := c.entries.LoadOrStore(key, &decompressedEntry{})
+	entry := val.(*decompressedEntry)
+	entry.once.Do(func() {
+		entry.data, entry.err = gunzipFile(f)
+	})
+	return entry.data, entry.err
 }
 
 func etagMatches(headerVal, etag string) bool {
@@ -159,9 +194,10 @@ func frontend(frontendFS fs.FS) echo.HandlerFunc {
 		fmt.Printf("Error creating frontend filesystem: %v\n", err)
 		os.Exit(1)
 	}
+	var cache decompressedAssetCache
 	return func(c *echo.Context) error {
 		cleanPath := strings.TrimPrefix(path.Clean("/"+c.Request().URL.Path), "/")
-		if !fs.ValidPath(cleanPath) || !strings.HasPrefix(cleanPath, "assets/") || strings.HasSuffix(cleanPath, ".gz") {
+		if !fs.ValidPath(cleanPath) || !strings.HasPrefix(cleanPath, "assets/") || strings.HasSuffix(strings.ToLower(cleanPath), ".gz") {
 			return echo.NewHTTPError(http.StatusNotFound, "File not found")
 		}
 		file, stat, isGzipped, err := openStaticFile(fsys, cleanPath)
@@ -189,7 +225,7 @@ func frontend(frontendFS fs.FS) echo.HandlerFunc {
 			return nil
 		}
 
-		data, err := gunzipFile(file)
+		data, err := cache.get(cleanPath, file)
 		if err != nil {
 			return echo.NewHTTPError(http.StatusInternalServerError, "Error decompressing asset")
 		}
@@ -272,6 +308,7 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 		"view.js":    viewJS,
 		"pdfview.js": pdfViewJS,
 	}
+	var cache decompressedAssetCache
 
 	return func(c *echo.Context) error {
 		filename := path.Base(c.Request().URL.Path)
@@ -348,7 +385,7 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 			return nil
 		}
 
-		data, err := gunzipFile(file)
+		data, err := cache.get(filename, file)
 		if err != nil {
 			return echo.NewHTTPError(http.StatusInternalServerError, "Error decompressing file")
 		}
