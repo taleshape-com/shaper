@@ -14,7 +14,7 @@ import (
 	"shaper/server/web/handler"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func performDeleteUserRequest(app *core.App, actorUserID, targetUserID string) (int, error) {
@@ -25,8 +25,7 @@ func performDeleteUserRequest(app *core.App, actorUserID, targetUserID string) (
 	recorder := httptest.NewRecorder()
 	ctx := echo.New().NewContext(req, recorder)
 	ctx.SetPath("/api/users/:id")
-	ctx.SetParamNames("id")
-	ctx.SetParamValues(targetUserID)
+	ctx.SetPathValues(echo.PathValues{{Name: "id", Value: targetUserID}})
 	ctx.Set("user", jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"userId": actorUserID,
 	}))

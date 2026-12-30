@@ -435,9 +435,20 @@ const DataView = ({
   //    preventing style hijacking or layout distortion in embedding host applications.
   const safeCSS = useMemo(() => {
     if (!data.css) return null;
-    const sanitized = data.css.replace(/<\s*\/\s*style/gi, "<\\/style");
-    return scopeDashboardCSS(sanitized, scopeClass);
+    return scopeDashboardCSS(data.css, scopeClass);
   }, [data.css, scopeClass]);
+
+  const supportsAdoptedStyleSheets =
+    typeof CSSStyleSheet !== "undefined" &&
+    typeof document !== "undefined" &&
+    "adoptedStyleSheets" in document &&
+    typeof CSSStyleSheet.prototype.replaceSync === "function";
+
+  const useAdoptedStyleSheet =
+    supportsAdoptedStyleSheets &&
+    !(safeCSS && /^\s*@import\b/i.test(safeCSS));
+
+  const adoptedSheetRef = useRef<CSSStyleSheet | null>(null);
 
   const [dateFormats, setDateFormats] = useState<DateFormatOptions>(() => getComputedDateFormats());
 
@@ -450,9 +461,56 @@ const DataView = ({
     );
   }, []);
 
+  // Inject scoped dashboard CSS via Constructable Stylesheets (root.adoptedStyleSheets)
+  // when available so no inline <style> tag is inserted into the DOM. Uses the
+  // container's root node (Document or ShadowRoot) so Shadow DOM embeds work too.
   useLayoutEffect(() => {
+    if (!useAdoptedStyleSheet) {
+      refreshDateFormats();
+      return;
+    }
+    const rawRoot = containerRef.current?.getRootNode?.();
+    const targetRoot: Document | ShadowRoot =
+      rawRoot && "adoptedStyleSheets" in rawRoot
+        ? (rawRoot as Document | ShadowRoot)
+        : document;
+
+    if (!safeCSS) {
+      if (adoptedSheetRef.current) {
+        const sheet = adoptedSheetRef.current;
+        targetRoot.adoptedStyleSheets = targetRoot.adoptedStyleSheets.filter((s) => s !== sheet);
+      }
+      refreshDateFormats();
+      return;
+    }
+    let fallbackEl: HTMLStyleElement | null = null;
+    try {
+      if (!adoptedSheetRef.current) {
+        adoptedSheetRef.current = new CSSStyleSheet();
+      }
+      const sheet = adoptedSheetRef.current;
+      sheet.replaceSync(safeCSS);
+      if (!targetRoot.adoptedStyleSheets.includes(sheet)) {
+        targetRoot.adoptedStyleSheets = [...targetRoot.adoptedStyleSheets, sheet];
+      }
+    } catch {
+      if (containerRef.current) {
+        fallbackEl = document.createElement("style");
+        fallbackEl.textContent = safeCSS;
+        containerRef.current.prepend(fallbackEl);
+      }
+    }
+    const sheet = adoptedSheetRef.current;
     refreshDateFormats();
-  }, [safeCSS, scopeClass, refreshDateFormats]);
+    return () => {
+      if (fallbackEl) {
+        fallbackEl.remove();
+      }
+      if (sheet) {
+        targetRoot.adoptedStyleSheets = targetRoot.adoptedStyleSheets.filter((s) => s !== sheet);
+      }
+    };
+  }, [safeCSS, scopeClass, useAdoptedStyleSheet, refreshDateFormats]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -900,8 +958,8 @@ const DataView = ({
 
   return (<DateFormatContext.Provider value={dateFormats}><ChartHoverProvider>
     <div ref={containerRef} className={cx("relative w-full h-full shaper-scope min-h-0", scopeClass, { "shaper-fullscreen-active invisible overflow-hidden max-h-screen": !!fullscreenId })}>
-      {safeCSS && (
-        <style dangerouslySetInnerHTML={{ __html: safeCSS }} />
+      {safeCSS && !useAdoptedStyleSheet && (
+        <style>{safeCSS}</style>
       )}
       <div className="min-h-full">
         {loading && (

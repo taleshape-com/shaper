@@ -218,13 +218,27 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 				for _, colIdx := range cssIndices {
 					if colIdx < len(row) {
 						if str := getUnionOrString(row[colIdx]); str != "" {
-							customCSS = append(customCSS, sanitizeCSS(str))
+							if sanitized := sanitizeCSS(str); sanitized != "" {
+								customCSS = append(customCSS, sanitized)
+							}
 						}
 					}
 				}
 			}
 		},
-		onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+		onRenderQuery: func(queryIndex int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			var staticDownloadID string
+			if rInfo.Download == "pdf" && rInfo.DownloadIdIndex != nil {
+				for _, idIdx := range findAllColumnsByTag(colTypes, "ID") {
+					extracted, err := extractStaticDownloadPDFID(sqlString, idIdx, len(colTypes))
+					if err != nil {
+						return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, err)
+					}
+					if idIdx == *rInfo.DownloadIdIndex {
+						staticDownloadID = extracted
+					}
+				}
+			}
 			query := Query{Columns: []Column{}, Rows: queryRows}
 			var classValue *string
 			if exec.nextClass != "" {
@@ -297,10 +311,14 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 						if rInfo.DownloadIdIndex != nil {
 							v := query.Rows[0][*rInfo.DownloadIdIndex]
 							if v == nil {
-								id = ""
-							} else {
-								id = v.(duckdb.Union).Value.(string)
+								return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, ErrDynamicDownloadPDFID)
 							}
+							u, ok := v.(duckdb.Union)
+							runtimeID, strOk := u.Value.(string)
+							if !ok || !strOk || runtimeID != staticDownloadID {
+								return false, fmt.Errorf("Error in query %d: %w", queryIndex+1, ErrDynamicDownloadPDFID)
+							}
+							id = staticDownloadID
 						}
 						query.Rows[0][colIndex] = fmt.Sprintf("api/dashboards/%s/download/%s.%s%s", id, url.QueryEscape(filename), rInfo.Download, queryString)
 					} else {
@@ -493,20 +511,38 @@ func ValidateDashboardDownload(app *App, ctx context.Context, sourceDashboardId 
 	found := false
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
-		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+		onRenderQuery: func(_ int, sqlString string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
 			if rInfo.Download == "pdf" {
-				id := sourceDashboardId
-				if rInfo.DownloadIdIndex != nil && len(queryRows) > 0 {
-					v := queryRows[0][*rInfo.DownloadIdIndex]
-					if v != nil {
-						id = v.(duckdb.Union).Value.(string)
-					} else {
-						id = ""
+				var staticDownloadID string
+				if rInfo.DownloadIdIndex != nil {
+					for _, idIdx := range findAllColumnsByTag(colTypes, "ID") {
+						extracted, err := extractStaticDownloadPDFID(sqlString, idIdx, len(colTypes))
+						if err != nil {
+							return false, err
+						}
+						if idIdx == *rInfo.DownloadIdIndex {
+							staticDownloadID = extracted
+						}
 					}
 				}
-				if id == targetDashboardId {
-					found = true
-					return true, nil
+				if len(queryRows) > 0 {
+					id := sourceDashboardId
+					if rInfo.DownloadIdIndex != nil {
+						v := queryRows[0][*rInfo.DownloadIdIndex]
+						if v == nil {
+							return false, ErrDynamicDownloadPDFID
+						}
+						u, ok := v.(duckdb.Union)
+						runtimeID, strOk := u.Value.(string)
+						if !ok || !strOk || runtimeID != staticDownloadID {
+							return false, ErrDynamicDownloadPDFID
+						}
+						id = staticDownloadID
+					}
+					if id == targetDashboardId {
+						found = true
+						return true, nil
+					}
 				}
 			}
 			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
@@ -2593,14 +2629,6 @@ func isCSS(columns []*sql.ColumnType) bool {
 
 func isCSSQuery(sqlString string) bool {
 	return isCSSRegex.MatchString(stripSQLQuotes(sqlString, false))
-}
-
-// sanitizeCSS escapes closing style tags to prevent HTML parser breakout / XSS
-// (e.g., "</style><script>..."). In modern browsers, content within an inline <style>
-// tag cannot execute JavaScript unless the tag is terminated early. Escaping "</style"
-// to "<\/style" neutralizes tag breakout while preserving valid CSS syntax.
-func sanitizeCSS(css string) string {
-	return closeStyleTagRegex.ReplaceAllString(css, `<\/style`)
 }
 
 func getUnionOrString(v any) string {

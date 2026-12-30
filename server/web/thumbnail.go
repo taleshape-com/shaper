@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 const (
@@ -325,7 +325,7 @@ func (t *ThumbnailCache) Prewarm(info *core.PublicDashboardInfo) {
 // Handler serves GET/HEAD /api/public/:id/thumbnail.png directly from the disk cache,
 // generating the screenshot on demand when needed.
 func (t *ThumbnailCache) Handler() echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		dashboardID := c.Param("id")
 		if dashboardID == "" {
 			return c.NoContent(http.StatusNotFound)
@@ -395,7 +395,7 @@ func (t *ThumbnailCache) Handler() echo.HandlerFunc {
 	}
 }
 
-func (t *ThumbnailCache) writeUnavailable(c echo.Context) error {
+func (t *ThumbnailCache) writeUnavailable(c *echo.Context) error {
 	c.Response().Header().Set("Cache-Control", "no-store")
 	retrySecs := int(t.errorBackoff.Seconds())
 	if retrySecs < 1 {
@@ -405,7 +405,7 @@ func (t *ThumbnailCache) writeUnavailable(c echo.Context) error {
 	return c.NoContent(http.StatusServiceUnavailable)
 }
 
-func (t *ThumbnailCache) serveFile(c echo.Context, path string, versionHash string) (served bool, expired bool, err error) {
+func (t *ThumbnailCache) serveFile(c *echo.Context, path string, versionHash string) (served bool, expired bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

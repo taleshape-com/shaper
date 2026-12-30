@@ -23,14 +23,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 //go:embed view.html
 var viewHTML []byte
 
+//go:embed view.js
+var viewJS []byte
+
 //go:embed pdfview.html
 var pdfViewHTML []byte
+
+//go:embed pdfview.js
+var pdfViewJS []byte
 
 func frontend(frontendFS fs.FS) echo.HandlerFunc {
 	fsys, err := fs.Sub(frontendFS, "dist")
@@ -48,7 +54,7 @@ func serveFavicon(frontendFS fs.FS, favicon string, modTime time.Time) echo.Hand
 		fmt.Printf("Error creating favicon filesystem: %v\n", err)
 		os.Exit(1)
 	}
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		var file fs.File
 		var err error
 		if favicon != "" {
@@ -79,7 +85,7 @@ func resolveCustomCSSStore(customCSS any, modTime time.Time) *CustomCSSStore {
 func serveCustomCSS(customCSS any, modTime time.Time) echo.HandlerFunc {
 	store := resolveCustomCSSStore(customCSS, modTime)
 
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		content, etag, currentModTime, lastModified := store.Get()
 
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
@@ -112,8 +118,36 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 	}
 	lastModified := modTime.UTC().Format(http.TimeFormat)
 
-	return func(c echo.Context) error {
+	embeddedScripts := map[string][]byte{
+		"view.js":    viewJS,
+		"pdfview.js": pdfViewJS,
+	}
+
+	return func(c *echo.Context) error {
 		filename := path.Base(c.Request().URL.Path)
+		if content, ok := embeddedScripts[filename]; ok {
+			etag := generateETag(modTime, int64(len(content)))
+			c.Response().Header().Set("ETag", `"`+etag+`"`)
+			c.Response().Header().Set("Last-Modified", lastModified)
+
+			if match := c.Request().Header.Get("If-None-Match"); match != "" {
+				if strings.Contains(match, etag) {
+					return c.NoContent(http.StatusNotModified)
+				}
+			}
+
+			if ifModifiedSince := c.Request().Header.Get("If-Modified-Since"); ifModifiedSince != "" {
+				if m, err := time.Parse(http.TimeFormat, ifModifiedSince); err == nil {
+					if modTime.Unix() <= m.Unix() {
+						return c.NoContent(http.StatusNotModified)
+					}
+				}
+			}
+
+			http.ServeContent(c.Response(), c.Request(), filename, modTime, bytes.NewReader(content))
+			return nil
+		}
+
 		if filename != "shaper.js" && filename != "shaper.js.map" {
 			return echo.NewHTTPError(http.StatusNotFound, "File not found")
 		}
@@ -174,7 +208,7 @@ func isValidForwardedHost(host string) bool {
 	return true
 }
 
-func buildPublicThumbnailURL(c echo.Context, configuredBasePath string, dashboardID string, version string) string {
+func buildPublicThumbnailURL(c *echo.Context, configuredBasePath string, dashboardID string, version string) string {
 	relPath := "api/public/" + url.PathEscape(dashboardID) + "/thumbnail.png?v=" + url.QueryEscape(version)
 
 	// If --basepath is configured as a full URL, treat it as authoritative and do not let
@@ -219,9 +253,8 @@ func buildPublicThumbnailURL(c echo.Context, configuredBasePath string, dashboar
 
 func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time, cssStore *CustomCSSStore, thumbnailCache *ThumbnailCache) echo.HandlerFunc {
 	staticEtag := generateETag(modTime, int64(len(viewHTML)))
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		c.Response().Header().Add("Vary", "Host, X-Forwarded-Proto, X-Forwarded-Host, X-Forwarded-Prefix")
-
 		dashboardID := c.Param("id")
 		var info *core.PublicDashboardInfo
 		if dashboardID != "" {
@@ -280,7 +313,7 @@ func serveViewHTML(app *core.App, frontendFS fs.FS, modTime time.Time, cssStore 
 func servePdfViewHTML(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 	etag := generateETag(modTime, int64(len(pdfViewHTML)))
 	lastModified := modTime.UTC().Format(http.TimeFormat)
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
 		c.Response().Header().Set("Last-Modified", lastModified)
 
@@ -338,24 +371,27 @@ func indexHTMLWithCache(frontendFS fs.FS, modTime time.Time, basePath string, fa
 	re := regexp.MustCompile(`(?i)[ \t]*<link[^>]*id=["']shaper-custom-css["'][^>]*>\s*|[ \t]*<link[^>]*href=["'][^"']*custom\.css["'][^>]*>\s*`)
 	rawHTML = re.ReplaceAllString(rawHTML, "")
 
+	baseURLMetaRegex := regexp.MustCompile(`<meta\s+name="shaper-base-url"\s+content="/"\s*/?>`)
 	renderForBasePath := func(bp string) string {
-		html := rawHTML
-		html = strings.ReplaceAll(html, "\"/assets/", "\""+bp+"assets/")
-		html = strings.ReplaceAll(html, "\"./assets/", "\""+bp+"assets/")
+		escapedBP := html.EscapeString(bp)
+		rendered := rawHTML
+		rendered = strings.ReplaceAll(rendered, "\"/assets/", "\""+escapedBP+"assets/")
+		rendered = strings.ReplaceAll(rendered, "\"./assets/", "\""+escapedBP+"assets/")
 		if favicon != "" || !IsBasePathSet(bp) {
-			html = strings.ReplaceAll(html, "\"/favicon.ico\"", "\""+bp+"favicon.ico\"")
-			html = strings.ReplaceAll(html, "\"./favicon.ico\"", "\""+bp+"favicon.ico\"")
+			rendered = strings.ReplaceAll(rendered, "\"/favicon.ico\"", "\""+escapedBP+"favicon.ico\"")
+			rendered = strings.ReplaceAll(rendered, "\"./favicon.ico\"", "\""+escapedBP+"favicon.ico\"")
 		} else {
-			html = strings.ReplaceAll(html, "\"./favicon.ico\"", "\"/favicon.ico\"")
+			rendered = strings.ReplaceAll(rendered, "\"./favicon.ico\"", "\"/favicon.ico\"")
 		}
-		html = strings.Replace(html, "<script>window.shaper = { defaultBaseUrl: '/' }</script>", fmt.Sprintf("<script>window.shaper = { defaultBaseUrl: %q };</script>", bp), 1)
-		linkTag := fmt.Sprintf("<link id=\"shaper-custom-css\" rel=\"stylesheet\" href=\"%sembed/custom.css\" />", bp)
-		if strings.Contains(html, "</head>") {
-			html = strings.Replace(html, "</head>", "    "+linkTag+"\n  </head>", 1)
+		metaTag := fmt.Sprintf(`<meta name="shaper-base-url" content="%s" />`, escapedBP)
+		rendered = baseURLMetaRegex.ReplaceAllLiteralString(rendered, metaTag)
+		linkTag := fmt.Sprintf("<link id=\"shaper-custom-css\" rel=\"stylesheet\" href=\"%sembed/custom.css\" />", escapedBP)
+		if strings.Contains(rendered, "</head>") {
+			rendered = strings.Replace(rendered, "</head>", "    "+linkTag+"\n  </head>", 1)
 		} else {
-			html += "\n" + linkTag
+			rendered += "\n" + linkTag
 		}
-		return html
+		return rendered
 	}
 
 	// Pre-render for the configured (static) basepath
@@ -363,7 +399,7 @@ func indexHTMLWithCache(frontendFS fs.FS, modTime time.Time, basePath string, fa
 	staticEtag := generateETag(modTime, int64(len(staticHTML)))
 	lastModified := modTime.UTC().Format(http.TimeFormat)
 
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		effectivePath := webutil.ResolveBasePath(c, basePath)
 
 		var html string
@@ -377,6 +413,7 @@ func indexHTMLWithCache(frontendFS fs.FS, modTime time.Time, basePath string, fa
 		}
 
 		c.Response().Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
+		c.Response().Header().Add("Vary", "X-Forwarded-Prefix")
 		c.Response().Header().Set("Expires", time.Now().UTC().Format(http.TimeFormat))
 		c.Response().Header().Set("Last-Modified", lastModified)
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
@@ -385,9 +422,7 @@ func indexHTMLWithCache(frontendFS fs.FS, modTime time.Time, basePath string, fa
 			if strings.Contains(match, etag) {
 				return c.NoContent(http.StatusNotModified)
 			}
-		}
-
-		if ifModifiedSince := c.Request().Header.Get("If-Modified-Since"); ifModifiedSince != "" {
+		} else if ifModifiedSince := c.Request().Header.Get("If-Modified-Since"); ifModifiedSince != "" {
 			if m, err := time.Parse(http.TimeFormat, ifModifiedSince); err == nil {
 				if modTime.Unix() <= m.Unix() {
 					return c.NoContent(http.StatusNotModified)

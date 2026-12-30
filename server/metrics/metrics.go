@@ -3,6 +3,10 @@
 package metrics
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
@@ -11,6 +15,7 @@ import (
 
 // Create and register system metrics collector
 type systemCollector struct {
+	diskPath     string
 	diskSpace    *prometheus.Desc
 	memoryMetric *prometheus.Desc
 	cpuUsage     *prometheus.Desc
@@ -25,18 +30,18 @@ func (collector *systemCollector) Describe(ch chan<- *prometheus.Desc) {
 
 func (collector *systemCollector) Collect(ch chan<- prometheus.Metric) {
 	// Collect disk metrics
-	if usage, err := disk.Usage("/"); err == nil {
+	if usage, err := disk.Usage(collector.diskPath); err == nil {
 		ch <- prometheus.MustNewConstMetric(
 			collector.diskSpace,
 			prometheus.GaugeValue,
 			float64(usage.Total),
-			"/", "total",
+			collector.diskPath, "total",
 		)
 		ch <- prometheus.MustNewConstMetric(
 			collector.diskSpace,
 			prometheus.GaugeValue,
 			float64(usage.Used),
-			"/", "used",
+			collector.diskPath, "used",
 		)
 	}
 
@@ -63,7 +68,7 @@ func (collector *systemCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	// Collect CPU metrics
-	if cpuPercentage, err := cpu.Percent(0, false); err == nil {
+	if cpuPercentage, err := cpu.Percent(0, false); err == nil && len(cpuPercentage) > 0 {
 		ch <- prometheus.MustNewConstMetric(
 			collector.cpuUsage,
 			prometheus.GaugeValue,
@@ -72,8 +77,29 @@ func (collector *systemCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 }
 
-func Init() {
+func resolveDiskMetricsPath(dataDir string) string {
+	if runtime.GOOS != "windows" {
+		return "/"
+	}
+	target := dataDir
+	if target == "" {
+		target = "."
+	}
+	if abs, err := filepath.Abs(target); err == nil {
+		if vol := filepath.VolumeName(abs); vol != "" {
+			return vol + string(os.PathSeparator)
+		}
+	}
+	return `C:\`
+}
+
+func Init(dataDir ...string) {
+	dir := ""
+	if len(dataDir) > 0 {
+		dir = dataDir[0]
+	}
 	collector := &systemCollector{
+		diskPath: resolveDiskMetricsPath(dir),
 		diskSpace: prometheus.NewDesc(
 			"system_disk_space_bytes",
 			"Available disk space in bytes",
