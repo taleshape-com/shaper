@@ -415,3 +415,27 @@ func TestWithQueryTimeoutRespectsTighterCallerDeadline(t *testing.T) {
 	assert.ErrorIs(t, wrapped, ErrQueryTimeout)
 	assert.Equal(t, wrapped, wrapQueryTimeoutErr(childCtx, context.Background(), wrapped), "should not double-wrap ErrQueryTimeout")
 }
+
+func TestQueryLimitDefaults(t *testing.T) {
+	app := &App{}
+
+	assert.Equal(t, 5*time.Minute, app.queryTimeout())
+	assert.Equal(t, 15*time.Minute, app.downloadTimeout())
+	assert.Equal(t, 3000, app.queryMaxRows())
+	assert.Equal(t, int64(25*1024*1024), app.queryMaxBytes())
+	assert.Equal(t, int64(50*1024*1024), app.dashboardMaxBytes())
+	assert.Equal(t, 10_000_000, app.downloadMaxRows())
+	assert.Equal(t, int64(1024*1024*1024), app.downloadMaxBytes())
+	assert.Equal(t, 1_000_000, app.xlsxMaxRows())
+	assert.Equal(t, int64(250*1024*1024), app.xlsxMaxBytes())
+
+	// Raising QueryMaxBytes above DefaultDashboardMaxBytes scales dashboardMaxBytes automatically
+	app.QueryMaxBytes = 100 * 1024 * 1024
+	assert.Equal(t, int64(100*1024*1024), app.dashboardMaxBytes())
+
+	// Lowering DownloadMaxRows / DownloadMaxBytes below XLSX defaults also lowers XLSX limits
+	app.DownloadMaxRows = 500
+	app.DownloadMaxBytes = 1024
+	assert.Equal(t, 500, app.xlsxMaxRows())
+	assert.Equal(t, int64(1024), app.xlsxMaxBytes())
+}
