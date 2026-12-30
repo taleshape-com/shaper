@@ -30,7 +30,7 @@ var (
 	PDF_SCALE             = 0.8341
 	BROWSER_WIDTH         = 1020 // Matches print body width in index.css so charts are at correct size for print
 	BROWSER_HEIGHT        = 500  // Limit height so cards use min-height
-	PNG_BROWSER_WIDTH     = 670
+	PNG_BROWSER_WIDTH     = 670  // Headless browser viewport width; actual PNG dimensions come from client-side chart export sizes
 )
 
 func StreamDashboardPdf(
