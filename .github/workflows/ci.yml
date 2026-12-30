@@ -42,6 +42,12 @@ jobs:
       - name: Build frontend
         run: |
           NODE_ENV=production npm run all
+      - name: Upload frontend build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-dist
+          path: dist/
+          retention-days: 1
 
   go-verify:
     name: Go Vet and Test
@@ -73,6 +79,29 @@ jobs:
           version: latest
       - name: Run go test
         run: go test ./...
+
+  build-linux:
+    name: Build Linux Binary
+    needs: [go-verify, frontend-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+          cache: true
+      - name: Download frontend build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: frontend-dist
+          path: dist/
       - name: Build Linux amd64 binary
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -89,7 +118,7 @@ jobs:
 
   go-verify-windows:
     name: Build & Test Windows Binary
-    needs: [go-verify]
+    needs: [go-verify, frontend-build]
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -107,10 +136,11 @@ jobs:
         with:
           go-version-file: "go.mod"
           cache: true
-      - name: Create placeholder dist directory
-        run: |
-          mkdir -p dist
-          touch dist/placeholder
+      - name: Download frontend build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: frontend-dist
+          path: dist/
       - name: Run go vet and tests on Windows
         run: |
           CGO_ENABLED=1 go vet ./...
@@ -122,6 +152,12 @@ jobs:
           VERSION=$(echo "$REF_NAME" | sed 's/^v//')
           mkdir -p bin
           GOOS=windows GOARCH=amd64 CGO_ENABLED=1 go build -o bin/shaper-windows-amd64.exe -ldflags="-w -s -X 'main.Version=$VERSION'"
+      - name: Upload Windows amd64 binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-amd64-binary
+          path: bin/shaper-windows-amd64.exe
+          retention-days: 1
 
   build-darwin:
     name: Build macOS Binaries
@@ -166,7 +202,7 @@ jobs:
 
   docker-scan:
     name: Trivy Vulnerability Scan
-    needs: [go-verify]
+    needs: [build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
