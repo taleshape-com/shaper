@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { loader } from "@monaco-editor/react";
-import * as monaco from "monaco-editor";
+import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
+import "monaco-editor/esm/vs/editor/edcore.main.js";
+import "monaco-editor/esm/vs/basic-languages/sql/sql.contribution.js";
 
 import editorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
 
