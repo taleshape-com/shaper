@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	pgNotifyTask          = "task"
-	pgNotifyLoginRequired = "login_required"
-	pgNotifyJWTSecret     = "jwt_secret"
+	pgNotifyTask             = "task"
+	pgNotifyLoginRequired    = "login_required"
+	pgNotifyJWTSecret        = "jwt_secret"
+	pgNotifyThumbnailPrefix  = "thumbnail:"
+	pgNotifyThumbnailCleanup = "thumbnail_cleanup"
 )
 
 func (app *App) notifyPostgres(ctx context.Context, event string) {
@@ -223,6 +225,14 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		); err != nil {
 			return fmt.Errorf("failed to update dashboard visibility: %w", err)
 		}
+		if visibility != "public" {
+			dashboardID := payload.ID
+			postCommit = func() error {
+				app.InvalidateDashboardThumbnail(dashboardID)
+				app.notifyPostgres(ctx, pgNotifyThumbnailPrefix+dashboardID)
+				return nil
+			}
+		}
 
 	case "update_dashboard_password":
 		var payload UpdateDashboardPasswordPayload
@@ -245,6 +255,12 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		auditTS = payload.TimeStamp
 		if _, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE id = $1 AND type = 'dashboard'`, payload.ID); err != nil {
 			return fmt.Errorf("failed to delete dashboard: %w", err)
+		}
+		dashboardID := payload.ID
+		postCommit = func() error {
+			app.InvalidateDashboardThumbnail(dashboardID)
+			app.notifyPostgres(ctx, pgNotifyThumbnailPrefix+dashboardID)
+			return nil
 		}
 
 	case "create_task":
@@ -721,7 +737,11 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to unmarshal delete_folder payload: %w", err)
 		}
 		auditTS = payload.Timestamp
-		if _, err := tx.ExecContext(ctx, `
+		var deletedApps []struct {
+			ID   string `db:"id"`
+			Type string `db:"type"`
+		}
+		if err := tx.SelectContext(ctx, &deletedApps, `
 			WITH RECURSIVE folder_tree(id, depth) AS (
 				SELECT id, 0 FROM folders WHERE id = $1
 				UNION
@@ -729,6 +749,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 				WHERE ft.depth < 100
 			)
 			DELETE FROM apps WHERE folder_id IN (SELECT id FROM folder_tree)
+			RETURNING id, type
 		`, payload.ID); err != nil {
 			return fmt.Errorf("failed to delete apps in folder: %w", err)
 		}
@@ -759,6 +780,20 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			}
 		}
 		postCommit = func() error {
+			var deletedDashboardIDs []string
+			for _, deleted := range deletedApps {
+				if deleted.Type == "dashboard" {
+					app.InvalidateDashboardThumbnail(deleted.ID)
+					deletedDashboardIDs = append(deletedDashboardIDs, deleted.ID)
+				}
+			}
+			if len(deletedDashboardIDs) > 32 {
+				app.notifyPostgres(ctx, pgNotifyThumbnailCleanup)
+			} else {
+				for _, id := range deletedDashboardIDs {
+					app.notifyPostgres(ctx, pgNotifyThumbnailPrefix+id)
+				}
+			}
 			for _, tid := range orphanedTaskIDs {
 				unscheduleTask(app, tid)
 				app.forgetInitTaskSeen(tid)

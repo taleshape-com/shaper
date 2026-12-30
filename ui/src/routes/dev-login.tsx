@@ -3,7 +3,6 @@
 import { useState } from "react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { z } from "zod";
-import { Helmet } from "react-helmet";
 
 import { MenuProvider } from "../components/providers/MenuProvider";
 import { MenuTrigger } from "../components/MenuTrigger";
@@ -134,22 +133,20 @@ function DevLoginPage () {
 
   return (
     <MenuProvider>
-      <Helmet>
-        <title>Shaper Dev Login</title>
-        <meta
-          name="description"
-          content="Authorize the shaper dev CLI to access your session."
-        />
-      </Helmet>
+      <title>Shaper Dev Login</title>
+      <meta
+        name="description"
+        content="Authorize the shaper dev CLI to access your session."
+      />
       <div className="px-4 pb-4 min-h-dvh flex flex-col">
         <div className="flex">
           <MenuTrigger className="pr-1.5 py-3 -ml-1.5" />
-          <h1 className="text-2xl font-semibold font-display flex-grow pb-2 pt-2.5">
+          <h1 className="text-2xl font-semibold font-display grow pb-2 pt-2.5">
             Login
           </h1>
         </div>
 
-        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow flex items-center justify-center">
+        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm grow flex items-center justify-center">
           <Card className="max-w-lg w-full m-6 p-6 space-y-4">
             <div className="space-y-6">
               <p className="text-xl font-semibold">
@@ -180,9 +177,9 @@ function DevLoginPage () {
                           checked={allowDeploy}
                           onChange={(e) => setAllowDeploy(e.target.checked)}
                           disabled={status === "sending"}
-                          className="rounded border-cb dark:border-db text-blue-600 focus:ring-blue-500"
+                          className="rounded-sm border-cb dark:border-db text-blue-600 focus:ring-blue-500"
                         />
-                        <span className="flex-grow">Allow deploying changes</span>
+                        <span className="grow">Allow deploying changes</span>
                         <span className="font-mono text-xs text-ctext2 dark:text-dtext2">deploy</span>
                       </label>
                     )}

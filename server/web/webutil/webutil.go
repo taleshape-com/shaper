@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 var defaultIPExtractor = echo.ExtractIPFromXFFHeader()
@@ -35,7 +35,7 @@ func isTrustedProxyRemoteAddr(remoteAddr string) bool {
 // ExtractClientIP extracts the client IP address from echo.Context, handling reverse proxy headers with fallback to RemoteAddr.
 // If the Echo instance has an IPExtractor configured, it delegates to ctx.RealIP().
 // Otherwise, it uses a secure default extractor (ExtractIPFromXFFHeader) to prevent X-Forwarded-For spoofing.
-func ExtractClientIP(ctx echo.Context) string {
+func ExtractClientIP(ctx *echo.Context) string {
 	if ctx == nil {
 		return ""
 	}
@@ -120,7 +120,7 @@ func SanitizeForwardedPrefix(raw string) (string, bool) {
 // X-Forwarded-Prefix is honored only when the request comes from a trusted
 // loopback/private reverse proxy and carries a valid relative path prefix.
 // Otherwise the configured basePath is used.
-func ResolveBasePath(c echo.Context, configuredBasePath string) string {
+func ResolveBasePath(c *echo.Context, configuredBasePath string) string {
 	if c != nil && c.Request() != nil && isTrustedProxyRemoteAddr(c.Request().RemoteAddr) {
 		if vals := c.Request().Header.Values("X-Forwarded-Prefix"); len(vals) == 1 && vals[0] != "" {
 			if clean, ok := SanitizeForwardedPrefix(vals[0]); ok {
@@ -129,6 +129,15 @@ func ResolveBasePath(c echo.Context, configuredBasePath string) string {
 		}
 	}
 	return configuredBasePath
+}
+
+// IsTrustedProxy reports whether the immediate peer IP (r.RemoteAddr) belongs to a
+// trusted loopback or RFC1918/ULA private reverse proxy network.
+func IsTrustedProxy(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return isTrustedProxyRemoteAddr(r.RemoteAddr)
 }
 
 // GetRequestURL reconstructs the full URL, honoring X-Forwarded-* headers only

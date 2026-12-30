@@ -94,7 +94,7 @@ export const TableDownloadButton: React.FC<TableDownloadButtonProps> = ({
               "hover:bg-cbgs dark:hover:bg-dbgs",
               "transition-all duration-100",
               "opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100 focus-visible:opacity-100",
-              "focus:outline-none focus:ring-2 focus:ring-cprimary dark:focus:ring-dprimary",
+              "focus:outline-hidden focus:ring-2 focus:ring-cprimary dark:focus:ring-dprimary",
               "pointer-events-auto",
               className,
             )}

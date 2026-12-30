@@ -5,12 +5,20 @@ import { defineConfig, type PluginOption } from "vite";
 import react from "@vitejs/plugin-react";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import { visualizer } from "rollup-plugin-visualizer";
-import tailwindcss from "tailwindcss";
-import autoprefixer from "autoprefixer";
+import tailwindcss from "@tailwindcss/postcss";
+import { postcssShaperScope } from "./postcss-shaper-scope.ts";
 
 // https://vite.dev/config/
 export default defineConfig({
   base: "./",
+  resolve: {
+    alias: [
+      {
+        find: /^react-remove-scroll(\/.*)?$/,
+        replacement: path.join(import.meta.dirname, "src/lib/noRemoveScroll.tsx"),
+      },
+    ],
+  },
   build: {
     modulePreload: false,
     outDir: path.join(import.meta.dirname, "../dist"),
@@ -36,8 +44,8 @@ export default defineConfig({
   css: {
     postcss: {
       plugins: [
-        tailwindcss({ config: path.join(import.meta.dirname, "tailwind.config.js") }),
-        autoprefixer,
+        tailwindcss(),
+        postcssShaperScope(),
       ],
     },
   },

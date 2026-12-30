@@ -125,29 +125,45 @@ func GetDashboardInfo(app *App, ctx context.Context, id string) (Dashboard, erro
 	return dashboard, nil
 }
 
-func GetPublicDashboardName(app *App, ctx context.Context, id string) string {
-	if app.Sqlite == nil {
-		return ""
+type PublicDashboardInfo struct {
+	ID        string    `db:"id"`
+	Name      string    `db:"name"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
+// GetPublicDashboardInfo returns metadata for a dashboard only when its visibility is "public"
+// and public sharing is enabled. Private and password-protected dashboards return nil.
+func GetPublicDashboardInfo(app *App, ctx context.Context, id string) *PublicDashboardInfo {
+	if app == nil || app.Sqlite == nil || app.NoPublicSharing {
+		return nil
 	}
 	var row struct {
-		Name       string  `db:"name"`
-		Visibility *string `db:"visibility"`
+		ID         string    `db:"id"`
+		Name       string    `db:"name"`
+		Visibility *string   `db:"visibility"`
+		UpdatedAt  time.Time `db:"updated_at"`
 	}
 	err := app.Sqlite.GetContext(ctx, &row,
-		`SELECT name, visibility FROM apps WHERE id = $1 AND type = 'dashboard'`, id)
+		`SELECT id, name, visibility, updated_at FROM apps WHERE id = $1 AND type = 'dashboard'`, id)
 	if err != nil {
+		return nil
+	}
+	if row.Visibility == nil || *row.Visibility != "public" {
+		return nil
+	}
+	return &PublicDashboardInfo{
+		ID:        row.ID,
+		Name:      row.Name,
+		UpdatedAt: row.UpdatedAt,
+	}
+}
+
+func GetPublicDashboardName(app *App, ctx context.Context, id string) string {
+	info := GetPublicDashboardInfo(app, ctx, id)
+	if info == nil {
 		return ""
 	}
-	if row.Visibility == nil || *row.Visibility == "private" {
-		return ""
-	}
-	if app.NoPublicSharing && *row.Visibility == "public" {
-		return ""
-	}
-	if app.NoPasswordProtectedSharing && *row.Visibility == "password-protected" {
-		return ""
-	}
-	return row.Name
+	return info.Name
 }
 
 func SaveDashboardName(app *App, ctx context.Context, id string, name string) error {
@@ -391,6 +407,9 @@ func HandleUpdateDashboardVisibility(app *App, data []byte) bool {
 	if err != nil {
 		app.Logger.Error("failed to execute UPDATE statement", slog.Any("error", err))
 		return false
+	}
+	if visibility != "public" {
+		app.InvalidateDashboardThumbnail(payload.ID)
 	}
 	return true
 }

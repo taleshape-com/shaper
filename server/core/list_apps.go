@@ -29,7 +29,6 @@ type AppDbRecord struct {
 	NextRunType     *string    `db:"next_run_type"`
 }
 
-
 type ListAppsOptions struct {
 	Sort              string
 	Order             string
@@ -426,7 +425,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		FROM folders f
 		LEFT JOIN folder_path fp ON f.parent_folder_id = fp.id
 		WHERE %s
-		ORDER BY type, %s %s%s`, folderIDFilter, 
+		ORDER BY type, %s %s%s`, folderIDFilter,
 		func() string {
 			// Build folder filter for recursive mode
 			if path == "/" || path == "" {

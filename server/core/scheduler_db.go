@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -402,23 +403,27 @@ func (app *App) startDirectBackgroundWorkers() {
 }
 
 func (app *App) runPeriodicCleanup(ctx context.Context) {
-	if !IsPostgresDB(app.Sqlite) {
-		rt := app.rt()
-		rt.sqliteWriteMu.Lock()
-		defer rt.sqliteWriteMu.Unlock()
-	}
-	if _, err := CleanupExpiredKV(ctx, app.Sqlite); err != nil && app.Logger != nil {
-		app.Logger.Warn("Failed to cleanup expired KV entries", slog.Any("error", err))
-	}
-	retention := app.AuditLogRetention
-	if !app.AuditLogRetentionSet && retention == 0 {
-		retention = DefaultAuditLogRetention
-	}
-	if retention > 0 {
-		if _, err := CleanupExpiredAuditLog(ctx, app.Sqlite, retention); err != nil && app.Logger != nil {
-			app.Logger.Warn("Failed to cleanup expired audit_log entries", slog.Any("error", err))
+	func() {
+		if !IsPostgresDB(app.Sqlite) {
+			rt := app.rt()
+			rt.sqliteWriteMu.Lock()
+			defer rt.sqliteWriteMu.Unlock()
 		}
-	}
+		if _, err := CleanupExpiredKV(ctx, app.Sqlite); err != nil && app.Logger != nil {
+			app.Logger.Warn("Failed to cleanup expired KV entries", slog.Any("error", err))
+		}
+		retention := app.AuditLogRetention
+		if !app.AuditLogRetentionSet && retention == 0 {
+			retention = DefaultAuditLogRetention
+		}
+		if retention > 0 {
+			if _, err := CleanupExpiredAuditLog(ctx, app.Sqlite, retention); err != nil && app.Logger != nil {
+				app.Logger.Warn("Failed to cleanup expired audit_log entries", slog.Any("error", err))
+			}
+		}
+	}()
+	// Sweep orphaned thumbnail cache files (covers multi-node Postgres peer nodes and --no-postgres-listen).
+	app.CleanupDashboardThumbnails()
 }
 
 var errPostgresListenUnsupported = errors.New("postgres LISTEN is not persisted on this connection (transaction-mode pooler detected)")
@@ -481,6 +486,10 @@ func (app *App) listenOnce(ctx context.Context, wakeCh chan<- string) error {
 		if err != nil {
 			return err
 		}
+		if id, ok := strings.CutPrefix(notification.Payload, pgNotifyThumbnailPrefix); ok {
+			app.InvalidateDashboardThumbnail(id)
+			continue
+		}
 		select {
 		case wakeCh <- notification.Payload:
 		default:
@@ -497,6 +506,9 @@ func (app *App) handleDirectTick(ctx context.Context, notifyEvent string, taskWo
 			if err := ReloadJWTSecretFromDB(app, ctx); err != nil && app.Logger != nil {
 				app.Logger.Debug("Failed to reload JWT secret from DB", slog.Any("error", err))
 			}
+		}
+		if notifyEvent == pgNotifyThumbnailCleanup {
+			app.CleanupDashboardThumbnails()
 		}
 		if !app.NoTasks {
 			// Run init-task sync asynchronously in a single-flight bounded goroutine so a slow

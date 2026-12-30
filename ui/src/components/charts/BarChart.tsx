@@ -21,9 +21,13 @@ import {
   toContinuousNumber,
   getCategoryXAxisNameGap,
   getCategoryYAxisLabelLayout,
+  measureCategoryAxisLength,
+  measureContinuousAxisSpan,
+  CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
+import { useChartExport } from "../../contexts/ChartExportContext";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column, isDatableType, MarkLine } from "../../lib/types";
@@ -193,8 +197,12 @@ const BarChart = (props: BarChartProps) => {
     hoveredChartIdRef.current = hoveredChartId;
   }, [hoveredChartId]);
 
-  // Memoize the chart options to prevent unnecessary re-renders
-  const chartOptions = React.useMemo(() => {
+  // Build ECharts options for a given container size (used both for live rendering and fixed-size PNG export)
+  const buildChartOptions = React.useCallback((
+    chartWidth: number,
+    chartHeight: number,
+    categoryAxisLength?: number,
+  ) => {
     void fontsReadyCount;
     // Get computed colors for theme
     const { borderColor, textColor, textColorSecondary, referenceLineColor, backgroundColorSecondary, textColorInverted, backgroundColorInverted } = getThemeColors(isDarkMode, chartId);
@@ -636,7 +644,7 @@ const BarChart = (props: BarChartProps) => {
             const formattedValue = valueFormatter(value);
             tooltipContent += `<div class="flex items-center justify-between space-x-2">
               <div class="flex items-center space-x-2">
-                <span class="inline-block size-2 rounded-sm" style="background-color: ${safeColor(param.color)}"></span>
+                <span class="inline-block size-2 rounded-xs" style="background-color: ${safeColor(param.color)}"></span>
                 ${(showLegend || cleanCategories.length > 1) ? `<span>${echartsEncode(param.seriesName)}</span>` : ""}
               </div>
               <span class="font-medium">${echartsEncode(formattedValue)}</span>
@@ -902,8 +910,6 @@ const BarChart = (props: BarChartProps) => {
     yAxisLabel,
     extraDataByIndexAxis,
     isDarkMode,
-    chartWidth,
-    chartHeight,
     label,
     subtitle,
     markLines,
@@ -915,10 +921,30 @@ const BarChart = (props: BarChartProps) => {
     isContinuousData,
     isEmpty,
     isCompletelyEmpty,
-    categoryAxisLength,
     continuousXValues,
     fontsReadyCount,
   ]);
+
+  const chartOptions = React.useMemo(
+    () => buildChartOptions(chartWidth, chartHeight, categoryAxisLength),
+    [buildChartOptions, chartWidth, chartHeight, categoryAxisLength],
+  );
+
+  const exportConfig = React.useMemo(() => ({
+    ...CHART_EXPORT_SIZES.standard,
+    buildOption: buildChartOptions,
+    measureAxis: (chart: ECharts) => {
+      if (isCategoryAxis && dataCopy.length >= 2) {
+        return measureCategoryAxisLength(chart, categoryAxis, dataCopy.length);
+      }
+      if (!isCategoryAxis && continuousXSpan) {
+        return measureContinuousAxisSpan(chart, categoryAxis, continuousXSpan[0], continuousXSpan[1]);
+      }
+      return undefined;
+    },
+  }), [buildChartOptions, isCategoryAxis, dataCopy.length, categoryAxis, continuousXSpan]);
+
+  useChartExport(chartId, exportConfig);
 
   useEffect(() => {
     const chart = chartRef.current;

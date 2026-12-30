@@ -247,7 +247,7 @@ func TestIsAllowedTaskStatement(t *testing.T) {
 		{"Attach", "ATTACH 'file.db' AS other", true},
 		{"Detach", "DETACH other", true},
 		{"Create Secret", "CREATE SECRET (TYPE S3)", true},
-		{"Set Config", "SET threads = 4", false},   // Now false everywhere
+		{"Set Config", "SET threads = 4", false}, // Now false everywhere
 		{"Reset Config", "RESET threads", false}, // Now false everywhere
 		{"Install", "INSTALL httpfs", true},      // Now true everywhere
 	}
@@ -283,8 +283,8 @@ func TestExtensionRestrictions(t *testing.T) {
 	assert.NoError(t, ValidateTaskStatement(appAllowed, "LOAD httpfs"))
 	assert.NoError(t, ValidateTaskStatement(appAllowed, "LOAD 'httpfs'"))
 	assert.NoError(t, ValidateTaskStatement(appAllowed, "FORCE INSTALL httpfs"))
-	assert.NoError(t, ValidateTaskStatement(appAllowed, "INSTALL json"))     // builtin
-	assert.NoError(t, ValidateTaskStatement(appAllowed, "LOAD parquet"))    // allowed + builtin
+	assert.NoError(t, ValidateTaskStatement(appAllowed, "INSTALL json")) // builtin
+	assert.NoError(t, ValidateTaskStatement(appAllowed, "LOAD parquet")) // allowed + builtin
 	assert.NoError(t, ValidateTaskStatement(appAllowed, "INSTALL '/custom/path/httpfs.duckdb_extension'"))
 
 	assert.Error(t, ValidateTaskStatement(appAllowed, "INSTALL spatial"))

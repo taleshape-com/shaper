@@ -15,14 +15,14 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
+	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 )
 
 const LONG_LIVED_TOKEN_DURATION = 30 * 24 * time.Hour
 
 func Logout(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 
 		// Only allow logout for user sessions
@@ -57,7 +57,7 @@ func Login(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.Handl
 			ExpiresIn: 3 * time.Minute,
 		})
 	}
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		// Parse the request body
 		var loginRequest struct {
 			Email    string `json:"email"`
@@ -91,7 +91,7 @@ func Login(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.Handl
 			if app.Logger != nil {
 				app.Logger.Error("error during login", slog.Any("error", err))
 			} else {
-				c.Logger().Error("error during login:", err)
+				c.Logger().Error("error during login:", slog.Any("error", err))
 			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Internal server error"})
 		} else if sessionToken == "" {
@@ -192,7 +192,7 @@ func resolveCLILongLivedPermissions(app *core.App, requested *[]string) ([]strin
 }
 
 func TokenAuth(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		// Parse the request body
 		var loginRequest struct {
 			Token       string          `json:"token"`
@@ -450,7 +450,7 @@ func PublicAuth(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.
 			ExpiresIn: 3 * time.Minute,
 		})
 	}
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		var loginRequest struct {
 			DashboardID string `json:"dashboardId"`
 			Password    string `json:"password,omitempty"`
@@ -537,7 +537,7 @@ func PublicAuth(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.
 }
 
 func Setup(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		if app.SyncLoginRequired(c.Request().Context()) || app.AdminEmail != "" || app.APIToken != "" {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "User setup already completed"})
 		}
@@ -580,7 +580,7 @@ func Setup(app *core.App) echo.HandlerFunc {
 }
 
 func ResetJWTSecret(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {

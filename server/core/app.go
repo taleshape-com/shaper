@@ -25,6 +25,7 @@ import (
 const (
 	CONFIG_KEY_JWT_SECRET  = "jwt-secret"
 	CONFIG_KEY_SETUP_CLAIM = "setup-claim"
+	DefaultThumbnailTTL    = 24 * time.Hour
 )
 
 type appRuntime struct {
@@ -143,6 +144,11 @@ func (app *App) GetInternalDBName() string {
 	return name
 }
 
+type thumbnailInvalidator struct {
+	fn        atomic.Pointer[func(string)]
+	cleanupFn atomic.Pointer[func()]
+}
+
 // TODO: Rename App struct + file to Core to not confuse with apps data type
 type App struct {
 	Name                        string
@@ -223,8 +229,65 @@ type App struct {
 	DownloadTimeout            time.Duration
 	DownloadMaxRows            int
 	DownloadMaxBytes           int64
+	ThumbnailCacheDir          string
+	ThumbnailTTL               time.Duration
+	thumbnailInvalidator       *thumbnailInvalidator
 
 	runtime *appRuntime
+}
+
+// SetOnDashboardThumbnailInvalidate registers a thread-safe callback invoked when a dashboard's
+// cached thumbnail screenshot should be invalidated (e.g. deleted or made non-public).
+// On App instances created directly as struct literals (outside core.New), call this during
+// initialization before concurrent state handlers run.
+func (app *App) SetOnDashboardThumbnailInvalidate(fn func(dashboardID string)) {
+	if app == nil {
+		return
+	}
+	if app.thumbnailInvalidator == nil {
+		app.thumbnailInvalidator = &thumbnailInvalidator{}
+	}
+	if fn == nil {
+		app.thumbnailInvalidator.fn.Store(nil)
+		return
+	}
+	app.thumbnailInvalidator.fn.Store(&fn)
+}
+
+// InvalidateDashboardThumbnail invokes the registered thumbnail invalidation callback, if any.
+func (app *App) InvalidateDashboardThumbnail(dashboardID string) {
+	if app == nil || dashboardID == "" || app.thumbnailInvalidator == nil {
+		return
+	}
+	if fnPtr := app.thumbnailInvalidator.fn.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(dashboardID)
+	}
+}
+
+// SetOnDashboardThumbnailCleanup registers a thread-safe callback invoked periodically to sweep
+// orphaned cached thumbnails on disk (for example on peer nodes in multi-node Postgres mode).
+func (app *App) SetOnDashboardThumbnailCleanup(fn func()) {
+	if app == nil {
+		return
+	}
+	if app.thumbnailInvalidator == nil {
+		app.thumbnailInvalidator = &thumbnailInvalidator{}
+	}
+	if fn == nil {
+		app.thumbnailInvalidator.cleanupFn.Store(nil)
+		return
+	}
+	app.thumbnailInvalidator.cleanupFn.Store(&fn)
+}
+
+// CleanupDashboardThumbnails invokes the registered orphaned-thumbnail cleanup callback, if any.
+func (app *App) CleanupDashboardThumbnails() {
+	if app == nil || app.thumbnailInvalidator == nil {
+		return
+	}
+	if fnPtr := app.thumbnailInvalidator.cleanupFn.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)()
+	}
 }
 
 func New(
@@ -496,6 +559,8 @@ func New(
 		NoPgSessionVars:             noPgSessionVars,
 		PgSessionVarsPrefix:         validPgPrefix,
 		AllowedSQLFunctions:         allowedSQLFuncs,
+		ThumbnailTTL:                DefaultThumbnailTTL,
+		thumbnailInvalidator:        &thumbnailInvalidator{},
 	}
 	rt := &appRuntime{}
 	rt.loginRequired.Store(loginRequired)

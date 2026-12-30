@@ -20,9 +20,12 @@ import {
   getCategoryLabelInterval,
   isCategoryLabelShown,
   getCategoryXAxisNameGap,
+  measureCategoryAxisLength,
+  CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
+import { useChartExport } from "../../contexts/ChartExportContext";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column, isDatableType, MarkLine } from "../../lib/types";
@@ -147,8 +150,12 @@ const Boxplot = (props: BoxplotProps) => {
     hoveredChartIdRef.current = hoveredChartId;
   }, [hoveredChartId]);
 
-  // Memoize the chart options to prevent unnecessary re-renders
-  const chartOptions = React.useMemo(() => {
+  // Build ECharts options for a given container size (used both for live rendering and fixed-size PNG export)
+  const buildChartOptions = React.useCallback((
+    chartWidth: number,
+    chartHeight: number,
+    categoryAxisLength?: number,
+  ) => {
     void fontsReadyCount;
     // Get computed colors for theme
     const { primaryColor, borderColor, backgroundColor, textColor, textColorSecondary, referenceLineColor } = getThemeColors(isDarkMode, chartId);
@@ -569,8 +576,6 @@ const Boxplot = (props: BoxplotProps) => {
     yAxisLabel,
     extraDataByIndexAxis,
     isDarkMode,
-    chartWidth,
-    chartHeight,
     label,
     subtitle,
     markLines,
@@ -579,9 +584,26 @@ const Boxplot = (props: BoxplotProps) => {
     cleanXData,
     isEmpty,
     isCompletelyEmpty,
-    categoryAxisLength,
     fontsReadyCount,
   ]);
+
+  const chartOptions = React.useMemo(
+    () => buildChartOptions(chartWidth, chartHeight, categoryAxisLength),
+    [buildChartOptions, chartWidth, chartHeight, categoryAxisLength],
+  );
+
+  const exportConfig = React.useMemo(() => ({
+    ...CHART_EXPORT_SIZES.standard,
+    buildOption: buildChartOptions,
+    measureAxis: (chart: ECharts) => {
+      if (isCategoryAxis && cleanXData.length >= 2) {
+        return measureCategoryAxisLength(chart, "x", cleanXData.length);
+      }
+      return undefined;
+    },
+  }), [buildChartOptions, isCategoryAxis, cleanXData.length]);
+
+  useChartExport(chartId, exportConfig);
 
   useEffect(() => {
     const chart = chartRef.current;

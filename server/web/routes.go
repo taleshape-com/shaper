@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
@@ -16,17 +17,17 @@ import (
 	"time"
 
 	jwt "github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo-contrib/echoprometheus"
-	echojwt "github.com/labstack/echo-jwt/v4"
-	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
+	echojwt "github.com/labstack/echo-jwt/v5"
+	echoprometheus "github.com/labstack/echo-prometheus"
+	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 	"golang.org/x/time/rate"
 )
 
 // isAllowedDashboardRoute returns true only for routes that dashboard-scoped tokens may access:
 // - GET /api/dashboards/:id
 // - GET /api/dashboards/:id/download/:filename
-func isAllowedDashboardRoute(c echo.Context) bool {
+func isAllowedDashboardRoute(c *echo.Context) bool {
 	if c.Request().Method != http.MethodGet {
 		return false
 	}
@@ -51,7 +52,7 @@ func isAllowedDashboardRoute(c echo.Context) bool {
 // This is useful for audit logging and saving that context to the database.
 func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			rawUser := c.Get("user")
 			if rawUser == nil {
 				return c.JSONPretty(http.StatusUnauthorized, struct {
@@ -104,7 +105,7 @@ func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 
 func SetAPIKeyActor(app *core.App, contextKey string) func(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			if !app.SyncLoginRequired(c.Request().Context()) {
 				actor := &core.Actor{
 					Type: core.ActorNoAuth,
@@ -156,7 +157,7 @@ const apiTokenContextKey = "api_token_auth"
 
 func RejectScopedTokens() echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			actor := core.ActorFromContext(c.Request().Context())
 			if actor != nil && actor.IsScoped() {
 				return c.JSONPretty(http.StatusForbidden, struct {
@@ -170,7 +171,7 @@ func RejectScopedTokens() echo.MiddlewareFunc {
 
 func RequirePermission(app *core.App, permissions ...string) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			actor := core.ActorFromContext(c.Request().Context())
 			if actor == nil {
 				return echo.ErrUnauthorized
@@ -188,28 +189,28 @@ func RequirePermission(app *core.App, permissions ...string) echo.MiddlewareFunc
 }
 
 // createRateLimiterWithIdentifier creates an Echo rate limiter middleware with a custom identifier extractor.
-func createRateLimiterWithIdentifier(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, extractor func(ctx echo.Context) (string, error)) echo.MiddlewareFunc {
+func createRateLimiterWithIdentifier(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, extractor func(ctx *echo.Context) (string, error)) echo.MiddlewareFunc {
 	return createRateLimiterWithRetryAfter(r, burst, expiresIn, errorMessage, "60", extractor)
 }
 
 // createRateLimiterWithRetryAfter creates an Echo rate limiter middleware with a custom identifier extractor and Retry-After header value.
-func createRateLimiterWithRetryAfter(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, retryAfter string, extractor func(ctx echo.Context) (string, error)) echo.MiddlewareFunc {
+func createRateLimiterWithRetryAfter(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string, retryAfter string, extractor func(ctx *echo.Context) (string, error)) echo.MiddlewareFunc {
 	return middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
 		Skipper: middleware.DefaultSkipper,
 		Store: middleware.NewRateLimiterMemoryStoreWithConfig(
 			middleware.RateLimiterMemoryStoreConfig{
-				Rate:      r,
+				Rate:      float64(r),
 				Burst:     burst,
 				ExpiresIn: expiresIn,
 			},
 		),
 		IdentifierExtractor: extractor,
-		ErrorHandler: func(c echo.Context, err error) error {
+		ErrorHandler: func(c *echo.Context, err error) error {
 			return c.JSONPretty(http.StatusBadRequest, struct {
 				Error string `json:"error"`
 			}{Error: "Failed to determine client IP"}, "  ")
 		},
-		DenyHandler: func(c echo.Context, identifier string, err error) error {
+		DenyHandler: func(c *echo.Context, identifier string, err error) error {
 			c.Response().Header().Set("Retry-After", retryAfter)
 			return c.JSONPretty(http.StatusTooManyRequests, struct {
 				Error string `json:"error"`
@@ -241,7 +242,7 @@ func retryAfterForRate(r rate.Limit) string {
 
 // createRateLimiter creates an Echo rate limiter middleware with common client IP extraction and JSON error formatting.
 func createRateLimiter(r rate.Limit, burst int, expiresIn time.Duration, errorMessage string) echo.MiddlewareFunc {
-	return createRateLimiterWithIdentifier(r, burst, expiresIn, errorMessage, func(ctx echo.Context) (string, error) {
+	return createRateLimiterWithIdentifier(r, burst, expiresIn, errorMessage, func(ctx *echo.Context) (string, error) {
 		return webutil.ExtractClientIP(ctx), nil
 	})
 }
@@ -255,7 +256,7 @@ func LoginAccountRateLimiterStore() middleware.RateLimiterStore {
 // LoginAccountRateLimiterStoreWithConfig returns a RateLimiterMemoryStore with custom login rate limit settings.
 func LoginAccountRateLimiterStoreWithConfig(r rate.Limit, burst int, expiresIn time.Duration) middleware.RateLimiterStore {
 	return middleware.NewRateLimiterMemoryStoreWithConfig(middleware.RateLimiterMemoryStoreConfig{
-		Rate:      r,
+		Rate:      float64(r),
 		Burst:     burst,
 		ExpiresIn: expiresIn,
 	})
@@ -281,7 +282,7 @@ func PublicAuthRateLimiterStore() middleware.RateLimiterStore {
 // PublicAuthRateLimiterStoreWithConfig returns a RateLimiterMemoryStore with custom rate limit settings.
 func PublicAuthRateLimiterStoreWithConfig(r rate.Limit, burst int, expiresIn time.Duration) middleware.RateLimiterStore {
 	return middleware.NewRateLimiterMemoryStoreWithConfig(middleware.RateLimiterMemoryStoreConfig{
-		Rate:      r,
+		Rate:      float64(r),
 		Burst:     burst,
 		ExpiresIn: expiresIn,
 	})
@@ -307,7 +308,7 @@ func InviteRateLimiter() echo.MiddlewareFunc {
 
 // InviteRateLimiterWithConfig returns an invite rate limiting middleware with custom rate limit settings.
 func InviteRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
-	return createRateLimiterWithIdentifier(r, burst, expiresIn, "Too many invite requests, please try again later", func(ctx echo.Context) (string, error) {
+	return createRateLimiterWithIdentifier(r, burst, expiresIn, "Too many invite requests, please try again later", func(ctx *echo.Context) (string, error) {
 		code := ctx.Param("code")
 		ip := webutil.ExtractClientIP(ctx)
 		if code != "" {
@@ -327,13 +328,24 @@ func DownloadRateLimiter() echo.MiddlewareFunc {
 
 // DownloadRateLimiterWithConfig returns a download rate limiting middleware with custom rate limit settings.
 func DownloadRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
-	return createRateLimiterWithIdentifier(r, burst, expiresIn, "Too many download requests, please try again later", func(ctx echo.Context) (string, error) {
+	return createRateLimiterWithIdentifier(r, burst, expiresIn, "Too many download requests, please try again later", func(ctx *echo.Context) (string, error) {
 		actor := core.ActorFromContext(ctx.Request().Context())
 		if actor != nil && actor.ID != "" {
 			return "actor:" + actor.ID, nil
 		}
 		return "ip:" + webutil.ExtractClientIP(ctx), nil
 	})
+}
+
+// ThumbnailRateLimiter returns an Echo middleware that rate limits public dashboard thumbnail screenshot requests per client IP.
+// By default, it allows up to 30 requests per minute with a burst of 30 requests.
+func ThumbnailRateLimiter() echo.MiddlewareFunc {
+	return ThumbnailRateLimiterWithConfig(30.0/60.0, 30, 3*time.Minute)
+}
+
+// ThumbnailRateLimiterWithConfig returns a thumbnail rate limiting middleware with custom rate limit settings.
+func ThumbnailRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
+	return createRateLimiter(r, burst, expiresIn, "Too many thumbnail requests, please try again later")
 }
 
 // ValidateRateLimiter returns an Echo middleware that rate limits /api/validate requests
@@ -346,7 +358,7 @@ func ValidateRateLimiter() echo.MiddlewareFunc {
 
 // ValidateRateLimiterWithConfig returns a validate rate limiting middleware with custom settings.
 func ValidateRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Duration) echo.MiddlewareFunc {
-	return createRateLimiterWithRetryAfter(r, burst, expiresIn, "Too many validation requests, please try again later", retryAfterForRate(r), func(ctx echo.Context) (string, error) {
+	return createRateLimiterWithRetryAfter(r, burst, expiresIn, "Too many validation requests, please try again later", retryAfterForRate(r), func(ctx *echo.Context) (string, error) {
 		actor := core.ActorFromContext(ctx.Request().Context())
 		if actor != nil && actor.ID != "" {
 			return "actor:" + actor.String(), nil
@@ -362,7 +374,7 @@ func ValidateRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Durat
 func skipRateLimitForDataReaders(app *core.App, limiter echo.MiddlewareFunc) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		limited := limiter(next)
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			ctx := c.Request().Context()
 			actor := core.ActorFromContext(ctx)
 			if actor != nil && app != nil && actor.CanReadData(ctx, app.Sqlite) {
@@ -373,11 +385,14 @@ func skipRateLimitForDataReaders(app *core.App, limiter echo.MiddlewareFunc) ech
 	}
 }
 
-func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, customCSS any, favicon string, internalUrl string, pdfDateFormat string) {
+func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, customCSS any, favicon string, internalUrl string, pdfDateFormat string) func() {
 	jwtMiddleware := echojwt.WithConfig(echojwt.Config{
 		TokenLookup: "header:Authorization",
 		// Custom token parsing to handle with and without bearer prefix to support outdated shaper cli clients that don't send bearer prefix
-		ParseTokenFunc: func(c echo.Context, auth string) (any, error) {
+		ParseTokenFunc: func(c *echo.Context, auth string) (any, error) {
+			if len(c.Request().Header.Values(echo.HeaderAuthorization)) > 1 {
+				return nil, errors.New("multiple authorization headers")
+			}
 			tokenString := strings.TrimSpace(auth)
 			if len(tokenString) >= 7 && strings.EqualFold(tokenString[:7], "bearer ") {
 				tokenString = strings.TrimSpace(tokenString[7:])
@@ -388,7 +403,10 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 				jwt.WithValidMethods([]string{echojwt.AlgorithmHS256}),
 				jwt.WithExpirationRequired(),
 			)
-			if err != nil {
+			if err != nil || !token.Valid {
+				if err == nil {
+					err = errors.New("invalid token")
+				}
 				return nil, err
 			}
 			return token, nil
@@ -401,12 +419,14 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	)
 
 	keyAuthConfig := middleware.KeyAuthConfig{
-		Skipper: func(c echo.Context) bool {
+		Skipper: func(c *echo.Context) bool {
 			return !app.SyncLoginRequired(c.Request().Context())
 		},
-		KeyLookup:  "header:" + echo.HeaderAuthorization,
-		AuthScheme: "Bearer",
-		Validator: func(key string, c echo.Context) (bool, error) {
+		KeyLookup: "header:" + echo.HeaderAuthorization + ":Bearer ",
+		Validator: func(c *echo.Context, key string, _ middleware.ExtractorSource) (bool, error) {
+			if len(c.Request().Header.Values(echo.HeaderAuthorization)) > 1 {
+				return false, nil
+			}
 			if core.ValidateAPIToken(app, key) {
 				c.Set(apiTokenContextKey, true)
 				return true, nil
@@ -428,13 +448,13 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	hasAPIKeyAuth := !app.NoAPIKeys || app.APIToken != ""
 
-	e.HEAD("/", func(c echo.Context) error {
+	e.HEAD("/", func(c *echo.Context) error {
 		return c.NoContent(http.StatusOK)
 	})
-	e.GET("/health", func(c echo.Context) error {
+	e.GET("/health", func(c *echo.Context) error {
 		return c.NoContent(http.StatusOK)
 	})
-	e.HEAD("/health", func(c echo.Context) error {
+	e.HEAD("/health", func(c *echo.Context) error {
 		return c.NoContent(http.StatusOK)
 	})
 	if hasAPIKeyAuth {
@@ -443,10 +463,14 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	inviteLimiter := InviteRateLimiter()
 	downloadLimiter := DownloadRateLimiter()
+	thumbnailLimiter := ThumbnailRateLimiter()
 	validateLimiter := ValidateRateLimiter()
 	publicAuthLimiter := PublicAuthRateLimiterStore()
 	loginLimiter := LoginRateLimiter()
 	loginAccountLimiter := LoginAccountRateLimiterStore()
+
+	cssStore := resolveCustomCSSStore(customCSS, modTime)
+	thumbnailCache := NewThumbnailCache(app, cssStore, internalUrl)
 
 	// API routes - no caching
 	e.GET("/api/system/config", handler.GetSystemConfig(app))
@@ -474,6 +498,8 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	}
 	e.GET("/api/apps", handler.ListApps(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployValidate))
 	e.GET("/api/public/:id/status", handler.GetDashboardStatus(app))
+	e.GET("/api/public/:id/thumbnail.png", thumbnailCache.Handler(), thumbnailLimiter)
+	e.HEAD("/api/public/:id/thumbnail.png", thumbnailCache.Handler(), thumbnailLimiter)
 	apiWithAuth.GET("/version", handler.GetVersion(app))
 	if app.SSOLoginURL == "" {
 		apiWithAuth.POST("/logout", handler.Logout(app))
@@ -535,9 +561,9 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		MustRevalidate: true,
 	})
 
-	e.GET("/embed/custom.css", serveCustomCSS(customCSS, modTime), revalidateCache)
+	e.GET("/embed/custom.css", serveCustomCSS(cssStore, modTime), revalidateCache)
 	e.GET("/embed/*", serveEmbedJS(frontendFS, modTime), revalidateCache)
-	e.GET("/view/:id", serveViewHTML(app, frontendFS, modTime), revalidateCache)
+	e.GET("/view/:id", serveViewHTML(app, frontendFS, modTime, cssStore, thumbnailCache), revalidateCache)
 	e.GET("/_internal/pdfview/:id", servePdfViewHTML(frontendFS, modTime), revalidateCache)
 
 	// Icon - moderate caching
@@ -546,7 +572,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		MaxAge: 24 * time.Hour, // 1 day
 		Public: true,
 	})
-	e.GET("/favicon.ico", func(c echo.Context) error {
+	e.GET("/favicon.ico", func(c *echo.Context) error {
 		c.Response().Header().Add("Vary", "X-Forwarded-Prefix")
 		bp := webutil.ResolveBasePath(c, app.BasePath)
 		if IsBasePathSet(bp) && favicon == "" {
@@ -557,13 +583,18 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 
 	// Index HTML - light caching with revalidation
 	e.GET("/*", indexHTMLWithCache(frontendFS, modTime, app.BasePath, favicon))
+
+	return thumbnailCache.Close
 }
 
 func jwtOrAPIKeyMiddleware(app *core.App, jwtMiddleware echo.MiddlewareFunc, setActorMid echo.MiddlewareFunc, keyAuthMiddleware echo.MiddlewareFunc, apiKeyActorMid echo.MiddlewareFunc) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		jwtChain := jwtMiddleware(setActorMid(next))
 		apiKeyChain := keyAuthMiddleware(apiKeyActorMid(next))
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
+			if len(c.Request().Header.Values(echo.HeaderAuthorization)) > 1 {
+				return echo.ErrUnauthorized
+			}
 			token := extractAuthorizationToken(c)
 			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || core.ValidateAPIToken(app, token) || (!app.SyncLoginRequired(c.Request().Context()) && token == "") {
 				return apiKeyChain(c)
@@ -573,7 +604,7 @@ func jwtOrAPIKeyMiddleware(app *core.App, jwtMiddleware echo.MiddlewareFunc, set
 	}
 }
 
-func extractAuthorizationToken(c echo.Context) string {
+func extractAuthorizationToken(c *echo.Context) string {
 	header := strings.TrimSpace(c.Request().Header.Get(echo.HeaderAuthorization))
 	if header == "" {
 		return ""

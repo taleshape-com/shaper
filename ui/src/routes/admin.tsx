@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { createFileRoute, Link, Outlet, redirect, useLocation } from "@tanstack/react-router";
-import { Helmet } from "react-helmet";
 import { Tabs, TabsList, TabsTrigger } from "../components/tremor/Tabs";
 import { MenuProvider } from "../components/providers/MenuProvider";
 import { MenuTrigger } from "../components/MenuTrigger";
@@ -63,15 +62,13 @@ function Admin () {
 
   return (
     <MenuProvider isAdmin>
-      <Helmet>
-        <title>Admin Settings</title>
-        <meta name="description" content="Admin Settings" />
-      </Helmet>
+      <title>Admin Settings</title>
+      <meta name="description" content="Admin Settings" />
 
       <div className="px-3 pb-2 min-h-dvh flex flex-col">
         <div className="flex">
           <MenuTrigger className="pr-1.5 py-3 -ml-1.5" />
-          <h1 className="font-semibold font-display flex-grow pb-4 pt-3.5">
+          <h1 className="font-semibold font-display grow pb-4 pt-3.5">
             <RiSettings4Line className="size-4 inline ml-1 mr-1 -mt-1" />
             Admin Settings
           </h1>
@@ -79,7 +76,7 @@ function Admin () {
 
         <NatsDeprecationBanner natsDeprecated={natsDeprecated} className="mt-2" />
 
-        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow flex-grow flex flex-col mt-2">
+        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm grow flex flex-col mt-2">
           <div className="px-6 pt-6">
             <Tabs value={selectedTab} className="w-full">
               <TabsList>
@@ -102,7 +99,7 @@ function Admin () {
             </Tabs>
           </div>
 
-          <div className="p-6 flex-grow">
+          <div className="p-6 grow">
             <Outlet />
           </div>
         </div>

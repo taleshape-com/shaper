@@ -847,10 +847,10 @@ func IsAllowedTaskStatement(app *App, sql string) bool {
 }
 
 // ValidateTaskContentForBackend validates task content against backend-specific rules:
-// - Rejects SCHEDULE_ALL when running without NATS.
-// - In Postgres mode, blocks access to Shaper's own Postgres state schema via attached catalogs.
-// - In Postgres mode with local/:memory: DuckDB, blocks dynamic SQL / local attach functions,
-//   local-file ATTACH, CREATE PERSISTENT SECRET, and (for non-init tasks) writes to local DuckDB.
+//   - Rejects SCHEDULE_ALL when running without NATS.
+//   - In Postgres mode, blocks access to Shaper's own Postgres state schema via attached catalogs.
+//   - In Postgres mode with local/:memory: DuckDB, blocks dynamic SQL / local attach functions,
+//     local-file ATTACH, CREATE PERSISTENT SECRET, and (for non-init tasks) writes to local DuckDB.
 func ValidateTaskContentForBackend(app *App, ctx context.Context, content string, scheduleType string) error {
 	if app == nil {
 		return nil

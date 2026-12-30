@@ -221,7 +221,7 @@ export function ResizableEditorPane ({
         style={resizable ? { height: `${heightPercent}%` } : undefined}
         className={cx(
           "flex flex-col overflow-y-hidden",
-          resizable ? "shrink-0 min-h-[6rem]" : "flex-grow min-h-0",
+          resizable ? "shrink-0 min-h-[6rem]" : "grow min-h-0",
         )}
       >
         {children}

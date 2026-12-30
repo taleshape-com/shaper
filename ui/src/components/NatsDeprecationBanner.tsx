@@ -85,7 +85,7 @@ export function NatsDeprecationBanner ({
           type="button"
           onClick={handleDismiss}
           aria-label="Dismiss NATS deprecation warning"
-          className="absolute top-3 right-3 p-1 rounded hover:bg-yellow-200/60 dark:hover:bg-yellow-900/50 transition-colors"
+          className="absolute top-3 right-3 p-1 rounded-sm hover:bg-yellow-200/60 dark:hover:bg-yellow-900/50 transition-colors"
         >
           <RiCloseLine className="size-4" aria-hidden="true" />
         </button>
@@ -98,22 +98,22 @@ export function NatsDeprecationBanner ({
       <ul className="list-disc pl-5 mt-1.5 space-y-1">
         <li>
           <strong>Single-node:</strong> start Shaper with{" "}
-          <code className="px-1 py-0.5 rounded bg-yellow-200/50 dark:bg-yellow-900/40 text-xs">
+          <code className="px-1 py-0.5 rounded-sm bg-yellow-200/50 dark:bg-yellow-900/40 text-xs">
             --no-nats
           </code>{" "}
           (or{" "}
-          <code className="px-1 py-0.5 rounded bg-yellow-200/50 dark:bg-yellow-900/40 text-xs">
+          <code className="px-1 py-0.5 rounded-sm bg-yellow-200/50 dark:bg-yellow-900/40 text-xs">
             SHAPER_NO_NATS=true
           </code>
           ) to switch to direct SQLite.
         </li>
         <li>
           <strong>Multi-node:</strong> start Shaper with{" "}
-          <code className="px-1 py-0.5 rounded bg-yellow-200/50 dark:bg-yellow-900/40 text-xs">
+          <code className="px-1 py-0.5 rounded-sm bg-yellow-200/50 dark:bg-yellow-900/40 text-xs">
             --postgres &lt;url&gt;
           </code>{" "}
           (or{" "}
-          <code className="px-1 py-0.5 rounded bg-yellow-200/50 dark:bg-yellow-900/40 text-xs">
+          <code className="px-1 py-0.5 rounded-sm bg-yellow-200/50 dark:bg-yellow-900/40 text-xs">
             SHAPER_POSTGRES=&lt;url&gt;
           </code>
           ) to switch to PostgreSQL.

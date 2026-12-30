@@ -13,7 +13,10 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -30,8 +33,42 @@ var (
 	PDF_SCALE             = 0.8341
 	BROWSER_WIDTH         = 1020 // Matches print body width in index.css so charts are at correct size for print
 	BROWSER_HEIGHT        = 500  // Limit height so cards use min-height
-	PNG_BROWSER_WIDTH     = 670
+	PNG_BROWSER_WIDTH     = 670  // Headless browser viewport width; actual PNG dimensions come from client-side chart export sizes
+	THUMBNAIL_WIDTH       = 1200 // Standard Open Graph / Twitter summary_large_image width
+	THUMBNAIL_HEIGHT      = 630  // Standard 1.91:1 Open Graph aspect ratio
 )
+
+var chromeExecutableCandidates = []string{
+	"headless-shell",
+	"headless_shell",
+	"chromium",
+	"chromium-browser",
+	"google-chrome",
+	"google-chrome-stable",
+	"google-chrome-beta",
+	"google-chrome-unstable",
+	"/usr/bin/google-chrome",
+	"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+	"/Applications/Chromium.app/Contents/MacOS/Chromium",
+	"chrome",
+}
+
+// IsChromeAvailable reports whether a Chrome/Chromium/headless-shell binary is available
+// for chromedp to launch.
+func IsChromeAvailable() bool {
+	for _, candidate := range chromeExecutableCandidates {
+		if filepath.IsAbs(candidate) {
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+				return true
+			}
+			continue
+		}
+		if _, err := exec.LookPath(candidate); err == nil {
+			return true
+		}
+	}
+	return false
+}
 
 func StreamDashboardPdf(
 	ctx context.Context,
@@ -284,6 +321,106 @@ func StreamDashboardPng(
 
 	_, err = writer.Write(data)
 	return err
+}
+
+// CaptureDashboardThumbnail renders the public interactive /view/:id page in headless Chrome
+// at a standard 1200x630 Open Graph viewport (non-print layout, keeping filters and UI intact)
+// and returns the PNG screenshot bytes. All browser traffic is routed through the SSRF proxy.
+func CaptureDashboardThumbnail(
+	ctx context.Context,
+	logger *slog.Logger,
+	baseUrl string,
+	dashboardId string,
+	noChromeSandbox bool,
+) ([]byte, error) {
+	proxy, err := startSSRFProxy(ctx, baseUrl, logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start thumbnail proxy: %w", err)
+	}
+	defer proxy.Close()
+
+	opts := chromeAllocOptions(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, proxy.Addr(), noChromeSandbox)
+	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
+	defer allocCancel()
+	chromeCtx, chromeCancel := chromedp.NewContext(allocCtx)
+	defer chromeCancel()
+
+	urlstr := strings.TrimRight(baseUrl, "/") + "/view/" + url.PathEscape(dashboardId)
+	var screenshot []byte
+
+	err = chromedp.Do(chromeCtx,
+		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			if _, err := cdp.Call(ctx, t, emulation.SetDeviceMetricsOverride, emulation.SetDeviceMetricsOverrideParams{
+				Width:             int64(THUMBNAIL_WIDTH),
+				Height:            int64(THUMBNAIL_HEIGHT),
+				DeviceScaleFactor: 1,
+				Mobile:            false,
+			}); err != nil {
+				return err
+			}
+			_, err := cdp.Call(ctx, t, emulation.SetEmulatedMedia, emulation.SetEmulatedMediaParams{
+				Features: []*emulation.MediaFeature{
+					{Name: "prefers-reduced-motion", Value: "reduce"},
+				},
+			})
+			return err
+		}),
+		chromedp.Navigate(urlstr),
+		chromedp.WaitReady(`.shaper-scope .shaper-custom-dashboard-header, #shaper-error-message`),
+		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			nodes, err := chromedp.Nodes("#shaper-error-message", chromedp.AtLeast(0))(ctx, t)
+			if err != nil {
+				return err
+			}
+			if len(nodes) > 0 {
+				errorMessage, err := chromedp.Text("#shaper-error-message")(ctx, t)
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("UI Error: %s", errorMessage)
+			}
+			return nil
+		}),
+		chromedp.Evaluate[chromedp.Void](`
+			(async () => {
+				if (document.fonts && document.fonts.ready) {
+					await Promise.race([
+						document.fonts.ready,
+						new Promise(resolve => setTimeout(resolve, 2000)),
+					]);
+				}
+				const imgs = Array.from(document.images || []).filter(img => !img.complete);
+				if (imgs.length > 0) {
+					await Promise.race([
+						Promise.all(imgs.map(img => new Promise(resolve => {
+							img.addEventListener("load", resolve, { once: true });
+							img.addEventListener("error", resolve, { once: true });
+						}))),
+						new Promise(resolve => setTimeout(resolve, 2000)),
+					]);
+				}
+				await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+			})()
+		`, chromedp.EvalAwaitPromise),
+		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			res, err := cdp.Call(ctx, t, page.CaptureScreenshot, page.CaptureScreenshotParams{
+				Format:      page.CaptureScreenshotFormatPng,
+				FromSurface: ptr(true),
+			})
+			if err != nil {
+				return err
+			}
+			screenshot = res.Data
+			return nil
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to capture dashboard thumbnail: %w", err)
+	}
+	if len(screenshot) == 0 {
+		return nil, fmt.Errorf("captured empty dashboard thumbnail")
+	}
+	return screenshot, nil
 }
 
 func header(ctx context.Context, imageURL string) (string, error) {

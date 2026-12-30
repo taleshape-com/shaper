@@ -3,7 +3,7 @@
 import React from "react";
 import { Slot } from "@radix-ui/react-slot";
 import { RiLoader3Fill } from "@remixicon/react";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "tailwind-variants/lite";
 
 import { cx, focusRing } from "../../lib/utils";
 

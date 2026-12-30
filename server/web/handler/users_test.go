@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func TestUsers_DashboardIDRestriction(t *testing.T) {
@@ -56,8 +56,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/users/user-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("user-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "user-1"}})
 
 			h := DeleteUser(app)
 			if err := h(c); err != nil {
@@ -73,8 +72,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/users/user-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("user-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "user-1"}})
 
 			h := DeleteUser(app)
 			if err := h(c); err != nil {
@@ -90,8 +88,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/users/test-user-id", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("test-user-id")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "test-user-id"}})
 
 			h := DeleteUser(app)
 			if err := h(c); err != nil {
@@ -110,8 +107,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("user-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "user-1"}})
 
 			h := UpdatePassword(app)
 			if err := h(c); err != nil {
@@ -128,8 +124,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("user-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "user-1"}})
 
 			h := UpdatePassword(app)
 			if err := h(c); err != nil {
@@ -151,8 +146,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("user-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "user-1"}})
 
 			h := UpdateName(app)
 			if err := h(c); err != nil {
@@ -169,8 +163,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("user-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "user-1"}})
 
 			h := UpdateName(app)
 			if err := h(c); err != nil {
@@ -228,8 +221,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/invites/", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("email")
-			c.SetParamValues("")
+			c.SetPathValues(echo.PathValues{{Name: "email", Value: ""}})
 
 			h := DeleteInvite(app)
 			if err := h(c); err != nil {
@@ -245,8 +237,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/invites/", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("email")
-			c.SetParamValues("")
+			c.SetPathValues(echo.PathValues{{Name: "email", Value: ""}})
 
 			h := DeleteInvite(app)
 			if err := h(c); err != nil {
@@ -273,8 +264,7 @@ func TestUsers_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/invites/user%2Btest%40example.com", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("email")
-			c.SetParamValues("user%2Btest%40example.com")
+			c.SetPathValues(echo.PathValues{{Name: "email", Value: "user%2Btest%40example.com"}})
 
 			// Note: app.SubmitState will panic in unit test because StateConsumer isn't initialized,
 			// which proves it got past the DB existence check ("invite not found") in DeleteInvite.

@@ -98,10 +98,13 @@ describe("DatePicker and Calendar", () => {
     const getCaption = () => getMonthCaptions()[0]?.textContent ?? "";
     expect(getCaption()).toMatch(/2025/);
 
-    // Next month
+    // Next month keeps focus on the navigation button (MonthCaption is not remounted)
     const initialCaption = getCaption();
-    fireEvent.click(screen.getByLabelText("Go to next month"));
+    const nextMonthButton = screen.getByLabelText("Go to next month");
+    nextMonthButton.focus();
+    fireEvent.click(nextMonthButton);
     expect(getCaption()).not.toBe(initialCaption);
+    expect(document.activeElement).toBe(nextMonthButton);
 
     // Previous month returns to original caption
     fireEvent.click(screen.getByLabelText("Go to previous month"));
@@ -133,6 +136,22 @@ describe("DatePicker and Calendar", () => {
 
     fireEvent.click(disabledDay);
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("disables days before fromDate and after toDate within boundary months", () => {
+    renderWithFormats(
+      <DatePicker
+        value={new Date(2025, 4, 15)}
+        fromDate={new Date(2025, 4, 10)}
+        toDate={new Date(2025, 4, 20)}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /2025-05-15/i }));
+    expect(getDayButtons(9)[0].disabled).toBe(true);
+    expect(getDayButtons(10)[0].disabled).toBe(false);
+    expect(getDayButtons(20)[0].disabled).toBe(false);
+    expect(getDayButtons(21)[0].disabled).toBe(true);
   });
 
   it("renders a today indicator bar inside today's day button", () => {
@@ -191,6 +210,28 @@ describe("DateRangePicker", () => {
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange.mock.calls[0][0].from.getDate()).toBe(5);
     expect(onChange.mock.calls[0][0].to.getDate()).toBe(12);
+  });
+
+  it("keeps distinct start and end times when a click yields a single-day range", () => {
+    const onChange = vi.fn();
+    renderWithFormats(
+      <DateRangePicker
+        value={{ from: new Date(2025, 4, 5, 8, 0), to: new Date(2025, 4, 12, 17, 0) }}
+        showTimePicker
+        onChange={onChange}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /2025-05-05/i }));
+    // Clicking the range end yields { from: day, to: day } with a shared Date instance
+    fireEvent.click(getDayButtons(12)[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+
+    expect(onChange).toHaveBeenCalledTimes(1);
+    const { from, to } = onChange.mock.calls[0][0];
+    expect(from).not.toBe(to);
+    expect([from.getDate(), from.getHours()]).toEqual([12, 8]);
+    expect([to.getDate(), to.getHours()]).toEqual([12, 17]);
   });
 
   it("applies a preset immediately and closes the popover", () => {

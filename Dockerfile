@@ -4,7 +4,7 @@
 # 1. We are dynamically linking DuckDB since some extensions have issues with static linking
 # 2. Having a shell is useful for debugging
 # Using Debian over Alpine since Debian uses glibc and DuckDB has issues with musl.
-# Keep in sync with .github/workflows/ci.yml
+# Read dynamically by .github/workflows/release.yml (base-image job)
 FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # install dependencies for headless-shell and gosu for stepping down from root, as well as wget.

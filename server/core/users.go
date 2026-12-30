@@ -277,13 +277,13 @@ func HandleCreateUser(app *App, data []byte) bool {
 	}
 
 	if !app.IsLoginRequired() {
+		app.SetLoginRequired(true)
 		if err := loadJWTSecretForce(app); err != nil {
 			if app.Logger != nil {
 				app.Logger.Error("Failed to load JWT secret", slog.Any("error", err))
 			}
 			return false
 		}
-		app.SetLoginRequired(true)
 	}
 	return true
 }

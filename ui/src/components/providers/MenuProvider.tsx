@@ -153,7 +153,7 @@ export function MenuProvider ({
     }}>
       <div
         className={cx(
-          "fixed top-0 bottom-0 left-0 z-50 overflow-y-auto shadow-sm shadow-cb dark:shadow-db bg-cbg dark:bg-dbg w-full sm:w-56 flex flex-col",
+          "fixed top-0 bottom-0 left-0 z-50 overflow-y-auto shadow-xs shadow-cb dark:shadow-db bg-cbg dark:bg-dbg w-full sm:w-56 flex flex-col",
           "print:hidden",
           {
             "hidden": !actuallyOpen,
@@ -242,8 +242,8 @@ export function MenuProvider ({
             <div className="pt-4 mx-4 border-t border-cb dark:border-db">
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button className="flex items-center gap-2 w-full text-left outline-none group">
-                    <span className="text-sm text-ctext2 dark:text-dtext2 overflow-hidden whitespace-nowrap text-ellipsis flex-grow group-hover:text-ctext group-hover:dark:text-dtext">
+                  <button className="flex items-center gap-2 w-full text-left outline-hidden group">
+                    <span className="text-sm text-ctext2 dark:text-dtext2 overflow-hidden whitespace-nowrap text-ellipsis grow group-hover:text-ctext group-hover:dark:text-dtext">
                       {userName}
                     </span>
                   </button>

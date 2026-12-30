@@ -10,7 +10,6 @@ import { ErrorComponent } from "../components/ErrorComponent";
 import { z } from "zod";
 import { ErrorComponentProps } from "@tanstack/react-router";
 import { Input } from "../components/tremor/Input";
-import { Helmet } from "react-helmet";
 import { RiCheckLine, RiFileCopyLine } from "@remixicon/react";
 import {
   useAuth,
@@ -108,10 +107,8 @@ function LoginComponent () {
     return (
       <div className="flex items-center justify-center min-h-screen bg-cbg dark:bg-dbg">
         <div className="px-8 py-10 w-96 rounded-xl border border-cb dark:border-db bg-cbgs dark:bg-dbgs shadow-xl space-y-6 text-center text-ctext dark:text-dtext">
-          <Helmet>
-            <title>Login</title>
-            <meta name="description" content="Login with SSO to continue" />
-          </Helmet>
+          <title>Login</title>
+          <meta name="description" content="Login with SSO to continue" />
           <div className="space-y-2">
             <h1 className="text-2xl font-bold font-display text-ctext dark:text-dtext">Logged Out</h1>
             <p className="text-sm text-ctext2 dark:text-dtext2">
@@ -133,10 +130,8 @@ function LoginComponent () {
   return (
     <div className="flex items-center justify-center min-h-screen bg-cbg dark:bg-dbg">
       <div className="px-8 py-10 w-96 rounded-xl border border-cb dark:border-db bg-cbgs dark:bg-dbgs shadow-xl text-ctext dark:text-dtext">
-        <Helmet>
-          <title>Login</title>
-          <meta name="description" content="Login to continue" />
-        </Helmet>
+        <title>Login</title>
+        <meta name="description" content="Login to continue" />
         <form
           onSubmit={onSubmit}
           className="space-y-4 w-full"

@@ -456,13 +456,18 @@ func HandleDeleteFolder(app *App, data []byte) bool {
 	// Execute DELETE as the first statement in the transaction so SQLite immediately acquires
 	// a write lock (honoring busy_timeout instead of risking a DEFERRED read-to-write
 	// SQLITE_BUSY_SNAPSHOT), and use a single bound parameter instead of sqlx.In.
-	if _, err := tx.Exec(`
+	var deletedApps []struct {
+		ID   string `db:"id"`
+		Type string `db:"type"`
+	}
+	if err := tx.Select(&deletedApps, `
 		WITH RECURSIVE folder_tree(id) AS (
 			SELECT id FROM folders WHERE id = $1
 			UNION ALL
 			SELECT f.id FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
 		)
 		DELETE FROM apps WHERE folder_id IN (SELECT id FROM folder_tree)
+		RETURNING id, type
 	`, payload.ID); err != nil {
 		app.Logger.Error("failed to delete apps in folder", slog.Any("error", err))
 		return false
@@ -492,6 +497,12 @@ func HandleDeleteFolder(app *App, data []byte) bool {
 	if err := tx.Commit(); err != nil {
 		app.Logger.Error("failed to commit folder deletion", slog.Any("error", err))
 		return false
+	}
+
+	for _, deleted := range deletedApps {
+		if deleted.Type == "dashboard" {
+			app.InvalidateDashboardThumbnail(deleted.ID)
+		}
 	}
 
 	// Find orphaned task_runs (those without matching apps) and unschedule them

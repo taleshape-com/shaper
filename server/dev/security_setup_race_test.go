@@ -12,7 +12,7 @@ import (
 	"shaper/server/core"
 	"shaper/server/web/handler"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func performSetupRequest(app *core.App, email string) (int, error) {
@@ -149,4 +149,3 @@ func TestSecuritySetupRollbackOnFailure(t *testing.T) {
 		t.Fatalf("stored users = %d, want 1", stored)
 	}
 }
-

@@ -124,14 +124,14 @@ function DashboardTabs ({
                     "has-[>.shaper-tab:focus-visible]:outline has-[>.shaper-tab:focus-visible]:outline-2 has-[>.shaper-tab:focus-visible]:outline-offset-[-2px] has-[>.shaper-tab:focus-visible]:outline-cprimary dark:has-[>.shaper-tab:focus-visible]:outline-dprimary",
                     isTopLevel
                       ? cx(
-                        "relative z-10 rounded-t border-b-2",
+                        "relative z-10 rounded-t-sm border-b-2",
                         isActive
                           ? "border-cprimary dark:border-dprimary"
                           : "border-transparent hover:border-cb dark:hover:border-db",
                       )
                       : cx(
-                        "rounded",
-                        isActive && "bg-cbg dark:bg-dbg shadow-sm",
+                        "rounded-sm",
+                        isActive && "bg-cbg dark:bg-dbg shadow-xs",
                       ),
                     tab.class,
                   )}
@@ -148,7 +148,7 @@ function DashboardTabs ({
                     onClick={() => handleSelect(tab.value)}
                     onKeyDown={(e) => handleKeyDown(e, index)}
                     className={cx(
-                      "shaper-tab inline-flex items-center gap-1.5 whitespace-nowrap text-sm transition-colors outline-none focus-visible:outline-none select-none cursor-pointer",
+                      "shaper-tab inline-flex items-center gap-1.5 whitespace-nowrap text-sm transition-colors outline-hidden focus-visible:outline-hidden select-none cursor-pointer",
                       isActive && "shaper-tab-active",
                       isTopLevel
                         ? cx(
@@ -159,7 +159,7 @@ function DashboardTabs ({
                             : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext font-medium",
                         )
                         : cx(
-                          "py-1 rounded font-medium",
+                          "py-1 rounded-sm font-medium",
                           tab.tooltip ? "pl-3 pr-1.5" : "px-3",
                           isActive
                             ? "text-ctext dark:text-dtext"
@@ -198,7 +198,7 @@ function DashboardTabs ({
       <div
         role="tabpanel"
         aria-labelledby={resolvedActive !== undefined ? toCssId(`${idPrefix}${variable}-${resolvedActive}`) : undefined}
-        className="shaper-tab-panel outline-none"
+        className="shaper-tab-panel outline-hidden"
       >
         {children}
       </div>

@@ -11,11 +11,11 @@ import (
 	"shaper/server/core"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func ListUsers(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -37,7 +37,7 @@ func ListUsers(app *core.App) echo.HandlerFunc {
 }
 
 func DeleteUser(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -80,7 +80,7 @@ type UpdatePasswordRequest struct {
 }
 
 func UpdatePassword(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -143,7 +143,7 @@ type UpdateNameRequest struct {
 }
 
 func UpdateName(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -198,7 +198,7 @@ type CreateInviteRequest struct {
 }
 
 func CreateInvite(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -233,7 +233,7 @@ func CreateInvite(app *core.App) echo.HandlerFunc {
 }
 
 func GetInvite(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		code := c.Param("code")
 		if code == "" {
 			return c.JSONPretty(http.StatusBadRequest, struct {
@@ -259,7 +259,7 @@ type ClaimInviteRequest struct {
 }
 
 func ClaimInvite(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		var req ClaimInviteRequest
 		if err := c.Bind(&req); err != nil {
 			return c.JSONPretty(http.StatusBadRequest, struct {
@@ -317,7 +317,7 @@ func ClaimInvite(app *core.App) echo.HandlerFunc {
 }
 
 func DeleteInvite(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {

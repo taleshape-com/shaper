@@ -9,12 +9,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"shaper/server/core"
 	"shaper/server/api"
+	"shaper/server/core"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 type DeployResult struct {
@@ -25,7 +25,7 @@ type DeployResult struct {
 }
 
 func Deploy(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		ctxUser := c.Get("user")
 		if ctxUser != nil {
 			claims := ctxUser.(*jwt.Token).Claims.(jwt.MapClaims)

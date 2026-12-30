@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 // CacheConfig holds cache configuration
@@ -24,7 +24,7 @@ type CacheConfig struct {
 // CacheControl middleware adds cache headers based on configuration
 func CacheControl(config CacheConfig) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
+		return func(c *echo.Context) error {
 			// Set Cache-Control
 			var cacheControl strings.Builder
 			mustRevalidate := config.MustRevali || config.MustRevalidate

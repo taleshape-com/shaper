@@ -4,7 +4,7 @@ package main
 
 import (
 	"context"
-	"path"
+	"path/filepath"
 	"shaper/server/core"
 	"strings"
 	"testing"
@@ -386,7 +386,7 @@ func TestPostgresAndNoNATSFlagsValidation(t *testing.T) {
 
 	t.Run("isSQLiteFileMigratedFromNATS detects migrated vs unmigrated SQLite files", func(t *testing.T) {
 		dir := t.TempDir()
-		unmigPath := path.Join(dir, "unmig.sqlite")
+		unmigPath := filepath.Join(dir, "unmig.sqlite")
 		sdb, err := sqlx.Open("sqlite", core.SQLiteDSN(unmigPath))
 		if err != nil {
 			t.Fatalf("open sqlite: %v", err)
@@ -399,7 +399,7 @@ func TestPostgresAndNoNATSFlagsValidation(t *testing.T) {
 			t.Fatalf("expected unmigrated SQLite file to return false")
 		}
 
-		migPath := path.Join(dir, "mig.sqlite")
+		migPath := filepath.Join(dir, "mig.sqlite")
 		sdb2, err := sqlx.Open("sqlite", core.SQLiteDSN(migPath))
 		if err != nil {
 			t.Fatalf("open sqlite: %v", err)
@@ -455,5 +455,3 @@ func TestPostgresAndNoNATSFlagsValidation(t *testing.T) {
 		}
 	})
 }
-
-

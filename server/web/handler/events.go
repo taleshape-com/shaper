@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"shaper/server/core"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 type SingleEventResponse struct {
@@ -25,7 +25,7 @@ type MultiEventResponse struct {
 }
 
 func PostEvent(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		var rawJSON json.RawMessage
 		if err := c.Bind(&rawJSON); err != nil {
 			return c.JSON(http.StatusBadRequest, SingleEventResponse{
