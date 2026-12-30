@@ -1373,7 +1373,7 @@ func Run(cfg Config) func(context.Context) {
 		os.Exit(1)
 	}
 
-	e := web.Start(
+	stopWeb := web.Start(
 		cfg.Address,
 		app,
 		frontendFS,
@@ -1400,7 +1400,7 @@ func Run(cfg Config) func(context.Context) {
 		stopHUP()
 		s.Stop()
 		logger.Info("Stopping web server...")
-		if err := e.Shutdown(ctx); err != nil {
+		if err := stopWeb(ctx); err != nil {
 			logger.ErrorContext(ctx, "Error stopping server", slog.Any("error", err))
 		}
 		logger.Info("Stopping NATS...")

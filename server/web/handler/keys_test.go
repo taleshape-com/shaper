@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func TestKeys_DashboardIDRestriction(t *testing.T) {
@@ -94,8 +94,7 @@ func TestKeys_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("key-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "key-1"}})
 
 			h := UpdateAPIKeyPermissions(app)
 			if err := h(c); err != nil {
@@ -112,8 +111,7 @@ func TestKeys_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("key-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "key-1"}})
 
 			h := UpdateAPIKeyPermissions(app)
 			if err := h(c); err != nil {
@@ -134,8 +132,7 @@ func TestKeys_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/keys/key-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("key-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "key-1"}})
 
 			h := DeleteAPIKey(app)
 			if err := h(c); err != nil {
@@ -151,8 +148,7 @@ func TestKeys_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/keys/key-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("key-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "key-1"}})
 
 			h := DeleteAPIKey(app)
 			if err := h(c); err != nil {

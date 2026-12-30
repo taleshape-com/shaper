@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func TestTasks_DashboardIDRestriction(t *testing.T) {
@@ -58,8 +58,7 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/tasks/task-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("task-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "task-1"}})
 
 			h := GetTask(app)
 			if err := h(c); err != nil {
@@ -75,8 +74,7 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/tasks/task-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("task-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "task-1"}})
 
 			h := GetTask(app)
 			if err := h(c); err != nil {
@@ -94,8 +92,7 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/tasks/task-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("task-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "task-1"}})
 
 			h := DeleteTask(app)
 			if err := h(c); err != nil {
@@ -111,8 +108,7 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 			req := httptest.NewRequest(http.MethodDelete, "/api/tasks/task-1", nil)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("task-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "task-1"}})
 
 			h := DeleteTask(app)
 			if err := h(c); err != nil {
@@ -131,8 +127,7 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("task-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "task-1"}})
 
 			h := SaveTaskContent(app)
 			if err := h(c); err != nil {
@@ -149,8 +144,7 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("task-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "task-1"}})
 
 			h := SaveTaskContent(app)
 			if err := h(c); err != nil {
@@ -172,8 +166,7 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("task-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "task-1"}})
 
 			h := SaveTaskName(app)
 			if err := h(c); err != nil {
@@ -190,8 +183,7 @@ func TestTasks_DashboardIDRestriction(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 			c := newContextWithUser(e, req, rec, token)
-			c.SetParamNames("id")
-			c.SetParamValues("task-1")
+			c.SetPathValues(echo.PathValues{{Name: "id", Value: "task-1"}})
 
 			h := SaveTaskName(app)
 			if err := h(c); err != nil {
