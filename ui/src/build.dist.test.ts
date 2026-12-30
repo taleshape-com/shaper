@@ -99,6 +99,32 @@ describe("built CSS contracts (main + embed)", () => {
     expect(embedBundle).not.toContain("data-scroll-locked");
   });
 
+  it("unwraps theme/base/utilities layers in canonical source order so unlayered host CSS cannot beat utilities", () => {
+    const remainingWrappedLayers: string[] = [];
+    embedRoot.walkAtRules("layer", (atRule) => {
+      const names = atRule.params.split(",").map((s) => s.trim()).filter(Boolean);
+      for (const name of names) {
+        if (["theme", "base", "components", "utilities"].includes(name)) {
+          remainingWrappedLayers.push(name);
+        }
+      }
+    });
+    expect(remainingWrappedLayers).toEqual([]);
+
+    // Verify source order: scoped preflight resets appear before scoped utilities,
+    // and `.shaper-scope .\@container { container-type: size }` wins over any inline-size rule
+    // (either appearing after it or having Lightning CSS prune the overridden inline-size rule).
+    const preflightIdx = embedCss.indexOf("box-sizing:border-box");
+    const utilityIdx = embedCss.indexOf(".shaper-scope .bg-cprimary");
+    const inlineSizeIdx = embedCss.indexOf(".shaper-scope .\\@container{container-type:inline-size}");
+    const sizeIdx = embedCss.indexOf(".shaper-scope .\\@container{container-type:size}");
+
+    expect(preflightIdx).toBeGreaterThanOrEqual(0);
+    expect(utilityIdx).toBeGreaterThan(preflightIdx);
+    expect(sizeIdx).toBeGreaterThan(utilityIdx);
+    expect(sizeIdx).toBeGreaterThan(inlineSizeIdx);
+  });
+
   it("scopes all visual rules and preflight resets inside .shaper-scope in embed CSS", () => {
     const unscopedVisualSelectors: string[] = [];
 
@@ -109,8 +135,6 @@ describe("built CSS contracts (main + embed)", () => {
       if (hasOnlyCustomPropertyDecls(rule)) return;
 
       for (const selector of splitSelectors(rule.selector)) {
-        // Tailwind v3 emits .container in the components layer outside `important: '.shaper-scope'`
-        if (selector === ".container") continue;
         if (!selector.includes(".shaper-scope")) {
           unscopedVisualSelectors.push(selector);
         }
@@ -120,7 +144,7 @@ describe("built CSS contracts (main + embed)", () => {
     expect(unscopedVisualSelectors).toEqual([]);
   });
 
-  it("defines default --shaper-* theme variables on :root", () => {
+  it("defines only --shaper-* defaults on :root and scopes Tailwind theme tokens to .shaper-scope", () => {
     const rootProps = new Set<string>();
     embedRoot.walkRules((rule) => {
       if (splitSelectors(rule.selector).some((s) => s === ":root" || s === ":host")) {
@@ -129,6 +153,9 @@ describe("built CSS contracts (main + embed)", () => {
         });
       }
     });
+
+    const nonShaperRootProps = Array.from(rootProps).filter((p) => !p.startsWith("--shaper-"));
+    expect(nonShaperRootProps).toEqual([]);
 
     const requiredVars = [
       "--shaper-font",
@@ -201,6 +228,13 @@ describe("built CSS contracts (main + embed)", () => {
     for (const wrong of ["24rem", "384px", "28rem", "448px", "32rem", "512px"]) {
       expect(joined, `unexpected default @container size ${wrong}`).not.toContain(wrong);
     }
+
+    // Ensure Tailwind v4's --container-md / max-w-md scale (28rem) was NOT clobbered by container query breakpoints (768px)
+    let containerMdValue = "";
+    embedRoot.walkDecls("--container-md", (decl) => {
+      containerMdValue = decl.value.trim();
+    });
+    expect(containerMdValue).toBe("28rem");
   });
 
   it("preserves .@container size, auto-height inline-size, and print unset rules", () => {
@@ -260,7 +294,7 @@ describe("built CSS contracts (main + embed)", () => {
     let has4xlPx10 = false;
     embedRoot.walkRules((rule) => {
       if (rule.selector.includes("px-\\[10\\%\\]")) {
-        rule.walkDecls("padding-left", (decl) => {
+        rule.walkDecls(/^(?:padding-inline|padding-left)$/, (decl) => {
           if (decl.value === "10%") has4xlPx10 = true;
         });
       }

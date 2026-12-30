@@ -211,7 +211,7 @@ const PieChart = (props: PieChartProps) => {
           const cleanParamName = toSingleLine(params.name);
           let tooltipContent = `<div class="text-sm">
             <div class="flex items-center space-x-2">
-              <span class="inline-block size-2 rounded-sm" style="background-color: ${safeColor(params.color)}"></span>
+              <span class="inline-block size-2 rounded-xs" style="background-color: ${safeColor(params.color)}"></span>
               <span class="font-medium">${echartsEncode(cleanParamName)}</span>
             </div>`;
 

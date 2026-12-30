@@ -239,7 +239,7 @@ export function SearchBar () {
           onKeyDown={handleKeyDown}
           autoFocus
           className={cx(
-            "relative block w-full appearance-none rounded-md border px-2.5 py-[0.4375rem] pl-8 shadow-sm outline-none transition sm:text-sm",
+            "relative block w-full appearance-none rounded-md border px-2.5 py-[0.4375rem] pl-8 shadow-xs outline-hidden transition sm:text-sm",
             "caret-ctext dark:caret-dtext",
             "border-cb dark:border-db",
             "text-ctext dark:text-dtext",

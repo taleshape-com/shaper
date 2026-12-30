@@ -173,7 +173,7 @@ function DashboardDropdownMulti ({
               </DropdownMenuCheckboxItem>
             );
           })}
-          <div className="border-t mt-1 pt-1">
+          <div className="border-t border-cb dark:border-db mt-1 pt-1">
             <Button
               variant="ghost"
               className="w-full justify-center text-xs"

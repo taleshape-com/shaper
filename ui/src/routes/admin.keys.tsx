@@ -204,7 +204,7 @@ function Admin () {
       {!data ? (
         <p>Loading API keys...</p>
       ) : data.keys.length === 0 ? (
-        <div className="mt-4 flex flex-col h-44 items-center justify-center rounded-sm p-4 text-center">
+        <div className="mt-4 flex flex-col h-44 items-center justify-center rounded-xs p-4 text-center">
           <RiTableFill
             className="text-ctext2 dark:text-dtext2 mx-auto h-7 w-7"
             aria-hidden={true}
@@ -353,7 +353,7 @@ function Admin () {
               <div>
                 <Label>Your new API key:</Label>
                 <div className="flex items-center gap-2 mt-2">
-                  <code className="bg-cbga dark:bg-dbga p-2 rounded flex-grow overflow-hidden text-ellipsis">
+                  <code className="bg-cbga dark:bg-dbga p-2 rounded-sm grow overflow-hidden text-ellipsis">
                     {newKey.key}
                   </code>
                   <Button
@@ -419,15 +419,15 @@ function Admin () {
                   {availablePermissions.map((perm) => (
                     <label
                       key={perm.value}
-                      className="flex items-center gap-2 p-2 rounded border border-cb dark:border-db cursor-pointer hover:bg-cbga dark:hover:bg-dbga"
+                      className="flex items-center gap-2 p-2 rounded-sm border border-cb dark:border-db cursor-pointer hover:bg-cbga dark:hover:bg-dbga"
                     >
                       <input
                         type="checkbox"
                         name={`perm-${perm.value}`}
                         defaultChecked={false}
-                        className="rounded border-cb dark:border-db text-blue-600 focus:ring-blue-500"
+                        className="rounded-sm border-cb dark:border-db text-blue-600 focus:ring-blue-500"
                       />
-                      <span className="text-sm flex-grow">{perm.label}</span>
+                      <span className="text-sm grow">{perm.label}</span>
                       <span className="font-mono text-xs text-ctext2">{perm.value}</span>
                     </label>
                   ))}

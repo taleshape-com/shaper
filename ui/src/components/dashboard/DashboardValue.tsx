@@ -143,7 +143,7 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
             <span className="ml-1">{formatValue(compareValue, valueHeader.type, true, undefined, dateFormats)}</span>
             {percent !== undefined && <div
               className={cx(
-                "ml-2 rounded px-1 py-1 text-sm font-medium text-ctexti dark:text-dtexti",
+                "ml-2 rounded-sm px-1 py-1 text-sm font-medium text-ctexti dark:text-dtexti",
                 "flex flex-nowrap items-center b bg-cbgi dark:bg-dbgi opacity-55",
               )}
             >{percent > 0 && "+"}{percent}%{percent > 0 ? <RiArrowRightUpLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" /> : <RiArrowRightDownLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" />}</div>}

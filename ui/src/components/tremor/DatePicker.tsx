@@ -19,7 +19,7 @@ import {
 } from "@react-stately/datepicker";
 import { RiCalendar2Fill, RiSubtractFill } from "@remixicon/react";
 import { formatDate } from "../../lib/dateUtils";
-import { tv, VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "tailwind-variants/lite";
 
 import { cx, focusInput, focusRing, getUTCDate, hasErrorInput } from "../../lib/utils";
 
@@ -52,7 +52,7 @@ const TimeSegment = ({ segment, state }: TimeSegmentProps) => {
       ref={ref}
       className={cx(
         // base
-        "relative block w-full appearance-none rounded-md border px-2.5 py-1.5 text-left uppercase tabular-nums shadow-sm outline-none transition sm:text-sm",
+        "relative block w-full appearance-none rounded-md border px-2.5 py-1.5 text-left uppercase tabular-nums shadow-xs outline-hidden transition sm:text-sm",
         // border color
         "border-cb dark:border-db",
         // text color
@@ -64,12 +64,12 @@ const TimeSegment = ({ segment, state }: TimeSegmentProps) => {
         // invalid (optional)
         "invalid:border-red-500 invalid:ring-2 invalid:ring-red-200 group-aria-[invalid=true]/time-input:border-red-500 group-aria-[invalid=true]/time-input:ring-2 group-aria-[invalid=true]/time-input:ring-red-200 group-aria-[invalid=true]/time-input:dark:ring-red-400/20",
         {
-          "!w-fit border-none bg-transparent px-0 text-gray-400 shadow-none":
+          "w-fit! border-none bg-transparent px-0 text-gray-400 shadow-none":
             isDecorator,
           hidden: isSpace,
           "border-gray-300 bg-gray-100 text-gray-400 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-500":
             state.isDisabled,
-          "!bg-transparent !text-gray-400": !segment.isEditable,
+          "bg-transparent! text-gray-400!": !segment.isEditable,
         },
       )}
     >
@@ -145,7 +145,7 @@ TimeInput.displayName = "TimeInput";
 const triggerStyles = tv({
   base: [
     // base
-    "peer flex w-full cursor-pointer appearance-none items-center gap-x-2 truncate rounded-md border px-2 py-1.5 outline-none transition-all text-sm",
+    "peer flex w-full cursor-pointer appearance-none items-center gap-x-2 truncate rounded-md border px-2 py-1.5 outline-hidden transition-all text-sm",
     // background color
     "bg-cbg dark:bg-dbg",
     // border color
@@ -234,7 +234,7 @@ const CalendarPopover = React.forwardRef<
         onOpenAutoFocus={(e) => e.preventDefault()}
         className={cx(
           // base
-          "relative z-50 w-fit rounded-sm border text-sm shadow-xl shadow-black/[2.5%] select-none",
+          "relative z-50 w-fit rounded-xs border text-sm shadow-xl shadow-black/[2.5%] select-none",
           // widths
           "min-w-[calc(var(--radix-select-trigger-width)-2px)] max-w-[95vw]",
           // border color
@@ -367,7 +367,7 @@ const PresetContainer = <TPreset extends Preset, TValue>({
               title={preset.label}
               className={cx(
                 // base
-                "relative w-full overflow-hidden text-ellipsis whitespace-nowrap rounded border px-2.5 py-1.5 text-left text-base shadow-sm outline-none transition-all sm:border-none sm:py-2 text-sm sm:shadow-none",
+                "relative w-full overflow-hidden text-ellipsis whitespace-nowrap rounded-sm border px-2.5 py-1.5 text-left text-base shadow-xs outline-hidden transition-all sm:border-none sm:py-2 text-sm sm:shadow-none",
                 // text color
                 "text-ctext dark:text-dtext",
                 // border color

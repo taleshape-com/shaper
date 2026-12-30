@@ -1,7 +1,7 @@
 // Tremor Callout [v0.0.1]
 
 import React from "react";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "tailwind-variants/lite";
 
 import { cx } from "../../lib/utils";
 
@@ -35,7 +35,7 @@ const calloutVariants = tv({
       ],
       neutral: [
         // text color
-        "text-ctext dark:dtext",
+        "text-ctext dark:text-dtext",
         // background color
         "bg-cbgs dark:bg-dbgs",
       ],
