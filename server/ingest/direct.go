@@ -627,7 +627,11 @@ func (w *DirectWriter) insertWithAppender(ctx context.Context, catalog, schema, 
 
 	// Wrap the Appender in an explicit transaction so mid-batch AppendRow or flush failures roll
 	// back completely instead of committing partial chunks.
-	tx, err := conn.Begin()
+	beginTx, ok := conn.(driver.ConnBeginTx)
+	if !ok {
+		return fmt.Errorf("duckdb driver connection does not support BeginTx")
+	}
+	tx, err := beginTx.BeginTx(ctx, driver.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to begin ingest transaction: %w", err)
 	}
