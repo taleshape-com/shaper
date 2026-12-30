@@ -4,16 +4,33 @@ package handler
 
 import (
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"shaper/server/core"
 	"shaper/server/util"
 	"strings"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
+// writeTracker wraps an io.Writer to record whether any response bytes have been written,
+// providing a reliable committed check even if an intermediate middleware buffers writes
+// or does not implement Unwrap().
+type writeTracker struct {
+	w       io.Writer
+	written bool
+}
+
+func (t *writeTracker) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		t.written = true
+	}
+	return t.w.Write(p)
+}
+
 func ExecuteSQL(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		if app.NoCustomSQL {
 			return c.JSONPretty(http.StatusForbidden,
 				struct {
@@ -68,11 +85,13 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 		c.Response().Header().Set("X-Content-Type-Options", "nosniff")
 		c.Response().Header().Set("Transfer-Encoding", "chunked")
 
-		writer := c.Response()
+		tracker := &writeTracker{w: c.Response()}
 
-		err = core.StreamSQLToCSV(app, c.Request().Context(), queries[0]+";", writer)
+		err = core.StreamSQLToCSV(app, c.Request().Context(), queries[0]+";", tracker)
 		if err != nil {
-			if !c.Response().Committed {
+			resp, unwrapErr := echo.UnwrapResponse(c.Response())
+			committed := tracker.written || (unwrapErr == nil && resp.Committed)
+			if !committed {
 				c.Response().Header().Del("Transfer-Encoding")
 				statusCode := http.StatusBadRequest
 				if errors.Is(err, core.ErrQueryTimeout) {
@@ -86,7 +105,7 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 					}{Error: err.Error()}, "  ")
 			}
 			// If already committed, we can't do much but log
-			c.Logger().Error("Error streaming SQL result:", err)
+			c.Logger().Error("Error streaming SQL result:", slog.Any("error", err))
 			return err
 		}
 

@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	echojwt "github.com/labstack/echo-jwt/v4"
-	"github.com/labstack/echo/v4"
+	echojwt "github.com/labstack/echo-jwt/v5"
+	"github.com/labstack/echo/v5"
 )
 
 type DownloadIntent struct {
@@ -58,7 +58,7 @@ func normalizeDownloadFileType(fileType string) (string, bool) {
 }
 
 func CreateDashboard(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		actor := core.ActorFromContext(c.Request().Context())
 
 		if userToken, ok := c.Get("user").(*jwt.Token); ok {
@@ -142,7 +142,7 @@ func CreateDashboard(app *core.App) echo.HandlerFunc {
 }
 
 func GetDashboardInfo(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Embedding JWTs that are fixed to a dashboardId are not allowed to edit the board
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
@@ -177,7 +177,7 @@ func GetDashboardInfo(app *core.App) echo.HandlerFunc {
 }
 
 func SaveDashboardName(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -224,7 +224,7 @@ func SaveDashboardName(app *core.App) echo.HandlerFunc {
 }
 
 func SaveDashboardVisibility(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -265,7 +265,7 @@ func SaveDashboardVisibility(app *core.App) echo.HandlerFunc {
 }
 
 func SaveDashboardPassword(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -312,7 +312,7 @@ func SaveDashboardPassword(app *core.App) echo.HandlerFunc {
 }
 
 func SaveDashboardQuery(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		actor := core.ActorFromContext(c.Request().Context())
 
 		if userToken, ok := c.Get("user").(*jwt.Token); ok {
@@ -389,7 +389,7 @@ func extractDashboardVariables(claims jwt.MapClaims, renderMode string) map[stri
 }
 
 func GetDashboard(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		idParam := c.Param("id")
 		renderMode, _ := claims["renderMode"].(string)
@@ -445,7 +445,7 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 }
 
 func DeleteDashboard(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
 		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
 		if _, hasId := claims["dashboardId"]; hasId {
@@ -478,7 +478,7 @@ func DeleteDashboard(app *core.App) echo.HandlerFunc {
 }
 
 func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat string) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		actor := core.ActorFromContext(c.Request().Context())
 		if actor == nil {
 			return c.JSONPretty(http.StatusUnauthorized,
@@ -665,7 +665,7 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 }
 
 func DownloadFileByKey(app *core.App, internalUrl string, pdfDateFormat string) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		key := c.Param("key")
 		filename := c.Param("filename")
 
@@ -689,7 +689,7 @@ func DownloadFileByKey(app *core.App, internalUrl string, pdfDateFormat string) 
 }
 
 func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		actor := core.ActorFromContext(c.Request().Context())
 		if actor == nil {
 			return c.JSONPretty(http.StatusUnauthorized,
@@ -821,7 +821,7 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 	}
 }
 
-func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat string, intent DownloadIntent, filename string) error {
+func streamFile(app *core.App, c *echo.Context, internalUrl string, pdfDateFormat string, intent DownloadIntent, filename string) error {
 	token, err := jwt.Parse(
 		intent.JWTToken,
 		func(token *jwt.Token) (any, error) {
@@ -895,8 +895,9 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 	// Disable caching so CDNs and browsers never cache authenticated download responses or one-time URLs
 	c.Response().Header().Set("Cache-Control", "private, no-store")
 
-	// Pass c.Response() (not c.Response().Writer) so Echo tracks Committed accurately
-	writer := c.Response()
+	// Wrap c.Response() so Echo tracks Committed accurately and we also detect any written bytes locally
+	tracker := &writeTracker{w: c.Response()}
+	writer := tracker
 
 	var streamErr error
 	switch fileType {
@@ -960,7 +961,8 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 	}
 
 	if streamErr != nil {
-		if c.Response().Committed {
+		resp, unwrapErr := echo.UnwrapResponse(c.Response())
+		if tracker.written || (unwrapErr == nil && resp.Committed) {
 			// If we've already started streaming, log the error since we can't modify the response
 			c.Logger().Error("streaming error after response started:", slog.Any("error", streamErr))
 			return streamErr
@@ -1003,7 +1005,7 @@ func streamFile(app *core.App, c echo.Context, internalUrl string, pdfDateFormat
 }
 
 func GetDashboardStatus(app *core.App) echo.HandlerFunc {
-	return func(c echo.Context) error {
+	return func(c *echo.Context) error {
 		idParam := c.Param("id")
 		if strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
 			return c.JSONPretty(http.StatusNotFound, struct {

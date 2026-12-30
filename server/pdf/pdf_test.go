@@ -3,7 +3,9 @@
 package pdf
 
 import (
+	"context"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -112,4 +114,138 @@ func TestDownloadImageAsBase64_MetadataEndpoint(t *testing.T) {
 	_, err := downloadImageAsBase64("http://169.254.169.254/latest/meta-data/")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "private or reserved IP")
+}
+
+func TestValidateImageDataURL_AndHeaderInjection(t *testing.T) {
+	t.Run("accepts valid base64 image data URLs and canonicalizes", func(t *testing.T) {
+		valid := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{"png", "data:image/png;base64,iVBORw0KGgo=", "data:image/png;base64,iVBORw0KGgo="},
+			{"uppercase prefix and MIME", "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=", "data:image/png;base64,iVBORw0KGgo="},
+			{"jpg normalized to jpeg", "data:image/jpg;base64,iVBORw0KGgo=", "data:image/jpeg;base64,iVBORw0KGgo="},
+			{"svg+xml with charset param", "data:image/svg+xml;charset=utf-8;base64,PHN2Zz48L3N2Zz4=", "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="},
+			{"whitespace in base64 stripped", "data:image/png;base64, iVBOR\nw0KGgo= ", "data:image/png;base64,iVBORw0KGgo="},
+			{"unpadded base64 canonicalized", "data:image/png;base64,iVBORw0KGgo", "data:image/png;base64,iVBORw0KGgo="},
+		}
+		for _, tc := range valid {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := validateImageDataURL(tc.in)
+				assert.NoError(t, err)
+				assert.Equal(t, tc.want, got)
+
+				h, err := header(context.Background(), tc.in)
+				assert.NoError(t, err)
+				assert.Contains(t, h, `<img src="`+tc.want+`"`)
+			})
+		}
+	})
+
+	t.Run("rejects markup injection and unsafe data URLs", func(t *testing.T) {
+		malicious := []struct {
+			name string
+			in   string
+		}{
+			{"attribute breakout in data URL", `data:image/png;base64,iVBORw0KGgo=" /><h1>INJECTED</h1><img src="`},
+			{"attribute breakout without base64", `data:," /><h1>INJECTED</h1><img src="`},
+			{"attribute breakout in MIME params", `data:image/png;x="/><b>hi</b>";base64,iVBORw0KGgo=`},
+			{"attribute breakout in charset param", `data:image/png;charset="/><h1>INJECTED</h1>";base64,iVBORw0KGgo=`},
+			{"text/html data URL", `data:text/html;base64,PGgxPmh5PC9oMT4=`},
+			{"non-base64 svg markup", `data:image/svg+xml,<svg onload=alert(1)></svg>`},
+			{"javascript-like payload after data:", `data:image/png;base64,not!valid@base64`},
+			{"invalid base64 padding only", `data:image/png;base64,====`},
+			{"misplaced base64 padding", `data:image/png;base64,iVB=ORw0KGgo=`},
+			{"excess base64 padding", `data:image/png;base64,iVBORw0KGgo===`},
+			{"control char in base64", "data:image/png;base64,iVBOR\x00w0KGgo="},
+			{"missing comma", `data:image/png;base64`},
+			{"empty payload", `data:image/png;base64,`},
+			{"uppercase DATA: markup injection", `DATA:," /><div style="color:red">PWN</div>`},
+		}
+		for _, tc := range malicious {
+			t.Run(tc.name, func(t *testing.T) {
+				h, err := header(context.Background(), tc.in)
+				assert.Error(t, err)
+				assert.Equal(t, "<span></span>", h)
+				assert.NotContains(t, h, "INJECTED")
+				assert.NotContains(t, h, "PWN")
+			})
+		}
+	})
+
+	t.Run("rejects oversized data URL before decoding", func(t *testing.T) {
+		oversized := "data:image/png;base64," + strings.Repeat(" ", maxHeaderDataURLRawLength)
+		_, err := validateImageDataURL(oversized)
+		assert.Error(t, err)
+	})
+
+	t.Run("redacts data URL payload for logs", func(t *testing.T) {
+		assert.Equal(t, "data:image/png;base64,<redacted>", redactImageURLForLog("data:image/png;base64,SECRET_PAYLOAD"))
+	})
+}
+
+func TestResolveFetchedImageMIMEType(t *testing.T) {
+	pngMagic := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
+	icoMagic := []byte{0x00, 0x00, 0x01, 0x00, 0x01, 0x00}
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)
+
+	t.Run("strips MIME parameters and accepts valid image types", func(t *testing.T) {
+		mt, err := resolveFetchedImageMIMEType(`image/png; charset=binary`, "https://example.com/logo", pngMagic)
+		assert.NoError(t, err)
+		assert.Equal(t, "image/png", mt)
+
+		mt, err = resolveFetchedImageMIMEType(`image/png; x="/><h1>INJECTED</h1>"`, "https://example.com/logo", pngMagic)
+		assert.NoError(t, err)
+		assert.Equal(t, "image/png", mt)
+
+		mt, err = resolveFetchedImageMIMEType(`image/jpg`, "https://example.com/logo", pngMagic)
+		assert.NoError(t, err)
+		assert.Equal(t, "image/jpeg", mt)
+	})
+
+	t.Run("rejects malicious Content-Type header injection", func(t *testing.T) {
+		_, err := resolveFetchedImageMIMEType(`image/png" /><h1>INJECTED</h1>`, "https://example.com/logo.png", pngMagic)
+		assert.Error(t, err)
+	})
+
+	t.Run("rejects non-image Content-Type", func(t *testing.T) {
+		_, err := resolveFetchedImageMIMEType(`text/html; charset=utf-8`, "https://example.com/logo.png", pngMagic)
+		assert.Error(t, err)
+	})
+
+	t.Run("sniffs valid image when Content-Type is empty or octet-stream", func(t *testing.T) {
+		mt, err := resolveFetchedImageMIMEType("", "https://example.com/logo", pngMagic)
+		assert.NoError(t, err)
+		assert.Equal(t, "image/png", mt)
+
+		mt, err = resolveFetchedImageMIMEType("application/octet-stream", "https://example.com/logo", icoMagic)
+		assert.NoError(t, err)
+		assert.Equal(t, "image/x-icon", mt)
+
+		mt, err = resolveFetchedImageMIMEType("application/octet-stream", "https://example.com/logo.svg?v=1#frag", svgBytes)
+		assert.NoError(t, err)
+		assert.Equal(t, "image/svg+xml", mt)
+	})
+
+	t.Run("rejects HTML body even when URL has image extension and Content-Type is empty", func(t *testing.T) {
+		_, err := resolveFetchedImageMIMEType("", "https://example.com/logo.png", []byte("<html><body>login</body></html>"))
+		assert.Error(t, err)
+
+		_, err = resolveFetchedImageMIMEType("application/octet-stream", "https://example.com/logo.svg", []byte("<!DOCTYPE html><html></html>"))
+		assert.Error(t, err)
+	})
+}
+
+func TestFooter_EscapesAllFields(t *testing.T) {
+	out := footer(`<script>alert(1)</script>`, `https://example.com/" onclick="alert(1)`, `<img src=x onerror=alert(1)>`)
+	assert.NotContains(t, out, `<script>`)
+	assert.NotContains(t, out, `" onclick="`)
+	assert.NotContains(t, out, `<img src=x`)
+	assert.Contains(t, out, `&lt;script&gt;alert(1)&lt;/script&gt;`)
+	assert.Contains(t, out, `&lt;img src=x onerror=alert(1)&gt;`)
+
+	jsLink := footer("2026-01-01", "javascript:alert(1)", "Click")
+	assert.NotContains(t, jsLink, `href=`)
+	assert.Contains(t, jsLink, `<span`)
 }

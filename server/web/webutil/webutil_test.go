@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -28,6 +28,8 @@ func TestNormalizeBasePath(t *testing.T) {
 		{"http://example.com/", "http://example.com/"},
 		{"https://example.com/shaper", "https://example.com/shaper/"},
 		{"https://example.com/shaper/", "https://example.com/shaper/"},
+		{"//evil.com/shaper", "/"},
+		{"///evil.com", "/"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
@@ -48,8 +50,9 @@ func TestResolveBasePath(t *testing.T) {
 		assert.Equal(t, "/shaper/", ResolveBasePath(c, "/shaper/"))
 	})
 
-	t.Run("header overrides configured basepath", func(t *testing.T) {
+	t.Run("header from trusted reverse proxy overrides configured basepath", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
 		req.Header.Set("X-Forwarded-Prefix", "/dynamic/")
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
@@ -58,8 +61,20 @@ func TestResolveBasePath(t *testing.T) {
 		assert.Equal(t, "/dynamic/", ResolveBasePath(c, "/static/"))
 	})
 
+	t.Run("header from untrusted public client is ignored", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "198.51.100.5:12345"
+		req.Header.Set("X-Forwarded-Prefix", "/spoofed/")
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		assert.Equal(t, "/", ResolveBasePath(c, "/"))
+		assert.Equal(t, "/static/", ResolveBasePath(c, "/static/"))
+	})
+
 	t.Run("header value is normalized", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "10.0.0.2:443"
 		req.Header.Set("X-Forwarded-Prefix", "no-leading-slash")
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
@@ -69,11 +84,52 @@ func TestResolveBasePath(t *testing.T) {
 
 	t.Run("header without trailing slash is normalized", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
 		req.Header.Set("X-Forwarded-Prefix", "/prefix")
 		rec := httptest.NewRecorder()
 		c := e.NewContext(req, rec)
 
 		assert.Equal(t, "/prefix/", ResolveBasePath(c, "/"))
+	})
+
+	t.Run("rejects protocol-relative, absolute, traversal, and malicious prefixes even from trusted proxy", func(t *testing.T) {
+		malicious := []string{
+			"//evil.com",
+			"//evil.com/",
+			"///evil.com/",
+			"http://evil.com/shaper",
+			"https://evil.com/shaper/",
+			"javascript:alert(1)",
+			`/" onclick="alert(1)`,
+			"/a/../b",
+			"/a/./b",
+			"/a//b",
+			`/a\b`,
+			"/prefix?foo=bar",
+			"/prefix#hash",
+			"/bad prefix",
+			"/bad\r\nheader",
+		}
+		for _, prefix := range malicious {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "127.0.0.1:54321"
+			req.Header.Set("X-Forwarded-Prefix", prefix)
+			rec := httptest.NewRecorder()
+			c := e.NewContext(req, rec)
+
+			assert.Equal(t, "/configured/", ResolveBasePath(c, "/configured/"), "prefix %q must be rejected", prefix)
+		}
+	})
+
+	t.Run("rejects ambiguous multiple X-Forwarded-Prefix headers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Add("X-Forwarded-Prefix", "/spoofed/")
+		req.Header.Add("X-Forwarded-Prefix", "/real/")
+		rec := httptest.NewRecorder()
+		c := e.NewContext(req, rec)
+
+		assert.Equal(t, "/configured/", ResolveBasePath(c, "/configured/"))
 	})
 }
 

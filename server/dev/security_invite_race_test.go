@@ -15,7 +15,7 @@ import (
 	"shaper/server/core"
 	"shaper/server/web/handler"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func performClaimInviteRequest(app *core.App, code, name, password string) (int, string, error) {
@@ -28,8 +28,7 @@ func performClaimInviteRequest(app *core.App, code, name, password string) (int,
 	recorder := httptest.NewRecorder()
 	ctx := echo.New().NewContext(req, recorder)
 	ctx.SetPath("/api/invites/:code/claim")
-	ctx.SetParamNames("code")
-	ctx.SetParamValues(code)
+	ctx.SetPathValues(echo.PathValues{{Name: "code", Value: code}})
 	err := handler.ClaimInvite(app)(ctx)
 	var resp struct {
 		Token string `json:"token"`

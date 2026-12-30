@@ -23,6 +23,8 @@ export default defineConfig({
     modulePreload: false,
     outDir: path.join(import.meta.dirname, "../dist"),
     emptyOutDir: true,
+    // Gzipping every output file to print sizes is slow; only do it when analyzing
+    reportCompressedSize: process.env.ANALYZE === "1",
   },
   plugins: [
     tanstackRouter({
@@ -32,10 +34,12 @@ export default defineConfig({
       generatedRouteTree: path.join(import.meta.dirname, "src/routeTree.gen.ts"),
     }),
     react(),
-    visualizer({
-      filename: path.join(import.meta.dirname, "../.vite-stats/stats.html"),
-      gzipSize: true,
-    }) as PluginOption,
+    // Bundle analysis is slow; only generate it when ANALYZE=1 is set
+    process.env.ANALYZE === "1" &&
+      (visualizer({
+        filename: path.join(import.meta.dirname, "../.vite-stats/stats.html"),
+        gzipSize: true,
+      }) as PluginOption),
   ],
   css: {
     postcss: {

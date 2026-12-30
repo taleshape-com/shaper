@@ -8,14 +8,14 @@ import (
 	"shaper/server/core"
 	"testing"
 
-	"github.com/jmoiron/sqlx"
-	"github.com/labstack/echo/v4"
 	_ "github.com/duckdb/duckdb-go/v2"
+	"github.com/jmoiron/sqlx"
+	"github.com/labstack/echo/v5"
 )
 
 func TestGetSchema(t *testing.T) {
 	e := echo.New()
-	
+
 	db, err := sqlx.Open("duckdb", "")
 	if err != nil {
 		t.Fatalf("failed to open duckdb: %v", err)
@@ -23,7 +23,7 @@ func TestGetSchema(t *testing.T) {
 	defer db.Close()
 
 	app := &core.App{DuckDB: db}
-	
+
 	req := httptest.NewRequest(http.MethodGet, "/api/schema", nil)
 	rec := httptest.NewRecorder()
 	c := e.NewContext(req, rec)
@@ -45,7 +45,7 @@ func TestGetSchema(t *testing.T) {
 
 func TestGetSchema_WithIgnore(t *testing.T) {
 	e := echo.New()
-	
+
 	db, err := sqlx.Open("duckdb", "")
 	if err != nil {
 		t.Fatalf("failed to open duckdb: %v", err)
@@ -63,7 +63,7 @@ func TestGetSchema_WithIgnore(t *testing.T) {
 	}
 
 	app := &core.App{DuckDB: db}
-	
+
 	// We need to know the database name, usually 'memory' or 'main' for in-memory duckdb
 	var dbName string
 	err = db.Get(&dbName, "SELECT database_name FROM duckdb_databases() WHERE NOT internal LIMIT 1")
@@ -124,4 +124,3 @@ func TestGetSchema_DashboardIDRestriction(t *testing.T) {
 		}
 	})
 }
-

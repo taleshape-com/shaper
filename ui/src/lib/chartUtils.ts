@@ -364,7 +364,7 @@ export const areChartFontsReady = (target?: Element | string | null): boolean =>
   return descriptors.every((desc) => settledFontDescriptors.has(desc));
 };
 
-// Waits for pending stylesheets (custom.css, @import in dashboard CSS) and loads
+// Waits for pending stylesheets (such as global custom.css) and loads
 // all font weights used by ECharts for the resolved --shaper-font and --shaper-display-font
 // CSS variables. Bounded by timeoutMs so broken/slow font URLs never block rendering.
 export const waitForChartFonts = async (
@@ -427,18 +427,119 @@ export const getThemeColors = (isDark: boolean, target?: Element | string | null
   }
 };
 
+export const CHART_EXPORT_SIZES = {
+  standard: { width: 640, height: 400 },
+  compact: { width: 560, height: 400 },
+} as const;
+
+export interface ChartExportConfig {
+  width: number;
+  height: number;
+  buildOption: (
+    width: number,
+    height: number,
+    measuredAxisLength?: number,
+  ) => echarts.EChartsCoreOption;
+  measureAxis?: (chart: ECharts) => number | undefined;
+}
+
+const EXPORT_MIN_AXIS_LENGTH_CHANGE = 2;
+const EXPORT_MAX_LAYOUT_PASSES = 3;
+
+const applyWatermarkToOption = (
+  chartOptions: any,
+  watermarkGraphic: Record<string, any>,
+  watermarkGap: number,
+  watermarkHeight: number,
+  watermarkPadding: number,
+): void => {
+  // Adjust grid to keep it at the same position from top
+  if (chartOptions.grid) {
+    const grids = Array.isArray(chartOptions.grid)
+      ? chartOptions.grid
+      : [chartOptions.grid];
+    const spaceBottom = watermarkGap + watermarkHeight + watermarkPadding;
+    grids.forEach((grid: any) => {
+      if (grid.bottom !== undefined) {
+        if (typeof grid.bottom === "number") {
+          grid.bottom += spaceBottom;
+        } else if (
+          typeof grid.bottom === "string" &&
+          grid.bottom.endsWith("px")
+        ) {
+          grid.bottom = `${parseFloat(grid.bottom) + spaceBottom}px`;
+        }
+      } else {
+        grid.bottom = spaceBottom;
+      }
+      if (grid.top !== undefined) {
+        if (typeof grid.top === "number") {
+          grid.top += watermarkGap;
+        } else if (
+          typeof grid.top === "string" &&
+          grid.top.endsWith("px")
+        ) {
+          grid.top = `${parseFloat(grid.top) + watermarkGap}px`;
+        }
+      } else {
+        grid.top = watermarkGap;
+      }
+    });
+  }
+  if (chartOptions.legend) {
+    const legends = Array.isArray(chartOptions.legend)
+      ? chartOptions.legend
+      : [chartOptions.legend];
+    legends.forEach((legend: any) => {
+      if (legend.top !== undefined) {
+        if (typeof legend.top === "number") {
+          legend.top += watermarkGap;
+        } else if (
+          typeof legend.top === "string" &&
+          legend.top.endsWith("px")
+        ) {
+          legend.top = `${parseFloat(legend.top) + watermarkGap}px`;
+        }
+      } else {
+        legend.top = watermarkGap;
+      }
+    });
+  }
+
+  const graphicCopy = {
+    ...watermarkGraphic,
+    style: { ...watermarkGraphic.style },
+  };
+
+  if (!chartOptions.graphic) {
+    chartOptions.graphic = [graphicCopy];
+  } else if (Array.isArray(chartOptions.graphic)) {
+    if (chartOptions.graphic.length === 1 && Array.isArray(chartOptions.graphic[0].elements)) {
+      chartOptions.graphic[0].elements.push(graphicCopy);
+    } else {
+      chartOptions.graphic = [...chartOptions.graphic, graphicCopy];
+    }
+  } else {
+    chartOptions.graphic = [chartOptions.graphic, graphicCopy];
+  }
+};
+
 // Function to download chart as image
 export const downloadChartAsImage = async (
   chartInstance: ECharts,
   isDarkMode: boolean,
   chartId: string,
   label?: string,
+  exportConfig?: ChartExportConfig,
 ): Promise<void> => {
-  // Get the current chart's dimensions and options
   const chartDom = chartInstance.getDom();
-  const { width, height } = chartDom.getBoundingClientRect();
-  const chartOptions = chartInstance.getOption() as any;
-  chartOptions.animation = false;
+  if (!areChartFontsReady(chartDom)) {
+    await waitForChartFonts(chartDom);
+  }
+
+  const { width, height } = exportConfig
+    ? { width: exportConfig.width, height: exportConfig.height }
+    : chartDom.getBoundingClientRect();
 
   // Check for watermark URL in CSS variables
   const watermarkUrlRaw = getComputedCssValue("--shaper-watermark-url", chartDom);
@@ -455,62 +556,12 @@ export const downloadChartAsImage = async (
   const watermarkGap = 10;
   const watermarkHeight = 17;
   const watermarkPadding = 5;
-  const newHeight = height + watermarkGap * 2 + watermarkHeight + watermarkPadding;
+  const newHeight = watermarkUrl
+    ? height + watermarkGap * 2 + watermarkHeight + watermarkPadding
+    : height;
 
+  let watermarkGraphic: Record<string, any> | undefined;
   if (watermarkUrl) {
-    // Adjust grid to keep it at the same position from top
-    if (chartOptions.grid) {
-      const grids = Array.isArray(chartOptions.grid)
-        ? chartOptions.grid
-        : [chartOptions.grid];
-      const spaceBottom = watermarkGap + watermarkHeight + watermarkPadding;
-      grids.forEach((grid: any) => {
-        if (grid.bottom !== undefined) {
-          if (typeof grid.bottom === "number") {
-            grid.bottom += spaceBottom;
-          } else if (
-            typeof grid.bottom === "string" &&
-            grid.bottom.endsWith("px")
-          ) {
-            grid.bottom = `${parseFloat(grid.bottom) + spaceBottom}px`;
-          }
-        } else {
-          grid.bottom = spaceBottom;
-        }
-        if (grid.top !== undefined) {
-          if (typeof grid.top === "number") {
-            grid.top += watermarkGap;
-          } else if (
-            typeof grid.top === "string" &&
-            grid.top.endsWith("px")
-          ) {
-            grid.top = `${parseFloat(grid.top) + watermarkGap}px`;
-          }
-        } else {
-          grid.top = watermarkGap;
-        }
-      });
-    }
-    if (chartOptions.legend) {
-      const legends = Array.isArray(chartOptions.legend)
-        ? chartOptions.legend
-        : [chartOptions.legend];
-      legends.forEach((legend: any) => {
-        if (legend.top !== undefined) {
-          if (typeof legend.top === "number") {
-            legend.top += watermarkGap;
-          } else if (
-            typeof legend.top === "string" &&
-            legend.top.endsWith("px")
-          ) {
-            legend.top = `${parseFloat(legend.top) + watermarkGap}px`;
-          }
-        } else {
-          legend.top = watermarkGap;
-        }
-      });
-    }
-
     // Pre-load image to ensure it's rendered in getDataURL and to get its dimensions
     let imgWidth = 0;
     await new Promise((resolve) => {
@@ -525,8 +576,7 @@ export const downloadChartAsImage = async (
       setTimeout(() => resolve(null), 2000); // Timeout after 2 seconds
     });
 
-    // Add watermark graphic
-    const watermarkGraphic = {
+    watermarkGraphic = {
       type: "image",
       right: watermarkPadding,
       bottom: watermarkPadding,
@@ -537,19 +587,21 @@ export const downloadChartAsImage = async (
       },
       z: 1000,
     };
-
-    if (!chartOptions.graphic) {
-      chartOptions.graphic = [watermarkGraphic];
-    } else if (Array.isArray(chartOptions.graphic)) {
-      if (chartOptions.graphic.length === 1 && Array.isArray(chartOptions.graphic[0].elements)) {
-        chartOptions.graphic[0].elements.push(watermarkGraphic);
-      } else {
-        chartOptions.graphic = [...chartOptions.graphic, watermarkGraphic];
-      }
-    } else {
-      chartOptions.graphic = [chartOptions.graphic, watermarkGraphic];
-    }
   }
+
+  const prepareOption = (rawOption: any) => {
+    const option = { ...rawOption, animation: false };
+    if (watermarkGraphic) {
+      applyWatermarkToOption(
+        option,
+        watermarkGraphic,
+        watermarkGap,
+        watermarkHeight,
+        watermarkPadding,
+      );
+    }
+    return option;
+  };
 
   // Create a temporary container for the canvas chart
   const tempContainer = document.createElement("div");
@@ -560,17 +612,43 @@ export const downloadChartAsImage = async (
   tempContainer.style.height = `${newHeight}px`;
   document.body.appendChild(tempContainer);
 
-  // Create a temporary chart with canvas renderer
-  const tempChart = echarts.init(tempContainer, null, {
-    renderer: "canvas",
-    width: width,
-    height: newHeight,
-  });
-
-  // Apply the same options to the temporary chart
-  tempChart.setOption(chartOptions);
-
+  let tempChart: ECharts | undefined;
   try {
+    // Create a temporary chart with canvas renderer
+    tempChart = echarts.init(tempContainer, null, {
+      renderer: "canvas",
+      width: width,
+      height: newHeight,
+      devicePixelRatio: 2,
+    });
+
+    if (exportConfig) {
+      let measuredAxisLength: number | undefined;
+      for (let pass = 0; pass < EXPORT_MAX_LAYOUT_PASSES; pass++) {
+        const option = prepareOption(
+          exportConfig.buildOption(width, height, measuredAxisLength),
+        );
+        tempChart.setOption(option, { notMerge: true });
+        if (!exportConfig.measureAxis) {
+          break;
+        }
+        const nextMeasured = exportConfig.measureAxis(tempChart);
+        if (nextMeasured === undefined) {
+          break;
+        }
+        if (
+          measuredAxisLength !== undefined &&
+          nextMeasured >= measuredAxisLength - EXPORT_MIN_AXIS_LENGTH_CHANGE
+        ) {
+          break;
+        }
+        measuredAxisLength = nextMeasured;
+      }
+    } else {
+      const chartOptions = prepareOption(chartInstance.getOption() as any);
+      tempChart.setOption(chartOptions, { notMerge: true });
+    }
+
     const url = tempChart.getDataURL({
       type: "png",
       pixelRatio: 2,
@@ -592,7 +670,7 @@ export const downloadChartAsImage = async (
     document.body.removeChild(link);
   } finally {
     // Clean up: dispose the temporary chart and remove the container
-    tempChart.dispose();
+    tempChart?.dispose();
     document.body.removeChild(tempContainer);
   }
 };

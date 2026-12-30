@@ -9,6 +9,7 @@
     "build": "npm run build:main && npm run build:embed",
     "build:main": "vite build ui",
     "build:embed": "vite build -c ui/vite.embed.ts",
+    "analyze": "ANALYZE=1 npm run build",
     "typecheck": "tsc -b ui",
     "test": "NODE_ENV=test vitest run --exclude '**/node_modules/**' --exclude '**/dist/**' --exclude '**/*.dist.test.ts'",
     "test:dist": "vitest run ui/src/build.dist.test.ts",

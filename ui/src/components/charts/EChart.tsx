@@ -206,9 +206,14 @@ export const EChart = ({
     }
 
     const isPdfMode = getRenderMode() === "pdf";
-    const effectiveOption: echarts.EChartsCoreOption = isPdfMode
-      ? { ...option, animation: false }
-      : option;
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const effectiveOption: echarts.EChartsCoreOption =
+      isPdfMode || prefersReducedMotion
+        ? { ...option, animation: false }
+        : option;
     chart.setOption(effectiveOption, optionSettings);
   }, [option, fontsVersion]);
 

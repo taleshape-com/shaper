@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as echarts from "echarts";
+import * as echartsCore from "echarts/core";
+
+vi.mock("echarts/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("echarts/core")>();
+  return {
+    ...actual,
+    init: vi.fn(actual.init),
+  };
+});
 import {
   toSingleLine,
   constructCategoryColors,
@@ -25,6 +34,9 @@ import {
   measureCategoryAxisLength,
   getContinuousAxisLabelValues,
   getSortedContinuousValues,
+  downloadChartAsImage,
+  CHART_EXPORT_SIZES,
+  type ChartExportConfig,
 } from "./chartUtils";
 
 describe("toSingleLine", () => {
@@ -1348,5 +1360,237 @@ describe("chart font loading utilities", () => {
 
     await waitForChartFonts(undefined, 20);
     expect(areChartFontsReady()).toBe(true);
+  });
+});
+
+describe("downloadChartAsImage", () => {
+  const originalDocument = global.document;
+  const originalWindow = global.window;
+  const originalGetComputedStyle = global.getComputedStyle;
+  const originalImage = global.Image;
+
+  beforeEach(() => {
+    resetChartFontLoadCache();
+  });
+
+  afterEach(() => {
+    vi.mocked(echartsCore.init).mockReset();
+    global.document = originalDocument;
+    global.window = originalWindow;
+    global.getComputedStyle = originalGetComputedStyle;
+    global.Image = originalImage;
+  });
+
+  const setupMockDom = (cssVars: Record<string, string> = {}) => {
+    const clickedLinks: { download: string; href: string }[] = [];
+    const appendedNodes: any[] = [];
+    const removedNodes: any[] = [];
+
+    const mockBody = {
+      appendChild: (node: any) => {
+        appendedNodes.push(node);
+        return node;
+      },
+      removeChild: (node: any) => {
+        removedNodes.push(node);
+        return node;
+      },
+    };
+
+    const chartDom = {
+      getBoundingClientRect: () => ({ width: 320, height: 240 }),
+      closest: () => null,
+    };
+
+    (global as any).window = {};
+    (global as any).document = {
+      body: mockBody,
+      documentElement: {},
+      getElementById: () => null,
+      createElement: (tag: string) => {
+        if (tag === "a") {
+          const anchor = {
+            download: "",
+            href: "",
+            click () {
+              clickedLinks.push({ download: this.download, href: this.href });
+            },
+          };
+          return anchor;
+        }
+        return { style: {} };
+      },
+    };
+    (global as any).getComputedStyle = () => ({
+      getPropertyValue: (prop: string) => cssVars[prop] ?? "",
+    });
+
+    const mockLiveChart = {
+      getDom: () => chartDom,
+      getOption: () => ({ series: [{ type: "bar", data: [1, 2] }] }),
+    } as unknown as echartsCore.ECharts;
+
+    return { chartDom, mockLiveChart, clickedLinks, appendedNodes, removedNodes };
+  };
+
+  it("exports at fixed exportConfig size regardless of live DOM dimensions", async () => {
+    const { mockLiveChart, clickedLinks, appendedNodes, removedNodes } = setupMockDom({
+      "--shaper-background-color-secondary": "#ffffff",
+    });
+
+    const initCalls: any[] = [];
+    const setOptionCalls: any[] = [];
+    const disposeSpy = vi.fn();
+
+    vi.mocked(echartsCore.init).mockImplementation((_el: any, _theme: any, opts: any) => {
+      initCalls.push(opts);
+      return {
+        setOption: (opt: any, settings: any) => setOptionCalls.push({ opt, settings }),
+        getDataURL: () => "data:image/png;base64,abc",
+        dispose: disposeSpy,
+      } as unknown as echartsCore.ECharts;
+    });
+
+    const buildOption = vi.fn((width: number, height: number) => ({
+      title: { text: "Sales", textStyle: { width: width - 42 } },
+      series: [{ type: "pie", radius: Math.min(width, height) * 0.4 }],
+    }));
+
+    const exportConfig: ChartExportConfig = {
+      ...CHART_EXPORT_SIZES.compact,
+      buildOption,
+    };
+
+    await downloadChartAsImage(mockLiveChart, false, "0-0", "Sales Chart", exportConfig);
+
+    expect(initCalls).toEqual([
+      {
+        renderer: "canvas",
+        width: CHART_EXPORT_SIZES.compact.width,
+        height: CHART_EXPORT_SIZES.compact.height,
+        devicePixelRatio: 2,
+      },
+    ]);
+    expect(buildOption).toHaveBeenCalledTimes(1);
+    expect(buildOption).toHaveBeenCalledWith(560, 400, undefined);
+    expect(setOptionCalls).toHaveLength(1);
+    expect(setOptionCalls[0].opt.animation).toBe(false);
+    expect(setOptionCalls[0].settings).toEqual({ notMerge: true });
+    expect(clickedLinks).toHaveLength(1);
+    expect(clickedLinks[0].download).toMatch(/^sales_chart-\d{4}-\d{2}-\d{2}\.png$/);
+    expect(clickedLinks[0].href).toBe("data:image/png;base64,abc");
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(appendedNodes.length).toBe(removedNodes.length);
+  });
+
+  it("refines layout using measureAxis with shrink-only convergence", async () => {
+    const { mockLiveChart } = setupMockDom();
+    const measuredLengths = [520, 490, 495];
+    let measureIndex = 0;
+
+    vi.mocked(echartsCore.init).mockImplementation(() => ({
+      setOption: vi.fn(),
+      getDataURL: () => "data:image/png;base64,xyz",
+      dispose: vi.fn(),
+    } as unknown as echartsCore.ECharts));
+
+    const buildOption = vi.fn((_w: number, _h: number, axisLength?: number) => ({
+      grid: { top: 60, bottom: 24 },
+      xAxis: { axisLabel: { interval: axisLength && axisLength < 500 ? 1 : 0 } },
+    }));
+
+    const measureAxis = vi.fn(() => measuredLengths[measureIndex++]);
+
+    await downloadChartAsImage(mockLiveChart, false, "0-0", "Revenue", {
+      ...CHART_EXPORT_SIZES.standard,
+      buildOption,
+      measureAxis,
+    });
+
+    // Pass 0: undefined -> measures 520
+    // Pass 1: 520 -> measures 490 (shrunk by 30 >= 2, continue)
+    // Pass 2: 490 -> measures 495 (grew, stop)
+    expect(buildOption.mock.calls).toEqual([
+      [640, 400, undefined],
+      [640, 400, 520],
+      [640, 400, 490],
+    ]);
+    expect(measureAxis).toHaveBeenCalledTimes(3);
+  });
+
+  it("expands height and adjusts grid/legend only when watermark URL is configured", async () => {
+    const { mockLiveChart } = setupMockDom({
+      "--shaper-watermark-url": "url('https://example.com/logo.png')",
+    });
+
+    class MockImage {
+      naturalWidth = 100;
+      naturalHeight = 25;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src (_val: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    (global as any).Image = MockImage;
+
+    const initCalls: any[] = [];
+    const setOptionCalls: any[] = [];
+    vi.mocked(echartsCore.init).mockImplementation((_el: any, _theme: any, opts: any) => {
+      initCalls.push(opts);
+      return {
+        setOption: (opt: any) => setOptionCalls.push(opt),
+        getDataURL: () => "data:image/png;base64,wm",
+        dispose: vi.fn(),
+      } as unknown as echartsCore.ECharts;
+    });
+
+    await downloadChartAsImage(mockLiveChart, false, "0-0", undefined, {
+      ...CHART_EXPORT_SIZES.standard,
+      buildOption: () => ({
+        grid: { top: 80, bottom: 24 },
+        legend: { top: 40 },
+        graphic: { type: "text", style: { text: "Y" } },
+      }),
+    });
+
+    // 400 + watermarkGap*2 (20) + watermarkHeight (17) + watermarkPadding (5) = 442
+    expect(initCalls[0].height).toBe(442);
+    expect(setOptionCalls[0].grid).toEqual({ top: 90, bottom: 56 });
+    expect(setOptionCalls[0].legend).toEqual({ top: 50 });
+    expect(setOptionCalls[0].graphic).toHaveLength(2);
+    expect(setOptionCalls[0].graphic[1]).toMatchObject({
+      type: "image",
+      right: 5,
+      bottom: 5,
+      style: {
+        image: "https://example.com/logo.png",
+        height: 17,
+        width: 68,
+      },
+    });
+  });
+
+  it("falls back to live DOM size and chart options when exportConfig is omitted", async () => {
+    const { mockLiveChart } = setupMockDom();
+    const initCalls: any[] = [];
+    const setOptionCalls: any[] = [];
+
+    vi.mocked(echartsCore.init).mockImplementation((_el: any, _theme: any, opts: any) => {
+      initCalls.push(opts);
+      return {
+        setOption: (opt: any) => setOptionCalls.push(opt),
+        getDataURL: () => "data:image/png;base64,fallback",
+        dispose: vi.fn(),
+      } as unknown as echartsCore.ECharts;
+    });
+
+    await downloadChartAsImage(mockLiveChart, false, "0-0");
+
+    expect(initCalls[0]).toMatchObject({ width: 320, height: 240 });
+    expect(setOptionCalls[0]).toMatchObject({
+      animation: false,
+      series: [{ type: "bar", data: [1, 2] }],
+    });
   });
 });
