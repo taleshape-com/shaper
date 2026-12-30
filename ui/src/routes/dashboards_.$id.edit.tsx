@@ -9,7 +9,6 @@ import {
   useRouter,
 } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
-import { Helmet } from "react-helmet";
 import {
   RiPencilLine,
   RiCloseLine,
@@ -464,9 +463,7 @@ function DashboardEditor () {
 
   return (
     <MenuProvider currentPath={dashboard.path}>
-      <Helmet>
-        <title>{systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - {dashboard.name}</title>
-      </Helmet>
+      <title>{`${systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - ${dashboard.name}`}</title>
 
       <div className="h-dvh flex flex-col">
         <ResizableEditorPane>

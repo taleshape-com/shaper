@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { createFileRoute, Link, Outlet, redirect, useLocation } from "@tanstack/react-router";
-import { Helmet } from "react-helmet";
 import { Tabs, TabsList, TabsTrigger } from "../components/tremor/Tabs";
 import { MenuProvider } from "../components/providers/MenuProvider";
 import { MenuTrigger } from "../components/MenuTrigger";
@@ -57,10 +56,8 @@ function Admin () {
 
   return (
     <MenuProvider isAdmin>
-      <Helmet>
-        <title>Admin Settings</title>
-        <meta name="description" content="Admin Settings" />
-      </Helmet>
+      <title>Admin Settings</title>
+      <meta name="description" content="Admin Settings" />
 
       <div className="px-3 pb-2 min-h-dvh flex flex-col">
         <div className="flex">

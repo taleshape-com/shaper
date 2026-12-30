@@ -2,7 +2,6 @@
 
 import { createFileRoute, isRedirect, redirect, useNavigate, useRouter } from "@tanstack/react-router";
 import { useCallback, useState, useEffect } from "react";
-import { Helmet } from "react-helmet";
 import { RiPencilLine, RiCloseLine } from "@remixicon/react";
 import {
   cx,
@@ -235,9 +234,7 @@ function TaskEdit () {
 
   return (
     <MenuProvider currentPath={task.path}>
-      <Helmet>
-        <title>{task.name}</title>
-      </Helmet>
+      <title>{task.name}</title>
 
       <div className="h-dvh flex flex-col">
         <ResizableEditorPane resizable={canRunTask}>

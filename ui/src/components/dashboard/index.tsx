@@ -131,10 +131,10 @@ export function Dashboard ({
   const errResetRef = useRef<(() => void) | undefined>(undefined);
 
   // Add timeout ref to store the timeout ID
-  const reloadTimeoutRef = useRef<NodeJS.Timeout>();
+  const reloadTimeoutRef = useRef<NodeJS.Timeout | undefined>(undefined);
   // Track the current AbortController so we can cancel in-flight requests
   const fetchAbortRef = useRef<AbortController | null>(null);
-  const fetchDataRef = useRef<() => Promise<void>>();
+  const fetchDataRef = useRef<(() => Promise<void>) | undefined>(undefined);
 
   // Function to fetch dashboard data
   const fetchData = useCallback(async () => {

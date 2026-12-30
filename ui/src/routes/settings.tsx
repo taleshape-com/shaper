@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import { createFileRoute, useNavigate, redirect } from "@tanstack/react-router";
-import { Helmet } from "react-helmet";
 import { Button } from "../components/tremor/Button";
 import { Input } from "../components/tremor/Input";
 import { Label } from "../components/tremor/Label";
@@ -130,9 +129,7 @@ function Settings () {
   };
   return (
     <MenuProvider isSettings>
-      <Helmet>
-        <title>User Settings</title>
-      </Helmet>
+      <title>User Settings</title>
 
       <div className="px-3 pb-3 min-h-dvh flex flex-col">
         <div className="flex">

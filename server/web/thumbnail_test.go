@@ -547,13 +547,16 @@ func TestThumbnailCache_TTLStaleWhileRevalidate(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for background TTL refresh")
 	}
+	// Wait for renderToDisk to rename the temp file and clear inFlight before issuing rec3;
+	// polling the handler while the old expired file is still on disk can trigger a 3rd render.
+	waitForThumbnailCacheIdle(t, tc)
 
 	// Subsequent request serves the refreshed image with a new ETag and does not re-render.
-	require.Eventually(t, func() bool {
-		rec3 := httptest.NewRecorder()
-		e.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/public/dash-ttl/thumbnail.png", nil))
-		return rec3.Code == http.StatusOK && string(rec3.Body.Bytes()) == "\x89PNG\r\n\x1a\nrefreshed"
-	}, 2*time.Second, 20*time.Millisecond)
+	rec3 := httptest.NewRecorder()
+	e.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/public/dash-ttl/thumbnail.png", nil))
+	require.Equal(t, http.StatusOK, rec3.Code)
+	assert.Equal(t, []byte("\x89PNG\r\n\x1a\nrefreshed"), rec3.Body.Bytes())
+	assert.NotEqual(t, rec2.Header().Get("ETag"), rec3.Header().Get("ETag"))
 	assert.Equal(t, int32(2), renders.Load())
 }
 

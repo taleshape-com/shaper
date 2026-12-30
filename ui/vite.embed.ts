@@ -9,6 +9,14 @@ import tailwindcss from "tailwindcss";
 import autoprefixer from "autoprefixer";
 
 export default defineConfig({
+  resolve: {
+    alias: [
+      {
+        find: /^react-remove-scroll(\/.*)?$/,
+        replacement: path.resolve(import.meta.dirname, "src/lib/noRemoveScroll.tsx"),
+      },
+    ],
+  },
   plugins: [
     react(),
     // Include tailwind-generated CSS in the JS library

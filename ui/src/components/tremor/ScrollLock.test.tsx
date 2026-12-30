@@ -3,12 +3,8 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { render, screen, cleanup } from "@testing-library/react";
-import { RemoveScroll } from "react-remove-scroll/UI";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./Dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./Select";
-
-// Mirrors the scroll-lock suppression in ui/src/main.tsx and ui/src/embed.tsx
-(RemoveScroll.defaultProps ?? {}).enabled = false;
 
 describe("Radix overlays inside .shaper-scope without body scroll locking", () => {
   let scopeEl: HTMLDivElement;

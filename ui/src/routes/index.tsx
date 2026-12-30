@@ -9,7 +9,6 @@ import {
 } from "@tanstack/react-router";
 import { ErrorComponent } from "../components/ErrorComponent";
 import type { ErrorComponentProps } from "@tanstack/react-router";
-import { Helmet } from "react-helmet";
 import { IApp } from "../lib/types";
 import {
   Table,
@@ -559,13 +558,11 @@ function Index () {
 
   return (
     <MenuProvider isHome currentPath={path}>
-      <Helmet>
-        <title>Browse</title>
-        <meta
-          name="description"
-          content="Show a list of all dashboards and tasks"
-        />
-      </Helmet>
+      <title>Browse</title>
+      <meta
+        name="description"
+        content="Show a list of all dashboards and tasks"
+      />
 
       <div className="pb-3 h-dvh flex flex-col">
         <div className="flex pl-1 pr-1 md:px-2">

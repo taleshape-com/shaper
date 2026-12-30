@@ -3,7 +3,6 @@
 import * as React from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { z } from "zod";
-import { Helmet } from "react-helmet";
 import { Button } from "../components/tremor/Button";
 import { Input } from "../components/tremor/Input";
 import { Label } from "../components/tremor/Label";
@@ -142,9 +141,7 @@ function SignupComponent () {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-cbg dark:bg-dbg">
-      <Helmet>
-        <title>Sign Up</title>
-      </Helmet>
+      <title>Sign Up</title>
 
       <div className="w-full max-w-md space-y-8 p-6">
         <div>

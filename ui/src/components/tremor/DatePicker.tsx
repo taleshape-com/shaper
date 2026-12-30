@@ -622,7 +622,7 @@ const SingleDatePicker = ({
                 disabled={disabledDays}
                 enableYearNavigation={enableYearNavigation}
                 disableNavigation={disableNavigation}
-                initialFocus
+                autoFocus
                 {...props}
               />
               {showTimePicker && (
@@ -715,7 +715,12 @@ const RangeDatePicker = ({
   }, [open]);
 
   const onRangeChange = (range: DateRange | undefined) => {
-    const newRange = range;
+    // Clone the dates: react-day-picker v9 may return the same Date instance
+    // for `from` and `to`, and we mutate them below when applying times.
+    const newRange = range && {
+      from: range.from && new Date(range.from),
+      to: range.to && new Date(range.to),
+    };
     if (showTimePicker) {
       if (newRange?.from && !startTime) {
         setStartTime(new Time(0, 0));
@@ -906,7 +911,7 @@ const RangeDatePicker = ({
                 disabled={disabledDays}
                 disableNavigation={disableNavigation}
                 enableYearNavigation={enableYearNavigation}
-                initialFocus
+                autoFocus
                 classNames={{
                   months:
                     "flex flex-row divide-x divide-cb dark:divide-db overflow-x-auto",
