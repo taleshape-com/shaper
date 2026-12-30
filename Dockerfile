@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 # Using slim instead of a from scratch image because:
-# 1. We are dynamically linking DuckDB since some extensions have issues with static linking
+# 1. DuckDB is statically linked into the binary via CGO, which dynamically links against glibc/libstdc++ (needed by DuckDB loadable extensions and headless-shell)
 # 2. Having a shell is useful for debugging
 # Using Debian over Alpine since Debian uses glibc and DuckDB has issues with musl.
 # Read dynamically by .github/workflows/release.yml (base-image job)
