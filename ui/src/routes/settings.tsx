@@ -161,7 +161,10 @@ function Settings () {
           </div>
 
           <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm p-6">
-            <h2 className="text-lg font-semibold mb-4">Change Password</h2>
+            <h2 className="text-lg font-semibold mb-2">Change Password</h2>
+            <p className="text-sm text-ctext2 dark:text-dtext2 mb-4 max-w-md">
+              Changing your password signs out your other sessions and revokes all API keys you created.
+            </p>
             <form onSubmit={handleUpdatePassword} className="space-y-4 max-w-md">
               <div>
                 <Label htmlFor="currentPassword">Current Password</Label>

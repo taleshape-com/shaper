@@ -88,10 +88,30 @@ export const parseLinkAttributes = (
     }
   }
 
-  let finalRel = rel;
-  if (finalRel === undefined && target === "_blank") {
-    finalRel = "noopener noreferrer";
+  const relTokens = rel
+    ? rel
+      .split(/\s+/)
+      .filter((t) => t.length > 0 && t.toLowerCase() !== "opener")
+    : [];
+
+  const lowerTarget = target?.toLowerCase();
+  const opensNewContext =
+    lowerTarget !== undefined &&
+    lowerTarget !== "_self" &&
+    lowerTarget !== "_parent" &&
+    lowerTarget !== "_top";
+
+  if (opensNewContext) {
+    const lowerSet = new Set(relTokens.map((t) => t.toLowerCase()));
+    if (!lowerSet.has("noopener")) {
+      relTokens.push("noopener");
+    }
+    if (!lowerSet.has("noreferrer")) {
+      relTokens.push("noreferrer");
+    }
   }
+
+  const finalRel = relTokens.length > 0 ? relTokens.join(" ") : undefined;
 
   return { target, rel: finalRel };
 };

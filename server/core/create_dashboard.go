@@ -5,12 +5,28 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nrednav/cuid2"
+)
+
+const (
+	// MaxTmpDashboardsPerActor caps concurrent active temporary dashboards per caller.
+	MaxTmpDashboardsPerActor = 50
+	// MaxTmpDashboardsTotal caps total concurrent active temporary dashboards across all callers.
+	MaxTmpDashboardsTotal = 500
+	// MaxTmpDashboardBytesPerActor caps total stored bytes of temporary dashboards per caller.
+	MaxTmpDashboardBytesPerActor = 10 * 1024 * 1024 // 10 MiB
+)
+
+var (
+	ErrTmpDashboardQuotaExceeded = errors.New("temporary dashboard quota exceeded")
+	ErrForbidden                 = errors.New("forbidden")
 )
 
 type CreateDashboardPayload struct {
@@ -23,9 +39,10 @@ type CreateDashboardPayload struct {
 }
 
 type TmpDashboard struct {
-	Path    string `json:"path"`
-	Name    string `json:"name"`
-	Content string `json:"content"`
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	Content   string `json:"content"`
+	CreatedBy string `json:"createdBy,omitempty"`
 }
 
 func CreateDashboard(app *App, ctx context.Context, name string, content string, path string, temporary bool, requestedID string) (string, error) {
@@ -41,14 +58,23 @@ func CreateDashboard(app *App, ctx context.Context, name string, content string,
 		if app.NoCustomSQL {
 			return "", fmt.Errorf("custom SQL is disabled")
 		}
+		if app.TmpDashboardsKv == nil {
+			return "", fmt.Errorf("temporary dashboards storage is not configured")
+		}
 		key := TMP_DASHBOARD_PREFIX + id
 		d := TmpDashboard{
-			Name:    name,
-			Path:    path,
-			Content: content,
+			Name:      name,
+			Path:      path,
+			Content:   content,
+			CreatedBy: actor.String(),
 		}
 		j, err := json.Marshal(d)
 		if err != nil {
+			return "", err
+		}
+		unlock := app.lockTmpDashboard()
+		defer unlock()
+		if err := checkTmpDashboardQuota(app, ctx, actor.String(), key, int64(len(j)), false); err != nil {
 			return "", err
 		}
 		_, err = app.TmpDashboardsKv.Put(ctx, key, j)
@@ -58,6 +84,9 @@ func CreateDashboard(app *App, ctx context.Context, name string, content string,
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", fmt.Errorf("dashboard name cannot be empty")
+	}
+	if len(name) > MaxObjectNameLength {
+		return "", fmt.Errorf("dashboard name exceeds maximum length (%d characters)", MaxObjectNameLength)
 	}
 	// Check for duplicate name in same folder
 	folderID, err := ResolveFolderPath(app, ctx, path)
@@ -125,4 +154,51 @@ func HandleCreateDashboard(app *App, data []byte) bool {
 		return false
 	}
 	return true
+}
+
+func checkTmpDashboardQuota(app *App, ctx context.Context, actorKey string, targetKey string, newSize int64, isUpdate bool) error {
+	if newSize > MaxTmpDashboardBytesPerActor {
+		return fmt.Errorf("%w (maximum %d bytes per caller)", ErrTmpDashboardQuotaExceeded, MaxTmpDashboardBytesPerActor)
+	}
+	keys, err := app.TmpDashboardsKv.Keys(ctx)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrNoKeysFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to check temporary dashboard quota: %w", err)
+	}
+	totalCount := 0
+	actorCount := 0
+	var actorBytes int64
+	for _, k := range keys {
+		if k == targetKey {
+			// Overwriting an existing key replaces its slot and byte usage
+			continue
+		}
+		entry, err := app.TmpDashboardsKv.Get(ctx, k)
+		if err != nil {
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				continue
+			}
+			return fmt.Errorf("failed to check temporary dashboard quota: %w", err)
+		}
+		totalCount++
+		var existing TmpDashboard
+		if err := json.Unmarshal(entry.Value(), &existing); err == nil && existing.CreatedBy == actorKey {
+			actorCount++
+			actorBytes += int64(len(entry.Value()))
+		}
+	}
+	if !isUpdate {
+		if actorCount >= MaxTmpDashboardsPerActor {
+			return fmt.Errorf("%w (maximum %d per caller; delete unused temporary dashboards before creating more)", ErrTmpDashboardQuotaExceeded, MaxTmpDashboardsPerActor)
+		}
+		if totalCount >= MaxTmpDashboardsTotal {
+			return fmt.Errorf("%w (maximum %d total temporary dashboards)", ErrTmpDashboardQuotaExceeded, MaxTmpDashboardsTotal)
+		}
+	}
+	if actorBytes+newSize > MaxTmpDashboardBytesPerActor {
+		return fmt.Errorf("%w (maximum %d bytes per caller; delete unused temporary dashboards before creating more)", ErrTmpDashboardQuotaExceeded, MaxTmpDashboardBytesPerActor)
+	}
+	return nil
 }

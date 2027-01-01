@@ -44,6 +44,7 @@ func GetInitTasks(app *App, ctx context.Context) ([]InitTask, error) {
 			SELECT f.id, f.name, fp.full_path || '/' || f.name, fp.depth + 1
 			FROM folders f
 			JOIN folder_paths fp ON f.parent_folder_id = fp.id
+			WHERE fp.depth < 256
 		)
 		SELECT
 			a.content,
@@ -671,6 +672,7 @@ func scheduleExistingTasks(app *App, ctx context.Context) error {
 			SELECT f.id, f.name, fp.full_path || '/' || f.name, fp.depth + 1
 			FROM folders f
 			JOIN folder_paths fp ON f.parent_folder_id = fp.id
+			WHERE fp.depth < 256
 		)
 		SELECT
 			t.task_id,

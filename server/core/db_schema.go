@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -145,12 +146,15 @@ func InitSQLite(sdb *sqlx.DB) error {
 			hash TEXT NOT NULL,
 			salt TEXT NOT NULL,
 			created_at DATETIME NOT NULL,
+			password_rev TEXT,
 			FOREIGN KEY(user_id) REFERENCES users(id)
 		)
 	`)
 	if err != nil {
 		return fmt.Errorf("error creating sessions table: %w", err)
 	}
+	// Ignore error if column already exists on migrated databases
+	_, _ = sdb.Exec(`ALTER TABLE sessions ADD COLUMN password_rev TEXT`)
 
 	// Create invites table
 	_, err = sdb.Exec(`
@@ -163,6 +167,9 @@ func InitSQLite(sdb *sqlx.DB) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("error creating invites table: %w", err)
+	}
+	if err := migrateFoldersTable(sdb); err != nil {
+		return fmt.Errorf("error migrating folders table: %w", err)
 	}
 	if err := migrateInvitesTable(sdb); err != nil {
 		return fmt.Errorf("error migrating invites table: %w", err)
@@ -274,6 +281,9 @@ func migrateUsersTable(sdb *sqlx.DB) error {
 		if _, err := tx.Exec(`DELETE FROM invites WHERE created_by = $1`, (&Actor{Type: ActorUser, ID: id}).String()); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM api_keys WHERE created_by = $1`, (&Actor{Type: ActorUser, ID: id}).String()); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(
 			`UPDATE users SET deleted_at = CURRENT_TIMESTAMP, deleted_by = 'migration:dedup_email' WHERE id = $1 AND deleted_at IS NULL`,
 			id,
@@ -293,10 +303,165 @@ func migrateUsersTable(sdb *sqlx.DB) error {
 		return err
 	}
 
+	// Clean up any orphaned API keys owned by already soft-deleted users.
+	if _, err := tx.Exec(`
+		DELETE FROM api_keys
+		WHERE created_by LIKE 'user:%'
+		AND substr(created_by, 6) IN (SELECT id FROM users WHERE deleted_at IS NOT NULL)
+	`); err != nil {
+		return err
+	}
+
 	if _, err := tx.Exec(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_users_active_email
 		ON users (lower(trim(email)))
 		WHERE deleted_at IS NULL
+	`); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func migrateFoldersTable(sdb *sqlx.DB) error {
+	tx, err := sdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Detect and break any pre-existing folder parent cycles or dangling parent links
+	// so recursive queries and path resolution cannot loop indefinitely.
+	type folderNode struct {
+		id       string
+		parentID sql.NullString
+	}
+	rows, err := tx.Query(`SELECT id, parent_folder_id FROM folders ORDER BY rowid ASC`)
+	if err != nil {
+		return err
+	}
+	var nodes []folderNode
+	parentMap := make(map[string]*string)
+	for rows.Next() {
+		var n folderNode
+		if err := rows.Scan(&n.id, &n.parentID); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		nodes = append(nodes, n)
+		if n.parentID.Valid {
+			p := n.parentID.String
+			parentMap[n.id] = &p
+		} else {
+			parentMap[n.id] = nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	var toDetach []string
+	for _, n := range nodes {
+		visited := make(map[string]struct{})
+		curr := n.id
+		for {
+			visited[curr] = struct{}{}
+			p := parentMap[curr]
+			if p == nil {
+				break
+			}
+			if _, seen := visited[*p]; seen {
+				toDetach = append(toDetach, curr)
+				parentMap[curr] = nil
+				break
+			}
+			if _, exists := parentMap[*p]; !exists {
+				toDetach = append(toDetach, curr)
+				parentMap[curr] = nil
+				break
+			}
+			curr = *p
+		}
+	}
+
+	if len(toDetach) > 0 {
+		// Temporarily drop the uniqueness index if it exists so detaching a cyclic folder
+		// to root cannot fail before the deduplication pass merges any name collisions.
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_folders_parent_name`); err != nil {
+			return err
+		}
+		for _, id := range toDetach {
+			if _, err := tx.Exec(`UPDATE folders SET parent_folder_id = NULL WHERE id = $1`, id); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 2. Deduplicate any pre-existing folders sharing the same (parent_folder_id, name).
+	// Keep the oldest folder (smallest rowid, matching ResolveFolderPath's resolution order)
+	// and merge apps and child folders from duplicates into it.
+	for {
+		dupRows, err := tx.Query(`
+			SELECT f.id, keep.keep_id
+			FROM folders f
+			JOIN (
+				SELECT COALESCE(parent_folder_id, '') AS parent_key, name,
+				       (SELECT id FROM folders f2
+				        WHERE COALESCE(f2.parent_folder_id, '') = COALESCE(f1.parent_folder_id, '')
+				          AND f2.name = f1.name
+				        ORDER BY f2.rowid ASC LIMIT 1) AS keep_id
+				FROM folders f1
+				GROUP BY COALESCE(parent_folder_id, ''), name
+				HAVING COUNT(*) > 1
+			) keep ON COALESCE(f.parent_folder_id, '') = keep.parent_key
+			      AND f.name = keep.name
+			      AND f.id != keep.keep_id
+		`)
+		if err != nil {
+			return err
+		}
+		type dupPair struct {
+			dupID  string
+			keepID string
+		}
+		var dups []dupPair
+		for dupRows.Next() {
+			var d dupPair
+			if err := dupRows.Scan(&d.dupID, &d.keepID); err != nil {
+				_ = dupRows.Close()
+				return err
+			}
+			dups = append(dups, d)
+		}
+		if err := dupRows.Err(); err != nil {
+			_ = dupRows.Close()
+			return err
+		}
+		_ = dupRows.Close()
+		if len(dups) == 0 {
+			break
+		}
+		if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_folders_parent_name`); err != nil {
+			return err
+		}
+		for _, d := range dups {
+			if _, err := tx.Exec(`UPDATE apps SET folder_id = $1 WHERE folder_id = $2`, d.keepID, d.dupID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE folders SET parent_folder_id = $1 WHERE parent_folder_id = $2`, d.keepID, d.dupID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DELETE FROM folders WHERE id = $1`, d.dupID); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := tx.Exec(`
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_folders_parent_name
+		ON folders (COALESCE(parent_folder_id, ''), name)
 	`); err != nil {
 		return err
 	}

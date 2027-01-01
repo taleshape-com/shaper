@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -126,6 +127,12 @@ func CreateDashboard(app *core.App) echo.HandlerFunc {
 
 		id, err := core.CreateDashboard(app, c.Request().Context(), request.Name, request.Content, request.Path, request.Temporary, "")
 		if err != nil {
+			if errors.Is(err, core.ErrTmpDashboardQuotaExceeded) {
+				return c.JSONPretty(http.StatusTooManyRequests,
+					struct {
+						Error string `json:"error"`
+					}{Error: err.Error()}, "  ")
+			}
 			c.Logger().Error("error creating dashboard:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
@@ -293,6 +300,11 @@ func SaveDashboardPassword(app *core.App) echo.HandlerFunc {
 				Error string `json:"error"`
 			}{Error: "Password is required"}, "  ")
 		}
+		if len(request.Password) < core.MinSharePasswordLength {
+			return c.JSONPretty(http.StatusBadRequest, struct {
+				Error string `json:"error"`
+			}{Error: fmt.Sprintf("Password must be at least %d characters long", core.MinSharePasswordLength)}, "  ")
+		}
 
 		err := core.SaveDashboardPassword(app, c.Request().Context(), c.Param("id"), request.Password)
 		if err != nil {
@@ -358,6 +370,16 @@ func SaveDashboardQuery(app *core.App) echo.HandlerFunc {
 		if err != nil {
 			if errors.Is(err, core.ErrDashboardNotFound) {
 				return c.JSONPretty(http.StatusNotFound, struct {
+					Error string `json:"error"`
+				}{Error: err.Error()}, "  ")
+			}
+			if errors.Is(err, core.ErrForbidden) {
+				return c.JSONPretty(http.StatusForbidden, struct {
+					Error string `json:"error"`
+				}{Error: err.Error()}, "  ")
+			}
+			if errors.Is(err, core.ErrTmpDashboardQuotaExceeded) {
+				return c.JSONPretty(http.StatusTooManyRequests, struct {
 					Error string `json:"error"`
 				}{Error: err.Error()}, "  ")
 			}
@@ -446,24 +468,49 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 
 func DeleteDashboard(app *core.App) echo.HandlerFunc {
 	return func(c *echo.Context) error {
-		claims := c.Get("user").(*jwt.Token).Claims.(jwt.MapClaims)
-		// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
-		if _, hasId := claims["dashboardId"]; hasId {
-			return c.JSONPretty(http.StatusUnauthorized,
-				struct {
-					Error string `json:"error"`
-				}{Error: "Unauthorized"}, "  ")
+		actor := core.ActorFromContext(c.Request().Context())
+
+		if userToken, ok := c.Get("user").(*jwt.Token); ok {
+			claims := userToken.Claims.(jwt.MapClaims)
+			// Double check: dashboard-scoped JWTs are also rejected centrally in routes.go middleware.
+			if _, hasId := claims["dashboardId"]; hasId {
+				return c.JSONPretty(http.StatusUnauthorized,
+					struct {
+						Error string `json:"error"`
+					}{Error: "Unauthorized"}, "  ")
+			}
 		}
-		if app.NoEdit || app.NoCustomSQL {
+
+		idParam := c.Param("id")
+		isTmp := strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX)
+
+		// API keys and scoped tokens can only delete temporary dashboards
+		if actor != nil && (actor.Type == core.ActorAPIKey || actor.Type == core.ActorAPIToken || actor.IsScoped()) && !isTmp {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "API keys and scoped tokens are only allowed to delete temporary dashboards"}, "  ")
+		}
+
+		if isTmp && app.NoCustomSQL {
+			return c.JSONPretty(http.StatusForbidden, struct {
+				Error string `json:"error"`
+			}{Error: "Custom SQL is disabled"}, "  ")
+		}
+		if (app.NoEdit || app.NoCustomSQL) && !isTmp {
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
 		}
 
-		err := core.DeleteDashboard(app, c.Request().Context(), c.Param("id"))
+		err := core.DeleteDashboard(app, c.Request().Context(), idParam)
 		if err != nil {
 			if errors.Is(err, core.ErrDashboardNotFound) {
 				return c.JSONPretty(http.StatusNotFound, struct {
+					Error string `json:"error"`
+				}{Error: err.Error()}, "  ")
+			}
+			if errors.Is(err, core.ErrForbidden) {
+				return c.JSONPretty(http.StatusForbidden, struct {
 					Error string `json:"error"`
 				}{Error: err.Error()}, "  ")
 			}
@@ -752,6 +799,12 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 		// Create temporary dashboard
 		id, err := core.CreateDashboard(app, c.Request().Context(), "Download", sql, "", true, "")
 		if err != nil {
+			if errors.Is(err, core.ErrTmpDashboardQuotaExceeded) {
+				return c.JSONPretty(http.StatusTooManyRequests,
+					struct {
+						Error string `json:"error"`
+					}{Error: err.Error()}, "  ")
+			}
 			c.Logger().Error("error creating temporary dashboard for download:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusInternalServerError,
 				struct {
@@ -785,6 +838,13 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 		}
 
 		if mode == "default" {
+			if app.TmpDashboardsKv != nil {
+				defer func() {
+					purgeCtx, purgeCancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), 5*time.Second)
+					defer purgeCancel()
+					_ = app.TmpDashboardsKv.Purge(purgeCtx, id)
+				}()
+			}
 			return streamFile(app, c, internalUrl, pdfDateFormat, intent, filename)
 		}
 
@@ -1013,7 +1073,7 @@ func GetDashboardStatus(app *core.App) echo.HandlerFunc {
 			}{Error: "Dashboard Not Found"}, "  ")
 		}
 
-		dashboard, err := core.GetDashboardInfo(app, c.Request().Context(), idParam)
+		dashboard, err := core.GetDashboardShareInfo(app, c.Request().Context(), idParam)
 		if err != nil {
 			c.Logger().Error("error getting dashboard status:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusNotFound, struct {

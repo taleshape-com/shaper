@@ -155,11 +155,12 @@ type Session struct {
 }
 
 type CreateSessionPayload struct {
-	ID        string    `json:"id"`
-	UserID    string    `json:"userId"`
-	Hash      string    `json:"hash"`
-	Salt      string    `json:"salt"`
-	Timestamp time.Time `json:"timestamp"`
+	ID          string    `json:"id"`
+	UserID      string    `json:"userId"`
+	Hash        string    `json:"hash"`
+	Salt        string    `json:"salt"`
+	PasswordRev string    `json:"passwordRev,omitempty"`
+	Timestamp   time.Time `json:"timestamp"`
 }
 type DeleteSessionPayload struct {
 	ID        string    `json:"id"`
@@ -200,11 +201,12 @@ func ValidateUserSession(app *App, ctx context.Context, userID string, sessionID
 		return false
 	}
 	var row struct {
-		CreatedAt    time.Time `db:"created_at"`
-		PasswordHash *string   `db:"password_hash"`
+		CreatedAt          time.Time `db:"created_at"`
+		SessionPasswordRev *string   `db:"password_rev"`
+		PasswordHash       *string   `db:"password_hash"`
 	}
 	err := app.Sqlite.GetContext(ctx, &row,
-		`SELECT s.created_at, u.password_hash
+		`SELECT s.created_at, s.password_rev, u.password_hash
 		 FROM sessions s
 		 JOIN users u ON s.user_id = u.id
 		 WHERE s.id = $1 AND u.id = $2 AND u.deleted_at IS NULL`,
@@ -220,19 +222,52 @@ func ValidateUserSession(app *App, ctx context.Context, userID string, sessionID
 	if row.PasswordHash != nil {
 		expectedPwdRev = ComputePasswordRevision(*row.PasswordHash)
 	}
+	if row.SessionPasswordRev != nil && *row.SessionPasswordRev != "" {
+		if subtle.ConstantTimeCompare([]byte(expectedPwdRev), []byte(*row.SessionPasswordRev)) != 1 {
+			return false
+		}
+	}
 	return subtle.ConstantTimeCompare([]byte(expectedPwdRev), []byte(pwdRev)) == 1
+}
+
+// isAPIKeyOwnerActive returns false if the API key was created by a user actor
+// whose account has been soft-deleted. Keys created by non-user actors or SSO
+// users (who have no local users table row) remain valid.
+func isAPIKeyOwnerActive(sdb *sqlx.DB, ctx context.Context, createdBy *string) (bool, error) {
+	if createdBy == nil || !strings.HasPrefix(*createdBy, string(ActorUser)+":") {
+		return true, nil
+	}
+	ownerID := strings.TrimPrefix(*createdBy, string(ActorUser)+":")
+	if ownerID == "" {
+		return false, nil
+	}
+	var softDeleted bool
+	err := sdb.GetContext(ctx, &softDeleted,
+		`SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NOT NULL)`,
+		ownerID,
+	)
+	if err != nil {
+		return false, err
+	}
+	return !softDeleted, nil
 }
 
 func ValidateAPIKeyActor(app *App, ctx context.Context, apiKeyID string, dashboardID string) bool {
 	if app == nil || app.Sqlite == nil || apiKeyID == "" || dashboardID == "" || app.NoAPIKeys {
 		return false
 	}
-	var exists bool
-	err := app.Sqlite.GetContext(ctx, &exists,
-		`SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = $1)`,
+	var row struct {
+		CreatedBy *string `db:"created_by"`
+	}
+	err := app.Sqlite.GetContext(ctx, &row,
+		`SELECT created_by FROM api_keys WHERE id = $1`,
 		apiKeyID,
 	)
-	if err != nil || !exists {
+	if err != nil {
+		return false
+	}
+	active, err := isAPIKeyOwnerActive(app.Sqlite, ctx, row.CreatedBy)
+	if err != nil || !active {
 		return false
 	}
 	actor := Actor{Type: ActorAPIKey, ID: apiKeyID}
@@ -454,19 +489,6 @@ func ValidateJWTClaims(app *App, ctx context.Context, claims map[string]any) *Ac
 	return nil
 }
 
-func deleteExpiredSessions(app *App, userID string) (int64, error) {
-	result, err := app.Sqlite.Exec(
-		`DELETE FROM sessions WHERE user_id = $1 AND created_at < $2`,
-		userID,
-		time.Now().Add(-app.SessionExp),
-	)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete expired sessions: %w", err)
-	}
-
-	return result.RowsAffected()
-}
-
 func HandleDeleteSession(app *App, data []byte) bool {
 	var payload DeleteSessionPayload
 	err := json.Unmarshal(data, &payload)
@@ -487,29 +509,95 @@ func HandleCreateSession(app *App, data []byte) bool {
 	var payload CreateSessionPayload
 	err := json.Unmarshal(data, &payload)
 	if err != nil {
-		app.Logger.Error("failed to unmarshal create session payload", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to unmarshal create session payload", slog.Any("error", err))
+		}
 		return false
 	}
 
-	// Delete expired sessions before creating new one
-	deletedCount, err := deleteExpiredSessions(app, payload.UserID)
+	tx, err := app.Sqlite.Begin()
 	if err != nil {
-		app.Logger.Error("failed to delete expired sessions", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to begin transaction for session creation", slog.Any("error", err))
+		}
+		return false
 	}
-	if deletedCount > 0 {
-		app.Logger.Info("deleted expired sessions",
-			slog.String("user_id", payload.UserID),
-			slog.Int64("count", deletedCount))
+	defer func() { _ = tx.Rollback() }()
+
+	// Verify user is still active and, if bound to a password revision, that the
+	// password has not changed since credentials were verified (closing login-vs-rotation race).
+	var passwordHash sql.NullString
+	var deletedAt sql.NullTime
+	err = tx.QueryRow(`SELECT password_hash, deleted_at FROM users WHERE id = $1`, payload.UserID).Scan(&passwordHash, &deletedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			if app.Logger != nil {
+				app.Logger.Warn("ignoring create_session event for unknown user", slog.String("user_id", payload.UserID))
+			}
+			return true
+		}
+		if app.Logger != nil {
+			app.Logger.Error("failed to load user in HandleCreateSession", slog.Any("error", err))
+		}
+		return false
+	}
+	if deletedAt.Valid {
+		if app.Logger != nil {
+			app.Logger.Warn("ignoring create_session event for deleted user", slog.String("user_id", payload.UserID))
+		}
+		return true
+	}
+	if payload.PasswordRev != "" {
+		currentRev := ""
+		if passwordHash.Valid {
+			currentRev = ComputePasswordRevision(passwordHash.String)
+		}
+		if subtle.ConstantTimeCompare([]byte(currentRev), []byte(payload.PasswordRev)) != 1 {
+			if app.Logger != nil {
+				app.Logger.Warn("ignoring stale create_session event after password rotation", slog.String("user_id", payload.UserID))
+			}
+			return true
+		}
 	}
 
-	_, err = app.Sqlite.Exec(
+	// Delete expired sessions before creating new one
+	if app.SessionExp > 0 {
+		expirationTime := time.Now().Add(-app.SessionExp)
+		res, delErr := tx.Exec(`DELETE FROM sessions WHERE user_id = $1 AND created_at < $2`, payload.UserID, expirationTime)
+		if delErr != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to delete expired sessions", slog.Any("error", delErr))
+			}
+			return false
+		}
+		if deletedCount, _ := res.RowsAffected(); deletedCount > 0 && app.Logger != nil {
+			app.Logger.Info("deleted expired sessions",
+				slog.String("user_id", payload.UserID),
+				slog.Int64("count", deletedCount))
+		}
+	}
+
+	var pwdRevArg any
+	if payload.PasswordRev != "" {
+		pwdRevArg = payload.PasswordRev
+	}
+	_, err = tx.Exec(
 		`INSERT OR IGNORE INTO sessions (
-			id, user_id, hash, salt, created_at
-		) VALUES ($1, $2, $3, $4, $5)`,
-		payload.ID, payload.UserID, payload.Hash, payload.Salt, payload.Timestamp,
+			id, user_id, hash, salt, created_at, password_rev
+		) VALUES ($1, $2, $3, $4, $5, $6)`,
+		payload.ID, payload.UserID, payload.Hash, payload.Salt, payload.Timestamp, pwdRevArg,
 	)
 	if err != nil {
-		app.Logger.Error("failed to insert session into DB", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to insert session into DB", slog.Any("error", err))
+		}
+		return false
+	}
+
+	if err := tx.Commit(); err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to commit session creation", slog.Any("error", err))
+		}
 		return false
 	}
 	return true
@@ -572,10 +660,23 @@ func Login(app *App, ctx context.Context, email string, password string) (string
 		return "", ErrInvalidCredentials
 	}
 
-	return CreateSessionForUser(app, ctx, user.ID)
+	pwdRev := ComputePasswordRevision(user.PasswordHash.String)
+	return CreateSessionForUserWithPasswordRev(app, ctx, user.ID, pwdRev)
 }
 
 func CreateSessionForUser(app *App, ctx context.Context, userID string) (string, error) {
+	var passwordHash sql.NullString
+	if err := app.Sqlite.GetContext(ctx, &passwordHash, `SELECT password_hash FROM users WHERE id = $1 AND deleted_at IS NULL`, userID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("failed to load user password revision: %w", err)
+	}
+	pwdRev := ""
+	if passwordHash.Valid {
+		pwdRev = ComputePasswordRevision(passwordHash.String)
+	}
+	return CreateSessionForUserWithPasswordRev(app, ctx, userID, pwdRev)
+}
+
+func CreateSessionForUserWithPasswordRev(app *App, ctx context.Context, userID string, passwordRev string) (string, error) {
 	// Generate session token
 	id := cuid2.Generate()
 	suffix := util.GenerateRandomString(32)
@@ -587,15 +688,26 @@ func CreateSessionForUser(app *App, ctx context.Context, userID string) (string,
 	hash := hex.EncodeToString(mac.Sum(nil))
 
 	payload := CreateSessionPayload{
-		ID:        id,
-		UserID:    userID,
-		Hash:      hash,
-		Salt:      salt,
-		Timestamp: time.Now(),
+		ID:          id,
+		UserID:      userID,
+		Hash:        hash,
+		Salt:        salt,
+		PasswordRev: passwordRev,
+		Timestamp:   time.Now(),
 	}
 
 	if err := app.SubmitState(ctx, "create_session", payload); err != nil {
 		return "", fmt.Errorf("failed to create session: %w", err)
+	}
+
+	// Verify the session was actually created and not rejected due to a concurrent
+	// password rotation or account deletion.
+	var created bool
+	if err := app.Sqlite.GetContext(ctx, &created, `SELECT EXISTS(SELECT 1 FROM sessions WHERE id = $1)`, id); err != nil {
+		return "", fmt.Errorf("failed to verify session creation: %w", err)
+	}
+	if !created {
+		return "", ErrInvalidCredentials
 	}
 
 	return token, nil
@@ -613,16 +725,25 @@ func ValidateAPIKey(sdb *sqlx.DB, ctx context.Context, token string) (bool, erro
 	}
 
 	var stored struct {
-		Hash string `db:"hash"`
-		Salt string `db:"salt"`
+		Hash      string  `db:"hash"`
+		Salt      string  `db:"salt"`
+		CreatedBy *string `db:"created_by"`
 	}
 	err := sdb.GetContext(ctx, &stored,
-		`SELECT hash, salt FROM api_keys WHERE id = $1`, id)
+		`SELECT hash, salt, created_by FROM api_keys WHERE id = $1`, id)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
 		return false, err
+	}
+
+	active, err := isAPIKeyOwnerActive(sdb, ctx, stored.CreatedBy)
+	if err != nil {
+		return false, err
+	}
+	if !active {
+		return false, nil
 	}
 
 	// Validate using HMAC with stored salt
@@ -703,13 +824,14 @@ func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
 	if app.SSOLoginURL == "" && strings.HasPrefix(token, SESSION_TOKEN_PREFIX) {
 		sessionID := strings.Split(strings.TrimPrefix(token, SESSION_TOKEN_PREFIX), ".")[0]
 		var user struct {
-			ID           string  `db:"id"`
-			Email        string  `db:"email"`
-			Name         string  `db:"name"`
-			PasswordHash *string `db:"password_hash"`
+			ID                 string  `db:"id"`
+			Email              string  `db:"email"`
+			Name               string  `db:"name"`
+			PasswordHash       *string `db:"password_hash"`
+			SessionPasswordRev *string `db:"password_rev"`
 		}
 		err := app.Sqlite.GetContext(ctx, &user,
-			`SELECT u.id, u.email, u.name, u.password_hash
+			`SELECT u.id, u.email, u.name, u.password_hash, s.password_rev
 			 FROM sessions s
 			 JOIN users u ON s.user_id = u.id
 			 WHERE s.id = $1 AND u.deleted_at IS NULL`, sessionID)
@@ -722,6 +844,11 @@ func ValidToken(app *App, ctx context.Context, token string) (AuthInfo, error) {
 				pwdRev := ""
 				if user.PasswordHash != nil {
 					pwdRev = ComputePasswordRevision(*user.PasswordHash)
+				}
+				if user.SessionPasswordRev != nil && *user.SessionPasswordRev != "" {
+					if subtle.ConstantTimeCompare([]byte(pwdRev), []byte(*user.SessionPasswordRev)) != 1 {
+						return AuthInfo{Valid: false}, nil
+					}
 				}
 				return AuthInfo{
 					Valid:       true,

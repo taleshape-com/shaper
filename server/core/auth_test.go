@@ -783,3 +783,226 @@ func TestLogin_AccountEnumerationProtection(t *testing.T) {
 	assert.LessOrEqual(t, minBadHash, minWrongPw*3,
 		"malformed-hash login (%v) was significantly slower than wrong-password login (%v)", minBadHash, minWrongPw)
 }
+
+func TestAPIKeysRevokedOnPasswordChangeAndUserDeletion(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, InitSQLite(sdb))
+
+	app := &App{
+		Sqlite:        sdb,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		LoginRequired: true,
+		SessionExp:    time.Hour,
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Seed two active users so deleting user-1 is allowed (not last active user)
+	oldHash, err := bcrypt.GenerateFromPassword([]byte("OldPass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+	newHash, err := bcrypt.GenerateFromPassword([]byte("NewPass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+
+	_, err = sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES
+		('u1', 'u1@example.com', 'User 1', ?, ?, ?),
+		('u2', 'u2@example.com', 'User 2', ?, ?, ?)`,
+		string(oldHash), now, now, string(oldHash), now, now)
+	require.NoError(t, err)
+
+	insertKey := func(id, createdBy string) string {
+		tok := API_KEY_PREFIX + id + ".secretpart1234567890"
+		salt := "testsalt"
+		mac := hmac.New(sha256.New, []byte(salt))
+		mac.Write([]byte(tok))
+		h := hex.EncodeToString(mac.Sum(nil))
+		_, err := sdb.Exec(`INSERT INTO api_keys (id, hash, salt, name, permissions, created_at, updated_at, created_by) VALUES (?, ?, ?, ?, '["data:query","jwt","dashboard:read"]', ?, ?, ?)`,
+			id, h, salt, "key-"+id, now, now, createdBy)
+		require.NoError(t, err)
+		return tok
+	}
+
+	k1 := insertKey("k1", "user:u1")
+	k2 := insertKey("k2", "user:u2")
+
+	// Baseline: both keys validate and pass actor checks
+	ok, err := ValidateAPIKey(sdb, ctx, k1)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.True(t, ValidateAPIKeyActor(app, ctx, "k1", "dash-1"))
+
+	// 1. Password change for u1 revokes u1's API keys but leaves u2's intact
+	pwPayload, err := json.Marshal(UpdateUserPasswordPayload{
+		UserID:       "u1",
+		PasswordHash: string(newHash),
+		Timestamp:    now,
+		UpdatedBy:    "user:u1",
+	})
+	require.NoError(t, err)
+	assert.True(t, HandleUpdateUserPassword(app, pwPayload))
+
+	ok, err = ValidateAPIKey(sdb, ctx, k1)
+	require.NoError(t, err)
+	assert.False(t, ok, "u1 key must be revoked after password change")
+	assert.False(t, ValidateAPIKeyActor(app, ctx, "k1", "dash-1"))
+
+	ok, err = ValidateAPIKey(sdb, ctx, k2)
+	require.NoError(t, err)
+	assert.True(t, ok, "u2 key must remain valid when u1 changes password")
+
+	// 2. Deleting u1 revokes a new API key created by u1
+	k1b := insertKey("k1b", "user:u1")
+	ok, err = ValidateAPIKey(sdb, ctx, k1b)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	delPayload, err := json.Marshal(DeleteUserPayload{
+		ID:        "u1",
+		Timestamp: now,
+		DeletedBy: "user:u2",
+	})
+	require.NoError(t, err)
+	assert.True(t, HandleDeleteUser(app, delPayload))
+
+	ok, err = ValidateAPIKey(sdb, ctx, k1b)
+	require.NoError(t, err)
+	assert.False(t, ok, "u1 key must be revoked after user deletion")
+	assert.False(t, ValidateAPIKeyActor(app, ctx, "k1b", "dash-1"))
+
+	// 3. Defense in depth: even if an orphaned key row exists for a soft-deleted user,
+	// ValidateAPIKey and ValidateAPIKeyActor must reject it.
+	kOrphan := insertKey("k-orphan", "user:u1")
+	ok, err = ValidateAPIKey(sdb, ctx, kOrphan)
+	require.NoError(t, err)
+	assert.False(t, ok, "orphaned key owned by soft-deleted user must be rejected")
+	assert.False(t, ValidateAPIKeyActor(app, ctx, "k-orphan", "dash-1"))
+
+	// And migration cleans up orphaned keys
+	require.NoError(t, InitSQLite(sdb))
+	var orphanCount int
+	require.NoError(t, sdb.Get(&orphanCount, `SELECT COUNT(*) FROM api_keys WHERE id = 'k-orphan'`))
+	assert.Equal(t, 0, orphanCount)
+}
+
+func TestLoginRacingPasswordChangeCannotSurvive(t *testing.T) {
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, InitSQLite(sdb))
+
+	app := &App{
+		Sqlite:        sdb,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		LoginRequired: true,
+		SessionExp:    time.Hour,
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	oldHashBytes, err := bcrypt.GenerateFromPassword([]byte("OldPass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+	newHashBytes, err := bcrypt.GenerateFromPassword([]byte("NewPass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+	oldHash := string(oldHashBytes)
+	newHash := string(newHashBytes)
+	oldRev := ComputePasswordRevision(oldHash)
+	newRev := ComputePasswordRevision(newHash)
+
+	_, err = sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('u1', 'u1@example.com', 'User 1', ?, ?, ?)`,
+		oldHash, now, now)
+	require.NoError(t, err)
+
+	makeSessionPayload := func(id, pwdRev string) (string, []byte) {
+		tok := SESSION_TOKEN_PREFIX + id + ".randomsuffix1234567890"
+		salt := "salt123"
+		mac := hmac.New(sha256.New, []byte(salt))
+		mac.Write([]byte(tok))
+		h := hex.EncodeToString(mac.Sum(nil))
+		b, err := json.Marshal(CreateSessionPayload{
+			ID:          id,
+			UserID:      "u1",
+			Hash:        h,
+			Salt:        salt,
+			PasswordRev: pwdRev,
+			Timestamp:   now,
+		})
+		require.NoError(t, err)
+		return tok, b
+	}
+
+	// Create the legitimate session that will initiate the password change
+	ownerTok, ownerPayload := makeSessionPayload("sess-owner", oldRev)
+	assert.True(t, HandleCreateSession(app, ownerPayload))
+
+	// Owner rotates password (excluding sess-owner)
+	pwPayload, err := json.Marshal(UpdateUserPasswordPayload{
+		UserID:           "u1",
+		PasswordHash:     newHash,
+		Timestamp:        now,
+		UpdatedBy:        "user:u1",
+		ExcludeSessionID: "sess-owner",
+	})
+	require.NoError(t, err)
+	assert.True(t, HandleUpdateUserPassword(app, pwPayload))
+
+	// Owner's own session must have its password_rev updated and remain valid
+	authOwner, err := ValidToken(app, ctx, ownerTok)
+	require.NoError(t, err)
+	assert.True(t, authOwner.Valid)
+	assert.Equal(t, newRev, authOwner.PasswordRev)
+	assert.True(t, ValidateUserSession(app, ctx, "u1", "sess-owner", newRev))
+
+	// Now a racing Login that verified oldHash before the rotation commits its create_session event:
+	// HandleCreateSession must reject the stale PasswordRev (returning true to ACK without inserting).
+	racerTok, racerPayload := makeSessionPayload("sess-racer", oldRev)
+	assert.True(t, HandleCreateSession(app, racerPayload))
+
+	var racerExists bool
+	require.NoError(t, sdb.Get(&racerExists, `SELECT EXISTS(SELECT 1 FROM sessions WHERE id = 'sess-racer')`))
+	assert.False(t, racerExists, "racing login session with old password revision must not be inserted")
+
+	authRacer, err := ValidToken(app, ctx, racerTok)
+	require.NoError(t, err)
+	assert.False(t, authRacer.Valid)
+
+	// Defense in depth: even if a session row with stale password_rev existed in DB,
+	// ValidToken and ValidateUserSession must reject it.
+	_, err = sdb.Exec(`INSERT INTO sessions (id, user_id, hash, salt, created_at, password_rev) VALUES ('sess-stale', 'u1', 'h', 's', ?, ?)`, now, oldRev)
+	require.NoError(t, err)
+	assert.False(t, ValidateUserSession(app, ctx, "u1", "sess-stale", newRev))
+	assert.False(t, ValidateUserSession(app, ctx, "u1", "sess-stale", oldRev))
+
+	// Racing create_api_key with stale PasswordRev after password rotation must be ignored (ACK without inserting).
+	staleKeyPayload, err := json.Marshal(CreateAPIKeyPayload{
+		ID:          "k-racer",
+		Timestamp:   now,
+		Name:        "Racer Key",
+		Hash:        "h",
+		Salt:        "s",
+		Permissions: []string{PermissionReadDashboard},
+		CreatedBy:   "user:u1",
+		PasswordRev: oldRev,
+	})
+	require.NoError(t, err)
+	assert.True(t, HandleCreateAPIKey(app, staleKeyPayload))
+	var racerKeyExists bool
+	require.NoError(t, sdb.Get(&racerKeyExists, `SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = 'k-racer')`))
+	assert.False(t, racerKeyExists, "racing API key with old password revision must not be inserted")
+
+	// Racing update_user_password with stale PreviousPasswordRev must be ignored without overwriting newHash.
+	attackerHashBytes, err := bcrypt.GenerateFromPassword([]byte("AttackerPass123!"), bcrypt.MinCost)
+	require.NoError(t, err)
+	stalePwPayload, err := json.Marshal(UpdateUserPasswordPayload{
+		UserID:              "u1",
+		PasswordHash:        string(attackerHashBytes),
+		PreviousPasswordRev: oldRev,
+		Timestamp:           now,
+		UpdatedBy:           "user:u1",
+	})
+	require.NoError(t, err)
+	assert.True(t, HandleUpdateUserPassword(app, stalePwPayload))
+	var currentHash string
+	require.NoError(t, sdb.Get(&currentHash, `SELECT password_hash FROM users WHERE id = 'u1'`))
+	assert.Equal(t, newHash, currentHash, "stale password update must not overwrite newer password")
+}

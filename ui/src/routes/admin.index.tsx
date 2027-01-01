@@ -470,7 +470,7 @@ function UsersManagement () {
           <DialogHeader>
             <DialogTitle>Confirm Deletion</DialogTitle>
             <DialogDescription>
-              {deleteUserDialog && ("Are you sure you want to delete the user %%?").replace(
+              {deleteUserDialog && ("Are you sure you want to delete the user %%? This will also revoke their active sessions and API keys.").replace(
                 "%%",
                 deleteUserDialog.email,
               )}

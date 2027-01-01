@@ -439,3 +439,72 @@ func TestQueryLimitDefaults(t *testing.T) {
 	assert.Equal(t, 500, app.xlsxMaxRows())
 	assert.Equal(t, int64(1024), app.xlsxMaxBytes())
 }
+
+func TestInEngineBoundedQueryAndXLSXOverhead(t *testing.T) {
+	t.Run("large range query is bounded in DuckDB by pushed-down LIMIT", func(t *testing.T) {
+		app := setupQueryLimitsTestApp(t)
+		start := time.Now()
+		res, err := QueryDashboard(app, t.Context(), DashboardQuery{
+			ID:      "range-10m",
+			Content: "SELECT * FROM range(10000000) t(i);",
+		}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, res.Sections, 1)
+		assert.Len(t, res.Sections[0].Queries[0].Rows, QUERY_MAX_ROWS)
+		assert.Less(t, time.Since(start), 5*time.Second)
+	})
+
+	t.Run("oversized dashboard query is aborted inside DuckDB before materializing into Go", func(t *testing.T) {
+		app := setupQueryLimitsTestApp(t)
+		app.QueryMaxBytes = 25 * 1024 * 1024
+		_, err := QueryDashboard(app, t.Context(), DashboardQuery{
+			ID:      "repeat-30mb",
+			Content: "SELECT repeat('x', 10000) AS s FROM range(3000) t(i);",
+		}, nil, nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrQueryResultTooLarge)
+	})
+
+	t.Run("XLSX accounting includes per-cell overhead for small and NULL cells", func(t *testing.T) {
+		app := setupQueryLimitsTestApp(t)
+		app.DownloadMaxRows = 100_000
+		app.DownloadMaxBytes = 50 * 1024 // 50 KiB
+		// 1000 NULL cells would be only 8 KB under value-only accounting,
+		// but with per-cell overhead (128 B/cell) it exceeds 50 KiB.
+		seedTestDashboard(t, app, "xlsx-null-cells", "SELECT NULL AS a, NULL AS b, NULL AS c, NULL AS d, NULL AS e FROM range(200);")
+
+		buf := &bytes.Buffer{}
+		err := StreamQueryXLSX(app, t.Context(), "xlsx-null-cells", url.Values{}, 0, nil, buf)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrDownloadTooLarge)
+		assert.Equal(t, 0, buf.Len())
+	})
+
+	t.Run("budget guard resists column-name shadowing, temp macro strlen shadowing, and handles SHOW/DESCRIBE", func(t *testing.T) {
+		app := setupQueryLimitsTestApp(t)
+		app.QueryMaxBytes = 1024
+
+		// Column named _shaper_lim must not shadow the randomized outer wrapper alias
+		_, err := QueryDashboard(app, t.Context(), DashboardQuery{
+			ID:      "shadow-alias",
+			Content: "SELECT 1 AS _shaper_lim, repeat('x', 4096) AS payload;",
+		}, nil, nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrQueryResultTooLarge)
+
+		// User-defined temp macro strlen(x) AS 0 must not bypass Go-side byte measurement
+		_, err = QueryDashboard(app, t.Context(), DashboardQuery{
+			ID:      "shadow-strlen",
+			Content: "CREATE TEMP MACRO strlen(x) AS 0; SELECT repeat('y', 4096) AS payload;",
+		}, nil, nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrQueryResultTooLarge)
+
+		// SHOW TABLES and DESCRIBE must execute cleanly without subquery-wrap errors
+		_, err = QueryDashboard(app, t.Context(), DashboardQuery{
+			ID:      "show-describe",
+			Content: "SHOW TABLES;\nDESCRIBE SELECT 1 AS a;",
+		}, nil, nil)
+		require.NoError(t, err)
+	})
+}
