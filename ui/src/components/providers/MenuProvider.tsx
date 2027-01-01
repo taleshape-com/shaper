@@ -36,6 +36,7 @@ export function MenuProvider ({
   isAdmin = false,
   isSettings = false,
   isNewPage = false,
+  isDashboard = false,
   currentPath = "/",
   appType,
 }: {
@@ -44,6 +45,7 @@ export function MenuProvider ({
   isAdmin?: boolean;
   isSettings?: boolean;
   isNewPage?: boolean;
+  isDashboard?: boolean;
   currentPath?: string;
   appType?: "dashboard" | "task";
 }) {
@@ -186,7 +188,7 @@ export function MenuProvider ({
               <span className={cx("w-full", { "hover:underline": !isHome })}>Browse</span>
             </Tooltip>
           </Link>
-          {(config.editEnabled || config.customSqlEnabled) && (
+          {(config.editEnabled || (config.customSqlEnabled && !isDashboard)) && (
             <Link
               to="/new"
               search={{ path: currentPath }}
