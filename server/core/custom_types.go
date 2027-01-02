@@ -25,6 +25,9 @@ var dbTypes = []struct {
 	{"XLINE", "UNION(\"xline_varchar\" VARCHAR, \"xline_timestamp\" TIMESTAMP, \"xline_timestamptz\" TIMESTAMPTZ, \"xline_time\" TIME, \"xline_double\" DOUBLE, \"xline_interval\" INTERVAL)", "axis"},
 	{"YLINE", "UNION(\"yline_varchar\" VARCHAR, \"yline_timestamp\" TIMESTAMP, \"yline_timestamptz\" TIMESTAMPTZ, \"yline_time\" TIME, \"yline_double\" DOUBLE, \"yline_interval\" INTERVAL)", "axis"},
 	{"LINECHART", "UNION(\"linechart_interval\" INTERVAL, \"linechart_double\" DOUBLE)", "chart"},
+	// LINECHART_CLIP is a LINECHART whose y-axis starts at the data minimum
+	// (with a small margin) instead of zero. See getClippedYAxisMin.
+	{"LINECHART_CLIP", "UNION(\"linechart_clip_interval\" INTERVAL, \"linechart_clip_double\" DOUBLE)", "chart"},
 	{"LINECHART_PERCENT", "UNION(\"linechart_percent_double\" DOUBLE)", "percent"},
 	{"LINECHART_CATEGORY", "UNION(\"linechart_category_varchar\" VARCHAR)", "string"},
 	{"SCATTERPLOT", "UNION(\"scatterplot_interval\" INTERVAL, \"scatterplot_double\" DOUBLE)", "chart"},

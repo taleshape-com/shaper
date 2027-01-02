@@ -260,6 +260,7 @@ func queryDashboardWithOptions(app *App, ctx context.Context, dashboardQuery Das
 				LinkNewTab:      exec.nextLinkNewTab,
 				GaugeCategories: rInfo.GaugeCategories,
 				MarkLines:       rInfo.MarkLines,
+				ClipYAxis:       rInfo.ClipYAxis,
 			}
 
 			for colIndex, c := range colTypes {
@@ -1022,6 +1023,11 @@ func getRenderInfo(columns []*sql.ColumnType, rows Rows, label string, subtitle 
 	xaxis, xaxisIndex := findColumnByTag(columns, "XAXIS")
 
 	linechart, linechartIndex := findColumnByTag(columns, "LINECHART")
+	clipYAxis := false
+	if linechart == nil {
+		linechart, linechartIndex = findColumnByTag(columns, "LINECHART_CLIP")
+		clipYAxis = linechart != nil
+	}
 	if linechart == nil {
 		linechart, linechartIndex = findColumnByTag(columns, "LINECHART_PERCENT")
 	}
@@ -1044,6 +1050,7 @@ func getRenderInfo(columns []*sql.ColumnType, rows Rows, label string, subtitle 
 			IndexAxisIndex: &xaxisIndex,
 			ValueAxisIndex: &linechartIndex,
 			MarkLines:      markLines,
+			ClipYAxis:      clipYAxis,
 		}
 		if lineCat != nil {
 			r.CategoryIndex = &lineCatIndex

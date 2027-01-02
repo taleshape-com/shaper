@@ -144,6 +144,29 @@ func TestQueryDashboard(t *testing.T) {
 		assert.Equal(t, "value", q.Columns[1].Tag)
 		assert.Equal(t, "band_lower", q.Columns[2].Tag)
 		assert.Equal(t, "band_upper", q.Columns[3].Tag)
+		assert.False(t, q.Render.ClipYAxis)
+	})
+
+	t.Run("LINECHART_CLIP sets clipYAxis and keeps value tag", func(t *testing.T) {
+		dq := DashboardQuery{
+			Content: `
+				SELECT
+					2005::XAXIS AS year,
+					14763.0::LINECHART_CLIP AS "Area (ha)"
+			`,
+			ID: "test-dash-linechart-clip",
+		}
+		result, err := QueryDashboard(app, ctx, dq, url.Values{}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, len(result.Sections))
+		q := result.Sections[0].Queries[0]
+		assert.Equal(t, "linechart", q.Render.Type)
+		assert.True(t, q.Render.ClipYAxis)
+		assert.Equal(t, "index", q.Columns[0].Tag)
+		assert.Equal(t, "number", q.Columns[0].Type)
+		assert.Equal(t, "value", q.Columns[1].Tag)
+		assert.Equal(t, "number", q.Columns[1].Type)
+		assert.Equal(t, 1, len(q.Rows))
 	})
 
 	t.Run("Scatterplot", func(t *testing.T) {

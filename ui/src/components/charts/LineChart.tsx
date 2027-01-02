@@ -11,6 +11,7 @@ import {
   toSingleLine,
   extractMarkLineNumber,
   getMarkLineAxisBounds,
+  getClippedYAxisMin,
   getMarkLineLabelAlignment,
   measureTextWidth,
   getCategoryXAxisLabelLayout,
@@ -52,6 +53,8 @@ interface LineChartProps extends React.HTMLAttributes<HTMLDivElement> {
   xAxisLabel?: string;
   yAxisLabel?: string;
   markLines?: MarkLine[];
+  // LINECHART_CLIP: start the y-axis near the data minimum instead of zero.
+  clipYAxis?: boolean;
   bandLowerName?: string;
   bandUpperName?: string;
 }
@@ -94,6 +97,7 @@ const LineChart = (props: LineChartProps) => {
     label,
     subtitle,
     markLines,
+    clipYAxis,
     bandLowerName,
     bandUpperName,
     ...other
@@ -211,6 +215,17 @@ const LineChart = (props: LineChartProps) => {
     }
 
     const yAxisBounds = getMarkLineAxisBounds(yLineValues, { scale: false });
+    // LINECHART_CLIP starts the axis at dataMin - 10% of the data span.
+    // A mark line below that floor still wins, matching the unclipped axis.
+    const clippedYMin = clipYAxis
+      ? (value: { min: number; max: number }) => {
+        const clipped = getClippedYAxisMin(value.min, value.max);
+        const markMin = yAxisBounds.min?.(value);
+        if (clipped === undefined) return markMin;
+        if (markMin !== undefined && markMin < clipped) return markMin;
+        return clipped;
+      }
+      : undefined;
     const xAxisBounds = isContinuousData
       ? getMarkLineAxisBounds(xLineValues, { scale: isNumericData, isTime: isTimestampData })
       : { min: undefined, max: undefined };
@@ -797,7 +812,7 @@ const LineChart = (props: LineChartProps) => {
       },
       yAxis: {
         type: "value" as const,
-        min: isCompletelyEmpty ? 0 : yAxisBounds.min,
+        min: isCompletelyEmpty ? 0 : (clippedYMin ?? yAxisBounds.min),
         max: isCompletelyEmpty ? 4 : yAxisBounds.max,
         interval: isCompletelyEmpty ? 1 : undefined,
         show: true,
@@ -885,6 +900,7 @@ const LineChart = (props: LineChartProps) => {
     label,
     subtitle,
     markLines,
+    clipYAxis,
     bandLowerName,
     bandUpperName,
     chartId,
