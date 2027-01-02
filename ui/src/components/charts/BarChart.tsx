@@ -23,8 +23,6 @@ import {
   getCategoryYAxisLabelLayout,
   measureCategoryAxisLength,
   measureContinuousAxisSpan,
-  getSyncedHoverIndex,
-  getSinglePointHoverValue,
   CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
@@ -187,17 +185,12 @@ const BarChart = (props: BarChartProps) => {
   const { isDarkMode } = React.useContext(DarkModeContext);
   const dateFormats = useDateFormats();
 
-  const isHovering = React.useMemo(
-    () => getSyncedHoverIndex({
-      hoveredIndex,
-      hoveredIndexType,
-      hoveredChartId,
-      chartId,
-      indexType,
-      truncateTime: layout === "vertical",
-    }),
-    [hoveredIndex, hoveredIndexType, indexType, hoveredChartId, chartId, layout],
-  );
+  const isHovering = React.useMemo(() => {
+    if (hoveredIndex != null && hoveredIndexType === indexType && hoveredChartId != null && hoveredChartId !== chartId) {
+      return hoveredIndex;
+    }
+    return null;
+  }, [hoveredIndex, hoveredIndexType, indexType, hoveredChartId, chartId]);
 
   // Update hoveredChartId ref whenever it changes
   useEffect(() => {
@@ -962,11 +955,6 @@ const BarChart = (props: BarChartProps) => {
     }
     const { referenceLineColor } = getThemeColors(isDarkMode, chartId);
     const isTimestampData = isDatableType(indexType);
-    const hoverAxisValue = isHovering == null
-      ? null
-      : data.length === 1
-        ? getSinglePointHoverValue(data[0][index], isHovering, indexType)
-        : isHovering;
     const series: BarSeriesOption[] = [{
       id: "shaper-hover-reference-line",
       type: "bar" as const,
@@ -983,10 +971,10 @@ const BarChart = (props: BarChartProps) => {
           type: "solid",
           width: 0.65,
         },
-        data: hoverAxisValue != null ? [{
+        data: isHovering != null && (data.length !== 1 || data[0][index] === isHovering) ? [{
           [layout === "horizontal" ? "xAxis" : "yAxis"]: isTimestampData && layout === "vertical"
-            ? new Date(hoverAxisValue).toISOString()
-            : hoverAxisValue,
+            ? new Date(isHovering).toISOString()
+            : isHovering,
         }] : [],
       },
     }];
