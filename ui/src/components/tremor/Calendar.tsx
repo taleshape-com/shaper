@@ -74,7 +74,15 @@ const NavigationButton = React.forwardRef<
 NavigationButton.displayName = "NavigationButton";
 
 type KeysToOmit = "showWeekNumber" | "captionLayout" | "mode";
-type BaseProps = Omit<PropsBase, KeysToOmit>;
+type LegacyBoundProps = {
+  fromDate?: Date;
+  toDate?: Date;
+  fromMonth?: Date;
+  toMonth?: Date;
+  fromYear?: number;
+  toYear?: number;
+};
+type BaseProps = Omit<PropsBase, KeysToOmit> & LegacyBoundProps;
 type SingleProps = BaseProps &
   Omit<PropsSingle, "mode" | "required"> & { required?: boolean };
 type RangeProps = BaseProps &
@@ -101,20 +109,8 @@ function CustomMonthCaption({
 
   const disableNavigation = dayPickerProps.disableNavigation;
   const currentMonth = months[0]?.date ?? calendarMonth.date;
-  const startBound =
-    dayPickerProps.startMonth ??
-    dayPickerProps.fromMonth ??
-    dayPickerProps.fromDate ??
-    (dayPickerProps.fromYear != null
-      ? new Date(dayPickerProps.fromYear, 0, 1)
-      : undefined);
-  const endBound =
-    dayPickerProps.endMonth ??
-    dayPickerProps.toMonth ??
-    dayPickerProps.toDate ??
-    (dayPickerProps.toYear != null
-      ? new Date(dayPickerProps.toYear, 11, 31)
-      : undefined);
+  const startBound = dayPickerProps.startMonth;
+  const endBound = dayPickerProps.endMonth;
 
   const isFirst = displayIndex === 0;
   const isLast = displayIndex === months.length - 1;
@@ -307,10 +303,25 @@ const Calendar = ({
   endMonth,
   fromDate,
   toDate,
+  fromMonth,
+  toMonth,
+  fromYear,
+  toYear,
   disabled,
   ...props
 }: CalendarProps & { enableYearNavigation?: boolean }) => {
-  // react-day-picker v9 dropped `fromDate`/`toDate`; `startMonth`/`endMonth`
+  const resolvedStartMonth =
+    startMonth ??
+    fromMonth ??
+    fromDate ??
+    (fromYear != null ? new Date(fromYear, 0, 1) : undefined);
+  const resolvedEndMonth =
+    endMonth ??
+    toMonth ??
+    toDate ??
+    (toYear != null ? new Date(toYear, 11, 31) : undefined);
+
+  // react-day-picker v10 removed `fromDate`/`toDate`; `startMonth`/`endMonth`
   // only bound navigation, so disable days outside the range explicitly.
   const mergedDisabled = React.useMemo(() => {
     const matchers: Matcher[] = [];
@@ -348,8 +359,8 @@ const Calendar = ({
         numberOfMonths={numberOfMonths}
         locale={locale}
         disableNavigation={disableNavigation}
-        startMonth={startMonth ?? fromDate}
-        endMonth={endMonth ?? toDate}
+        startMonth={resolvedStartMonth}
+        endMonth={resolvedEndMonth}
         disabled={mergedDisabled}
         showOutsideDays={numberOfMonths === 1}
         hideNavigation
