@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { Editor } from "@monaco-editor/react";
-import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
+import * as monaco from "monaco-editor/editor";
 import { useContext, useEffect, useRef } from "react";
 import { DarkModeContext } from "../contexts/DarkModeContext";
 
