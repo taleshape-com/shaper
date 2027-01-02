@@ -29,6 +29,10 @@ type sqlExecHooks struct {
 	onBeforeQuery func(queryIndex int, sqlString string) (stop bool, err error)
 	// onDownloadDataQuery is invoked when a query is skipped by nextIsDownload.
 	onDownloadDataQuery func(queryIndex int, sqlString string)
+	// shouldSkipQuery is invoked after allow-list, tab-skip, hidden-section,
+	// onBeforeQuery, and nextIsDownload checks. Returning true skips executing
+	// sqls[queryIndex] without halting execution.
+	shouldSkipQuery func(queryIndex int, sqlString string, hideNextContentSection bool) bool
 	// onActiveSQL is invoked for each non-skipped statement before execution.
 	onActiveSQL func(sqlString string)
 	// onTabActivated is invoked when a tab value becomes active.
@@ -254,6 +258,10 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 				r.hooks.onDownloadDataQuery(queryIndex, sqlString)
 			}
 			r.nextIsDownload = false
+			continue
+		}
+
+		if r.hooks.shouldSkipQuery != nil && r.hooks.shouldSkipQuery(queryIndex, sqlString, r.hideNextContentSection) {
 			continue
 		}
 
