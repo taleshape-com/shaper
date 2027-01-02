@@ -42,7 +42,9 @@ const configFromLocalStorage = () => {
     try {
       const parsed: unknown = JSON.parse(storedVal);
       if (!isValidSystemConfig(parsed)) {
-        console.warn("Invalid or outdated system config format in localStorage");
+        console.warn(
+          "Invalid or outdated system config format in localStorage",
+        );
         return false;
       }
       systemConfig = parsed;
@@ -55,11 +57,13 @@ const configFromLocalStorage = () => {
 };
 
 export const fetchSystemConfig = async () => {
-  const response = await fetch(`${window.shaper.defaultBaseUrl}api/system/config`);
+  const response = await fetch(
+    `${window.shaper.defaultBaseUrl}api/system/config`,
+  );
   if (!response.ok) {
     throw new Error("Failed to fetch system config");
   }
-  const data = await response.json() as ISystemConfig;
+  const data = (await response.json()) as ISystemConfig;
   if (typeof data !== "object" || data === null) {
     throw new Error("Invalid system config format");
   }
@@ -72,16 +76,25 @@ export const fetchSystemConfig = async () => {
 
 const configChanged = (existingSystemConfig: ISystemConfig) => {
   const refreshedSystemConfig = getSystemConfig();
-  return existingSystemConfig.loginRequired !== refreshedSystemConfig.loginRequired ||
+  return (
+    existingSystemConfig.loginRequired !==
+      refreshedSystemConfig.loginRequired ||
     existingSystemConfig.tasksEnabled !== refreshedSystemConfig.tasksEnabled ||
     existingSystemConfig.editEnabled !== refreshedSystemConfig.editEnabled ||
-    existingSystemConfig.customSqlEnabled !== refreshedSystemConfig.customSqlEnabled ||
-    existingSystemConfig.apiKeysEnabled !== refreshedSystemConfig.apiKeysEnabled ||
-    existingSystemConfig.ingestEnabled !== refreshedSystemConfig.ingestEnabled ||
-    existingSystemConfig.publicSharingEnabled !== refreshedSystemConfig.publicSharingEnabled ||
-    existingSystemConfig.passwordProtectedSharingEnabled !== refreshedSystemConfig.passwordProtectedSharingEnabled ||
+    existingSystemConfig.customSqlEnabled !==
+      refreshedSystemConfig.customSqlEnabled ||
+    existingSystemConfig.apiKeysEnabled !==
+      refreshedSystemConfig.apiKeysEnabled ||
+    existingSystemConfig.ingestEnabled !==
+      refreshedSystemConfig.ingestEnabled ||
+    existingSystemConfig.publicSharingEnabled !==
+      refreshedSystemConfig.publicSharingEnabled ||
+    existingSystemConfig.passwordProtectedSharingEnabled !==
+      refreshedSystemConfig.passwordProtectedSharingEnabled ||
     existingSystemConfig.ssoLoginUrl !== refreshedSystemConfig.ssoLoginUrl ||
-    existingSystemConfig.jwtSecretStatic !== refreshedSystemConfig.jwtSecretStatic;
+    existingSystemConfig.jwtSecretStatic !==
+      refreshedSystemConfig.jwtSecretStatic
+  );
 };
 
 export const reloadSystemConfig = async () => {

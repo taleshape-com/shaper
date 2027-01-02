@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, {
+import type React from "react";
+import {
   useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import { IApp } from "../lib/types";
 import {
   computeAutoScrollDelta,
   DEFAULT_TOUCH_GHOST_WIDTH_PX,
-  DropTargetInfo,
+  type DropTargetInfo,
   findDropTargetAtPoint,
   getTouchGhostTransform,
   TOUCH_LONG_PRESS_MS,
   TOUCH_MOVE_CANCEL_PX,
   validateDropTarget,
 } from "../lib/folderDragUtils";
+import type { IApp } from "../lib/types";
 
 export interface UseFolderTouchDragOptions {
   enabled: boolean;
@@ -51,7 +52,7 @@ interface TouchDragSession {
 
 const RECENT_TOUCH_GUARD_MS = 500;
 
-function findTouchById (touches: TouchList, id: number): Touch | undefined {
+function findTouchById(touches: TouchList, id: number): Touch | undefined {
   for (let i = 0; i < touches.length; i++) {
     if (touches[i].identifier === id) {
       return touches[i];
@@ -60,7 +61,7 @@ function findTouchById (touches: TouchList, id: number): Touch | undefined {
   return undefined;
 }
 
-function getEventElement (target: EventTarget | null): Element | null {
+function getEventElement(target: EventTarget | null): Element | null {
   if (target instanceof Element) {
     return target;
   }
@@ -71,7 +72,7 @@ function getEventElement (target: EventTarget | null): Element | null {
   return null;
 }
 
-export function useFolderTouchDrag ({
+export function useFolderTouchDrag({
   enabled,
   scrollContainerRef,
   onDragStart,
@@ -378,7 +379,8 @@ export function useFolderTouchDrag ({
           endedTouch.clientY,
         );
         const dropTarget =
-          finalCandidate && validateDropTarget(session.item, finalCandidate).valid
+          finalCandidate &&
+          validateDropTarget(session.item, finalCandidate).valid
             ? finalCandidate
             : null;
         const droppedItem = session.item;

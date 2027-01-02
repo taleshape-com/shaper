@@ -1,7 +1,7 @@
 // Tremor Tooltip [v0.1.0]
 
-import React from "react";
 import * as TooltipPrimitives from "@radix-ui/react-tooltip";
+import React from "react";
 
 import { cx } from "../../lib/utils";
 

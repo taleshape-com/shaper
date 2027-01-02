@@ -1,7 +1,7 @@
 // Tremor Dialog [v0.0.1]
 
-import React from "react";
 import * as DialogPrimitives from "@radix-ui/react-dialog";
+import React from "react";
 
 import { cx, focusRing } from "../../lib/utils";
 
@@ -69,14 +69,17 @@ const DialogContent = React.forwardRef<
     typeof document !== "undefined" &&
     Boolean(
       document.querySelector(".shaper-scope") &&
-      document.querySelector(".shaper-scope") !== document.querySelector("html"),
+        document.querySelector(".shaper-scope") !==
+          document.querySelector("html"),
     );
   const container =
     customContainer !== undefined
       ? customContainer
       : isEmbedded
         ? (document.querySelector(".shaper-scope") as HTMLElement)
-        : (typeof document !== "undefined" ? document.body : undefined);
+        : typeof document !== "undefined"
+          ? document.body
+          : undefined;
   const isScoped =
     isEmbedded ||
     (container != null &&

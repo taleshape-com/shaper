@@ -10,10 +10,11 @@
 
 const HEX = /^#[0-9a-fA-F]{3,8}$/;
 const NAMED = /^[a-zA-Z]+$/;
-const COLOR_FN = /^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\([0-9a-zA-Z\s,./%-]+\)$/;
+const COLOR_FN =
+  /^(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\([0-9a-zA-Z\s,./%-]+\)$/;
 const VAR_REF = /^var\(--[a-zA-Z0-9_-]+\)$/;
 
-export function safeColor (input: string | null | undefined): string {
+export function safeColor(input: string | null | undefined): string {
   if (input == null) return "";
   const trimmed = String(input).trim();
   if (!trimmed) return "";

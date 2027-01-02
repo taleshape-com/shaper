@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import * as React from "react";
-import { createFileRoute, useNavigate, redirect } from "@tanstack/react-router";
+import { RiAdminLine } from "@remixicon/react";
+import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import type * as React from "react";
+import { useEffect, useState } from "react";
+import { MenuTrigger } from "../components/MenuTrigger";
+import { MenuProvider } from "../components/providers/MenuProvider";
 import { Button } from "../components/tremor/Button";
 import { Input } from "../components/tremor/Input";
 import { Label } from "../components/tremor/Label";
-import { useToast } from "../hooks/useToast";
-import { MenuProvider } from "../components/providers/MenuProvider";
-import { MenuTrigger } from "../components/MenuTrigger";
-import { RiAdminLine } from "@remixicon/react";
 import { useQueryApi } from "../hooks/useQueryApi";
-import { useAuth, localStorageJwtKey } from "../lib/auth";
-import { useEffect, useState } from "react";
+import { useToast } from "../hooks/useToast";
+import { localStorageJwtKey, useAuth } from "../lib/auth";
 import { getSystemConfig } from "../lib/system";
 
 interface APIKeySummary {
@@ -31,7 +31,7 @@ export const Route = createFileRoute("/settings")({
   component: Settings,
 });
 
-function Settings () {
+function Settings() {
   const navigate = useNavigate();
   const { toast } = useToast();
   const queryApi = useQueryApi();
@@ -48,7 +48,9 @@ function Settings () {
       .then((res) => {
         if (cancelled || !res?.keys) return;
         const actor = `user:${userId}`;
-        setOwnedApiKeyCount(res.keys.filter((k) => k.createdBy === actor).length);
+        setOwnedApiKeyCount(
+          res.keys.filter((k) => k.createdBy === actor).length,
+        );
       })
       .catch(() => {
         // Non-critical: leave checkbox hidden if key list cannot be fetched
@@ -104,7 +106,8 @@ function Settings () {
     } catch (error) {
       toast({
         title: "Error",
-        description: error instanceof Error ? error.message : "Failed to update name",
+        description:
+          error instanceof Error ? error.message : "Failed to update name",
         variant: "error",
       });
     }
@@ -155,7 +158,8 @@ function Settings () {
     } catch (error) {
       toast({
         title: "Error",
-        description: error instanceof Error ? error.message : "Failed to update password",
+        description:
+          error instanceof Error ? error.message : "Failed to update password",
         variant: "error",
       });
     }
@@ -198,7 +202,10 @@ function Settings () {
             <p className="text-sm text-ctext2 dark:text-dtext2 mb-4 max-w-md">
               Changing your password signs out your other sessions.
             </p>
-            <form onSubmit={handleUpdatePassword} className="space-y-4 max-w-md">
+            <form
+              onSubmit={handleUpdatePassword}
+              className="space-y-4 max-w-md"
+            >
               <div>
                 <Label htmlFor="currentPassword">Current Password</Label>
                 <Input

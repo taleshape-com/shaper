@@ -1,31 +1,35 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { Button } from "../components/tremor/Button";
-import { useState } from "react";
+import { RiLockLine } from "@remixicon/react";
 import {
   createFileRoute,
   isRedirect,
-  useNavigate,
   redirect,
+  useNavigate,
 } from "@tanstack/react-router";
-import { getSystemConfig } from "../lib/system";
-import { useToast } from "../hooks/useToast";
+import { useState } from "react";
+import { Button } from "../components/tremor/Button";
 import { useQueryApi } from "../hooks/useQueryApi";
-import { RiLockLine } from "@remixicon/react";
+import { useToast } from "../hooks/useToast";
+import { getSystemConfig } from "../lib/system";
 
 export const Route = createFileRoute("/admin/security")({
   loader: () => {
     const config = getSystemConfig();
     if (config.jwtSecretStatic) {
       throw redirect({
-        to: config.apiKeysEnabled ? "/admin/keys" : !config.ssoLoginUrl ? "/admin" : "/",
+        to: config.apiKeysEnabled
+          ? "/admin/keys"
+          : !config.ssoLoginUrl
+            ? "/admin"
+            : "/",
       });
     }
   },
   component: Admin,
 });
 
-function Admin () {
+function Admin() {
   const [isResetting, setIsResetting] = useState(false);
   const { toast } = useToast();
   const queryApi = useQueryApi();
@@ -48,9 +52,7 @@ function Admin () {
       toast({
         title: "Error",
         description:
-          error instanceof Error
-            ? error.message
-            : "An error occurred",
+          error instanceof Error ? error.message : "An error occurred",
         variant: "error",
       });
     } finally {
@@ -67,8 +69,14 @@ function Admin () {
       <div className="space-y-4">
         <div>
           <h3 className="text-lg font-medium mb-2">JWT Secret</h3>
-          <p className="text-gray-600 dark:text-gray-400 mb-4">Reset the JWT secret to invalidate all existing tokens.</p>
-          <Button onClick={handleReset} disabled={isResetting} variant="destructive">
+          <p className="text-gray-600 dark:text-gray-400 mb-4">
+            Reset the JWT secret to invalidate all existing tokens.
+          </p>
+          <Button
+            onClick={handleReset}
+            disabled={isResetting}
+            variant="destructive"
+          >
             {isResetting ? "Resetting..." : "Reset JWT Secret"}
           </Button>
         </div>

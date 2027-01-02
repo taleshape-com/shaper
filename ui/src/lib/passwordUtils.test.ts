@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, it, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import { generatePassword } from "./passwordUtils";
 
 describe("passwordUtils", () => {

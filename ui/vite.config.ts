@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import path from "path";
-import { defineConfig, type PluginOption } from "vite";
-import react from "@vitejs/plugin-react";
-import { tanstackRouter } from "@tanstack/router-plugin/vite";
-import { visualizer } from "rollup-plugin-visualizer";
 import tailwindcss from "@tailwindcss/postcss";
+import { tanstackRouter } from "@tanstack/router-plugin/vite";
+import react from "@vitejs/plugin-react";
+import path from "path";
+import { visualizer } from "rollup-plugin-visualizer";
+import { defineConfig, type PluginOption } from "vite";
 import { postcssShaperScope } from "./postcss-shaper-scope.ts";
 
 // https://vite.dev/config/
@@ -15,7 +15,10 @@ export default defineConfig({
     alias: [
       {
         find: /^react-remove-scroll(\/.*)?$/,
-        replacement: path.join(import.meta.dirname, "src/lib/noRemoveScroll.tsx"),
+        replacement: path.join(
+          import.meta.dirname,
+          "src/lib/noRemoveScroll.tsx",
+        ),
       },
     ],
   },
@@ -31,7 +34,10 @@ export default defineConfig({
       target: "react",
       autoCodeSplitting: true,
       routesDirectory: path.join(import.meta.dirname, "src/routes"),
-      generatedRouteTree: path.join(import.meta.dirname, "src/routeTree.gen.ts"),
+      generatedRouteTree: path.join(
+        import.meta.dirname,
+        "src/routeTree.gen.ts",
+      ),
     }),
     react(),
     // Bundle analysis is slow; only generate it when ANALYZE=1 is set
@@ -43,10 +49,7 @@ export default defineConfig({
   ],
   css: {
     postcss: {
-      plugins: [
-        tailwindcss(),
-        postcssShaperScope(),
-      ],
+      plugins: [tailwindcss(), postcssShaperScope()],
     },
   },
   server: {

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React from "react";
-import * as echarts from "echarts/core";
-import type { ECharts } from "echarts/core";
 import { RiDownload2Line } from "@remixicon/react";
-import { downloadChartAsImage } from "../../lib/chartUtils";
-import { cx } from "../../lib/utils";
-import { translate } from "../../lib/translate";
-import { DarkModeContext } from "../../contexts/DarkModeContext";
+import type { ECharts } from "echarts/core";
+import * as echarts from "echarts/core";
+import React from "react";
 import { ChartExportContext } from "../../contexts/ChartExportContext";
+import { DarkModeContext } from "../../contexts/DarkModeContext";
+import { downloadChartAsImage } from "../../lib/chartUtils";
+import { translate } from "../../lib/translate";
+import { cx } from "../../lib/utils";
 
 interface ChartDownloadButtonProps {
   chartId: string;
@@ -27,7 +27,9 @@ export const ChartDownloadButton: React.FC<ChartDownloadButtonProps> = ({
   const { getChartExport } = React.useContext(ChartExportContext);
   const handleDownload = React.useCallback(async () => {
     let chart: ECharts | null = null;
-    const chartElement = document.querySelector(`[data-chart-id="${chartId}"]`) as HTMLElement;
+    const chartElement = document.querySelector(
+      `[data-chart-id="${chartId}"]`,
+    ) as HTMLElement;
     if (chartElement) {
       const instances = echarts.getInstanceByDom(chartElement);
       if (instances) {
@@ -36,7 +38,13 @@ export const ChartDownloadButton: React.FC<ChartDownloadButtonProps> = ({
     }
     if (chart) {
       const exportConfig = getChartExport(chartId);
-      await downloadChartAsImage(chart, isDarkMode, chartId, label, exportConfig);
+      await downloadChartAsImage(
+        chart,
+        isDarkMode,
+        chartId,
+        label,
+        exportConfig,
+      );
       return;
     }
     console.warn(`Could not find chart element with id: ${chartId}`);
@@ -45,6 +53,7 @@ export const ChartDownloadButton: React.FC<ChartDownloadButtonProps> = ({
   return (
     <div className="absolute inset-0 pointer-events-none print:hidden">
       <button
+        type="button"
         className={cx(
           "shaper-chart-download-button",
           "absolute top-2 right-2 z-50",

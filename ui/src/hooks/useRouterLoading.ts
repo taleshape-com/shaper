@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useEffect, useState } from "react";
-import { useRouterState } from "@tanstack/react-router";
 import type { AnyRouter } from "@tanstack/react-router";
+import { useRouterState } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
 
 export const ROUTER_LOADING_DELAY_MS = 150;
 
@@ -12,14 +12,14 @@ export interface RouterNavigationState {
   resolvedLocation?: { href: string };
 }
 
-export function isRouterNavigating (state: RouterNavigationState): boolean {
+export function isRouterNavigating(state: RouterNavigationState): boolean {
   if (state.status !== "pending") {
     return false;
   }
   return state.location?.href !== state.resolvedLocation?.href;
 }
 
-export function useDelayedLoading (
+export function useDelayedLoading(
   isLoading: boolean,
   delayMs: number = ROUTER_LOADING_DELAY_MS,
 ): boolean {
@@ -42,7 +42,7 @@ export function useDelayedLoading (
   return isLoading && visible;
 }
 
-export function useRouterLoading (
+export function useRouterLoading(
   router?: AnyRouter,
   delayMs: number = ROUTER_LOADING_DELAY_MS,
 ): boolean {

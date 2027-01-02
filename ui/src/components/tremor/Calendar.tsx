@@ -2,27 +2,26 @@
 
 "use client";
 
-import * as React from "react";
 import {
   RiArrowLeftDoubleLine,
   RiArrowLeftSLine,
   RiArrowRightDoubleLine,
   RiArrowRightSLine,
 } from "@remixicon/react";
-import { addYears } from "../../lib/dateUtils";
+import * as React from "react";
 import {
-  DayPicker,
-  useDayPicker,
   type DayButtonProps,
+  DayPicker,
   type Matcher,
   type MonthCaptionProps,
   type PropsBase,
   type PropsRange,
   type PropsSingle,
+  useDayPicker,
 } from "react-day-picker";
-
-import { cx, focusRing } from "../../lib/utils";
+import { addYears } from "../../lib/dateUtils";
 import { formatValue } from "../../lib/render";
+import { cx, focusRing } from "../../lib/utils";
 
 const EnableYearNavigationContext = React.createContext<boolean>(false);
 
@@ -84,29 +83,29 @@ type LegacyBoundProps = {
   toYear?: number;
 };
 type BaseProps = Omit<PropsBase, KeysToOmit> & LegacyBoundProps;
-type SingleProps = BaseProps & Omit<PropsSingle, "mode" | "required"> & { required?: boolean };
-type RangeProps = BaseProps & Omit<PropsRange, "mode" | "required"> & { required?: boolean };
+type SingleProps = BaseProps &
+  Omit<PropsSingle, "mode" | "required"> & { required?: boolean };
+type RangeProps = BaseProps &
+  Omit<PropsRange, "mode" | "required"> & { required?: boolean };
 
 type CalendarProps =
   | ({
-    mode: "single";
-  } & SingleProps)
+      mode: "single";
+    } & SingleProps)
   | ({
-    mode?: undefined;
-  } & SingleProps)
+      mode?: undefined;
+    } & SingleProps)
   | ({
-    mode: "range";
-  } & RangeProps);
+      mode: "range";
+    } & RangeProps);
 
-function CustomMonthCaption ({ calendarMonth, displayIndex }: MonthCaptionProps) {
+function CustomMonthCaption({
+  calendarMonth,
+  displayIndex,
+}: MonthCaptionProps) {
   const enableYearNavigation = React.useContext(EnableYearNavigationContext);
-  const {
-    goToMonth,
-    nextMonth,
-    previousMonth,
-    months,
-    dayPickerProps,
-  } = useDayPicker();
+  const { goToMonth, nextMonth, previousMonth, months, dayPickerProps } =
+    useDayPicker();
 
   const disableNavigation = dayPickerProps.disableNavigation;
   const currentMonth = months[0]?.date ?? calendarMonth.date;
@@ -154,8 +153,7 @@ function CustomMonthCaption ({ calendarMonth, displayIndex }: MonthCaptionProps)
               disableNavigation ||
               !previousMonth ||
               (startBound != null &&
-                addYears(currentMonth, -1).getTime() <
-                  startBound.getTime())
+                addYears(currentMonth, -1).getTime() < startBound.getTime())
             }
             aria-label="Go to previous year"
             onClick={goToPreviousYear}
@@ -195,8 +193,7 @@ function CustomMonthCaption ({ calendarMonth, displayIndex }: MonthCaptionProps)
               disableNavigation ||
               !nextMonth ||
               (endBound != null &&
-                addYears(currentMonth, 1).getTime() >
-                  endBound.getTime())
+                addYears(currentMonth, 1).getTime() > endBound.getTime())
             }
             aria-label="Go to next year"
             onClick={goToNextYear}
@@ -208,7 +205,7 @@ function CustomMonthCaption ({ calendarMonth, displayIndex }: MonthCaptionProps)
   );
 }
 
-function CustomDayButton ({
+function CustomDayButton({
   day: _day,
   modifiers,
   className,

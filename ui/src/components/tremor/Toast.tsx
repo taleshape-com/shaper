@@ -1,6 +1,5 @@
 // Tremor Toast [v0.0.4]
 
-import React from "react";
 import * as ToastPrimitives from "@radix-ui/react-toast";
 import {
   RiCheckboxCircleFill,
@@ -11,8 +10,9 @@ import {
   RiInformationFill,
   RiLoader2Fill,
 } from "@remixicon/react";
+import React from "react";
 
-import { cx, copyToClipboard } from "../../lib/utils";
+import { copyToClipboard, cx } from "../../lib/utils";
 
 const ToastProvider = ToastPrimitives.Provider;
 ToastProvider.displayName = "ToastProvider";
@@ -80,46 +80,46 @@ const Toast = React.forwardRef<
     let Icon: React.ReactNode;
 
     switch (variant) {
-    case "success":
-      Icon = (
-        <RiCheckboxCircleFill
-          className="size-5 shrink-0 text-emerald-600 dark:text-emerald-500"
-          aria-hidden="true"
-        />
-      );
-      break;
-    case "warning":
-      Icon = (
-        <RiErrorWarningFill
-          className="size-5 shrink-0 text-amber-500 dark:text-amber-500"
-          aria-hidden="true"
-        />
-      );
-      break;
-    case "error":
-      Icon = (
-        <RiCloseCircleFill
-          className="size-5 shrink-0 text-red-600 dark:text-red-500"
-          aria-hidden="true"
-        />
-      );
-      break;
-    case "loading":
-      Icon = (
-        <RiLoader2Fill
-          className="size-5 shrink-0 animate-spin text-gray-600 dark:text-gray-500"
-          aria-hidden="true"
-        />
-      );
-      break;
-    default:
-      Icon = (
-        <RiInformationFill
-          className="size-5 shrink-0 text-blue-500 dark:text-blue-500"
-          aria-hidden="true"
-        />
-      );
-      break;
+      case "success":
+        Icon = (
+          <RiCheckboxCircleFill
+            className="size-5 shrink-0 text-emerald-600 dark:text-emerald-500"
+            aria-hidden="true"
+          />
+        );
+        break;
+      case "warning":
+        Icon = (
+          <RiErrorWarningFill
+            className="size-5 shrink-0 text-amber-500 dark:text-amber-500"
+            aria-hidden="true"
+          />
+        );
+        break;
+      case "error":
+        Icon = (
+          <RiCloseCircleFill
+            className="size-5 shrink-0 text-red-600 dark:text-red-500"
+            aria-hidden="true"
+          />
+        );
+        break;
+      case "loading":
+        Icon = (
+          <RiLoader2Fill
+            className="size-5 shrink-0 animate-spin text-gray-600 dark:text-gray-500"
+            aria-hidden="true"
+          />
+        );
+        break;
+      default:
+        Icon = (
+          <RiInformationFill
+            className="size-5 shrink-0 text-blue-500 dark:text-blue-500"
+            aria-hidden="true"
+          />
+        );
+        break;
     }
 
     return (
@@ -243,8 +243,8 @@ type ToastActionElement = ActionProps;
 
 export {
   Toast,
-  ToastProvider,
-  ToastViewport,
   type ToastActionElement,
   type ToastProps,
+  ToastProvider,
+  ToastViewport,
 };

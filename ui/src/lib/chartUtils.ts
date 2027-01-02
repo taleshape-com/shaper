@@ -2,15 +2,18 @@
 
 import type { ECharts } from "echarts/core";
 import * as echarts from "echarts/core";
-import { Column, isTimeType } from "./types";
+import { type Column, isTimeType } from "./types";
 
-const resolveScopedElement = (target?: Element | string | null): Element | null => {
+const resolveScopedElement = (
+  target?: Element | string | null,
+): Element | null => {
   if (typeof document === "undefined") return null;
 
   let el: Element | null = null;
   if (typeof target === "string") {
     try {
-      const safeId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(target) : target;
+      const safeId =
+        typeof CSS !== "undefined" && CSS.escape ? CSS.escape(target) : target;
       el = document.querySelector(`[data-chart-id="${safeId}"]`);
     } catch {
       el = null;
@@ -67,7 +70,9 @@ export const getComputedCssValue = (
 
   // Fallback to documentElement if scoped element did not define it and did not inherit
   if (scopedEl !== document.documentElement) {
-    const rootValue = getStyle(document.documentElement).getPropertyValue(cssVar).trim();
+    const rootValue = getStyle(document.documentElement)
+      .getPropertyValue(cssVar)
+      .trim();
     if (rootValue) return rootValue;
   }
 
@@ -124,7 +129,7 @@ export const resetChartFontLoadCache = (): void => {
 const splitFontFamilyList = (fontFamily: string): string[] => {
   const result: string[] = [];
   let current = "";
-  let quote: "'" | "\"" | null = null;
+  let quote: "'" | '"' | null = null;
   let escaped = false;
 
   for (let i = 0; i < fontFamily.length; i++) {
@@ -146,7 +151,7 @@ const splitFontFamilyList = (fontFamily: string): string[] => {
       }
       continue;
     }
-    if (ch === "'" || ch === "\"") {
+    if (ch === "'" || ch === '"') {
       quote = ch;
       current += ch;
       continue;
@@ -178,23 +183,29 @@ export const formatFontFamilyForLoad = (fontFamily: string): string | null => {
     }
     hasNonGeneric = true;
     if (
-      (token.startsWith("\"") && token.endsWith("\"") && token.length >= 2) ||
+      (token.startsWith('"') && token.endsWith('"') && token.length >= 2) ||
       (token.startsWith("'") && token.endsWith("'") && token.length >= 2)
     ) {
       return token;
     }
-    const escaped = token.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
+    const escaped = token.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     return `"${escaped}"`;
   });
 
   return hasNonGeneric ? formatted.join(", ") : null;
 };
 
-export const getChartFontDescriptors = (target?: Element | string | null): string[] => {
+export const getChartFontDescriptors = (
+  target?: Element | string | null,
+): string[] => {
   const descriptors: string[] = [];
   const seen = new Set<string>();
 
-  const add = (fontFamily: string, size: number, weights: readonly number[]) => {
+  const add = (
+    fontFamily: string,
+    size: number,
+    weights: readonly number[],
+  ) => {
     const formatted = formatFontFamilyForLoad(fontFamily);
     if (!formatted) return;
     for (const weight of weights) {
@@ -213,7 +224,11 @@ export const getChartFontDescriptors = (target?: Element | string | null): strin
 };
 
 const getPendingCustomCssLink = (): HTMLLinkElement | null => {
-  if (typeof document === "undefined" || typeof document.getElementById !== "function") return null;
+  if (
+    typeof document === "undefined" ||
+    typeof document.getElementById !== "function"
+  )
+    return null;
   const el = document.getElementById("shaper-custom-css");
   if (!el || el.tagName?.toUpperCase() !== "LINK") return null;
   const link = el as HTMLLinkElement;
@@ -226,7 +241,8 @@ const getPendingCustomCssLink = (): HTMLLinkElement | null => {
 
 const hasPendingScopedImport = (target?: Element | string | null): boolean => {
   const scopedEl = resolveScopedElement(target);
-  if (!scopedEl || typeof scopedEl.querySelectorAll !== "function") return false;
+  if (!scopedEl || typeof scopedEl.querySelectorAll !== "function")
+    return false;
   try {
     const styles = scopedEl.querySelectorAll("style");
     for (let i = 0; i < styles.length; i++) {
@@ -266,7 +282,10 @@ const markScopedStylesSettled = (target?: Element | string | null): void => {
   }
 };
 
-const withTimeout = <T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> => {
+const withTimeout = <T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T | undefined> => {
   if (timeoutMs <= 0) {
     return promise.catch(() => undefined);
   }
@@ -297,7 +316,10 @@ const withTimeout = <T>(promise: Promise<T>, timeoutMs: number): Promise<T | und
   });
 };
 
-const waitForLink = (link: HTMLLinkElement, timeoutMs: number): Promise<void> => {
+const waitForLink = (
+  link: HTMLLinkElement,
+  timeoutMs: number,
+): Promise<void> => {
   if (settledStyleLinks.has(link) || link.sheet) {
     settledStyleLinks.add(link);
     return Promise.resolve();
@@ -352,7 +374,9 @@ const loadSingleDescriptor = (
 
 // Returns true synchronously when the chart fonts for target have already been loaded
 // (or when the CSS Font Loading API is unavailable, e.g. SSR/tests).
-export const areChartFontsReady = (target?: Element | string | null): boolean => {
+export const areChartFontsReady = (
+  target?: Element | string | null,
+): boolean => {
   if (typeof document === "undefined") return true;
   const fonts = document.fonts;
   if (!fonts || typeof fonts.load !== "function") return true;
@@ -377,7 +401,8 @@ export const waitForChartFonts = async (
   if (!fonts || typeof fonts.load !== "function") return;
 
   const deadline = Date.now() + timeoutMs;
-  const remaining = () => (timeoutMs > 0 ? Math.max(1, deadline - Date.now()) : 0);
+  const remaining = () =>
+    timeoutMs > 0 ? Math.max(1, deadline - Date.now()) : 0;
 
   const pendingLink = getPendingCustomCssLink();
   if (pendingLink) {
@@ -398,32 +423,83 @@ export const waitForChartFonts = async (
 };
 
 // Function to get theme-appropriate colors
-export const getThemeColors = (isDark: boolean, target?: Element | string | null) => {
+export const getThemeColors = (
+  isDark: boolean,
+  target?: Element | string | null,
+) => {
   if (isDark) {
     return {
-      primaryColor: getComputedCssValue("--shaper-dark-mode-primary-color-alternate", target),
-      backgroundColor: getComputedCssValue("--shaper-dark-mode-background-color", target),
-      backgroundColorSecondary: getComputedCssValue("--shaper-dark-mode-background-color-secondary", target),
-      backgroundColorInverted: getComputedCssValue("--shaper-dark-mode-background-color-invert", target),
-      backgroundColorAlternate: getComputedCssValue("--shaper-dark-mode-background-color-alternate", target),
-      borderColor: getComputedCssValue("--shaper-dark-mode-border-color", target),
+      primaryColor: getComputedCssValue(
+        "--shaper-dark-mode-primary-color-alternate",
+        target,
+      ),
+      backgroundColor: getComputedCssValue(
+        "--shaper-dark-mode-background-color",
+        target,
+      ),
+      backgroundColorSecondary: getComputedCssValue(
+        "--shaper-dark-mode-background-color-secondary",
+        target,
+      ),
+      backgroundColorInverted: getComputedCssValue(
+        "--shaper-dark-mode-background-color-invert",
+        target,
+      ),
+      backgroundColorAlternate: getComputedCssValue(
+        "--shaper-dark-mode-background-color-alternate",
+        target,
+      ),
+      borderColor: getComputedCssValue(
+        "--shaper-dark-mode-border-color",
+        target,
+      ),
       textColor: getComputedCssValue("--shaper-dark-mode-text-color", target),
-      textColorSecondary: getComputedCssValue("--shaper-dark-mode-text-color-secondary", target),
-      textColorInverted: getComputedCssValue("--shaper-dark-mode-text-color-invert", target),
-      referenceLineColor: getComputedCssValue("--shaper-reference-line-color", target),
+      textColorSecondary: getComputedCssValue(
+        "--shaper-dark-mode-text-color-secondary",
+        target,
+      ),
+      textColorInverted: getComputedCssValue(
+        "--shaper-dark-mode-text-color-invert",
+        target,
+      ),
+      referenceLineColor: getComputedCssValue(
+        "--shaper-reference-line-color",
+        target,
+      ),
     };
   } else {
     return {
-      primaryColor: getComputedCssValue("--shaper-primary-color-alternate", target),
+      primaryColor: getComputedCssValue(
+        "--shaper-primary-color-alternate",
+        target,
+      ),
       backgroundColor: getComputedCssValue("--shaper-background-color", target),
-      backgroundColorSecondary: getComputedCssValue("--shaper-background-color-secondary", target),
-      backgroundColorInverted: getComputedCssValue("--shaper-background-color-invert", target),
-      backgroundColorAlternate: getComputedCssValue("--shaper-background-color-alternate", target),
+      backgroundColorSecondary: getComputedCssValue(
+        "--shaper-background-color-secondary",
+        target,
+      ),
+      backgroundColorInverted: getComputedCssValue(
+        "--shaper-background-color-invert",
+        target,
+      ),
+      backgroundColorAlternate: getComputedCssValue(
+        "--shaper-background-color-alternate",
+        target,
+      ),
       borderColor: getComputedCssValue("--shaper-border-color", target),
       textColor: getComputedCssValue("--shaper-text-color", target),
-      textColorSecondary: getComputedCssValue("--shaper-text-color-secondary", target),
-      textColorInverted: getComputedCssValue("--shaper-text-color-invert", target),
-      referenceLineColor: getComputedCssValue("--shaper-reference-line-color", target),
+      textColorSecondary: getComputedCssValue(
+        "--shaper-text-color-secondary",
+        target,
+      ),
+      textColorInverted: getComputedCssValue(
+        "--shaper-text-color-invert",
+        target,
+      ),
+      referenceLineColor: getComputedCssValue(
+        "--shaper-reference-line-color",
+        target,
+      ),
     };
   }
 };
@@ -476,10 +552,7 @@ const applyWatermarkToOption = (
       if (grid.top !== undefined) {
         if (typeof grid.top === "number") {
           grid.top += watermarkGap;
-        } else if (
-          typeof grid.top === "string" &&
-          grid.top.endsWith("px")
-        ) {
+        } else if (typeof grid.top === "string" && grid.top.endsWith("px")) {
           grid.top = `${parseFloat(grid.top) + watermarkGap}px`;
         }
       } else {
@@ -515,7 +588,10 @@ const applyWatermarkToOption = (
   if (!chartOptions.graphic) {
     chartOptions.graphic = [graphicCopy];
   } else if (Array.isArray(chartOptions.graphic)) {
-    if (chartOptions.graphic.length === 1 && Array.isArray(chartOptions.graphic[0].elements)) {
+    if (
+      chartOptions.graphic.length === 1 &&
+      Array.isArray(chartOptions.graphic[0].elements)
+    ) {
       chartOptions.graphic[0].elements.push(graphicCopy);
     } else {
       chartOptions.graphic = [...chartOptions.graphic, graphicCopy];
@@ -543,7 +619,10 @@ export const downloadChartAsImage = async (
     : chartDom.getBoundingClientRect();
 
   // Check for watermark URL in CSS variables
-  const watermarkUrlRaw = getComputedCssValue("--shaper-watermark-url", chartDom);
+  const watermarkUrlRaw = getComputedCssValue(
+    "--shaper-watermark-url",
+    chartDom,
+  );
   let watermarkUrl = "";
   if (
     watermarkUrlRaw &&
@@ -653,7 +732,8 @@ export const downloadChartAsImage = async (
     const url = tempChart.getDataURL({
       type: "png",
       pixelRatio: 2,
-      backgroundColor: getThemeColors(isDarkMode, chartDom).backgroundColorSecondary,
+      backgroundColor: getThemeColors(isDarkMode, chartDom)
+        .backgroundColorSecondary,
     });
 
     const link = document.createElement("a");
@@ -718,7 +798,9 @@ export const AvailableEChartsColors: EChartsColorKey[] = Object.keys(
   echartsColors,
 ) as Array<EChartsColorKey>;
 
-export const toSingleLine = <T extends string | number | null | undefined>(text: T): T => {
+export const toSingleLine = <T extends string | number | null | undefined>(
+  text: T,
+): T => {
   if (typeof text !== "string") return text;
   return text.replace(/\r?\n|\r/g, " ") as T;
 };
@@ -740,7 +822,10 @@ export const constructCategoryColors = (
           echartsColorKeys[(index - customColorCount) % echartsColorKeys.length]
         ];
       const cssVar = echartsKey[isDark ? "dark" : "light"];
-      color = getComputedCssValue(cssVar.replace("var(", "").replace(")", ""), target);
+      color = getComputedCssValue(
+        cssVar.replace("var(", "").replace(")", ""),
+        target,
+      );
     } else {
       customColorCount += 1;
     }
@@ -773,7 +858,7 @@ export const getEChartsColor = (
 export const getNiceNumber = (range: number, round: boolean): number => {
   if (range <= 0 || !isFinite(range)) return 1;
   const exponent = Math.floor(Math.log10(range));
-  const fraction = range / Math.pow(10, exponent);
+  const fraction = range / 10 ** exponent;
   let niceFraction: number;
   if (round) {
     if (fraction < 1.5) niceFraction = 1;
@@ -786,7 +871,7 @@ export const getNiceNumber = (range: number, round: boolean): number => {
     else if (fraction <= 5) niceFraction = 5;
     else niceFraction = 10;
   }
-  return niceFraction * Math.pow(10, exponent);
+  return niceFraction * 10 ** exponent;
 };
 
 export const getNiceAxisRange = (
@@ -798,7 +883,7 @@ export const getNiceAxisRange = (
   const actualMax = Math.max(min, max);
   if (actualMin === actualMax) {
     if (actualMin === 0) return { niceMin: 0, niceMax: 1 };
-    const mag = Math.pow(10, Math.floor(Math.log10(Math.abs(actualMin))));
+    const mag = 10 ** Math.floor(Math.log10(Math.abs(actualMin)));
     return {
       niceMin: actualMin > 0 ? 0 : actualMin - mag,
       niceMax: actualMin > 0 ? actualMin + mag : 0,
@@ -839,12 +924,16 @@ export interface MarkLineAxisOptions {
   isStackedPercent?: boolean;
 }
 
-export function getMarkLineAxisBounds (
+export function getMarkLineAxisBounds(
   markLineValues: number[],
   options?: MarkLineAxisOptions,
 ): {
-  min: ((value: { min: number; max: number }) => number | undefined) | undefined;
-  max: ((value: { min: number; max: number }) => number | undefined) | undefined;
+  min:
+    | ((value: { min: number; max: number }) => number | undefined)
+    | undefined;
+  max:
+    | ((value: { min: number; max: number }) => number | undefined)
+    | undefined;
 } {
   const isStackedPercent = options?.isStackedPercent ?? false;
   const validValues = markLineValues.filter(
@@ -857,7 +946,12 @@ export function getMarkLineAxisBounds (
     return {
       min: undefined,
       max: (v: { min: number; max: number }): number | undefined => {
-        if (!isNaN(v.max) && isFinite(v.max) && v.max > 1 && v.max <= 1 + 1e-5) {
+        if (
+          !isNaN(v.max) &&
+          isFinite(v.max) &&
+          v.max > 1 &&
+          v.max <= 1 + 1e-5
+        ) {
           return 1;
         }
         return undefined;
@@ -943,7 +1037,7 @@ export interface MarkLineLabelAlignmentOptions {
   max?: number;
 }
 
-export function getMarkLineLabelAlignment (
+export function getMarkLineLabelAlignment(
   markLineValue: unknown,
   options?: MarkLineLabelAlignmentOptions,
 ): {
@@ -988,7 +1082,8 @@ export function getMarkLineLabelAlignment (
       if (strVal === strTarget) return true;
 
       const tVal = typeof val === "number" ? val : Date.parse(strVal);
-      const tTarget = typeof target === "number" ? target : Date.parse(strTarget);
+      const tTarget =
+        typeof target === "number" ? target : Date.parse(strTarget);
       if (!isNaN(tVal) && !isNaN(tTarget) && tVal === tTarget) {
         return true;
       }
@@ -1013,9 +1108,10 @@ let measureContext: CanvasRenderingContext2D | null | undefined;
 export const measureTextWidth = (text: string, font: string): number => {
   if (measureContext === undefined) {
     try {
-      measureContext = typeof document !== "undefined"
-        ? document.createElement("canvas").getContext("2d")
-        : null;
+      measureContext =
+        typeof document !== "undefined"
+          ? document.createElement("canvas").getContext("2d")
+          : null;
     } catch {
       measureContext = null;
     }
@@ -1050,17 +1146,23 @@ const maxRotatedLabelWidth = 120;
 // Instead of relying on ECharts hideOverlap (which hides labels irregularly),
 // labels are shown horizontally if they fit, and otherwise rotated by 45 degrees.
 // If there is not enough space for all rotated labels, every n-th label is shown at a regular interval.
-export function getCategoryXAxisLabelLayout ({
+export function getCategoryXAxisLabelLayout({
   labelWidths,
   axisLength,
 }: {
   labelWidths: number[];
   axisLength: number;
 }): CategoryAxisLabelLayout {
-  const horizontalLabelHeight = categoryLabelLineHeight + 2 * categoryLabelPadding;
+  const horizontalLabelHeight =
+    categoryLabelLineHeight + 2 * categoryLabelPadding;
   const count = labelWidths.length;
   if (count === 0 || axisLength <= 0) {
-    return { interval: 0, offset: 0, rotate: 0, labelHeight: horizontalLabelHeight };
+    return {
+      interval: 0,
+      offset: 0,
+      rotate: 0,
+      labelHeight: horizontalLabelHeight,
+    };
   }
   const slot = axisLength / count;
   let maxWidth = 0;
@@ -1070,13 +1172,20 @@ export function getCategoryXAxisLabelLayout ({
     }
   }
   if (maxWidth + categoryLabelGap <= slot) {
-    return { interval: 0, offset: 0, rotate: 0, labelHeight: horizontalLabelHeight };
+    return {
+      interval: 0,
+      offset: 0,
+      rotate: 0,
+      labelHeight: horizontalLabelHeight,
+    };
   }
   // Short labels (e.g. day numbers) often fit as many labels horizontally as rotated, and are easier to read.
-  const horizontalInterval = Math.ceil((maxWidth + categoryLabelGap) / slot) - 1;
+  const horizontalInterval =
+    Math.ceil((maxWidth + categoryLabelGap) / slot) - 1;
   const rotatedInterval = Math.max(0, Math.ceil(rotatedLabelStep / slot) - 1);
   if (horizontalInterval <= rotatedInterval) {
-    const interval = getEndAlignedLabelStep(count - 1, horizontalInterval + 1) - 1;
+    const interval =
+      getEndAlignedLabelStep(count - 1, horizontalInterval + 1) - 1;
     return {
       interval,
       offset: getBalancedLabelOffset(count - 1, interval + 1),
@@ -1101,7 +1210,9 @@ export function getCategoryXAxisLabelLayout ({
     offset,
     width: maxRotatedLabelWidth,
     rotate: 45,
-    labelHeight: Math.ceil(Math.SQRT1_2 * (rotatedWidth + categoryLabelLineHeight)) + 2 * categoryLabelPadding,
+    labelHeight:
+      Math.ceil(Math.SQRT1_2 * (rotatedWidth + categoryLabelLineHeight)) +
+      2 * categoryLabelPadding,
   };
 }
 
@@ -1110,11 +1221,16 @@ const axisLabelMargin = 8;
 const defaultAxisNameGap = 36;
 
 // Returns the nameGap for an x axis so the axis name does not overlap rotated labels.
-export const getCategoryXAxisNameGap = (layout: CategoryAxisLabelLayout | undefined): number => {
+export const getCategoryXAxisNameGap = (
+  layout: CategoryAxisLabelLayout | undefined,
+): number => {
   if (!layout || layout.rotate === 0) {
     return defaultAxisNameGap;
   }
-  return Math.max(defaultAxisNameGap, axisLabelMargin + layout.labelHeight + categoryLabelLineHeight);
+  return Math.max(
+    defaultAxisNameGap,
+    axisLabelMargin + layout.labelHeight + categoryLabelLineHeight,
+  );
 };
 
 export interface CategoryYAxisLabelLayout {
@@ -1134,7 +1250,10 @@ const categoryYAxisLabelLevels = [
 // Computes the label layout for a vertical category axis so labels never overlap.
 // Reserves lineHeight per label; if they do not fit, a smaller font
 // is tried before falling back to showing every n-th label.
-export function getCategoryYAxisLabelLayout (count: number, axisLength: number): CategoryYAxisLabelLayout {
+export function getCategoryYAxisLabelLayout(
+  count: number,
+  axisLength: number,
+): CategoryYAxisLabelLayout {
   const defaultLevel = categoryYAxisLabelLevels[0];
   if (count === 0 || axisLength <= 0) {
     return { interval: 0, offset: 0, fontSize: defaultLevel.fontSize };
@@ -1144,8 +1263,13 @@ export function getCategoryYAxisLabelLayout (count: number, axisLength: number):
       return { interval: 0, offset: 0, fontSize: level.fontSize };
     }
   }
-  const smallest = categoryYAxisLabelLevels[categoryYAxisLabelLevels.length - 1];
-  const interval = getEndAlignedLabelStep(count - 1, Math.ceil((smallest.lineHeight * count) / axisLength)) - 1;
+  const smallest =
+    categoryYAxisLabelLevels[categoryYAxisLabelLevels.length - 1];
+  const interval =
+    getEndAlignedLabelStep(
+      count - 1,
+      Math.ceil((smallest.lineHeight * count) / axisLength),
+    ) - 1;
   return {
     interval,
     offset: getBalancedLabelOffset(count - 1, interval + 1),
@@ -1169,7 +1293,12 @@ export const measureCategoryAxisLength = (
     const finder = axis === "x" ? { xAxisIndex: 0 } : { yAxisIndex: 0 };
     const first = chart.convertToPixel(finder, 0);
     const last = chart.convertToPixel(finder, count - 1);
-    if (typeof first !== "number" || typeof last !== "number" || isNaN(first) || isNaN(last)) {
+    if (
+      typeof first !== "number" ||
+      typeof last !== "number" ||
+      isNaN(first) ||
+      isNaN(last)
+    ) {
       return undefined;
     }
     const slot = Math.abs(last - first) / (count - 1);
@@ -1197,7 +1326,12 @@ export const measureContinuousAxisSpan = (
     const finder = axis === "x" ? { xAxisIndex: 0 } : { yAxisIndex: 0 };
     const a = chart.convertToPixel(finder, first);
     const b = chart.convertToPixel(finder, last);
-    if (typeof a !== "number" || typeof b !== "number" || isNaN(a) || isNaN(b)) {
+    if (
+      typeof a !== "number" ||
+      typeof b !== "number" ||
+      isNaN(a) ||
+      isNaN(b)
+    ) {
       return undefined;
     }
     const span = Math.abs(b - a);
@@ -1214,16 +1348,41 @@ const hourMs = 60 * minuteMs;
 const dayMs = 24 * hourMs;
 // Steps (in data points) that produce easy to read sequences for common time resolutions,
 // e.g. every 3rd hour, every 4th week or every quarter.
-const timeLabelSteps: { delta: number; tolerance: number; steps: number[] }[] = [
-  { delta: 1000, tolerance: 0.01, steps: [1, 2, 5, 10, 15, 30, 60, 120, 300, 600] },
-  { delta: minuteMs, tolerance: 0.01, steps: [1, 2, 5, 10, 15, 30, 60, 120, 240, 360, 720] },
-  { delta: hourMs, tolerance: 0.01, steps: [1, 2, 3, 4, 6, 12, 24, 48, 72, 168] },
-  { delta: dayMs, tolerance: 0.05, steps: [1, 2, 7, 14, 28, 56, 91, 122, 182, 364] },
-  { delta: 7 * dayMs, tolerance: 0.05, steps: [1, 2, 4, 13, 26, 52, 104] },
-  { delta: 30.44 * dayMs, tolerance: 0.1, steps: [1, 2, 3, 6, 12, 24, 36, 60] },
-  { delta: 91.3 * dayMs, tolerance: 0.05, steps: [1, 2, 4, 8] },
-  { delta: 365.25 * dayMs, tolerance: 0.01, steps: [1, 2, 5, 10, 20, 25, 50, 100] },
-];
+const timeLabelSteps: { delta: number; tolerance: number; steps: number[] }[] =
+  [
+    {
+      delta: 1000,
+      tolerance: 0.01,
+      steps: [1, 2, 5, 10, 15, 30, 60, 120, 300, 600],
+    },
+    {
+      delta: minuteMs,
+      tolerance: 0.01,
+      steps: [1, 2, 5, 10, 15, 30, 60, 120, 240, 360, 720],
+    },
+    {
+      delta: hourMs,
+      tolerance: 0.01,
+      steps: [1, 2, 3, 4, 6, 12, 24, 48, 72, 168],
+    },
+    {
+      delta: dayMs,
+      tolerance: 0.05,
+      steps: [1, 2, 7, 14, 28, 56, 91, 122, 182, 364],
+    },
+    { delta: 7 * dayMs, tolerance: 0.05, steps: [1, 2, 4, 13, 26, 52, 104] },
+    {
+      delta: 30.44 * dayMs,
+      tolerance: 0.1,
+      steps: [1, 2, 3, 6, 12, 24, 36, 60],
+    },
+    { delta: 91.3 * dayMs, tolerance: 0.05, steps: [1, 2, 4, 8] },
+    {
+      delta: 365.25 * dayMs,
+      tolerance: 0.01,
+      steps: [1, 2, 5, 10, 20, 25, 50, 100],
+    },
+  ];
 
 // Returns the smallest 1-2-5 step (1, 2, 5, 10, 20, 50, ...) that is at least minStep.
 const getOneTwoFiveStep = (minStep: number): number => {
@@ -1241,7 +1400,11 @@ const getOneTwoFiveStep = (minStep: number): number => {
   }
 };
 
-const getNiceLabelStep = (minStep: number, typicalDelta: number, isTime: boolean): number => {
+const getNiceLabelStep = (
+  minStep: number,
+  typicalDelta: number,
+  isTime: boolean,
+): number => {
   if (isTime) {
     for (const unit of timeLabelSteps) {
       if (Math.abs(typicalDelta - unit.delta) <= unit.tolerance * unit.delta) {
@@ -1258,7 +1421,10 @@ const getNiceLabelStep = (minStep: number, typicalDelta: number, isTime: boolean
 
 // Returns a step >= minStep (at most 1.5x larger) that labels both the first and the last index,
 // e.g. every 5th of 31 days (1, 6, ..., 31) instead of every 4th (2, 6, ..., 30). Falls back to minStep.
-export function getEndAlignedLabelStep (lastIndex: number, minStep: number): number {
+export function getEndAlignedLabelStep(
+  lastIndex: number,
+  minStep: number,
+): number {
   if (lastIndex <= 0) {
     return minStep;
   }
@@ -1273,7 +1439,10 @@ export function getEndAlignedLabelStep (lastIndex: number, minStep: number): num
 
 // Offset of the first labeled step so the space left over at the start and end of the axis is balanced.
 // Avoids labeling the first data point while the last few are left without a label.
-export function getBalancedLabelOffset (lastIndex: number, step: number): number {
+export function getBalancedLabelOffset(
+  lastIndex: number,
+  step: number,
+): number {
   return step <= 1 ? 0 : Math.floor((lastIndex % step) / 2);
 }
 
@@ -1295,7 +1464,9 @@ const findNearestValue = (values: number[], target: number): number => {
   if (hi === values.length) {
     return values[values.length - 1];
   }
-  return target - values[hi - 1] < values[hi] - target ? values[hi - 1] : values[hi];
+  return target - values[hi - 1] < values[hi] - target
+    ? values[hi - 1]
+    : values[hi];
 };
 
 // Finds the value in a strictly ascending grid-position list closest to target within maxShift.
@@ -1316,7 +1487,8 @@ const findNearestGridValue = (
       hi = mid;
     }
   }
-  const rightDist = hi < gridPositions.length ? gridPositions[hi] - target : Infinity;
+  const rightDist =
+    hi < gridPositions.length ? gridPositions[hi] - target : Infinity;
   const leftDist = hi > 0 ? target - gridPositions[hi - 1] : Infinity;
   if (rightDist <= maxShift && rightDist <= leftDist) {
     return gridValues[hi];
@@ -1340,7 +1512,7 @@ const findNearestGridValue = (
 // distance between points. A grid position without data is labeled with its exact value when alignToValue
 // is set (e.g. 18:00 without a bar), otherwise with the closest data point nearby (e.g. Friday for a Saturday).
 // Returns the values to label.
-export function getContinuousAxisLabelValues ({
+export function getContinuousAxisLabelValues({
   values,
   labelWidths,
   spanPx,
@@ -1398,7 +1570,10 @@ export function getContinuousAxisLabelValues ({
   if (hasGaps) {
     for (let i = 0; i < count; i++) {
       const gridIndex = Math.round((values[i] - first) / typicalDelta);
-      if (gridPositions.length === 0 || gridPositions[gridPositions.length - 1] !== gridIndex) {
+      if (
+        gridPositions.length === 0 ||
+        gridPositions[gridPositions.length - 1] !== gridIndex
+      ) {
         gridPositions.push(gridIndex);
         gridValues.push(values[i]);
       }
@@ -1434,18 +1609,21 @@ export function getContinuousAxisLabelValues ({
   }
   // Round values (numbers, durations, time of day): labels on multiples of the step.
   const firstUnits = first / typicalDelta;
-  const alignedOffset = Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
-    ? (((-Math.round(firstUnits)) % step) + step) % step
-    : undefined;
-  const offset = alignedOffset !== undefined && alignedOffset <= lastGrid
-    ? alignedOffset
-    : getBalancedLabelOffset(lastGrid, step);
+  const alignedOffset =
+    Math.abs(firstUnits - Math.round(firstUnits)) < 1e-6
+      ? ((-Math.round(firstUnits) % step) + step) % step
+      : undefined;
+  const offset =
+    alignedOffset !== undefined && alignedOffset <= lastGrid
+      ? alignedOffset
+      : getBalancedLabelOffset(lastGrid, step);
   const result: number[] = [];
   let lastPx = -Infinity;
   for (let target = offset; target <= lastGrid; target += step) {
     // A grid position without data is labeled with its exact value (e.g. 18:00 without a bar).
     const value = hasGaps
-      ? findNearestGridValue(gridPositions, gridValues, target, 0) ?? first + target * typicalDelta
+      ? (findNearestGridValue(gridPositions, gridValues, target, 0) ??
+        first + target * typicalDelta)
       : values[target];
     const px = (value - first) * pxPerUnit;
     // Guard against irregular data where grid positions end up closer than a label width.
@@ -1460,8 +1638,11 @@ export function getContinuousAxisLabelValues ({
     if (spanPx < minDistancePx) {
       return [first];
     }
-    const inner = result.filter((value) =>
-      (value - first) * pxPerUnit >= minDistancePx && (last - value) * pxPerUnit >= minDistancePx);
+    const inner = result.filter(
+      (value) =>
+        (value - first) * pxPerUnit >= minDistancePx &&
+        (last - value) * pxPerUnit >= minDistancePx,
+    );
     return [first, ...inner, last];
   }
   if (result.length === 0) {
@@ -1472,12 +1653,22 @@ export function getContinuousAxisLabelValues ({
 
 // Converts a continuous axis value (number, timestamp string or Date) to a number.
 export const toContinuousNumber = (value: unknown): number =>
-  typeof value === "number" ? value : new Date(value as string | number | Date).getTime();
+  typeof value === "number"
+    ? value
+    : new Date(value as string | number | Date).getTime();
 
 // Returns the unique valid non-null values of a continuous index column sorted ascending.
-export const getSortedContinuousValues = (rows: Record<string, any>[], index: string): any[] =>
-  Array.from(new Set(rows.map((item) => item[index]).filter((val) => val != null && !Number.isNaN(toContinuousNumber(val)))))
-    .sort((a, b) => toContinuousNumber(a) - toContinuousNumber(b));
+export const getSortedContinuousValues = (
+  rows: Record<string, any>[],
+  index: string,
+): any[] =>
+  Array.from(
+    new Set(
+      rows
+        .map((item) => item[index])
+        .filter((val) => val != null && !Number.isNaN(toContinuousNumber(val))),
+    ),
+  ).sort((a, b) => toContinuousNumber(a) - toContinuousNumber(b));
 
 // Converts a category label layout to an ECharts axisLabel.interval (number or callback for an offset).
 export const getCategoryLabelInterval = (
@@ -1499,7 +1690,9 @@ export const getCategoryLabelInterval = (
 export const isCategoryLabelShown = (
   layout: { interval: number; offset: number },
   index: number,
-): boolean => index >= layout.offset && (index - layout.offset) % (layout.interval + 1) === 0;
+): boolean =>
+  index >= layout.offset &&
+  (index - layout.offset) % (layout.interval + 1) === 0;
 
 export const areCompatibleHoverIndexTypes = (
   hoveredIndexType: Column["type"] | null,
@@ -1524,21 +1717,29 @@ export const truncateTimeToType = (
   }
   const result = new Date(0);
   switch (targetType) {
-  case "year":
-    result.setUTCFullYear(d.getUTCFullYear(), 0, 1);
-    return result.getTime();
-  case "month":
-    result.setUTCFullYear(d.getUTCFullYear(), d.getUTCMonth(), 1);
-    return result.getTime();
-  case "date":
-    result.setUTCFullYear(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-    return result.getTime();
-  case "hour":
-    result.setUTCFullYear(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-    result.setUTCHours(d.getUTCHours(), 0, 0, 0);
-    return result.getTime();
-  default:
-    return value;
+    case "year":
+      result.setUTCFullYear(d.getUTCFullYear(), 0, 1);
+      return result.getTime();
+    case "month":
+      result.setUTCFullYear(d.getUTCFullYear(), d.getUTCMonth(), 1);
+      return result.getTime();
+    case "date":
+      result.setUTCFullYear(
+        d.getUTCFullYear(),
+        d.getUTCMonth(),
+        d.getUTCDate(),
+      );
+      return result.getTime();
+    case "hour":
+      result.setUTCFullYear(
+        d.getUTCFullYear(),
+        d.getUTCMonth(),
+        d.getUTCDate(),
+      );
+      result.setUTCHours(d.getUTCHours(), 0, 0, 0);
+      return result.getTime();
+    default:
+      return value;
   }
 };
 
@@ -1596,7 +1797,8 @@ export const getSinglePointHoverValue = (
     if (
       !Number.isNaN(new Date(pointMs).getTime()) &&
       !Number.isNaN(new Date(hoverMs).getTime()) &&
-      truncateTimeToType(hoverMs, indexType) === truncateTimeToType(pointMs, indexType)
+      truncateTimeToType(hoverMs, indexType) ===
+        truncateTimeToType(pointMs, indexType)
     ) {
       return singlePointValue;
     }

@@ -2,10 +2,10 @@
 
 import { Editor } from "@monaco-editor/react";
 import * as monaco from "monaco-editor/editor";
-import { useEffect, useRef, useContext } from "react";
+import { useContext, useEffect, useRef } from "react";
 import { DarkModeContext } from "../contexts/DarkModeContext";
 
-export function SqlEditor ({
+export function SqlEditor({
   onChange,
   onRun,
   content,
@@ -33,7 +33,7 @@ export function SqlEditor ({
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [onRun]);
+  }, []);
 
   useEffect(() => {
     runRef.current = onRun;
@@ -62,12 +62,9 @@ export function SqlEditor ({
         bracketPairColorization: { enabled: true },
       }}
       onMount={(editor) => {
-        editor.addCommand(
-          monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter,
-          () => {
-            runRef.current();
-          },
-        );
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
+          runRef.current();
+        });
       }}
     />
   );

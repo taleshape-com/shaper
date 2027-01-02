@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { z } from "zod";
+import {
+  RiArrowDownSLine,
+  RiCloseLine,
+  RiExternalLinkLine,
+  RiEyeLine,
+  RiEyeOffLine,
+  RiFileCopyLine,
+  RiPencilLine,
+  RiRefreshLine,
+} from "@remixicon/react";
 import {
   createFileRoute,
   isRedirect,
@@ -8,34 +17,16 @@ import {
   useNavigate,
   useRouter,
 } from "@tanstack/react-router";
-import { useCallback, useEffect, useMemo, useState, useRef } from "react";
-import {
-  RiPencilLine,
-  RiCloseLine,
-  RiArrowDownSLine,
-  RiEyeLine,
-  RiEyeOffLine,
-  RiFileCopyLine,
-  RiRefreshLine,
-  RiExternalLinkLine,
-} from "@remixicon/react";
-import { useAuth, getJwt } from "../lib/auth";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { z } from "zod";
 import { Dashboard } from "../components/dashboard";
-import {
-  cx,
-  focusRing,
-  varsParamSchema,
-  copyToClipboard,
-} from "../lib/utils";
-import { editorStorage } from "../lib/editorStorage";
-import { IDashboard, Result } from "../lib/types";
-import { Button } from "../components/tremor/Button";
-import { useQueryApi } from "../hooks/useQueryApi";
-import { MenuProvider } from "../components/providers/MenuProvider";
 import { MenuTrigger } from "../components/MenuTrigger";
-import { useToast } from "../hooks/useToast";
-import { Tooltip } from "../components/tremor/Tooltip";
-import { generatePassword } from "../lib/passwordUtils";
+import { PreviewError } from "../components/PreviewError";
+import { PublicLink } from "../components/PublicLink";
+import { MenuProvider } from "../components/providers/MenuProvider";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
+import { SqlEditor } from "../components/SqlEditor";
+import { Button } from "../components/tremor/Button";
 import {
   Dialog,
   DialogContent,
@@ -44,16 +35,20 @@ import {
   DialogHeader,
   DialogTitle,
 } from "../components/tremor/Dialog";
+import { Tooltip } from "../components/tremor/Tooltip";
 import { VariablesMenu } from "../components/VariablesMenu";
-import { PublicLink } from "../components/PublicLink";
-import { SqlEditor } from "../components/SqlEditor";
-import { ResizableEditorPane } from "../components/ResizableEditorPane";
-import { PreviewError } from "../components/PreviewError";
+import { useQueryApi } from "../hooks/useQueryApi";
+import { useToast } from "../hooks/useToast";
+import { getJwt, useAuth } from "../lib/auth";
+import { editorStorage } from "../lib/editorStorage";
+import { generatePassword } from "../lib/passwordUtils";
+import type { IDashboard, Result } from "../lib/types";
+import { copyToClipboard, cx, focusRing, varsParamSchema } from "../lib/utils";
 import "../lib/editorInit";
-import { getSystemConfig } from "../lib/system";
-import { DashboardWrapper } from "../components/DashboardWrapper";
 import { redirect } from "@tanstack/react-router";
+import { DashboardWrapper } from "../components/DashboardWrapper";
 import { useRecentApps } from "../hooks/useRecentApps";
+import { getSystemConfig } from "../lib/system";
 
 const MIN_SHOW_LOADING = 300;
 
@@ -81,12 +76,13 @@ export const Route = createFileRoute("/dashboards_/$id/edit")({
   component: DashboardEditor,
 });
 
-function DashboardEditor () {
+function DashboardEditor() {
   const params = Route.useParams();
   const { vars } = Route.useSearch();
   const loaderDashboard = Route.useLoaderData();
   const [dashboard, setDashboard] = useState(loaderDashboard);
-  const [prevLoaderDashboard, setPrevLoaderDashboard] = useState(loaderDashboard);
+  const [prevLoaderDashboard, setPrevLoaderDashboard] =
+    useState(loaderDashboard);
 
   // Sync state with loader data during render phase
   if (loaderDashboard !== prevLoaderDashboard) {
@@ -98,8 +94,13 @@ function DashboardEditor () {
   const queryApi = useQueryApi();
   const navigate = useNavigate({ from: "/dashboards/$id/edit" });
   const [editorQuery, setEditorQuery] = useState(() => {
-    const savedContent = typeof window !== "undefined" ? editorStorage.getChanges(params.id) : null;
-    return (savedContent && savedContent !== dashboard.content) ? savedContent : dashboard.content;
+    const savedContent =
+      typeof window !== "undefined"
+        ? editorStorage.getChanges(params.id)
+        : null;
+    return savedContent && savedContent !== dashboard.content
+      ? savedContent
+      : dashboard.content;
   });
   const [runningQuery, setRunningQuery] = useState(editorQuery);
   const [prevParamsId, setPrevParamsId] = useState(params.id);
@@ -107,8 +108,14 @@ function DashboardEditor () {
   // Sync state with editorStorage when route ID changes in render phase
   if (params.id !== prevParamsId) {
     setPrevParamsId(params.id);
-    const savedContent = typeof window !== "undefined" ? editorStorage.getChanges(params.id) : null;
-    const initialContent = (savedContent && savedContent !== dashboard.content) ? savedContent : dashboard.content;
+    const savedContent =
+      typeof window !== "undefined"
+        ? editorStorage.getChanges(params.id)
+        : null;
+    const initialContent =
+      savedContent && savedContent !== dashboard.content
+        ? savedContent
+        : dashboard.content;
     setEditorQuery(initialContent);
     setRunningQuery(initialContent);
   }
@@ -428,19 +435,22 @@ function DashboardEditor () {
     setShowDiscardDialog(false);
   };
 
-  const handleError = useCallback((err: Error) => {
-    setIsPreviewLoading(false);
-    setLoadEndTime(Date.now());
-    if (isRedirect(err)) {
-      navigate(err.options);
-    }
-  }, [navigate, setIsPreviewLoading, setLoadEndTime]);
+  const handleError = useCallback(
+    (err: Error) => {
+      setIsPreviewLoading(false);
+      setLoadEndTime(Date.now());
+      if (isRedirect(err)) {
+        navigate(err.options);
+      }
+    },
+    [navigate],
+  );
 
   const handleDataChange = useCallback((data: Result) => {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
     setUnsetVariables(data.unsetVariables || []);
-  }, [setIsPreviewLoading, setLoadEndTime]);
+  }, []);
 
   const loadDuration = useMemo(() => {
     if (!loadStartTime || !loadEndTime) {
@@ -451,7 +461,6 @@ function DashboardEditor () {
 
   // Load initial preview
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     previewDashboard();
     return () => {
       // Abort any pending preview when unmounting
@@ -490,32 +499,37 @@ function DashboardEditor () {
                   </Button>
                 </div>
               </div>
-              <VariablesMenu onVariablesChange={previewDashboard} unsetVariables={unsetVariables} />
+              <VariablesMenu
+                onVariablesChange={previewDashboard}
+                unsetVariables={unsetVariables}
+              />
               {systemConfig.editEnabled &&
-                (systemConfig.publicSharingEnabled ||
-                  systemConfig.passwordProtectedSharingEnabled) ? (
-                  <div className="my-2 px-4">
-                    <Button
-                      onClick={handleOpenVisibilityDialog}
-                      variant="secondary"
-                      className="mt-4 capitalize"
-                    >
-                      {dashboard.visibility === "password-protected"
-                        ? "Password Protected"
-                        : dashboard.visibility || "private"}
-                      <RiArrowDownSLine className="size-4 inline ml-1.5 mt-0.5 fill-ctext2 dark:fill-dtext2" />
-                    </Button>
-                    {(dashboard.visibility === "public" ||
+              (systemConfig.publicSharingEnabled ||
+                systemConfig.passwordProtectedSharingEnabled) ? (
+                <div className="my-2 px-4">
+                  <Button
+                    onClick={handleOpenVisibilityDialog}
+                    variant="secondary"
+                    className="mt-4 capitalize"
+                  >
+                    {dashboard.visibility === "password-protected"
+                      ? "Password Protected"
+                      : dashboard.visibility || "private"}
+                    <RiArrowDownSLine className="size-4 inline ml-1.5 mt-0.5 fill-ctext2 dark:fill-dtext2" />
+                  </Button>
+                  {(dashboard.visibility === "public" ||
                     dashboard.visibility === "password-protected") && (
-                      <PublicLink href={`../../view/${params.id}`} />
-                    )}
-                  </div>
-                ) : (dashboard.visibility === "public" ||
-                dashboard.visibility === "password-protected") && (
+                    <PublicLink href={`../../view/${params.id}`} />
+                  )}
+                </div>
+              ) : (
+                (dashboard.visibility === "public" ||
+                  dashboard.visibility === "password-protected") && (
                   <div className="my-2 px-4">
                     <PublicLink href={`../../view/${params.id}`} />
                   </div>
-                )}
+                )
+              )}
               {systemConfig.editEnabled && (
                 <Button
                   onClick={() => setShowDeleteDialog(true)}
@@ -690,7 +704,7 @@ function DashboardEditor () {
           <DialogHeader>
             <DialogTitle>Confirm Deletion</DialogTitle>
             <DialogDescription>
-              {"Are you sure you want to delete the dashboard \"%%\"?".replace(
+              {'Are you sure you want to delete the dashboard "%%"?'.replace(
                 "%%",
                 dashboard.name,
               )}
@@ -918,10 +932,16 @@ function DashboardEditor () {
 
           <div className="space-y-4">
             <div className="space-y-2">
-              <label className="text-sm font-medium">Password</label>
+              <label
+                htmlFor="public-dashboard-password"
+                className="text-sm font-medium"
+              >
+                Password
+              </label>
               <div className="flex items-center space-x-2">
                 <div className="relative grow">
                   <input
+                    id="public-dashboard-password"
                     type={showSuccessPassword ? "text" : "password"}
                     value={password}
                     readOnly
@@ -959,9 +979,15 @@ function DashboardEditor () {
             </div>
 
             <div className="space-y-2">
-              <label className="text-sm font-medium">Share Link</label>
+              <label
+                htmlFor="public-dashboard-share-link"
+                className="text-sm font-medium"
+              >
+                Share Link
+              </label>
               <div className="flex items-center space-x-2">
                 <input
+                  id="public-dashboard-share-link"
                   type="text"
                   value={`${window.location.origin}${window.shaper.defaultBaseUrl}view/${params.id}`}
                   readOnly
@@ -990,7 +1016,11 @@ function DashboardEditor () {
             </div>
 
             <div className="pt-2">
-              <a href={`../../view/${params.id}`} target="_blank" rel="noopener noreferrer">
+              <a
+                href={`../../view/${params.id}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
                 <Button type="button" variant="primary" className="w-full">
                   Open Shared Dashboard
                   <RiExternalLinkLine className="size-4 ml-2" />

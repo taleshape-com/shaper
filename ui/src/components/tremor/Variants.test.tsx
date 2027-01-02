@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // @vitest-environment happy-dom
 
-import { describe, it, expect, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
 import { Button } from "./Button";
-import { Input } from "./Input";
 import { Callout } from "./Callout";
 import { DialogFooter } from "./Dialog";
+import { Input } from "./Input";
 
 describe("tailwind-variants components merge caller className overrides", () => {
   afterEach(() => {
@@ -28,13 +28,7 @@ describe("tailwind-variants components merge caller className overrides", () => 
   });
 
   it("Input applies error styles when hasError is true and merges inputClassName", () => {
-    render(
-      <Input
-        aria-label="Email"
-        hasError
-        inputClassName="px-5"
-      />,
-    );
+    render(<Input aria-label="Email" hasError inputClassName="px-5" />);
 
     const input = screen.getByLabelText("Email");
     expect(input.className).toContain("border-red-500");

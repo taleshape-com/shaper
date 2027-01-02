@@ -10,7 +10,8 @@ import "./globals";
 if (typeof window !== "undefined") {
   const metaBaseUrl =
     typeof document !== "undefined"
-      ? document.querySelector<HTMLMetaElement>("meta[name=\"shaper-base-url\"]")?.content
+      ? document.querySelector<HTMLMetaElement>('meta[name="shaper-base-url"]')
+          ?.content
       : undefined;
   if (!window.shaper) {
     window.shaper = { defaultBaseUrl: metaBaseUrl || "/" };

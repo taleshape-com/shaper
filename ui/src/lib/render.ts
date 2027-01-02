@@ -1,55 +1,69 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { Column } from "./types";
 import * as echarts from "echarts/core";
 import { getComputedCssValue } from "./chartUtils";
 import { formatDatePattern } from "./dateUtils";
+import type { Column } from "./types";
 
 export type DateFormatOptions = {
   dateFormat?: string;
   datetimeFormat?: string;
 };
 
-export function parseCssFormatValue (raw: string | null | undefined): string | undefined {
+export function parseCssFormatValue(
+  raw: string | null | undefined,
+): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.startsWith("var(--")) return undefined;
   let unquoted = trimmed;
   if (
-    (unquoted.startsWith("\"") && unquoted.endsWith("\"") && unquoted.length >= 2) ||
+    (unquoted.startsWith('"') &&
+      unquoted.endsWith('"') &&
+      unquoted.length >= 2) ||
     (unquoted.startsWith("'") && unquoted.endsWith("'") && unquoted.length >= 2)
   ) {
     unquoted = unquoted.slice(1, -1);
   }
   const normalized = unquoted.trim();
-  if (!normalized || normalized.toLowerCase() === "none" || normalized.toLowerCase() === "auto") {
+  if (
+    !normalized ||
+    normalized.toLowerCase() === "none" ||
+    normalized.toLowerCase() === "auto"
+  ) {
     return undefined;
   }
   return unquoted;
 }
 
-export function getComputedDateFormats (target?: Element | string | null): DateFormatOptions {
+export function getComputedDateFormats(
+  target?: Element | string | null,
+): DateFormatOptions {
   if (typeof document === "undefined") {
     return {};
   }
-  const dateFormat = parseCssFormatValue(getComputedCssValue("--shaper-date-format", target));
-  const datetimeFormat = parseCssFormatValue(getComputedCssValue("--shaper-datetime-format", target));
+  const dateFormat = parseCssFormatValue(
+    getComputedCssValue("--shaper-date-format", target),
+  );
+  const datetimeFormat = parseCssFormatValue(
+    getComputedCssValue("--shaper-datetime-format", target),
+  );
   return { dateFormat, datetimeFormat };
 }
 
 // We interpret the dates as local time to disaply them the same way no matter which timezone a user is in.
 // Two people in the same company should be looking at the same timestamps, no matter where they are right now.
 // The backend returns dates as unix timestamp integers in milliseconds, but this function works for strings as well
-function parseLocalDate (d: string | number) {
+function parseLocalDate(d: string | number) {
   return new Date(d);
 }
 
-export function formatIntegerPart (str: string): string {
+export function formatIntegerPart(str: string): string {
   if (str.length < 5) return str;
   return str.replace(/\B(?=(\d{3})+(?!\d))/g, "\u2009");
 }
 
-export function formatFractionPart (str: string): string {
+export function formatFractionPart(str: string): string {
   if (str.length < 5) return str;
   const parts: string[] = [];
   for (let i = 0; i < str.length; i += 3) {
@@ -68,7 +82,13 @@ export const formatValue = (
   if (value === null || value === undefined) {
     return "";
   }
-  if (columnType === "array" || columnType === "object" || columnType === "struct" || columnType === "map" || typeof value === "object") {
+  if (
+    columnType === "array" ||
+    columnType === "object" ||
+    columnType === "struct" ||
+    columnType === "map" ||
+    typeof value === "object"
+  ) {
     return JSON.stringify(value);
   }
   if (typeof value === "boolean") {
@@ -79,17 +99,28 @@ export const formatValue = (
     return d.getFullYear().toString();
   }
   if (columnType === "month") {
-    return d.toLocaleString(navigator.languages, { year: "numeric", month: "short", timeZone: "UTC" });
+    return d.toLocaleString(navigator.languages, {
+      year: "numeric",
+      month: "short",
+      timeZone: "UTC",
+    });
   }
   if (columnType === "date") {
     const { dateFormat } = dateFormats ?? getComputedDateFormats();
     if (dateFormat && !isNaN(d.getTime())) {
       return formatDatePattern(d, dateFormat);
     }
-    return d.toLocaleString(navigator.languages, { year: "numeric", month: shortFormat ? "numeric" : "short", day: "numeric", timeZone: "UTC", weekday: shortFormat ? undefined : "short" });
+    return d.toLocaleString(navigator.languages, {
+      year: "numeric",
+      month: shortFormat ? "numeric" : "short",
+      day: "numeric",
+      timeZone: "UTC",
+      weekday: shortFormat ? undefined : "short",
+    });
   }
   if (columnType === "hour") {
-    const { dateFormat, datetimeFormat } = dateFormats ?? getComputedDateFormats();
+    const { dateFormat, datetimeFormat } =
+      dateFormats ?? getComputedDateFormats();
     if (!isNaN(d.getTime())) {
       if (datetimeFormat) {
         return formatDatePattern(d, datetimeFormat);
@@ -98,19 +129,40 @@ export const formatValue = (
         return formatDatePattern(d, `${dateFormat} HH:mm`);
       }
     }
-    return d.toLocaleString(navigator.languages, { year: shortFormat ? undefined : "numeric", month: shortFormat ? "numeric" : "short", day: "numeric", hour: "numeric", minute: shortFormat ? undefined : "2-digit", timeZone: "UTC", weekday: shortFormat ? undefined : "short" });
+    return d.toLocaleString(navigator.languages, {
+      year: shortFormat ? undefined : "numeric",
+      month: shortFormat ? "numeric" : "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: shortFormat ? undefined : "2-digit",
+      timeZone: "UTC",
+      weekday: shortFormat ? undefined : "short",
+    });
   }
   if (columnType === "timestamp") {
-    const { dateFormat, datetimeFormat } = dateFormats ?? getComputedDateFormats();
+    const { dateFormat, datetimeFormat } =
+      dateFormats ?? getComputedDateFormats();
     if (!isNaN(d.getTime())) {
       if (datetimeFormat) {
         return formatDatePattern(d, datetimeFormat);
       }
       if (dateFormat) {
-        return formatDatePattern(d, shortFormat ? `${dateFormat} HH:mm` : `${dateFormat} HH:mm:ss`);
+        return formatDatePattern(
+          d,
+          shortFormat ? `${dateFormat} HH:mm` : `${dateFormat} HH:mm:ss`,
+        );
       }
     }
-    return d.toLocaleString(navigator.languages, { year: "numeric", month: shortFormat ? "numeric" : "short", day: "numeric", hour: "numeric", minute: "2-digit", second: shortFormat ? undefined : "2-digit", hourCycle: "h24", timeZone: "UTC" });
+    return d.toLocaleString(navigator.languages, {
+      year: "numeric",
+      month: shortFormat ? "numeric" : "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      second: shortFormat ? undefined : "2-digit",
+      hourCycle: "h24",
+      timeZone: "UTC",
+    });
   }
   if (columnType === "duration" && !value) {
     return "0";
@@ -133,7 +185,10 @@ export const formatValue = (
       const fractionPart = parts[1];
 
       const formattedInteger = formatIntegerPart(integerPart);
-      const formattedFraction = fractionPart !== undefined ? formatFractionPart(fractionPart) : undefined;
+      const formattedFraction =
+        fractionPart !== undefined
+          ? formatFractionPart(fractionPart)
+          : undefined;
 
       let result = formattedInteger;
       if (formattedFraction !== undefined) {
@@ -182,14 +237,19 @@ export const formatValue = (
       const seconds = Math.floor((value % 60000) / 1000);
       const ms = Math.floor(value % 1000);
       const timeString = `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}${shortFormat ? "" : `:${String(seconds).padStart(2, "0")}`}`;
-      return !shortFormat && ms > 0 ? `${timeString}.${String(ms).padStart(3, "0")}` : timeString;
+      return !shortFormat && ms > 0
+        ? `${timeString}.${String(ms).padStart(3, "0")}`
+        : timeString;
     }
     if (columnType === "percent") {
       return `${Math.round(value * 10000) / 100}%`;
     }
   }
   if (typeof value === "string" && shortFormat) {
-    const maxLen = typeof shortFormat === "number" ? Math.max(Math.round(shortFormat), 12) : 30;
+    const maxLen =
+      typeof shortFormat === "number"
+        ? Math.max(Math.round(shortFormat), 12)
+        : 30;
     if (value.length > maxLen) {
       return value.slice(0, maxLen) + "…";
     }
@@ -197,7 +257,9 @@ export const formatValue = (
   return value;
 };
 
-export const formatCellValue = (value: string | number | boolean | null | undefined | Record<string, any>): string | number => {
+export const formatCellValue = (
+  value: string | number | boolean | null | undefined | Record<string, any>,
+): string | number => {
   if (value === null || value === undefined) {
     return "";
   }
@@ -211,26 +273,37 @@ export const formatCellValue = (value: string | number | boolean | null | undefi
 };
 
 export const isJSONType = (columnType: Column["type"]) => {
-  return columnType === "array" || columnType === "object" || columnType === "struct" || columnType === "map";
+  return (
+    columnType === "array" ||
+    columnType === "object" ||
+    columnType === "struct" ||
+    columnType === "map"
+  );
 };
 
 export const echartsEncode = (v: string | number) => {
   return echarts.format.encodeHTML(v.toString());
 };
 
-export function toCssId (v: string | number) {
-  return "shaper-" + (v.toString()
-    // Replace spaces and special characters with hyphens
-    .replace(/[^a-zA-Z0-9_-]/g, "-")
-    // Remove consecutive hyphens
-    .replace(/-+/g, "-")
-    // Remove leading/trailing hyphens
-    .replace(/^-+|-+$/g, "")
-    // Handle empty string case
-    || Math.random().toString(36).substring(2, 10)).toLowerCase();
+export function toCssId(v: string | number) {
+  return (
+    "shaper-" +
+    (
+      v
+        .toString()
+        // Replace spaces and special characters with hyphens
+        .replace(/[^a-zA-Z0-9_-]/g, "-")
+        // Remove consecutive hyphens
+        .replace(/-+/g, "-")
+        // Remove leading/trailing hyphens
+        .replace(/^-+|-+$/g, "") ||
+      // Handle empty string case
+      Math.random().toString(36).substring(2, 10)
+    ).toLowerCase()
+  );
 }
 
-export function queryTypeToCardCssClass (queryType: string) {
+export function queryTypeToCardCssClass(queryType: string) {
   const t = queryType.startsWith("barchart") ? "barchart" : queryType;
   return `shaper-${t}`;
 }

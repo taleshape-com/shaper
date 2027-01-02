@@ -1,8 +1,8 @@
 // Tremor Button [v0.2.0]
 
-import React from "react";
 import { Slot } from "@radix-ui/react-slot";
 import { RiLoader3Fill } from "@remixicon/react";
+import React from "react";
 import { tv, type VariantProps } from "tailwind-variants/lite";
 
 import { cx, focusRing } from "../../lib/utils";
@@ -94,7 +94,7 @@ const buttonVariants = tv({
 
 interface ButtonProps
   extends React.ComponentPropsWithoutRef<"button">,
-  VariantProps<typeof buttonVariants> {
+    VariantProps<typeof buttonVariants> {
   asChild?: boolean;
   isLoading?: boolean;
 }
@@ -127,9 +127,7 @@ const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
               className="size-4 -mt-0.5 -ml-1 -mr-1 shrink-0 animate-spin absolute"
               aria-hidden="true"
             />
-            <span className={cx({ "opacity-0": isLoading })}>
-              {children}
-            </span>
+            <span className={cx({ "opacity-0": isLoading })}>{children}</span>
           </span>
         ) : (
           children

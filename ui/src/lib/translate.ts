@@ -69,12 +69,12 @@ const translations = {
     pt: "Ano até hoje",
     fr: "Année en cours",
   },
-  "TOTAL": {
+  TOTAL: {
     de: "SUMME",
     pt: "TOTAL",
     fr: "TOTAL",
   },
-  "Download": {
+  Download: {
     de: "Herunterladen",
     pt: "Baixar",
     fr: "Télécharger",
@@ -99,7 +99,7 @@ const translations = {
     pt: "Salvar como JSON",
     fr: "Enregistrer comme JSON",
   },
-  "Fullscreen": {
+  Fullscreen: {
     de: "Vollbild",
     pt: "Tela cheia",
     fr: "Plein écran",
@@ -154,11 +154,12 @@ const translations = {
     pt: "Senha Necessária",
     fr: "Mot de passe requis",
   },
-  "This dashboard is password protected. Please enter the password to continue.": {
-    de: "Dieses Dashboard ist passwortgeschützt. Bitte geben Sie das Passwort ein, um fortzufahren.",
-    pt: "Este painel está protegido por senha. Por favor, insira a senha para continuar.",
-    fr: "Ce tableau de bord est protégé par un mot de passe. Veuillez saisir le mot de passe pour continuer.",
-  },
+  "This dashboard is password protected. Please enter the password to continue.":
+    {
+      de: "Dieses Dashboard ist passwortgeschützt. Bitte geben Sie das Passwort ein, um fortzufahren.",
+      pt: "Este painel está protegido por senha. Por favor, insira a senha para continuar.",
+      fr: "Ce tableau de bord est protégé par un mot de passe. Veuillez saisir le mot de passe pour continuer.",
+    },
   "Enter password": {
     de: "Passwort eingeben",
     pt: "Inserir senha",
@@ -199,37 +200,37 @@ const translations = {
     pt: "Desselecionar todos",
     fr: "Tout désélectionner",
   },
-  "min": {
+  min: {
     de: "Min.",
     pt: "mín",
     fr: "min",
   },
-  "Q1": {
+  Q1: {
     de: "Q1",
     pt: "Q1",
     fr: "Q1",
   },
-  "median": {
+  median: {
     de: "Median",
     pt: "mediana",
     fr: "médiane",
   },
-  "Q3": {
+  Q3: {
     de: "Q3",
     pt: "Q3",
     fr: "Q3",
   },
-  "max": {
+  max: {
     de: "Max.",
     pt: "máx",
     fr: "max",
   },
-  "Other": {
+  Other: {
     de: "Andere",
     pt: "Outros",
     fr: "Autre",
   },
-  "Breakdown": {
+  Breakdown: {
     de: "Aufschlüsselung",
     pt: "Detalhamento",
     fr: "Répartition",
@@ -241,7 +242,7 @@ const translations = {
   },
 };
 
-export function translate (s: keyof typeof translations) {
+export function translate(s: keyof typeof translations) {
   const available = (translations[s] ?? {}) as Record<string, string>;
   for (const lang of navigator.languages) {
     const firstPart = lang.split("-")[0];

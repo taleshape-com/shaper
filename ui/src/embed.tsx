@@ -7,7 +7,7 @@ import { waitForChartFonts } from "./lib/chartUtils";
 import "./lib/globals";
 
 // Function to auto-detect base URL from document.currentScript or matching script tags
-function getScriptBaseUrl (): string {
+function getScriptBaseUrl(): string {
   if (window.shaper?.defaultBaseUrl) {
     return window.shaper.defaultBaseUrl;
   }
@@ -29,12 +29,12 @@ function getScriptBaseUrl (): string {
   return "/";
 }
 
-function ensureTrailingSlash (url: string): string {
+function ensureTrailingSlash(url: string): string {
   return url.endsWith("/") ? url : `${url}/`;
 }
 
 // Function to inject custom CSS
-function injectCustomCSS (baseUrl?: string) {
+function injectCustomCSS(baseUrl?: string) {
   if (typeof document === "undefined") return;
 
   const linkId = "shaper-custom-css";
@@ -42,7 +42,9 @@ function injectCustomCSS (baseUrl?: string) {
   if (existing) {
     document.head.appendChild(existing);
   } else {
-    const base = ensureTrailingSlash(baseUrl ?? window.shaper?.defaultBaseUrl ?? getScriptBaseUrl());
+    const base = ensureTrailingSlash(
+      baseUrl ?? window.shaper?.defaultBaseUrl ?? getScriptBaseUrl(),
+    );
     const linkElement = document.createElement("link");
     linkElement.id = linkId;
     linkElement.rel = "stylesheet";
@@ -77,7 +79,7 @@ type EmbedArgs = EmbedProps & {
   container: HTMLElement;
 };
 
-function checkIsDynamicHeight (container: HTMLElement): boolean {
+function checkIsDynamicHeight(container: HTMLElement): boolean {
   const inlineHeight = container.style.height;
   if (inlineHeight === "auto") return true;
   if (
@@ -94,13 +96,18 @@ function checkIsDynamicHeight (container: HTMLElement): boolean {
 
   // Temporarily detach child nodes to test if container height is content-dependent
   const childNodes = Array.from(container.childNodes);
-  childNodes.forEach(node => node.remove());
+  childNodes.forEach((node) => {
+    node.remove();
+  });
 
   const heightWithoutChildren = container.clientHeight;
-  const computedHeightWithoutChildren = window.getComputedStyle(container).height;
+  const computedHeightWithoutChildren =
+    window.getComputedStyle(container).height;
 
   // Re-attach child nodes synchronously
-  childNodes.forEach(node => container.appendChild(node));
+  childNodes.forEach((node) => {
+    container.appendChild(node);
+  });
 
   // If removing content changed the height, container height depends on content (dynamic height)
   if (initialHeight !== heightWithoutChildren) {
@@ -108,14 +115,17 @@ function checkIsDynamicHeight (container: HTMLElement): boolean {
   }
 
   // If container height without content is 0px or auto, it's dynamic height
-  if (computedHeightWithoutChildren === "0px" || computedHeightWithoutChildren === "auto") {
+  if (
+    computedHeightWithoutChildren === "0px" ||
+    computedHeightWithoutChildren === "auto"
+  ) {
     return true;
   }
 
   return false;
 }
 
-export function dashboard ({ container, ...initialProps }: EmbedArgs) {
+export function dashboard({ container, ...initialProps }: EmbedArgs) {
   injectCustomCSS(initialProps.baseUrl);
   container.classList.add("shaper-scope");
   // Start loading configured chart fonts (including custom CSS overrides) while dashboard data loads.
@@ -133,15 +143,12 @@ export function dashboard ({ container, ...initialProps }: EmbedArgs) {
     // Expose renderMode on the global shaper object so the UI
     // (especially charts) can adjust behaviour for PDF rendering.
     // Ensure window.shaper exists
-    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-    // @ts-ignore
     window.shaper = window.shaper || {};
-    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-    // @ts-ignore
+    // @ts-expect-error renderMode is set dynamically on window.shaper
     window.shaper.renderMode = initialProps.renderMode ?? "interactive";
   }
 
-  let updateProps: (newProps: Partial<EmbedProps>) => void = () => { };
+  let updateProps: (newProps: Partial<EmbedProps>) => void = () => {};
   const updateSubscriber = (fn: typeof updateProps) => {
     updateProps = fn;
   };
@@ -163,7 +170,7 @@ export function dashboard ({ container, ...initialProps }: EmbedArgs) {
     destroy: () => {
       root.unmount();
       container.classList.remove("shaper-scope", "shaper-auto-height");
-      updateProps = () => { };
+      updateProps = () => {};
     },
   };
 }

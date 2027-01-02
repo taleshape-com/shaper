@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useState, useEffect } from "react";
-import { cx } from "../../lib/utils";
 import {
-  RiMenuLine,
-  RiLayoutLine,
-  RiFileAddLine,
-  RiCodeSSlashFill,
   RiAdminLine,
-  RiLogoutBoxRLine,
   RiBook2Line,
+  RiCodeSSlashFill,
   RiExternalLinkLine,
+  RiFileAddLine,
+  RiLayoutLine,
+  RiLogoutBoxRLine,
+  RiMenuLine,
   RiSettings4Line,
 } from "@remixicon/react";
-import { logout, useAuth } from "../../lib/auth";
-import { Link, useNavigate, useLocation } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
+import type React from "react";
+import { useEffect, useState } from "react";
 import { MenuContext } from "../../contexts/MenuContext";
+import { logout, useAuth } from "../../lib/auth";
 import { getSystemConfig } from "../../lib/system";
-import { Tooltip } from "../tremor/Tooltip";
+import { cx } from "../../lib/utils";
+import { SearchBar } from "../SearchBar";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -25,12 +26,12 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../tremor/DropdownMenu";
-import { SearchBar } from "../SearchBar";
+import { Tooltip } from "../tremor/Tooltip";
 
 const isLg = () => window.innerWidth >= 1024;
 const MENU_STATE_KEY = "shaper-menu-open";
 
-export function MenuProvider ({
+export function MenuProvider({
   children,
   isHome = false,
   isAdmin = false,
@@ -73,8 +74,12 @@ export function MenuProvider ({
     return getStoredMenuState();
   });
   const [defaultOpen, setDefaultOpen] = useState(isLg());
-  const [extraContent, setExtraContent] = useState<React.ReactNode | null>(null);
-  const [title, setTitle] = useState<string | React.ReactNode | undefined>(undefined);
+  const [extraContent, setExtraContent] = useState<React.ReactNode | null>(
+    null,
+  );
+  const [title, setTitle] = useState<string | React.ReactNode | undefined>(
+    undefined,
+  );
   const { userName } = useAuth();
 
   useEffect(() => {
@@ -100,13 +105,11 @@ export function MenuProvider ({
   useEffect(() => {
     if (isDev) {
       // In dev mode, force closed
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsMenuOpen(false);
     } else {
       // When not in dev mode, restore from localStorage or use default
       const stored = localStorage.getItem(MENU_STATE_KEY);
       if (stored !== null) {
-
         setIsMenuOpen(stored === "true");
       } else {
         // Use null to fall back to defaultOpen (based on screen size)
@@ -119,15 +122,18 @@ export function MenuProvider ({
   const actuallyOpen = isMenuOpen === null ? defaultOpen : isMenuOpen;
 
   const config = getSystemConfig();
-  const showAdmin = !config.ssoLoginUrl || config.apiKeysEnabled || !config.jwtSecretStatic;
+  const showAdmin =
+    !config.ssoLoginUrl || config.apiKeysEnabled || !config.jwtSecretStatic;
 
   // Determine the correct documentation URL based on current route
   const getDocumentationUrl = () => {
     const docsLink = "https://taleshape.com/shaper/docs";
     const pathname = location.pathname;
     // Dashboard-related routes (create, view, edit)
-    if (pathname.startsWith("/dashboards/") ||
-      pathname.startsWith("/dashboards_/")) {
+    if (
+      pathname.startsWith("/dashboards/") ||
+      pathname.startsWith("/dashboards_/")
+    ) {
       return docsLink + "/dashboard-sql-reference/";
     }
     // Task-related routes (create, edit)
@@ -147,23 +153,26 @@ export function MenuProvider ({
   };
 
   return (
-    <MenuContext.Provider value={{
-      isMenuOpen: actuallyOpen,
-      setIsMenuOpen,
-      setExtraContent,
-      setTitle,
-    }}>
+    <MenuContext.Provider
+      value={{
+        isMenuOpen: actuallyOpen,
+        setIsMenuOpen,
+        setExtraContent,
+        setTitle,
+      }}
+    >
       <div
         className={cx(
           "fixed top-0 bottom-0 left-0 z-50 overflow-y-auto shadow-xs shadow-cb dark:shadow-db bg-cbg dark:bg-dbg w-full sm:w-56 flex flex-col",
           "print:hidden",
           {
-            "hidden": !actuallyOpen,
+            hidden: !actuallyOpen,
           },
         )}
       >
         <div>
           <button
+            type="button"
             onClick={() => {
               setIsMenuOpen(false);
             }}
@@ -171,31 +180,39 @@ export function MenuProvider ({
             <RiMenuLine className="pl-1 py-1 ml-[0.4rem] mt-[0.675rem] mb-3 size-7 text-ctext2 dark:text-dtext2 hover:text-ctext hover:dark:text-dtext transition-colors" />
           </button>
           {title && (
-            <span
-              className="block mx-4 font-display text-lg mb-4"
-            >{title}</span>
+            <span className="block mx-4 font-display text-lg mb-4">
+              {title}
+            </span>
           )}
           <SearchBar />
           <Link
             to="/"
             search={isHome ? undefined : { path: currentPath }}
             className={cx("block px-4 py-3", {
-              "bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb": isHome,
+              "bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb":
+                isHome,
             })}
           >
-            <Tooltip content={"Go to " + (isHome ? "/" : currentPath)} showArrow={false}>
+            <Tooltip
+              content={"Go to " + (isHome ? "/" : currentPath)}
+              showArrow={false}
+            >
               <RiLayoutLine className="size-4 inline mr-1.5 mb-1" />
-              <span className={cx("w-full", { "hover:underline": !isHome })}>Browse</span>
+              <span className={cx("w-full", { "hover:underline": !isHome })}>
+                Browse
+              </span>
             </Tooltip>
           </Link>
-          {(config.editEnabled || (config.customSqlEnabled && !isDashboard)) && (
+          {(config.editEnabled ||
+            (config.customSqlEnabled && !isDashboard)) && (
             <Link
               to="/new"
               search={{ path: currentPath }}
               disabled={isNewPage}
               className={cx("block px-4 py-3", {
                 "hover:underline": !isNewPage,
-                "bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb": isNewPage,
+                "bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb":
+                  isNewPage,
               })}
             >
               {config.editEnabled ? (
@@ -245,7 +262,10 @@ export function MenuProvider ({
             <div className="pt-4 mx-4 border-t border-cb dark:border-db">
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button className="flex items-center gap-2 w-full text-left outline-hidden group">
+                  <button
+                    type="button"
+                    className="flex items-center gap-2 w-full text-left outline-hidden group"
+                  >
                     <span className="text-sm text-ctext2 dark:text-dtext2 overflow-hidden whitespace-nowrap text-ellipsis grow group-hover:text-ctext group-hover:dark:text-dtext">
                       {userName}
                     </span>

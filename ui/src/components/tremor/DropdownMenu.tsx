@@ -1,5 +1,5 @@
 // Tremor Dropdown Menu [v0.0.2]
-import * as React from "react";
+
 import * as DropdownMenuPrimitives from "@radix-ui/react-dropdown-menu";
 import {
   RiArrowRightSLine,
@@ -7,6 +7,7 @@ import {
   RiCheckLine,
   RiRadioButtonFill,
 } from "@remixicon/react";
+import * as React from "react";
 
 import { cx } from "../../lib/utils";
 
@@ -110,8 +111,11 @@ const DropdownMenuContent = React.forwardRef<
   ) => {
     let portalContainer = container;
     if (portalContainer === undefined && typeof document !== "undefined") {
-      const scope = document.querySelector(".shaper-scope") as HTMLElement | null;
-      portalContainer = scope === document.documentElement ? document.body : scope;
+      const scope = document.querySelector(
+        ".shaper-scope",
+      ) as HTMLElement | null;
+      portalContainer =
+        scope === document.documentElement ? document.body : scope;
     }
     return (
       <DropdownMenuPrimitives.Portal container={portalContainer ?? undefined}>
@@ -370,17 +374,17 @@ DropdownMenuIconWrapper.displayName = "DropdownMenuIconWrapper";
 
 export {
   DropdownMenu,
-  DropdownMenuTrigger,
-  DropdownMenuSubMenuTrigger,
-  DropdownMenuSubMenu,
-  DropdownMenuSubMenuContent,
-  DropdownMenuGroup,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuIconWrapper,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
-  DropdownMenuCheckboxItem,
-  DropdownMenuIconWrapper,
-  DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuSubMenu,
+  DropdownMenuSubMenuContent,
+  DropdownMenuSubMenuTrigger,
+  DropdownMenuTrigger,
 };

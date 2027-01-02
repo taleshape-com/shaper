@@ -7,10 +7,6 @@ updates:
       interval: "monthly"
     cooldown:
       default-days: 7
-    # Stay on TypeScript 6.x until typescript-eslint supports TypeScript 7.
-    ignore:
-      - dependency-name: "typescript"
-        versions: [">= 7.0.0"]
     groups:
       npm:
         patterns:

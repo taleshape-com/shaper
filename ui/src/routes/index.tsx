@@ -1,15 +1,46 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import z from "zod";
-import { isRedirect, useRouter } from "@tanstack/react-router";
+import {
+  RiAddFill,
+  RiArrowDownSLine,
+  RiArrowRightSLine,
+  RiArrowUpSLine,
+  RiBarChart2Line,
+  RiCodeSSlashFill,
+  RiDeleteBinLine,
+  RiDraggable,
+  RiFileCodeLine,
+  RiFolderAddLine,
+  RiFolderFill,
+  RiGlobalLine,
+  RiLayoutFill,
+  RiPencilLine,
+  RiUserSharedLine,
+} from "@remixicon/react";
+import type { ErrorComponentProps } from "@tanstack/react-router";
 import {
   createFileRoute,
+  isRedirect,
   Link,
   useNavigate,
+  useRouter,
 } from "@tanstack/react-router";
+import { useCallback, useRef, useState } from "react";
+import z from "zod";
 import { ErrorComponent } from "../components/ErrorComponent";
-import type { ErrorComponentProps } from "@tanstack/react-router";
-import { IApp } from "../lib/types";
+import { MenuTrigger } from "../components/MenuTrigger";
+import { MenuProvider } from "../components/providers/MenuProvider";
+import { RelativeDate } from "../components/RelativeDate";
+import { Button } from "../components/tremor/Button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "../components/tremor/Dialog";
+import { Input } from "../components/tremor/Input";
 import {
   Table,
   TableBody,
@@ -19,50 +50,19 @@ import {
   TableRoot,
   TableRow,
 } from "../components/tremor/Table";
-import {
-  RiAddFill,
-  RiLayoutFill,
-  RiGlobalLine,
-  RiCodeSSlashFill,
-  RiFileCodeLine,
-  RiBarChart2Line,
-  RiUserSharedLine,
-  RiFolderFill,
-  RiArrowRightSLine,
-  RiDeleteBinLine,
-  RiPencilLine,
-  RiArrowDownSLine,
-  RiArrowUpSLine,
-  RiFolderAddLine,
-  RiDraggable,
-} from "@remixicon/react";
-
-import { useQueryApi } from "../hooks/useQueryApi";
-import { MenuProvider } from "../components/providers/MenuProvider";
-import { MenuTrigger } from "../components/MenuTrigger";
-import { Button } from "../components/tremor/Button";
 import { Tooltip } from "../components/tremor/Tooltip";
-import { Input } from "../components/tremor/Input";
-import { useCallback, useRef, useState } from "react";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "../components/tremor/Dialog";
+import { useFolderTouchDrag } from "../hooks/useFolderTouchDrag";
+import { useQueryApi } from "../hooks/useQueryApi";
 import { useToast } from "../hooks/useToast";
-import { RelativeDate } from "../components/RelativeDate";
-import { cx } from "../lib/utils";
-import { getSystemConfig } from "../lib/system";
 import {
-  DropTargetInfo,
+  type DropTargetInfo,
   getFolderTargetPath,
   normalizeFolderPath,
   validateDropTarget,
 } from "../lib/folderDragUtils";
-import { useFolderTouchDrag } from "../hooks/useFolderTouchDrag";
+import { getSystemConfig } from "../lib/system";
+import type { IApp } from "../lib/types";
+import { cx } from "../lib/utils";
 
 type DashboardListResponse = {
   apps: IApp[];
@@ -98,11 +98,11 @@ export const Route = createFileRoute("/")({
   component: Index,
 });
 
-function DashboardErrorComponent ({ error }: ErrorComponentProps) {
+function DashboardErrorComponent({ error }: ErrorComponentProps) {
   return <ErrorComponent error={error} />;
 }
 
-function Index () {
+function Index() {
   const data = Route.useLoaderData();
   const { sort, order, path = "/" } = Route.useSearch();
   const navigate = useNavigate({ from: "/" });
@@ -421,8 +421,10 @@ function Index () {
     dragTable.style.top = "-9999px";
     dragTable.style.left = "-9999px";
     dragTable.style.width = originalTable.offsetWidth + "px";
-    dragTable.style.backgroundColor = "var(--shaper-background-color-secondary)";
-    dragTable.style.border = "1px solid var(--shaper-background-color-alternate)";
+    dragTable.style.backgroundColor =
+      "var(--shaper-background-color-secondary)";
+    dragTable.style.border =
+      "1px solid var(--shaper-background-color-alternate)";
     dragTable.style.borderRadius = "4px";
     dragTable.style.opacity = "0.9";
     dragTable.style.transform = "rotate(1deg)";
@@ -500,10 +502,7 @@ function Index () {
   };
 
   const handleDragLeave = (e: React.DragEvent, targetPath: string) => {
-    if (
-      e.relatedTarget &&
-      e.currentTarget.contains(e.relatedTarget as Node)
-    ) {
+    if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) {
       return;
     }
     setDragOverTarget((prev) => (prev === targetPath ? null : prev));
@@ -565,12 +564,17 @@ function Index () {
                           dragOverTarget === breadcrumb.path,
                         "bg-cbga dark:bg-dbga":
                           draggedItem != null &&
-                          normalizeFolderPath(draggedItem.path) !== breadcrumb.path,
+                          normalizeFolderPath(draggedItem.path) !==
+                            breadcrumb.path,
                       },
                     )}
-                    onDragOver={(e) => editEnabled && handleDragOver(e, breadcrumb.path)}
+                    onDragOver={(e) =>
+                      editEnabled && handleDragOver(e, breadcrumb.path)
+                    }
                     onDragLeave={(e) => handleDragLeave(e, breadcrumb.path)}
-                    onDrop={(e) => editEnabled && handleDrop(e, breadcrumb.path)}
+                    onDrop={(e) =>
+                      editEnabled && handleDrop(e, breadcrumb.path)
+                    }
                     data-drop-target="true"
                     data-target-path={breadcrumb.path}
                   >
@@ -607,7 +611,9 @@ function Index () {
               />
               <p className="mt-2 mb-3 font-medium text-ctext dark:text-dtext">
                 {editEnabled
-                  ? getSystemConfig().tasksEnabled ? "Create a dashboard or task" : "Create a dashboard"
+                  ? getSystemConfig().tasksEnabled
+                    ? "Create a dashboard or task"
+                    : "Create a dashboard"
                   : "System is set to read-only. Create a first dashboard or task as file, deploy them and they will show up here."}
               </p>
               {editEnabled ? (
@@ -620,16 +626,18 @@ function Index () {
                     New
                   </Button>
                 </Link>
-              ) : getSystemConfig().customSqlEnabled && (
-                <Link to="/new" search={{ path }}>
-                  <Button variant="secondary">
-                    <RiCodeSSlashFill
-                      className="-ml-1 mr-1.5 size-4 shrink-0"
-                      aria-hidden={true}
-                    />
-                    Test SQL
-                  </Button>
-                </Link>
+              ) : (
+                getSystemConfig().customSqlEnabled && (
+                  <Link to="/new" search={{ path }}>
+                    <Button variant="secondary">
+                      <RiCodeSSlashFill
+                        className="-ml-1 mr-1.5 size-4 shrink-0"
+                        aria-hidden={true}
+                      />
+                      Test SQL
+                    </Button>
+                  </Link>
+                )
               )}
             </div>
           ) : (
@@ -674,39 +682,41 @@ function Index () {
                     return (
                       <TableRow
                         key={app.id}
-                        className={cx(
-                          "group",
-                          {
-                            "[-webkit-touch-callout:none] select-none": editEnabled,
-                            "opacity-50": draggedItem?.id === app.id,
-                            "outline-2 outline-dashed outline-cprimary dark:outline-dprimary -outline-offset-2":
-                              app.type === "_folder" &&
-                              folderTargetPath === dragOverTarget,
-                            "bg-cbga dark:bg-dbga [tbody_&]:odd:bg-cbga [tbody_&]:odd:dark:bg-dbga":
-                              draggedItem != null &&
-                              app.type === "_folder" &&
-                              draggedItem.id !== app.id,
-                          },
-                        )}
+                        className={cx("group", {
+                          "[-webkit-touch-callout:none] select-none":
+                            editEnabled,
+                          "opacity-50": draggedItem?.id === app.id,
+                          "outline-2 outline-dashed outline-cprimary dark:outline-dprimary -outline-offset-2":
+                            app.type === "_folder" &&
+                            folderTargetPath === dragOverTarget,
+                          "bg-cbga dark:bg-dbga [tbody_&]:odd:bg-cbga [tbody_&]:odd:dark:bg-dbga":
+                            draggedItem != null &&
+                            app.type === "_folder" &&
+                            draggedItem.id !== app.id,
+                        })}
                         draggable={editEnabled}
-                        onDragStart={(e) => editEnabled && handleDragStart(e, app)}
+                        onDragStart={(e) =>
+                          editEnabled && handleDragStart(e, app)
+                        }
                         onDragEnd={handleDragEnd}
-                        onTouchStart={(e) => editEnabled && handleRowTouchStart(e, app)}
+                        onTouchStart={(e) =>
+                          editEnabled && handleRowTouchStart(e, app)
+                        }
                         {...(app.type === "_folder"
                           ? {
-                            onDragOver: (e: React.DragEvent) =>
-                              editEnabled &&
-                              handleDragOver(e, folderTargetPath, app),
-                            onDragLeave: (e: React.DragEvent) =>
-                              handleDragLeave(e, folderTargetPath),
-                            onDrop: (e: React.DragEvent) =>
-                              editEnabled &&
-                              handleDrop(e, folderTargetPath, app),
-                            "data-drop-target": "true",
-                            "data-target-path": folderTargetPath,
-                            "data-target-id": app.id,
-                            "data-target-type": app.type,
-                          }
+                              onDragOver: (e: React.DragEvent) =>
+                                editEnabled &&
+                                handleDragOver(e, folderTargetPath, app),
+                              onDragLeave: (e: React.DragEvent) =>
+                                handleDragLeave(e, folderTargetPath),
+                              onDrop: (e: React.DragEvent) =>
+                                editEnabled &&
+                                handleDrop(e, folderTargetPath, app),
+                              "data-drop-target": "true",
+                              "data-target-path": folderTargetPath,
+                              "data-target-id": app.id,
+                              "data-target-type": app.type,
+                            }
                           : {})}
                       >
                         {editEnabled && (
@@ -714,7 +724,9 @@ function Index () {
                             <span
                               data-drag-handle="true"
                               aria-hidden={true}
-                              onTouchStart={(e) => handleHandleTouchStart(e, app)}
+                              onTouchStart={(e) =>
+                                handleHandleTouchStart(e, app)
+                              }
                               className="flex items-center justify-center py-4 px-2.5 cursor-grab active:cursor-grabbing touch-none select-none text-ctext2/60 dark:text-dtext2/60 hover:text-ctext dark:hover:text-dtext"
                             >
                               <RiDraggable
@@ -814,17 +826,17 @@ function Index () {
                                       Task Error
                                     </span>
                                   </RuntimeTooltip>
+                                ) : app.taskInfo.nextRunType === "init" ? (
+                                  <RuntimeTooltip
+                                    lastRunAt={app.taskInfo.lastRunAt}
+                                    nextRunType={app.taskInfo.nextRunType}
+                                  >
+                                    <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
+                                      Init Task
+                                    </span>
+                                  </RuntimeTooltip>
                                 ) : (
-                                  app.taskInfo.nextRunType === "init" ? (
-                                    <RuntimeTooltip
-                                      lastRunAt={app.taskInfo.lastRunAt}
-                                      nextRunType={app.taskInfo.nextRunType}
-                                    >
-                                      <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
-                                        Init Task
-                                      </span>
-                                    </RuntimeTooltip>
-                                  ) : app.taskInfo.nextRunAt != null && (
+                                  app.taskInfo.nextRunAt != null && (
                                     <RuntimeTooltip
                                       lastRunAt={app.taskInfo.lastRunAt}
                                     >
@@ -832,7 +844,9 @@ function Index () {
                                         Next Run:{" "}
                                         <RelativeDate
                                           refresh
-                                          date={new Date(app.taskInfo.nextRunAt)}
+                                          date={
+                                            new Date(app.taskInfo.nextRunAt)
+                                          }
                                         />
                                       </span>
                                     </RuntimeTooltip>
@@ -870,7 +884,9 @@ function Index () {
                             >
                               <Tooltip
                                 showArrow={false}
-                                content={new Date(app.createdAt).toLocaleString()}
+                                content={new Date(
+                                  app.createdAt,
+                                ).toLocaleString()}
                               >
                                 {new Date(app.createdAt).toLocaleDateString()}
                               </Tooltip>
@@ -888,7 +904,9 @@ function Index () {
                             >
                               <Tooltip
                                 showArrow={false}
-                                content={new Date(app.createdAt).toLocaleString()}
+                                content={new Date(
+                                  app.createdAt,
+                                ).toLocaleString()}
                               >
                                 {new Date(app.createdAt).toLocaleDateString()}
                               </Tooltip>
@@ -905,7 +923,9 @@ function Index () {
                             >
                               <Tooltip
                                 showArrow={false}
-                                content={new Date(app.updatedAt).toLocaleString()}
+                                content={new Date(
+                                  app.updatedAt,
+                                ).toLocaleString()}
                               >
                                 {new Date(app.updatedAt).toLocaleDateString()}
                               </Tooltip>
@@ -923,7 +943,9 @@ function Index () {
                             >
                               <Tooltip
                                 showArrow={false}
-                                content={new Date(app.updatedAt).toLocaleString()}
+                                content={new Date(
+                                  app.updatedAt,
+                                ).toLocaleString()}
                               >
                                 {new Date(app.updatedAt).toLocaleDateString()}
                               </Tooltip>
@@ -936,6 +958,7 @@ function Index () {
                               <>
                                 {app.type === "_folder" ? (
                                   <button
+                                    type="button"
                                     onClick={() => {
                                       setRenameDialog(app);
                                       setRenameName(app.name);
@@ -964,6 +987,7 @@ function Index () {
                                   </Link>
                                 )}
                                 <button
+                                  type="button"
                                   onClick={() => {
                                     setDeleteDialog(app);
                                   }}
@@ -976,19 +1000,22 @@ function Index () {
                                   </Tooltip>
                                 </button>
                               </>
-                            ) : getSystemConfig().customSqlEnabled && app.type === "dashboard" && (
-                              <Link
-                                to="/dashboards/$id/edit"
-                                params={{ id: app.id }}
-                                className={cx(
-                                  "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
-                                  "hover:underline transition-colors duration-200",
-                                )}
-                              >
-                                <Tooltip showArrow={false} content="View SQL">
-                                  <RiFileCodeLine className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
-                                </Tooltip>
-                              </Link>
+                            ) : (
+                              getSystemConfig().customSqlEnabled &&
+                              app.type === "dashboard" && (
+                                <Link
+                                  to="/dashboards/$id/edit"
+                                  params={{ id: app.id }}
+                                  className={cx(
+                                    "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
+                                    "hover:underline transition-colors duration-200",
+                                  )}
+                                >
+                                  <Tooltip showArrow={false} content="View SQL">
+                                    <RiFileCodeLine className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
+                                  </Tooltip>
+                                </Link>
+                              )
                             )}
                           </div>
                         </TableCell>
@@ -1038,10 +1065,10 @@ function Index () {
             <DialogDescription>
               {deleteDialog &&
                 (deleteDialog.type === "dashboard"
-                  ? "Are you sure you want to delete the dashboard \"%%\"?"
+                  ? 'Are you sure you want to delete the dashboard "%%"?'
                   : deleteDialog.type === "_folder"
-                    ? "Are you sure you want to delete the folder \"%%\" and all its contents?"
-                    : "Are you sure you want to delete the task \"%%\"?"
+                    ? 'Are you sure you want to delete the folder "%%" and all its contents?'
+                    : 'Are you sure you want to delete the task "%%"?'
                 ).replace("%%", deleteDialog.name)}
             </DialogDescription>
           </DialogHeader>
@@ -1122,7 +1149,7 @@ function Index () {
   );
 }
 
-function RuntimeTooltip ({
+function RuntimeTooltip({
   lastRunAt,
   nextRunAt,
   nextRunType,
@@ -1133,7 +1160,9 @@ function RuntimeTooltip ({
   nextRunType?: string;
   children?: React.ReactNode;
 }) {
-  if (lastRunAt == null && nextRunAt == null && nextRunType !== "init") { return children; }
+  if (lastRunAt == null && nextRunAt == null && nextRunType !== "init") {
+    return children;
+  }
   const tooltipContent = (
     <>
       {lastRunAt != null && (

@@ -10,18 +10,18 @@ const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_BASE_DELAY_MS = 1000;
 const DEFAULT_RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
 
-function isRetryable (status: number, retryableStatuses: number[]) {
+function isRetryable(status: number, retryableStatuses: number[]) {
   return retryableStatuses.includes(status);
 }
 
-function getDelay (attempt: number, baseDelayMs: number) {
+function getDelay(attempt: number, baseDelayMs: number) {
   // Exponential backoff with jitter: base * 2^attempt * (0.5..1.0)
-  const exponential = baseDelayMs * Math.pow(2, attempt);
+  const exponential = baseDelayMs * 2 ** attempt;
   const jitter = 0.5 + Math.random() * 0.5;
   return exponential * jitter;
 }
 
-function sleep (ms: number, signal?: AbortSignal) {
+function sleep(ms: number, signal?: AbortSignal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
@@ -40,22 +40,31 @@ function sleep (ms: number, signal?: AbortSignal) {
 }
 
 // Wrapper around fetch that retries on failure with exponential backoff
-export async function fetchWithRetry (
+export async function fetchWithRetry(
   input: RequestInfo | URL,
   init?: RequestInit,
   retryOptions?: RetryOptions,
 ) {
   const maxRetries = retryOptions?.maxRetries ?? DEFAULT_MAX_RETRIES;
   const baseDelayMs = retryOptions?.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
-  const retryableStatuses = retryOptions?.retryableStatuses ?? DEFAULT_RETRYABLE_STATUSES;
+  const retryableStatuses =
+    retryOptions?.retryableStatuses ?? DEFAULT_RETRYABLE_STATUSES;
 
-  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  const url =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url;
 
   for (let attempt = 0; ; attempt++) {
     try {
       const response = await fetch(input, init);
 
-      if (attempt < maxRetries && isRetryable(response.status, retryableStatuses)) {
+      if (
+        attempt < maxRetries &&
+        isRetryable(response.status, retryableStatuses)
+      ) {
         console.warn(
           `Attempt ${attempt + 1}/${maxRetries + 1} failed with status ${response.status} for ${url}. Retrying...`,
         );

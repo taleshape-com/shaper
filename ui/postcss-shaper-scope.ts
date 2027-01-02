@@ -4,17 +4,27 @@ import type { AtRule, ChildNode, Node, Plugin, Rule } from "postcss";
 
 const SCOPE_CLASS = ".shaper-scope";
 const SCOPE_CLASS_REGEX = /\.shaper-scope(?![a-zA-Z0-9_-])/;
-const UNWRAP_LAYER_ORDER = ["theme", "base", "components", "utilities"] as const;
+const UNWRAP_LAYER_ORDER = [
+  "theme",
+  "base",
+  "components",
+  "utilities",
+] as const;
 type UnwrapLayer = (typeof UNWRAP_LAYER_ORDER)[number];
 
-function isUnwrapLayer (name: string): name is UnwrapLayer {
+function isUnwrapLayer(name: string): name is UnwrapLayer {
   return (UNWRAP_LAYER_ORDER as readonly string[]).includes(name);
 }
 
-function getEnclosingLayer (node: Node): string | undefined {
+function getEnclosingLayer(node: Node): string | undefined {
   let parent: Node | undefined = node.parent;
   while (parent) {
-    if (parent.type === "atrule" && "name" in parent && parent.name === "layer" && "params" in parent) {
+    if (
+      parent.type === "atrule" &&
+      "name" in parent &&
+      parent.name === "layer" &&
+      "params" in parent
+    ) {
       return String(parent.params).trim();
     }
     parent = parent.parent;
@@ -22,7 +32,7 @@ function getEnclosingLayer (node: Node): string | undefined {
   return undefined;
 }
 
-function hasRuleAncestor (rule: Rule): boolean {
+function hasRuleAncestor(rule: Rule): boolean {
   let parent: Node | undefined = rule.parent;
   while (parent) {
     if (parent.type === "rule") {
@@ -33,10 +43,15 @@ function hasRuleAncestor (rule: Rule): boolean {
   return false;
 }
 
-function isInsideKeyframes (rule: Rule): boolean {
+function isInsideKeyframes(rule: Rule): boolean {
   let parent: Node | undefined = rule.parent;
   while (parent) {
-    if (parent.type === "atrule" && "name" in parent && typeof parent.name === "string" && parent.name.endsWith("keyframes")) {
+    if (
+      parent.type === "atrule" &&
+      "name" in parent &&
+      typeof parent.name === "string" &&
+      parent.name.endsWith("keyframes")
+    ) {
       return true;
     }
     parent = parent.parent;
@@ -60,10 +75,10 @@ function isInsideKeyframes (rule: Rule): boolean {
  *   host-page CSS (e.g. Tailwind v3 preflight or global element resets) cannot beat
  *   Shaper's scoped utilities via CSS cascade layer precedence.
  */
-export function postcssShaperScope (): Plugin {
+export function postcssShaperScope(): Plugin {
   return {
     postcssPlugin: "postcss-shaper-scope",
-    Rule (rule) {
+    Rule(rule) {
       if (isInsideKeyframes(rule)) return;
 
       // Only transform top-level rules; nested rules (e.g. `&:hover`, `& > *`)
@@ -93,7 +108,7 @@ export function postcssShaperScope (): Plugin {
         });
       }
     },
-    OnceExit (root) {
+    OnceExit(root) {
       const buckets: Record<UnwrapLayer, ChildNode[]> = {
         theme: [],
         base: [],
@@ -110,7 +125,10 @@ export function postcssShaperScope (): Plugin {
 
         // Bare layer order statement like `@layer theme, base, components, utilities;`
         if (!node.nodes) {
-          const names = params.split(",").map((s) => s.trim()).filter(Boolean);
+          const names = params
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
           if (names.length > 0 && names.every(isUnwrapLayer)) {
             if (!anchor) anchor = node;
             toRemove.push(node);

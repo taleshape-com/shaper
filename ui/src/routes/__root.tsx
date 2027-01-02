@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { createRootRouteWithContext, Link, Outlet } from "@tanstack/react-router";
-import { IAuthContext } from "../lib/auth";
-import { QueryApiFunc } from "../hooks/useQueryApi";
-import { Toaster } from "../components/tremor/Toaster";
+import {
+  createRootRouteWithContext,
+  Link,
+  Outlet,
+} from "@tanstack/react-router";
 import { DarkModeProvider } from "../components/providers/DarkModeProvider";
+import { Toaster } from "../components/tremor/Toaster";
+import type { QueryApiFunc } from "../hooks/useQueryApi";
+import type { IAuthContext } from "../lib/auth";
 
 //const TanStackRouterDevtools =
 //process.env.NODE_ENV === "production"
@@ -19,8 +23,8 @@ import { DarkModeProvider } from "../components/providers/DarkModeProvider";
 //);
 
 interface RouterContext {
-  auth: IAuthContext
-  queryApi: QueryApiFunc
+  auth: IAuthContext;
+  queryApi: QueryApiFunc;
 }
 
 export const Route = createRootRouteWithContext<RouterContext>()({

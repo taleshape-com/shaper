@@ -9,7 +9,7 @@ import editorWorker from "monaco-editor/editor/editor.worker?worker";
 
 // Initialize Monaco Editor from source files instead of CDN
 self.MonacoEnvironment = {
-  getWorker () {
+  getWorker() {
     return new editorWorker();
   },
 };

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { Column } from "../../lib/types";
 import { formatValue, toCssId } from "../../lib/render";
+import type { Column } from "../../lib/types";
+import { cx } from "../../lib/utils";
+import { Label } from "../tremor/Label";
 import {
   Select,
   SelectContent,
@@ -9,8 +11,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../tremor/Select";
-import { Label } from "../tremor/Label";
-import { cx } from "../../lib/utils";
 
 const EMPTY = "<<EMPTY>>";
 
@@ -25,7 +25,7 @@ type DropdownProps = {
   className?: string;
 };
 
-function DashboardDropdown ({
+function DashboardDropdown({
   label,
   data,
   headers,
@@ -39,10 +39,16 @@ function DashboardDropdown ({
   const labelIndex = headers.findIndex((header) => header.tag === "label");
   const varName = headers[valueIndex].name;
   const varField = (vars ?? {})[varName];
-  const selectedValue = (Array.isArray(varField) ? varField[0] : varField) ?? defaultValue;
+  const selectedValue =
+    (Array.isArray(varField) ? varField[0] : varField) ?? defaultValue;
 
   return (
-    <div className={cx("shaper-dropdown flex items-center print:hidden", className)}>
+    <div
+      className={cx(
+        "shaper-dropdown flex items-center print:hidden",
+        className,
+      )}
+    >
       {label && (
         <Label htmlFor={label} className="ml-3 pr-1 shrink-0">
           {label}:
@@ -56,10 +62,21 @@ function DashboardDropdown ({
             }
             onChange({ ...vars, [varName]: value });
           }}
-          value={selectedValue !== undefined && data.some((row) => formatValue(row[valueIndex], headers[valueIndex].type).toString() === selectedValue) ? (selectedValue || EMPTY) : formatValue(
-            data[0][valueIndex],
-            headers[valueIndex].type,
-          ).toString() || EMPTY}
+          value={
+            selectedValue !== undefined &&
+            data.some(
+              (row) =>
+                formatValue(
+                  row[valueIndex],
+                  headers[valueIndex].type,
+                ).toString() === selectedValue,
+            )
+              ? selectedValue || EMPTY
+              : formatValue(
+                  data[0][valueIndex],
+                  headers[valueIndex].type,
+                ).toString() || EMPTY
+          }
         >
           <SelectTrigger
             id={toCssId(`${idPrefix}${varName}`)}
@@ -71,10 +88,12 @@ function DashboardDropdown ({
             {data.map((row) => (
               <SelectItem
                 key={formatValue(row[valueIndex], headers[valueIndex].type)}
-                value={formatValue(
-                  row[valueIndex],
-                  headers[valueIndex].type,
-                ).toString() || EMPTY}
+                value={
+                  formatValue(
+                    row[valueIndex],
+                    headers[valueIndex].type,
+                  ).toString() || EMPTY
+                }
               >
                 {row[labelIndex !== -1 ? labelIndex : valueIndex]}
               </SelectItem>

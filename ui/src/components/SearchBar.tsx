@@ -1,17 +1,18 @@
-import React, { useState, useRef, useEffect, useContext, useMemo } from "react";
-import { Link, useNavigate, useLocation } from "@tanstack/react-router";
 import {
-  RiTimeLine,
-  RiSearchLine,
   RiBarChart2Line,
   RiCodeSSlashFill,
   RiFolderFill,
+  RiSearchLine,
+  RiTimeLine,
 } from "@remixicon/react";
-import { useRecentApps, type RecentApp } from "../hooks/useRecentApps";
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
+import type React from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { MenuContext } from "../contexts/MenuContext";
+import { useQueryApi } from "../hooks/useQueryApi";
+import { type RecentApp, useRecentApps } from "../hooks/useRecentApps";
 import { cx, focusInput, isMac } from "../lib/utils";
 import { Tooltip } from "./tremor/Tooltip";
-import { useQueryApi } from "../hooks/useQueryApi";
 
 interface App {
   id: string;
@@ -20,7 +21,7 @@ interface App {
   type: string;
 }
 
-export function SearchBar () {
+export function SearchBar() {
   const [query, setQuery] = useState("");
   const [isActive, setIsActive] = useState(false);
   const [searchResults, setSearchResults] = useState<App[]>([]);
@@ -36,7 +37,9 @@ export function SearchBar () {
   const queryApi = useQueryApi();
 
   // Extract current app ID from URL
-  const currentAppId = location.pathname.match(/\/(dashboards_?|tasks)\/([^/]+)/)?.[2];
+  const currentAppId = location.pathname.match(
+    /\/(dashboards_?|tasks)\/([^/]+)/,
+  )?.[2];
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -62,7 +65,6 @@ export function SearchBar () {
 
   useEffect(() => {
     if (!query) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setSearchResults([]);
       setIsLoading(false);
       setShowEmptyState(false);
@@ -125,7 +127,12 @@ export function SearchBar () {
     };
   }, []);
 
-  const handleAppClick = (appId: string, appType: string, appPath?: string, appName?: string) => {
+  const handleAppClick = (
+    appId: string,
+    appType: string,
+    appPath?: string,
+    appName?: string,
+  ) => {
     if (appType === "_folder") {
       const folderPath = `${appPath}${appName}/`;
       navigate({ to: "/", search: { path: folderPath } });
@@ -152,8 +159,10 @@ export function SearchBar () {
   );
   const showRecent = !query && recentApps.length > 0;
   const showResults = query && searchResults.length > 0;
-  const showEmpty = query && !isLoading && searchResults.length === 0 && showEmptyState;
-  const showDropdown = isActive && (showRecent || showResults || showEmpty || isLoading);
+  const showEmpty =
+    query && !isLoading && searchResults.length === 0 && showEmptyState;
+  const showDropdown =
+    isActive && (showRecent || showResults || showEmpty || isLoading);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     const allItems = query ? searchResults : recentApps;
@@ -191,7 +200,6 @@ export function SearchBar () {
   // Keep selectedIndex in sync with the first item when items change
   useEffect(() => {
     if (!isActive) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setSelectedIndex(-1);
       return;
     }
@@ -202,7 +210,9 @@ export function SearchBar () {
   // Scroll selected item into view if dropdown overflows
   useEffect(() => {
     if (selectedIndex >= 0 && dropdownRef.current) {
-      const selectedEl = dropdownRef.current.querySelector("[data-selected='true']");
+      const selectedEl = dropdownRef.current.querySelector(
+        "[data-selected='true']",
+      );
       if (selectedEl) {
         selectedEl.scrollIntoView({ block: "nearest" });
       }
@@ -213,6 +223,7 @@ export function SearchBar () {
     const shortcut = isMac() ? "⌘K" : "Ctrl+K";
     return (
       <button
+        type="button"
         onClick={() => {
           setIsActive(true);
           setTimeout(() => inputRef.current?.focus(), 0);
@@ -254,7 +265,10 @@ export function SearchBar () {
             "text-gray-400 dark:text-gray-600",
           )}
         >
-          <RiSearchLine className="size-[1.125rem] shrink-0" aria-hidden="true" />
+          <RiSearchLine
+            className="size-[1.125rem] shrink-0"
+            aria-hidden="true"
+          />
         </div>
       </div>
 
@@ -301,7 +315,8 @@ export function SearchBar () {
                   "text-ctext dark:text-dtext",
                   {
                     "bg-gray-100 dark:bg-gray-800": selectedIndex === index,
-                    "hover:bg-gray-100 dark:hover:bg-gray-800": selectedIndex !== index,
+                    "hover:bg-gray-100 dark:hover:bg-gray-800":
+                      selectedIndex !== index,
                   },
                 );
 
@@ -323,7 +338,11 @@ export function SearchBar () {
                 return (
                   <Link
                     key={app.id}
-                    to={(appType === "task" ? `/tasks/${app.id}` : `/dashboards/${app.id}`) as any}
+                    to={
+                      (appType === "task"
+                        ? `/tasks/${app.id}`
+                        : `/dashboards/${app.id}`) as any
+                    }
                     onClick={handleLinkClick}
                     data-selected={selectedIndex === index}
                     className={itemClassName}
@@ -372,7 +391,8 @@ export function SearchBar () {
                   "text-ctext dark:text-dtext",
                   {
                     "bg-gray-100 dark:bg-gray-800": selectedIndex === index,
-                    "hover:bg-gray-100 dark:hover:bg-gray-800": selectedIndex !== index,
+                    "hover:bg-gray-100 dark:hover:bg-gray-800":
+                      selectedIndex !== index,
                   },
                 );
 
@@ -394,7 +414,11 @@ export function SearchBar () {
                 return (
                   <Link
                     key={app.id}
-                    to={(app.type === "task" ? `/tasks/${app.id}` : `/dashboards/${app.id}`) as any}
+                    to={
+                      (app.type === "task"
+                        ? `/tasks/${app.id}`
+                        : `/dashboards/${app.id}`) as any
+                    }
                     onClick={handleLinkClick}
                     data-selected={selectedIndex === index}
                     className={itemClassName}

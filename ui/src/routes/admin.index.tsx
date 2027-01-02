@@ -1,27 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import z from "zod";
+import {
+  RiGroupLine,
+  RiSortAsc,
+  RiSortDesc,
+  RiUserAddFill,
+  RiUserAddLine,
+} from "@remixicon/react";
 import {
   createFileRoute,
   isRedirect,
-  useNavigate,
   redirect,
+  useNavigate,
+  useRouter,
 } from "@tanstack/react-router";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeaderCell,
-  TableRoot,
-  TableRow,
-} from "../components/tremor/Table";
-import { RiGroupLine, RiSortAsc, RiSortDesc, RiUserAddFill, RiUserAddLine } from "@remixicon/react";
 import { useEffect, useState } from "react";
+import z from "zod";
 import { Button } from "../components/tremor/Button";
-import { useToast } from "../hooks/useToast";
-import { useRouter } from "@tanstack/react-router";
-import { useQueryApi } from "../hooks/useQueryApi";
 import { Callout } from "../components/tremor/Callout";
 import {
   Dialog,
@@ -35,9 +30,20 @@ import {
 } from "../components/tremor/Dialog";
 import { Input } from "../components/tremor/Input";
 import { Label } from "../components/tremor/Label";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRoot,
+  TableRow,
+} from "../components/tremor/Table";
 import { Tooltip } from "../components/tremor/Tooltip";
-import { getSystemConfig, fetchSystemConfig } from "../lib/system";
+import { useQueryApi } from "../hooks/useQueryApi";
+import { useToast } from "../hooks/useToast";
 import { useAuth } from "../lib/auth";
+import { fetchSystemConfig, getSystemConfig } from "../lib/system";
 
 interface IUser {
   id: string;
@@ -64,13 +70,16 @@ type UserListResponse = {
 };
 
 interface InviteState {
-  isExpired: boolean
-  expiresIn?: string
+  isExpired: boolean;
+  expiresIn?: string;
 }
 
-function getInviteState (createdAt: string, validTimeInSeconds: number): InviteState {
+function getInviteState(
+  createdAt: string,
+  validTimeInSeconds: number,
+): InviteState {
   const createdTime = new Date(createdAt).getTime();
-  const expirationTime = createdTime + (validTimeInSeconds * 1000);
+  const expirationTime = createdTime + validTimeInSeconds * 1000;
   const now = Date.now();
   const isExpired = now > expirationTime;
 
@@ -80,13 +89,16 @@ function getInviteState (createdAt: string, validTimeInSeconds: number): InviteS
 
   const timeLeft = expirationTime - now;
   const days = Math.floor(timeLeft / (1000 * 60 * 60 * 24));
-  const hours = Math.floor((timeLeft % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+  const hours = Math.floor(
+    (timeLeft % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60),
+  );
 
-  const expiresIn = days > 0
-    ? ("Expires in %% days").replace("%%", days.toString())
-    : hours > 0
-      ? ("Expires in %% hours").replace("%%", hours.toString())
-      : "Expires soon";
+  const expiresIn =
+    days > 0
+      ? "Expires in %% days".replace("%%", days.toString())
+      : hours > 0
+        ? "Expires in %% hours".replace("%%", hours.toString())
+        : "Expires soon";
 
   return { isExpired: false, expiresIn };
 }
@@ -107,7 +119,11 @@ export const Route = createFileRoute("/admin/")({
     const config = getSystemConfig();
     if (config.ssoLoginUrl) {
       throw redirect({
-        to: config.apiKeysEnabled ? "/admin/keys" : !config.jwtSecretStatic ? "/admin/security" : "/",
+        to: config.apiKeysEnabled
+          ? "/admin/keys"
+          : !config.jwtSecretStatic
+            ? "/admin/security"
+            : "/",
       });
     }
     return queryApi(
@@ -123,7 +139,7 @@ const getInviteLink = (code: string) => {
   return `${baseUrl}${basePath}signup?code=${code}`;
 };
 
-function UsersManagement () {
+function UsersManagement() {
   const auth = useAuth();
   const router = useRouter();
   const data = Route.useLoaderData();
@@ -135,9 +151,13 @@ function UsersManagement () {
     email: string;
   } | null>(null);
   const [deleteUserDialog, setDeleteUserDialog] = useState<IUser | null>(null);
-  const [deleteUserApiKeys, setDeleteUserApiKeys] = useState<APIKeySummary[]>([]);
+  const [deleteUserApiKeys, setDeleteUserApiKeys] = useState<APIKeySummary[]>(
+    [],
+  );
   const [revokeUserApiKeys, setRevokeUserApiKeys] = useState(true);
-  const [deleteInviteDialog, setDeleteInviteDialog] = useState<IInvite | null>(null);
+  const [deleteInviteDialog, setDeleteInviteDialog] = useState<IInvite | null>(
+    null,
+  );
   const { toast } = useToast();
   const queryApi = useQueryApi();
 
@@ -156,7 +176,9 @@ function UsersManagement () {
     (queryApi("keys") as Promise<{ keys: APIKeySummary[] }>)
       .then((res) => {
         if (cancelled || !res?.keys) return;
-        setDeleteUserApiKeys(res.keys.filter((k) => k.createdBy === targetActor));
+        setDeleteUserApiKeys(
+          res.keys.filter((k) => k.createdBy === targetActor),
+        );
       })
       .catch(() => {
         // Non-critical: fall back to default revocation behavior
@@ -240,9 +262,7 @@ function UsersManagement () {
       toast({
         title: "Error",
         description:
-          error instanceof Error
-            ? error.message
-            : "An error occurred",
+          error instanceof Error ? error.message : "An error occurred",
         variant: "error",
       });
     }
@@ -267,7 +287,8 @@ function UsersManagement () {
         <div className="mb-6">
           <Callout title="Setup Authentication" className="max-w-xl">
             <p className="mb-4">
-              Create a first user account to enable authentication and secure the system
+              Create a first user account to enable authentication and secure
+              the system
             </p>
             <Dialog>
               <DialogTrigger asChild>
@@ -373,9 +394,7 @@ function UsersManagement () {
                   </div>
 
                   <div className="space-y-2">
-                    <Label htmlFor="confirmPassword">
-                      Confirm Password
-                    </Label>
+                    <Label htmlFor="confirmPassword">Confirm Password</Label>
                     <Input
                       id="confirmPassword"
                       name="confirmPassword"
@@ -411,24 +430,19 @@ function UsersManagement () {
           <DialogContent className="sm:max-w-lg">
             <DialogHeader>
               <DialogTitle>
-                {inviteCode
-                  ? "Invite Link"
-                  : (
-                    <span>
-                      <RiUserAddFill
-                        className="size-4 inline mr-1 -mt-1" />
-                      Invite User
-                    </span>
-                  )}
+                {inviteCode ? (
+                  "Invite Link"
+                ) : (
+                  <span>
+                    <RiUserAddFill className="size-4 inline mr-1 -mt-1" />
+                    Invite User
+                  </span>
+                )}
               </DialogTitle>
               <DialogDescription>
                 {inviteCode
-                  ? ("Share this link with %%").replace(
-                    "%%",
-                    inviteCode.email,
-                  )
-                  : "Enter the email address of the user you want to invite"
-                }
+                  ? "Share this link with %%".replace("%%", inviteCode.email)
+                  : "Enter the email address of the user you want to invite"}
               </DialogDescription>
             </DialogHeader>
 
@@ -455,7 +469,8 @@ function UsersManagement () {
                 </div>
 
                 <p className="text-sm text-cerr dark:text-derr">
-                  Make sure to copy this link now. You won't be able to see it again!
+                  Make sure to copy this link now. You won't be able to see it
+                  again!
                 </p>
 
                 <DialogFooter>
@@ -501,15 +516,19 @@ function UsersManagement () {
         </Dialog>
       )}
 
-      <Dialog open={deleteUserDialog !== null} onOpenChange={(open) => !open && setDeleteUserDialog(null)}>
+      <Dialog
+        open={deleteUserDialog !== null}
+        onOpenChange={(open) => !open && setDeleteUserDialog(null)}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Confirm Deletion</DialogTitle>
             <DialogDescription>
-              {deleteUserDialog && ("Are you sure you want to delete the user %%? This will also revoke their active sessions.").replace(
-                "%%",
-                deleteUserDialog.email,
-              )}
+              {deleteUserDialog &&
+                "Are you sure you want to delete the user %%? This will also revoke their active sessions.".replace(
+                  "%%",
+                  deleteUserDialog.email,
+                )}
             </DialogDescription>
           </DialogHeader>
           {deleteUserApiKeys.length > 0 && (
@@ -537,7 +556,10 @@ function UsersManagement () {
             </div>
           )}
           <DialogFooter>
-            <Button onClick={() => setDeleteUserDialog(null)} variant="secondary">
+            <Button
+              onClick={() => setDeleteUserDialog(null)}
+              variant="secondary"
+            >
               Cancel
             </Button>
             <Button
@@ -555,19 +577,26 @@ function UsersManagement () {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={deleteInviteDialog !== null} onOpenChange={(open) => !open && setDeleteInviteDialog(null)}>
+      <Dialog
+        open={deleteInviteDialog !== null}
+        onOpenChange={(open) => !open && setDeleteInviteDialog(null)}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Confirm Deletion</DialogTitle>
             <DialogDescription>
-              {deleteInviteDialog && ("Are you sure you want to delete the invite for %%?").replace(
-                "%%",
-                deleteInviteDialog.email,
-              )}
+              {deleteInviteDialog &&
+                "Are you sure you want to delete the invite for %%?".replace(
+                  "%%",
+                  deleteInviteDialog.email,
+                )}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button onClick={() => setDeleteInviteDialog(null)} variant="secondary">
+            <Button
+              onClick={() => setDeleteInviteDialog(null)}
+              variant="secondary"
+            >
               Cancel
             </Button>
             <Button
@@ -575,9 +604,12 @@ function UsersManagement () {
               onClick={async () => {
                 if (deleteInviteDialog) {
                   try {
-                    await queryApi(`invites/${encodeURIComponent(deleteInviteDialog.email)}`, {
-                      method: "DELETE",
-                    });
+                    await queryApi(
+                      `invites/${encodeURIComponent(deleteInviteDialog.email)}`,
+                      {
+                        method: "DELETE",
+                      },
+                    );
                     toast({
                       title: "Success",
                       description: "Invite deleted successfully",
@@ -589,9 +621,10 @@ function UsersManagement () {
                     }
                     toast({
                       title: "Error",
-                      description: error instanceof Error
-                        ? error.message
-                        : "An error occurred",
+                      description:
+                        error instanceof Error
+                          ? error.message
+                          : "An error occurred",
                       variant: "error",
                     });
                   }
@@ -615,15 +648,26 @@ function UsersManagement () {
                   <Table>
                     <TableHead>
                       <TableRow>
-                        <TableHeaderCell className="text-md text-ctext dark:text-dtext">Email</TableHeaderCell>
-                        <TableHeaderCell className="text-md text-ctext dark:text-dtext">Created</TableHeaderCell>
-                        <TableHeaderCell className="text-md text-ctext dark:text-dtext">Status</TableHeaderCell>
-                        <TableHeaderCell className="text-md text-ctext dark:text-dtext">Actions</TableHeaderCell>
+                        <TableHeaderCell className="text-md text-ctext dark:text-dtext">
+                          Email
+                        </TableHeaderCell>
+                        <TableHeaderCell className="text-md text-ctext dark:text-dtext">
+                          Created
+                        </TableHeaderCell>
+                        <TableHeaderCell className="text-md text-ctext dark:text-dtext">
+                          Status
+                        </TableHeaderCell>
+                        <TableHeaderCell className="text-md text-ctext dark:text-dtext">
+                          Actions
+                        </TableHeaderCell>
                       </TableRow>
                     </TableHead>
                     <TableBody>
                       {data.invites.map((invite) => (
-                        <TableRow key={invite.email} className="[tbody_&]:bg-cbgs [tbody_&]:dark:bg-dbgs">
+                        <TableRow
+                          key={invite.email}
+                          className="[tbody_&]:bg-cbgs [tbody_&]:dark:bg-dbgs"
+                        >
                           <TableCell className="text-ctext2 dark:text-dtext2">
                             {invite.email}
                           </TableCell>
@@ -639,19 +683,19 @@ function UsersManagement () {
                           </TableCell>
                           <TableCell className="text-ctext2 dark:text-dtext2">
                             {(() => {
-                              const inviteState = getInviteState(invite.createdAt, data.inviteValidTimeInSeconds);
-                              if (inviteState.isExpired) {
-                                return (
-                                  <span>Expired</span>
-                                );
-                              }
-                              return (
-                                <span>{inviteState.expiresIn}</span>
+                              const inviteState = getInviteState(
+                                invite.createdAt,
+                                data.inviteValidTimeInSeconds,
                               );
+                              if (inviteState.isExpired) {
+                                return <span>Expired</span>;
+                              }
+                              return <span>{inviteState.expiresIn}</span>;
                             })()}
                           </TableCell>
                           <TableCell>
                             <button
+                              type="button"
                               onClick={() => setDeleteInviteDialog(invite)}
                               className="text-cerr dark:text-derr opacity-90 hover:opacity-100 hover:underline"
                             >
@@ -714,6 +758,7 @@ function UsersManagement () {
                     </TableCell>
                     <TableCell>
                       <button
+                        type="button"
                         onClick={() => openDeleteUserDialog(user)}
                         className="text-cerr dark:text-derr opacity-90 hover:opacity-100 hover:underline"
                       >

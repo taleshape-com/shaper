@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useRef, useState, useEffect } from "react";
-import { RiArrowRightUpLine, RiArrowRightDownLine } from "@remixicon/react";
-import { Column } from "../../lib/types";
+import { RiArrowRightDownLine, RiArrowRightUpLine } from "@remixicon/react";
+import React, { useEffect, useRef, useState } from "react";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 
 import { formatValue, isJSONType } from "../../lib/render";
-import { useDateFormats } from "../../contexts/DateFormatContext";
-import { isDatableType } from "../../lib/types";
+import { type Column, isDatableType } from "../../lib/types";
 import { cx, getNameIfSet } from "../../lib/utils";
 import TextWithLinks from "../TextWithLinks";
 
@@ -34,10 +33,15 @@ const getComparePercent = (
   value: number | string | boolean | undefined | Record<string, any>,
   compareValue: number | string | boolean | undefined | Record<string, any>,
 ) => {
-  if (typeof value !== "number" || typeof compareValue !== "number" || compareValue === value || compareValue === 0) {
+  if (
+    typeof value !== "number" ||
+    typeof compareValue !== "number" ||
+    compareValue === value ||
+    compareValue === 0
+  ) {
     return undefined;
   }
-  const percent = -100 * (1 - (value / compareValue));
+  const percent = -100 * (1 - value / compareValue);
   if (percent > -0.0001 && percent < 0.0001) {
     return undefined;
   }
@@ -50,7 +54,7 @@ const getComparePercent = (
   return Math.round(percent);
 };
 
-function DashboardStandardValue ({ headers, data }: ValueProps) {
+function DashboardStandardValue({ headers, data }: ValueProps) {
   const dateFormats = useDateFormats();
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(0);
@@ -72,23 +76,42 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
       </div>
     );
   }
-  const valueIndex = headers.findIndex(header => header.tag === "value" || header.tag === "small" || header.tag === "medium" || header.tag === "large");
+  const valueIndex = headers.findIndex(
+    (header) =>
+      header.tag === "value" ||
+      header.tag === "small" ||
+      header.tag === "medium" ||
+      header.tag === "large",
+  );
   const valueHeader = headers[valueIndex];
   const value = data[0][valueIndex];
-  const compareIndex = headers.findIndex(header => header.tag === "compare");
+  const compareIndex = headers.findIndex((header) => header.tag === "compare");
   // TODO: Currently we format compare value by the value header type, but we should use the compare header type once ::COMPARE supports multiple data types
   const compareHeader = compareIndex !== -1 ? headers[compareIndex] : undefined;
   const compareValue = compareIndex !== -1 ? data[0][compareIndex] : undefined;
   const percent = getComparePercent(value, compareValue);
-  const formattedValue = formatValue(value, valueHeader.type, true, undefined, dateFormats).toString();
+  const formattedValue = formatValue(
+    value,
+    valueHeader.type,
+    true,
+    undefined,
+    dateFormats,
+  ).toString();
   const label = getNameIfSet(valueHeader.name);
-  const hasLabel = !!label && label !== (value ?? "").toString() && label !== formattedValue && label !== `'${value}'`;
+  const hasLabel =
+    !!label &&
+    label !== (value ?? "").toString() &&
+    label !== formattedValue &&
+    label !== `'${value}'`;
 
-  const maxFontSize = valueHeader.type === "number" || valueHeader.type === "percent" || valueHeader.type === "boolean"
-    ? 40
-    : isDatableType(valueHeader.type)
-      ? 36
-      : 32;
+  const maxFontSize =
+    valueHeader.type === "number" ||
+    valueHeader.type === "percent" ||
+    valueHeader.type === "boolean"
+      ? 40
+      : isDatableType(valueHeader.type)
+        ? 36
+        : 32;
 
   let valueFontSize = calcFontSize(containerWidth, formattedValue, maxFontSize);
 
@@ -110,54 +133,81 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
       <div
         className={cx("overflow-auto py-4", {
           "font-mono": isJSONType(valueHeader.type),
-          "font-semibold text-center": valueHeader.tag === "large" || (valueHeader.tag === "value" && (hasLabel || (formattedValue.length <= 100 && !formattedValue.includes("\n")))),
-          "text-justify": valueHeader.tag === "small" || (valueHeader.tag === "value" && formattedValue.length >= 300),
+          "font-semibold text-center":
+            valueHeader.tag === "large" ||
+            (valueHeader.tag === "value" &&
+              (hasLabel ||
+                (formattedValue.length <= 100 &&
+                  !formattedValue.includes("\n")))),
+          "text-justify":
+            valueHeader.tag === "small" ||
+            (valueHeader.tag === "value" && formattedValue.length >= 300),
         })}
         style={{ fontSize: `${valueFontSize}px`, lineHeight: 1.2 }}
       >
-        {typeof formattedValue === "string" && formattedValue.includes("\n")
-          ? formattedValue.split("\n").map((line, idx, arr) => (
+        {typeof formattedValue === "string" && formattedValue.includes("\n") ? (
+          formattedValue.split("\n").map((line, idx, arr) => (
             <React.Fragment key={idx}>
               <TextWithLinks text={line} />
               {idx < arr.length - 1 && <br />}
             </React.Fragment>
           ))
-          : <TextWithLinks text={formattedValue} />}
+        ) : (
+          <TextWithLinks text={formattedValue} />
+        )}
       </div>
-      {
-        hasLabel && (
-          <div
-            className={cx("font-medium font-display text-center")}
-            style={{ fontSize: `${labelFontSize}px`, lineHeight: 1.2 }}
-          >
-            <TextWithLinks text={label} />
-          </div>
-        )
-      }
-      {
-        compareValue !== undefined && compareHeader ? (
-          <div className="text-sm mt-6 flex items-center justify-center font-medium">
-            {getNameIfSet(compareHeader.name) && (
-              <span>{getNameIfSet(compareHeader.name)}:</span>
+      {hasLabel && (
+        <div
+          className={cx("font-medium font-display text-center")}
+          style={{ fontSize: `${labelFontSize}px`, lineHeight: 1.2 }}
+        >
+          <TextWithLinks text={label} />
+        </div>
+      )}
+      {compareValue !== undefined && compareHeader ? (
+        <div className="text-sm mt-6 flex items-center justify-center font-medium">
+          {getNameIfSet(compareHeader.name) && (
+            <span>{getNameIfSet(compareHeader.name)}:</span>
+          )}
+          <span className="ml-1">
+            {formatValue(
+              compareValue,
+              valueHeader.type,
+              true,
+              undefined,
+              dateFormats,
             )}
-            <span className="ml-1">{formatValue(compareValue, valueHeader.type, true, undefined, dateFormats)}</span>
-            {percent !== undefined && <div
+          </span>
+          {percent !== undefined && (
+            <div
               className={cx(
                 "ml-2 rounded-sm px-1 py-1 text-sm font-medium text-ctexti dark:text-dtexti",
                 "flex flex-nowrap items-center b bg-cbgi dark:bg-dbgi opacity-55",
               )}
-            >{percent > 0 && "+"}{percent}%{percent > 0 ? <RiArrowRightUpLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" /> : <RiArrowRightDownLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" />}</div>}
-          </div>
-        ) : undefined
-      }
+            >
+              {percent > 0 && "+"}
+              {percent}%
+              {percent > 0 ? (
+                <RiArrowRightUpLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" />
+              ) : (
+                <RiArrowRightDownLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" />
+              )}
+            </div>
+          )}
+        </div>
+      ) : undefined}
     </div>
   );
 }
 
-function DashboardValue ({ headers, data }: ValueProps) {
+function DashboardValue({ headers, data }: ValueProps) {
   if (headers.length === 1 && data.length === 1) {
     const headerType = headers[0].type;
-    if (headerType === "struct" || headerType === "map" || headerType === "object") {
+    if (
+      headerType === "struct" ||
+      headerType === "map" ||
+      headerType === "object"
+    ) {
       let value = data[0]?.[0];
       if (typeof value === "string") {
         try {

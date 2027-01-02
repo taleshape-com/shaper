@@ -1,30 +1,34 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { z } from "zod";
-import { createFileRoute, isRedirect, Link } from "@tanstack/react-router";
-import { ErrorComponent } from "../components/ErrorComponent";
+import { RiFileCodeLine, RiFileCopyLine, RiPencilLine } from "@remixicon/react";
 import type { ErrorComponentProps } from "@tanstack/react-router";
-import { RiPencilLine, RiFileCopyLine, RiFileCodeLine } from "@remixicon/react";
-import { Dashboard } from "../components/dashboard";
-import { useNavigate } from "@tanstack/react-router";
 import {
-  VarsParamSchema,
-  varsParamSchema,
-  copyToClipboard,
-} from "../lib/utils";
-import { useAuth, getJwt } from "../lib/auth";
-import { useCallback, useState, useRef, useEffect } from "react";
-import { Result } from "../lib/types";
-import { MenuProvider } from "../components/providers/MenuProvider";
-import { MenuTrigger } from "../components/MenuTrigger";
-import { VariablesMenu } from "../components/VariablesMenu";
-import { PublicLink } from "../components/PublicLink";
-import { useToast } from "../hooks/useToast";
-import { Button } from "../components/tremor/Button";
-import { useQueryApi } from "../hooks/useQueryApi";
+  createFileRoute,
+  isRedirect,
+  Link,
+  useNavigate,
+} from "@tanstack/react-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { z } from "zod";
 import { DashboardWrapper } from "../components/DashboardWrapper";
-import { getSystemConfig } from "../lib/system";
+import { Dashboard } from "../components/dashboard";
+import { ErrorComponent } from "../components/ErrorComponent";
+import { MenuTrigger } from "../components/MenuTrigger";
+import { PublicLink } from "../components/PublicLink";
+import { MenuProvider } from "../components/providers/MenuProvider";
+import { Button } from "../components/tremor/Button";
+import { VariablesMenu } from "../components/VariablesMenu";
+import { useQueryApi } from "../hooks/useQueryApi";
 import { useRecentApps } from "../hooks/useRecentApps";
+import { useToast } from "../hooks/useToast";
+import { getJwt, useAuth } from "../lib/auth";
+import { getSystemConfig } from "../lib/system";
+import type { Result } from "../lib/types";
+import {
+  copyToClipboard,
+  type VarsParamSchema,
+  varsParamSchema,
+} from "../lib/utils";
 
 export const Route = createFileRoute("/dashboards/$id")({
   validateSearch: z.object({
@@ -46,10 +50,10 @@ export const Route = createFileRoute("/dashboards/$id")({
   component: DashboardViewComponent,
 });
 
-function DashboardErrorComponent ({ error }: ErrorComponentProps) {
+function DashboardErrorComponent({ error }: ErrorComponentProps) {
   return <ErrorComponent error={error} />;
 }
-function DashboardViewComponent () {
+function DashboardViewComponent() {
   const { vars, dev, preview } = Route.useSearch();
   const isPreview = Boolean(dev || preview);
   const params = Route.useParams();
@@ -106,7 +110,7 @@ function DashboardViewComponent () {
         if (message.type === "reload" && message.dashboardId === params.id) {
           console.log("Reloading dashboard due to file change");
           // Force dashboard re-render by updating key
-          setDashboardKey(prev => prev + 1);
+          setDashboardKey((prev) => prev + 1);
         }
       } catch (err) {
         console.error("Error parsing websocket message:", err);
@@ -178,7 +182,10 @@ function DashboardViewComponent () {
   const menuTitle = title;
   const systemConfig = getSystemConfig();
   const MenuButton = (
-    <MenuTrigger className="-ml-1 mt-0.5 py-[6px] xl:fixed xl:top-1 xl:left-2 xl:ml-0" title={menuTitle}>
+    <MenuTrigger
+      className="-ml-1 mt-0.5 py-[6px] xl:fixed xl:top-1 xl:left-2 xl:ml-0"
+      title={menuTitle}
+    >
       {!isPreview && (
         <>
           {(systemConfig.editEnabled || systemConfig.customSqlEnabled) && (
@@ -255,9 +262,7 @@ function DashboardViewComponent () {
           onDataChange={onDataChange}
         />
         {isPreview && (
-          <div
-            className="fixed top-1 left-1 px-2.5 py-2 text-xs font-mono cursor-help bg-cerr dark:bg-derr text-ctextb dark:text-dtextb opacity-80 pointer-events-none z-50"
-          >
+          <div className="fixed top-1 left-1 px-2.5 py-2 text-xs font-mono cursor-help bg-cerr dark:bg-derr text-ctextb dark:text-dtextb opacity-80 pointer-events-none z-50">
             Preview
           </div>
         )}

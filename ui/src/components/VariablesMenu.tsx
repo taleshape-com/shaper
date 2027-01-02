@@ -1,34 +1,34 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useState } from "react";
 import {
   RiAddLine,
-  RiDeleteBinLine,
-  RiCloseLine,
-  RiEqualizerLine,
-  RiEditLine,
-  RiLockLine,
   RiAlertLine,
+  RiCloseLine,
+  RiDeleteBinLine,
+  RiEditLine,
+  RiEqualizerLine,
+  RiLockLine,
 } from "@remixicon/react";
-import { cx } from "../lib/utils";
-import { useAuth, Variables } from "../lib/auth";
+import { useState } from "react";
+import { useAuth, type Variables } from "../lib/auth";
 import { getSystemConfig } from "../lib/system";
+import { cx } from "../lib/utils";
 import {
   computeMissingVariables,
   findDuplicateVariableKey,
 } from "../lib/variablesUtils";
-import { Input } from "./tremor/Input";
 import { Button } from "./tremor/Button";
-import { Tooltip } from "./tremor/Tooltip";
 import {
   Dialog,
-  DialogTrigger,
   DialogContent,
-  DialogHeader,
-  DialogTitle,
   DialogDescription,
   DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
 } from "./tremor/Dialog";
+import { Input } from "./tremor/Input";
+import { Tooltip } from "./tremor/Tooltip";
 
 interface ArrayValueItem {
   id: string;
@@ -48,15 +48,15 @@ interface VariablesMenuProps {
   unsetVariables?: string[];
 }
 
-function generateId (): string {
+function generateId(): string {
   return Math.random().toString(36).substring(2, 9);
 }
 
-function makeArrayItem (value = ""): ArrayValueItem {
+function makeArrayItem(value = ""): ArrayValueItem {
   return { id: generateId(), value };
 }
 
-function variablesToItems (vars: Variables): VariableItem[] {
+function variablesToItems(vars: Variables): VariableItem[] {
   return Object.entries(vars).map(([key, value]) => {
     if (Array.isArray(value)) {
       return {
@@ -77,7 +77,7 @@ function variablesToItems (vars: Variables): VariableItem[] {
   });
 }
 
-function itemsToVariables (items: VariableItem[]): Variables {
+function itemsToVariables(items: VariableItem[]): Variables {
   const result: Variables = Object.create(null);
   for (const item of items) {
     const trimmedKey = item.key.trim();
@@ -91,7 +91,7 @@ function itemsToVariables (items: VariableItem[]): Variables {
   return result;
 }
 
-function renderReadOnlyValue (val: string) {
+function renderReadOnlyValue(val: string) {
   return (
     <div className="px-2.5 py-1.5 rounded-sm bg-cbg dark:bg-dbg border border-cb dark:border-db font-mono text-xs text-ctext dark:text-dtext break-all select-text">
       {val === "" ? (
@@ -105,7 +105,7 @@ function renderReadOnlyValue (val: string) {
   );
 }
 
-export function VariablesMenu ({
+export function VariablesMenu({
   onVariablesChange,
   unsetVariables = [],
 }: VariablesMenuProps) {
@@ -200,7 +200,10 @@ export function VariablesMenu ({
     setItems((prev) =>
       prev.map((item) => {
         if (item.id !== id) return item;
-        return { ...item, arrayValues: [...item.arrayValues, makeArrayItem("")] };
+        return {
+          ...item,
+          arrayValues: [...item.arrayValues, makeArrayItem("")],
+        };
       }),
     );
   };
@@ -212,7 +215,9 @@ export function VariablesMenu ({
         if (item.id !== id) return item;
         return {
           ...item,
-          arrayValues: item.arrayValues.filter((entry) => entry.id !== arrayItemId),
+          arrayValues: item.arrayValues.filter(
+            (entry) => entry.id !== arrayItemId,
+          ),
         };
       }),
     );
@@ -273,7 +278,9 @@ export function VariablesMenu ({
       }
       setIsOpen(false);
     } else {
-      setSaveError("Failed to update variables. Your session may have expired or variables are locked.");
+      setSaveError(
+        "Failed to update variables. Your session may have expired or variables are locked.",
+      );
     }
   };
 
@@ -285,13 +292,14 @@ export function VariablesMenu ({
   const entries = Object.entries(auth.variables);
   const activeCount = entries.length;
 
-  const triggerLabel = triggerMissingVariables.length > 0
-    ? `${triggerMissingVariables.length} unset variable${triggerMissingVariables.length > 1 ? "s" : ""}`
-    : activeCount > 0
-      ? `${activeCount} active variable${activeCount > 1 ? "s" : ""}`
-      : isReadOnly
-        ? "Variables"
-        : "Set Variables";
+  const triggerLabel =
+    triggerMissingVariables.length > 0
+      ? `${triggerMissingVariables.length} unset variable${triggerMissingVariables.length > 1 ? "s" : ""}`
+      : activeCount > 0
+        ? `${activeCount} active variable${activeCount > 1 ? "s" : ""}`
+        : isReadOnly
+          ? "Variables"
+          : "Set Variables";
 
   const tooltipContent = (
     <div className="space-y-1.5 max-w-xs overflow-hidden">
@@ -333,7 +341,11 @@ export function VariablesMenu ({
           <DialogTrigger asChild>
             <button
               type="button"
-              aria-label={isReadOnly ? `View variables (read-only): ${triggerLabel}` : `Edit variables: ${triggerLabel}`}
+              aria-label={
+                isReadOnly
+                  ? `View variables (read-only): ${triggerLabel}`
+                  : `Edit variables: ${triggerLabel}`
+              }
               className={cx(
                 "w-full flex items-center justify-between space-x-2 px-3 py-2 bg-cbgs dark:bg-dbgs hover:bg-cbga dark:hover:bg-dbga border rounded-md text-xs font-medium text-ctext dark:text-dtext transition-colors shadow-xs",
                 triggerMissingVariables.length > 0
@@ -343,19 +355,31 @@ export function VariablesMenu ({
             >
               <span className="flex items-center space-x-2 truncate">
                 {triggerMissingVariables.length > 0 ? (
-                  <span className="relative flex size-2 shrink-0" aria-hidden="true">
+                  <span
+                    className="relative flex size-2 shrink-0"
+                    aria-hidden="true"
+                  >
                     <span className="absolute inline-flex h-full w-full rounded-full bg-cprimary dark:bg-dprimary opacity-75" />
                     <span className="relative inline-flex size-2 rounded-full bg-cprimary dark:bg-dprimary" />
                   </span>
                 ) : (
-                  <RiEqualizerLine aria-hidden="true" className="size-4 text-ctext2 dark:text-dtext2 shrink-0" />
+                  <RiEqualizerLine
+                    aria-hidden="true"
+                    className="size-4 text-ctext2 dark:text-dtext2 shrink-0"
+                  />
                 )}
                 <span className="truncate">{triggerLabel}</span>
               </span>
               {isReadOnly ? (
-                <RiLockLine aria-hidden="true" className="size-3.5 text-ctext2 dark:text-dtext2 shrink-0" />
+                <RiLockLine
+                  aria-hidden="true"
+                  className="size-3.5 text-ctext2 dark:text-dtext2 shrink-0"
+                />
               ) : (
-                <RiEditLine aria-hidden="true" className="size-3.5 text-ctext2 dark:text-dtext2 shrink-0" />
+                <RiEditLine
+                  aria-hidden="true"
+                  className="size-3.5 text-ctext2 dark:text-dtext2 shrink-0"
+                />
               )}
             </button>
           </DialogTrigger>
@@ -376,9 +400,14 @@ export function VariablesMenu ({
           {dialogMissingVariables.length > 0 && (
             <div className="p-3 bg-cbgs dark:bg-dbgs border border-cprimary dark:border-dprimary rounded-md text-xs text-ctext dark:text-dtext flex items-center justify-between space-x-2 my-2 shadow-xs">
               <div className="flex items-start space-x-2">
-                <RiAlertLine aria-hidden="true" className="size-4 text-cprimary dark:text-dprimary shrink-0 mt-0.5" />
+                <RiAlertLine
+                  aria-hidden="true"
+                  className="size-4 text-cprimary dark:text-dprimary shrink-0 mt-0.5"
+                />
                 <div>
-                  <span className="font-semibold block">Unset Variables Detected</span>
+                  <span className="font-semibold block">
+                    Unset Variables Detected
+                  </span>
                   <span className="opacity-90">
                     SQL references:{" "}
                     <code className="font-mono bg-cbg dark:bg-dbg px-1 py-0.5 rounded-sm border border-cb dark:border-db">
@@ -401,7 +430,10 @@ export function VariablesMenu ({
           )}
 
           {saveError && (
-            <div role="alert" className="p-2.5 bg-cbgs dark:bg-dbgs border border-cerr dark:border-derr rounded-md text-xs text-cerr dark:text-derr my-2">
+            <div
+              role="alert"
+              className="p-2.5 bg-cbgs dark:bg-dbgs border border-cerr dark:border-derr rounded-md text-xs text-cerr dark:text-derr my-2"
+            >
               {saveError}
             </div>
           )}
@@ -464,7 +496,9 @@ export function VariablesMenu ({
                           placeholder="Variable key"
                           aria-label="Variable key"
                           value={item.key}
-                          onChange={(e) => handleKeyChange(item.id, e.target.value)}
+                          onChange={(e) =>
+                            handleKeyChange(item.id, e.target.value)
+                          }
                           className="grow text-xs py-1"
                         />
                         <div className="flex border border-cb dark:border-db rounded-md overflow-hidden shrink-0">
@@ -502,7 +536,10 @@ export function VariablesMenu ({
                           title="Delete variable"
                           aria-label="Delete variable"
                         >
-                          <RiDeleteBinLine aria-hidden="true" className="size-4" />
+                          <RiDeleteBinLine
+                            aria-hidden="true"
+                            className="size-4"
+                          />
                         </button>
                       </div>
 
@@ -544,12 +581,17 @@ export function VariablesMenu ({
                                 />
                                 <button
                                   type="button"
-                                  onClick={() => handleRemoveArrayItem(item.id, entry.id)}
+                                  onClick={() =>
+                                    handleRemoveArrayItem(item.id, entry.id)
+                                  }
                                   className="text-ctext2 hover:text-cerr dark:text-dtext2 dark:hover:text-derr p-1 rounded-sm shrink-0 transition-colors"
                                   title="Remove item"
                                   aria-label="Remove item"
                                 >
-                                  <RiCloseLine aria-hidden="true" className="size-3.5" />
+                                  <RiCloseLine
+                                    aria-hidden="true"
+                                    className="size-3.5"
+                                  />
                                 </button>
                               </div>
                             ))
@@ -559,7 +601,10 @@ export function VariablesMenu ({
                             onClick={() => handleAddArrayItem(item.id)}
                             className="text-xs text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext flex items-center space-x-1 pt-0.5 transition-colors font-medium"
                           >
-                            <RiAddLine aria-hidden="true" className="size-3.5" />
+                            <RiAddLine
+                              aria-hidden="true"
+                              className="size-3.5"
+                            />
                             <span>Add item</span>
                           </button>
                         </div>

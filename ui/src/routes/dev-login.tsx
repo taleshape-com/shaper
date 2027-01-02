@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useState } from "react";
 import { createFileRoute, redirect } from "@tanstack/react-router";
+import { useState } from "react";
 import { z } from "zod";
-
-import { MenuProvider } from "../components/providers/MenuProvider";
 import { MenuTrigger } from "../components/MenuTrigger";
+import { MenuProvider } from "../components/providers/MenuProvider";
 import { Button } from "../components/tremor/Button";
 import { Card } from "../components/tremor/Card";
-import { localStorageTokenKey, localStorageJwtKey, testLogin } from "../lib/auth";
+import {
+  localStorageJwtKey,
+  localStorageTokenKey,
+  testLogin,
+} from "../lib/auth";
 import { getSystemConfig } from "../lib/system";
 
 export const Route = createFileRoute("/dev-login")({
@@ -39,7 +42,7 @@ export const Route = createFileRoute("/dev-login")({
 
 type Status = "idle" | "sending" | "success" | "error";
 
-function DevLoginPage () {
+function DevLoginPage() {
   const { port, state, status: initialStatus } = Route.useSearch();
   const { editEnabled, tasksEnabled, customSqlEnabled } = getSystemConfig();
   const [allowDeploy, setAllowDeploy] = useState<boolean>(false);
@@ -69,7 +72,9 @@ function DevLoginPage () {
         "Content-Type": "application/json",
       };
       if (currentJwt) {
-        headers["Authorization"] = currentJwt.startsWith("Bearer ") ? currentJwt : `Bearer ${currentJwt}`;
+        headers["Authorization"] = currentJwt.startsWith("Bearer ")
+          ? currentJwt
+          : `Bearer ${currentJwt}`;
       }
 
       const permissions = [
@@ -79,24 +84,31 @@ function DevLoginPage () {
         ...(editEnabled && allowDeploy ? ["deploy"] : []),
       ];
 
-      const tokenResp = await fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          token: sessionToken || undefined,
-          longLived: true,
-          permissions,
-        }),
-      });
+      const tokenResp = await fetch(
+        `${window.shaper.defaultBaseUrl}api/auth/token`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            token: sessionToken || undefined,
+            longLived: true,
+            permissions,
+          }),
+        },
+      );
 
       if (!tokenResp.ok) {
         const text = await tokenResp.text();
-        throw new Error(`Failed to generate CLI token: ${text || tokenResp.statusText}`);
+        throw new Error(
+          `Failed to generate CLI token: ${text || tokenResp.statusText}`,
+        );
       }
 
       const { jwt: cliJwt } = await tokenResp.json();
       if (!cliJwt) {
-        throw new Error("Failed to generate CLI token: response was missing the jwt field.");
+        throw new Error(
+          "Failed to generate CLI token: response was missing the jwt field.",
+        );
       }
 
       let response: Response | null = null;
@@ -150,78 +162,100 @@ function DevLoginPage () {
           <Card className="max-w-lg w-full m-6 p-6 space-y-4">
             <div className="space-y-6">
               <p className="text-xl font-semibold">
-                {customSqlEnabled ? "Authorize Shaper Dev Mode" : "Authorize Shaper CLI"}
+                {customSqlEnabled
+                  ? "Authorize Shaper Dev Mode"
+                  : "Authorize Shaper CLI"}
               </p>
               <p className="text-ctext2 dark:text-dtext2">
                 Confirm to grant the Shaper CLI a scoped token for your account.
               </p>
-              {
-                status !== "success" && (
-                  <div className="rounded-md border border-cb dark:border-db p-4 text-sm space-y-3">
-                    <p className="font-semibold">Token permissions</p>
-                    <ul className="list-disc list-inside text-ctext2 dark:text-dtext2 space-y-1">
-                      <li>Read database schema (<span className="font-mono text-xs">schema:read</span>)</li>
-                      {customSqlEnabled ? (
-                        <>
-                          <li>Validate &amp; pull dashboards; validation runs your SQL with errors redacted (<span className="font-mono text-xs">deploy:validate</span>)</li>
-                          <li>Create temporary previews (<span className="font-mono text-xs">dashboard:preview</span>)</li>
-                        </>
-                      ) : (
-                        <li>Pull dashboards (<span className="font-mono text-xs">deploy:validate</span>)</li>
-                      )}
-                    </ul>
-                    {editEnabled && (
-                      <label className="flex items-center gap-2 pt-2 border-t border-cb dark:border-db cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={allowDeploy}
-                          onChange={(e) => setAllowDeploy(e.target.checked)}
-                          disabled={status === "sending"}
-                          className="rounded-sm border-cb dark:border-db text-blue-600 focus:ring-blue-500"
-                        />
-                        <span className="grow">Allow deploying changes</span>
-                        <span className="font-mono text-xs text-ctext2 dark:text-dtext2">deploy</span>
-                      </label>
+              {status !== "success" && (
+                <div className="rounded-md border border-cb dark:border-db p-4 text-sm space-y-3">
+                  <p className="font-semibold">Token permissions</p>
+                  <ul className="list-disc list-inside text-ctext2 dark:text-dtext2 space-y-1">
+                    <li>
+                      Read database schema (
+                      <span className="font-mono text-xs">schema:read</span>)
+                    </li>
+                    {customSqlEnabled ? (
+                      <>
+                        <li>
+                          Validate &amp; pull dashboards; validation runs your
+                          SQL with errors redacted (
+                          <span className="font-mono text-xs">
+                            deploy:validate
+                          </span>
+                          )
+                        </li>
+                        <li>
+                          Create temporary previews (
+                          <span className="font-mono text-xs">
+                            dashboard:preview
+                          </span>
+                          )
+                        </li>
+                      </>
+                    ) : (
+                      <li>
+                        Pull dashboards (
+                        <span className="font-mono text-xs">
+                          deploy:validate
+                        </span>
+                        )
+                      </li>
                     )}
-                    <p className="text-xs text-ctext2 dark:text-dtext2">
-                      {editEnabled && allowDeploy
-                        ? tasksEnabled
-                          ? "With deploy enabled, this token can create, update, and delete dashboards and scheduled tasks (which can execute SQL queries). It cannot directly read query results or manage users and API keys."
-                          : "With deploy enabled, this token can create, update, and delete dashboards. It cannot directly read query results or manage users and API keys."
-                        : "This token cannot directly read query results or manage users and API keys."}
+                  </ul>
+                  {editEnabled && (
+                    <label className="flex items-center gap-2 pt-2 border-t border-cb dark:border-db cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allowDeploy}
+                        onChange={(e) => setAllowDeploy(e.target.checked)}
+                        disabled={status === "sending"}
+                        className="rounded-sm border-cb dark:border-db text-blue-600 focus:ring-blue-500"
+                      />
+                      <span className="grow">Allow deploying changes</span>
+                      <span className="font-mono text-xs text-ctext2 dark:text-dtext2">
+                        deploy
+                      </span>
+                    </label>
+                  )}
+                  <p className="text-xs text-ctext2 dark:text-dtext2">
+                    {editEnabled && allowDeploy
+                      ? tasksEnabled
+                        ? "With deploy enabled, this token can create, update, and delete dashboards and scheduled tasks (which can execute SQL queries). It cannot directly read query results or manage users and API keys."
+                        : "With deploy enabled, this token can create, update, and delete dashboards. It cannot directly read query results or manage users and API keys."
+                      : "This token cannot directly read query results or manage users and API keys."}
+                  </p>
+                </div>
+              )}
+              {status !== "success" &&
+                (port && state ? (
+                  <div className="rounded-md border border-cborder dark:border-dborder bg-cbg-secondary dark:bg-dbg-secondary p-4 text-sm">
+                    <p className="font-semibold">
+                      CLI port:{" "}
+                      <span className="font-mono text-base">{port}</span>
+                    </p>
+                    <p className="text-ctext2 dark:text-dtext2">
+                      Make sure the number here matches the port shown in your
+                      terminal before you send the token.
                     </p>
                   </div>
-                )
-              }
-              {
-                status !== "success" && (
-                  port && state ? (
-                    <div className="rounded-md border border-cborder dark:border-dborder bg-cbg-secondary dark:bg-dbg-secondary p-4 text-sm">
-                      <p className="font-semibold">
-                        CLI port: <span className="font-mono text-base">{port}</span>
-                      </p>
-                      <p className="text-ctext2 dark:text-dtext2">
-                        Make sure the number here matches the port shown in your terminal before you send the token.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="rounded-md border border-cborder dark:border-dborder bg-cbg-secondary dark:bg-dbg-secondary p-4 text-sm text-cerr dark:text-derr">
-                      Unable to detect CLI login parameters. Restart the CLI to try again.
-                    </div>
-                  )
-                )
-              }
-              {
-                status !== "success" && (
-                  <Button
-                    onClick={sendToken}
-                    disabled={status === "sending" || !port || !state}
-                    className="w-full font-semibold p-2"
-                  >
-                    {status === "sending" ? "Confirming..." : "Confirm"}
-                  </Button>
-                )
-              }
+                ) : (
+                  <div className="rounded-md border border-cborder dark:border-dborder bg-cbg-secondary dark:bg-dbg-secondary p-4 text-sm text-cerr dark:text-derr">
+                    Unable to detect CLI login parameters. Restart the CLI to
+                    try again.
+                  </div>
+                ))}
+              {status !== "success" && (
+                <Button
+                  onClick={sendToken}
+                  disabled={status === "sending" || !port || !state}
+                  className="w-full font-semibold p-2"
+                >
+                  {status === "sending" ? "Confirming..." : "Confirm"}
+                </Button>
+              )}
               {message && (
                 <p
                   className={

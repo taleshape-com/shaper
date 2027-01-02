@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { Column } from "../../lib/types";
+import { toCssId } from "../../lib/render";
+import { translate } from "../../lib/translate";
+import type { Column } from "../../lib/types";
+import { cx, getLocalDate } from "../../lib/utils";
 import { DatePicker } from "../tremor/DatePicker";
 import { Label } from "../tremor/Label";
-import { cx, getLocalDate } from "../../lib/utils";
-import { translate } from "../../lib/translate";
-import { toCssId } from "../../lib/render";
 
 type PickerProps = {
   label?: string;
@@ -17,7 +17,7 @@ type PickerProps = {
   className?: string;
 };
 
-function DashboardDatePicker ({
+function DashboardDatePicker({
   label,
   data,
   headers,
@@ -26,7 +26,9 @@ function DashboardDatePicker ({
   idPrefix,
   className,
 }: PickerProps) {
-  const defaultValueIndex = headers.findIndex((header) => header.tag === "default");
+  const defaultValueIndex = headers.findIndex(
+    (header) => header.tag === "default",
+  );
   if (defaultValueIndex === -1) {
     return null;
   }
@@ -37,16 +39,29 @@ function DashboardDatePicker ({
   const selectedDate = Array.isArray(varField) ? varField[0] : varField;
 
   return (
-    <div className={cx("shaper-datepicker flex items-center print:hidden", className)}>
-      {label && <Label htmlFor={label} className="ml-3 pr-1 shrink-0">{label}:</Label>}
+    <div
+      className={cx(
+        "shaper-datepicker flex items-center print:hidden",
+        className,
+      )}
+    >
+      {label && (
+        <Label htmlFor={label} className="ml-3 pr-1 shrink-0">
+          {label}:
+        </Label>
+      )}
       <div className={cx("select-none", { ["ml-2"]: !label })}>
         <DatePicker
           id={toCssId(`${idPrefix}${varName}`)}
-          defaultValue={typeof defaultValue === "boolean" || !defaultValue ? undefined : getLocalDate(defaultValue)}
+          defaultValue={
+            typeof defaultValue === "boolean" || !defaultValue
+              ? undefined
+              : getLocalDate(defaultValue)
+          }
           enableYearNavigation
           value={selectedDate ? getLocalDate(selectedDate) : undefined}
           placeholder={translate("Select date")}
-          onChange={value => {
+          onChange={(value) => {
             if (!value) {
               if (!vars) {
                 return;

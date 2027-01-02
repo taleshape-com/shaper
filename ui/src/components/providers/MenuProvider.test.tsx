@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 // @vitest-environment happy-dom
 
-import React from "react";
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, cleanup, screen } from "@testing-library/react";
-import { MenuProvider } from "./MenuProvider";
+import { cleanup, render, screen } from "@testing-library/react";
+import type React from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ISystemConfig } from "../../lib/system";
+import { MenuProvider } from "./MenuProvider";
 
 const baseConfig: ISystemConfig = {
   loginRequired: false,

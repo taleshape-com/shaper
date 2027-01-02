@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // @vitest-environment happy-dom
 
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { render, cleanup, fireEvent, act } from "@testing-library/react";
-import { useFolderTouchDrag } from "./useFolderTouchDrag";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  DropTargetInfo,
+  type DropTargetInfo,
   getFolderTargetPath,
   TOUCH_LONG_PRESS_MS,
 } from "../lib/folderDragUtils";
-import { IApp } from "../lib/types";
+import type { IApp } from "../lib/types";
+import { useFolderTouchDrag } from "./useFolderTouchDrag";
 
 const apps: IApp[] = [
   {
@@ -39,7 +39,7 @@ const apps: IApp[] = [
   },
 ];
 
-function createTouchPoint (
+function createTouchPoint(
   target: EventTarget,
   clientX: number,
   clientY: number,
@@ -61,7 +61,7 @@ function createTouchPoint (
   } as Touch;
 }
 
-function dispatchWindowTouch (
+function dispatchWindowTouch(
   type: "touchmove" | "touchend" | "touchcancel",
   touches: Touch[],
   changedTouches: Touch[] = touches,
@@ -75,7 +75,7 @@ function dispatchWindowTouch (
   return event;
 }
 
-function TestFolderList ({
+function TestFolderList({
   enabled = true,
   onDropSpy,
   onLinkClickSpy,
@@ -116,6 +116,7 @@ function TestFolderList ({
     <div>
       <nav>
         <a
+          href="#home"
           data-testid="breadcrumb-home"
           data-drop-target="true"
           data-target-path="/"
@@ -124,6 +125,7 @@ function TestFolderList ({
           Home
         </a>
         <a
+          href="#team"
           data-testid="breadcrumb-team"
           data-drop-target="true"
           data-target-path="/Team/"
@@ -151,11 +153,11 @@ function TestFolderList ({
                   onTouchStart={(e) => handleRowTouchStart(e, app)}
                   {...(app.type === "_folder"
                     ? {
-                      "data-drop-target": "true",
-                      "data-target-path": folderPath,
-                      "data-target-id": app.id,
-                      "data-target-type": app.type,
-                    }
+                        "data-drop-target": "true",
+                        "data-target-path": folderPath,
+                        "data-target-id": app.id,
+                        "data-target-type": app.type,
+                      }
                     : {})}
                 >
                   <td>
@@ -182,7 +184,9 @@ function TestFolderList ({
                   </td>
                   <td>
                     <div data-no-drag>
-                      <button data-testid={`delete-${app.id}`}>Delete</button>
+                      <button type="button" data-testid={`delete-${app.id}`}>
+                        Delete
+                      </button>
                     </div>
                   </td>
                 </tr>
@@ -512,9 +516,7 @@ describe("useFolderTouchDrag", () => {
 
     // Move near bottom edge (490 is within 64px of bottom=500)
     act(() => {
-      dispatchWindowTouch("touchmove", [
-        createTouchPoint(dashHandle, 20, 490),
-      ]);
+      dispatchWindowTouch("touchmove", [createTouchPoint(dashHandle, 20, 490)]);
     });
 
     expect(rafCallbacks.length).toBe(1);

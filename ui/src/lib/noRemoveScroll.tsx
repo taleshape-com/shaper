@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-/* eslint-disable react-refresh/only-export-components */
 
 import * as React from "react";
 
@@ -58,12 +57,13 @@ const RemoveScrollBase = React.forwardRef<HTMLElement, NoRemoveScrollProps>(
       const mergedRef =
         ref && existingRef
           ? (node: HTMLElement | null) => {
-            if (typeof existingRef === "function") existingRef(node);
-            else if (existingRef && typeof existingRef === "object") existingRef.current = node;
-            if (typeof ref === "function") ref(node);
-            else if (ref && typeof ref === "object") ref.current = node;
-          }
-          : ref ?? existingRef;
+              if (typeof existingRef === "function") existingRef(node);
+              else if (existingRef && typeof existingRef === "object")
+                existingRef.current = node;
+              if (typeof ref === "function") ref(node);
+              else if (ref && typeof ref === "object") ref.current = node;
+            }
+          : (ref ?? existingRef);
       return React.cloneElement(child, {
         ...rest,
         ...(mergedRef !== undefined ? { ref: mergedRef } : {}),

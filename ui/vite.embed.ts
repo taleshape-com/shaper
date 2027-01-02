@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { defineConfig, type PluginOption } from "vite";
-import react from "@vitejs/plugin-react";
-import { visualizer } from "rollup-plugin-visualizer";
-import path from "path";
-import cssInjectedByJsPlugin from "vite-plugin-css-injected-by-js";
 import tailwindcss from "@tailwindcss/postcss";
+import react from "@vitejs/plugin-react";
+import path from "path";
+import { visualizer } from "rollup-plugin-visualizer";
+import { defineConfig, type PluginOption } from "vite";
+import cssInjectedByJsPlugin from "vite-plugin-css-injected-by-js";
 import { postcssShaperScope } from "./postcss-shaper-scope.ts";
 
 export default defineConfig({
@@ -13,7 +13,10 @@ export default defineConfig({
     alias: [
       {
         find: /^react-remove-scroll(\/.*)?$/,
-        replacement: path.resolve(import.meta.dirname, "src/lib/noRemoveScroll.tsx"),
+        replacement: path.resolve(
+          import.meta.dirname,
+          "src/lib/noRemoveScroll.tsx",
+        ),
       },
     ],
   },
@@ -30,10 +33,7 @@ export default defineConfig({
   ],
   css: {
     postcss: {
-      plugins: [
-        tailwindcss(),
-        postcssShaperScope(),
-      ],
+      plugins: [tailwindcss(), postcssShaperScope()],
     },
   },
   build: {

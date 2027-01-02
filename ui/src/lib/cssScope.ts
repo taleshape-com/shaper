@@ -36,7 +36,12 @@ interface CssToken {
 
 type CssRule =
   | { kind: "qualified"; prelude: CssToken[]; block: CssToken[] }
-  | { kind: "conditional-at"; atName: string; prelude: CssToken[]; children: CssRule[] };
+  | {
+      kind: "conditional-at";
+      atName: string;
+      prelude: CssToken[];
+      children: CssRule[];
+    };
 
 // Only allow genuinely scopable conditional group at-rules inside dashboard CSS.
 // Document-global at-rules (@import, @charset, @namespace, @page, @property,
@@ -60,7 +65,7 @@ const SELECTOR_FUNC_PSEUDOS = new Set([
 
 const VALID_SCOPE_CLASS = /^[a-zA-Z_-][a-zA-Z0-9_-]*$/;
 
-function asciiLower (s: string): string {
+function asciiLower(s: string): string {
   let out = "";
   for (let i = 0; i < s.length; i++) {
     const code = s.charCodeAt(i);
@@ -73,7 +78,7 @@ function asciiLower (s: string): string {
   return out;
 }
 
-function preprocessCSS (input: string): string {
+function preprocessCSS(input: string): string {
   // CSS Syntax Level 3 §3.3: normalize CRLF/CR/FF to LF and strip NUL bytes.
   let out = "";
   for (let i = 0; i < input.length; i++) {
@@ -91,16 +96,16 @@ function preprocessCSS (input: string): string {
   return out;
 }
 
-function isWhitespace (c: string): boolean {
+function isWhitespace(c: string): boolean {
   return c === " " || c === "\t" || c === "\n";
 }
 
-function isDigit (c: string): boolean {
+function isDigit(c: string): boolean {
   const code = c.charCodeAt(0);
   return code >= 48 && code <= 57;
 }
 
-function isHexDigit (c: string): boolean {
+function isHexDigit(c: string): boolean {
   const code = c.charCodeAt(0);
   return (
     (code >= 48 && code <= 57) ||
@@ -109,7 +114,7 @@ function isHexDigit (c: string): boolean {
   );
 }
 
-function isNameStart (s: string, i: number): boolean {
+function isNameStart(s: string, i: number): boolean {
   if (i >= s.length) return false;
   const code = s.charCodeAt(i);
   return (
@@ -120,17 +125,17 @@ function isNameStart (s: string, i: number): boolean {
   );
 }
 
-function isNameChar (s: string, i: number): boolean {
+function isNameChar(s: string, i: number): boolean {
   if (i >= s.length) return false;
   const code = s.charCodeAt(i);
   return isNameStart(s, i) || (code >= 48 && code <= 57) || code === 45;
 }
 
-function isValidEscape (s: string, i: number): boolean {
+function isValidEscape(s: string, i: number): boolean {
   return i + 1 < s.length && s[i] === "\\" && s[i + 1] !== "\n";
 }
 
-function startsIdent (s: string, i: number): boolean {
+function startsIdent(s: string, i: number): boolean {
   if (i >= s.length) return false;
   if (s[i] === "-") {
     if (i + 1 >= s.length) return false;
@@ -140,7 +145,7 @@ function startsIdent (s: string, i: number): boolean {
 }
 
 // CSS Syntax Level 3 §4.3.10
-function startsNumber (s: string, i: number): boolean {
+function startsNumber(s: string, i: number): boolean {
   if (i >= s.length) return false;
   const c = s[i];
   if (c === "+" || c === "-") {
@@ -155,7 +160,7 @@ function startsNumber (s: string, i: number): boolean {
 }
 
 // CSS Syntax Level 3 §4.3.12
-function consumeNumber (s: string, i: number): number {
+function consumeNumber(s: string, i: number): number {
   if (i < s.length && (s[i] === "+" || s[i] === "-")) i++;
   while (i < s.length && isDigit(s[i])) i++;
   if (i + 1 < s.length && s[i] === "." && isDigit(s[i + 1])) {
@@ -173,7 +178,7 @@ function consumeNumber (s: string, i: number): number {
   return i;
 }
 
-function consumeEscape (s: string, i: number): [string, number] {
+function consumeEscape(s: string, i: number): [string, number] {
   let j = i + 1;
   if (j < s.length && isHexDigit(s[j])) {
     const start = j;
@@ -184,7 +189,12 @@ function consumeEscape (s: string, i: number): [string, number] {
     if (j < s.length && isWhitespace(s[j])) {
       j++;
     }
-    if (!Number.isFinite(code) || code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+    if (
+      !Number.isFinite(code) ||
+      code === 0 ||
+      code > 0x10ffff ||
+      (code >= 0xd800 && code <= 0xdfff)
+    ) {
       return ["\ufffd", j];
     }
     return [String.fromCodePoint(code), j];
@@ -195,7 +205,7 @@ function consumeEscape (s: string, i: number): [string, number] {
   return [ch, j + ch.length];
 }
 
-function consumeIdent (s: string, i: number): [string, string, number] {
+function consumeIdent(s: string, i: number): [string, string, number] {
   const start = i;
   let decoded = "";
   while (i < s.length) {
@@ -215,7 +225,7 @@ function consumeIdent (s: string, i: number): [string, string, number] {
   return [s.slice(start, i), decoded, i];
 }
 
-function consumeString (s: string, i: number): [CssToken, number] {
+function consumeString(s: string, i: number): [CssToken, number] {
   const quote = s[i];
   const start = i;
   i++;
@@ -247,7 +257,11 @@ function consumeString (s: string, i: number): [CssToken, number] {
   return [{ kind: "bad-string", raw: s.slice(start, i) }, i];
 }
 
-function consumeUnquotedURL (s: string, start: number, afterOpenParen: number): [CssToken, number] {
+function consumeUnquotedURL(
+  s: string,
+  start: number,
+  afterOpenParen: number,
+): [CssToken, number] {
   let i = afterOpenParen;
   while (i < s.length && isWhitespace(s[i])) i++;
   if (i >= s.length) {
@@ -270,7 +284,15 @@ function consumeUnquotedURL (s: string, start: number, afterOpenParen: number): 
       bad = true;
       continue;
     }
-    if (c === "\"" || c === "'" || c === "(" || code <= 0x08 || code === 0x0b || (code >= 0x0e && code <= 0x1f) || code === 0x7f) {
+    if (
+      c === '"' ||
+      c === "'" ||
+      c === "(" ||
+      code <= 0x08 ||
+      code === 0x0b ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0x7f
+    ) {
       bad = true;
       i++;
       continue;
@@ -290,7 +312,7 @@ function consumeUnquotedURL (s: string, start: number, afterOpenParen: number): 
   return [{ kind: "bad-url", raw: s.slice(start, i) }, i];
 }
 
-function tokenizeCSS (input: string): CssToken[] {
+function tokenizeCSS(input: string): CssToken[] {
   const s = preprocessCSS(input);
   const tokens: CssToken[] = [];
   let i = 0;
@@ -301,7 +323,10 @@ function tokenizeCSS (input: string): CssToken[] {
     if (c === "/" && i + 1 < s.length && s[i + 1] === "*") {
       const end = s.indexOf("*/", i + 2);
       i = end < 0 ? s.length : end + 2;
-      if (tokens.length === 0 || tokens[tokens.length - 1].kind !== "whitespace") {
+      if (
+        tokens.length === 0 ||
+        tokens[tokens.length - 1].kind !== "whitespace"
+      ) {
         tokens.push({ kind: "whitespace", raw: " " });
       }
       continue;
@@ -314,7 +339,7 @@ function tokenizeCSS (input: string): CssToken[] {
       continue;
     }
 
-    if (c === "\"" || c === "'") {
+    if (c === '"' || c === "'") {
       const [tok, next] = consumeString(s, i);
       tokens.push(tok);
       i = next;
@@ -383,7 +408,7 @@ function tokenizeCSS (input: string): CssToken[] {
         if (lowerIdent === "url") {
           let j = next + 1;
           while (j < s.length && isWhitespace(s[j])) j++;
-          if (j < s.length && (s[j] === "\"" || s[j] === "'")) {
+          if (j < s.length && (s[j] === '"' || s[j] === "'")) {
             tokens.push({
               kind: "function",
               raw: rawIdent + "(",
@@ -411,55 +436,55 @@ function tokenizeCSS (input: string): CssToken[] {
     }
 
     switch (c) {
-    case "{":
-      tokens.push({ kind: "lbrace", raw: "{" });
-      i++;
-      break;
-    case "}":
-      tokens.push({ kind: "rbrace", raw: "}" });
-      i++;
-      break;
-    case "(":
-      tokens.push({ kind: "lparen", raw: "(" });
-      i++;
-      break;
-    case ")":
-      tokens.push({ kind: "rparen", raw: ")" });
-      i++;
-      break;
-    case "[":
-      tokens.push({ kind: "lbracket", raw: "[" });
-      i++;
-      break;
-    case "]":
-      tokens.push({ kind: "rbracket", raw: "]" });
-      i++;
-      break;
-    case ";":
-      tokens.push({ kind: "semicolon", raw: ";" });
-      i++;
-      break;
-    case ":":
-      tokens.push({ kind: "colon", raw: ":" });
-      i++;
-      break;
-    case ",":
-      tokens.push({ kind: "comma", raw: "," });
-      i++;
-      break;
-    default: {
-      const cp = s.codePointAt(i)!;
-      const ch = String.fromCodePoint(cp);
-      tokens.push({ kind: "other", raw: ch });
-      i += ch.length;
-      break;
-    }
+      case "{":
+        tokens.push({ kind: "lbrace", raw: "{" });
+        i++;
+        break;
+      case "}":
+        tokens.push({ kind: "rbrace", raw: "}" });
+        i++;
+        break;
+      case "(":
+        tokens.push({ kind: "lparen", raw: "(" });
+        i++;
+        break;
+      case ")":
+        tokens.push({ kind: "rparen", raw: ")" });
+        i++;
+        break;
+      case "[":
+        tokens.push({ kind: "lbracket", raw: "[" });
+        i++;
+        break;
+      case "]":
+        tokens.push({ kind: "rbracket", raw: "]" });
+        i++;
+        break;
+      case ";":
+        tokens.push({ kind: "semicolon", raw: ";" });
+        i++;
+        break;
+      case ":":
+        tokens.push({ kind: "colon", raw: ":" });
+        i++;
+        break;
+      case ",":
+        tokens.push({ kind: "comma", raw: "," });
+        i++;
+        break;
+      default: {
+        const cp = s.codePointAt(i)!;
+        const ch = String.fromCodePoint(cp);
+        tokens.push({ kind: "other", raw: ch });
+        i += ch.length;
+        break;
+      }
     }
   }
   return tokens;
 }
 
-function trimWhitespaceTokens (toks: CssToken[]): CssToken[] {
+function trimWhitespaceTokens(toks: CssToken[]): CssToken[] {
   let start = 0;
   while (start < toks.length && toks[start].kind === "whitespace") start++;
   let end = toks.length;
@@ -467,7 +492,11 @@ function trimWhitespaceTokens (toks: CssToken[]): CssToken[] {
   return toks.slice(start, end);
 }
 
-function findMatchingRBrace (tokens: CssToken[], openIdx: number, end: number): number {
+function findMatchingRBrace(
+  tokens: CssToken[],
+  openIdx: number,
+  end: number,
+): number {
   let depth = 0;
   for (let i = openIdx; i < end; i++) {
     if (tokens[i].kind === "lbrace") {
@@ -480,60 +509,71 @@ function findMatchingRBrace (tokens: CssToken[], openIdx: number, end: number): 
   return -1;
 }
 
-function validateTokenSlice (tokens: CssToken[], allowBraces: boolean, depth: number): boolean {
+function validateTokenSlice(
+  tokens: CssToken[],
+  allowBraces: boolean,
+  depth: number,
+): boolean {
   if (depth > MAX_CSS_NESTING_DEPTH) return false;
   const stack: CssTokKind[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     switch (tok.kind) {
-    case "bad-string":
-    case "bad-url":
-    case "cdo":
-    case "cdc":
-      return false;
-    case "at-keyword": {
-      const name = tok.decoded ?? "";
-      if (!CONDITIONAL_GROUP_AT_RULES.has(name)) {
+      case "bad-string":
+      case "bad-url":
+      case "cdo":
+      case "cdc":
         return false;
+      case "at-keyword": {
+        const name = tok.decoded ?? "";
+        if (!CONDITIONAL_GROUP_AT_RULES.has(name)) {
+          return false;
+        }
+        break;
       }
-      break;
-    }
-    case "lparen":
-    case "function":
-      if (stack.length + depth >= MAX_CSS_NESTING_DEPTH) return false;
-      stack.push("rparen");
-      break;
-    case "lbracket":
-      if (stack.length + depth >= MAX_CSS_NESTING_DEPTH) return false;
-      stack.push("rbracket");
-      break;
-    case "lbrace":
-      if (!allowBraces || stack.length + depth >= MAX_CSS_NESTING_DEPTH) return false;
-      stack.push("rbrace");
-      break;
-    case "rparen":
-    case "rbracket":
-    case "rbrace":
-      if (stack.length === 0 || stack[stack.length - 1] !== tok.kind) return false;
-      stack.pop();
-      break;
+      case "lparen":
+      case "function":
+        if (stack.length + depth >= MAX_CSS_NESTING_DEPTH) return false;
+        stack.push("rparen");
+        break;
+      case "lbracket":
+        if (stack.length + depth >= MAX_CSS_NESTING_DEPTH) return false;
+        stack.push("rbracket");
+        break;
+      case "lbrace":
+        if (!allowBraces || stack.length + depth >= MAX_CSS_NESTING_DEPTH)
+          return false;
+        stack.push("rbrace");
+        break;
+      case "rparen":
+      case "rbracket":
+      case "rbrace":
+        if (stack.length === 0 || stack[stack.length - 1] !== tok.kind)
+          return false;
+        stack.pop();
+        break;
     }
   }
   return stack.length === 0;
 }
 
-function isRootTypeIdent (tok: CssToken, prevSig: CssToken | null): boolean {
+function isRootTypeIdent(tok: CssToken, prevSig: CssToken | null): boolean {
   if (tok.kind !== "ident") return false;
   const name = asciiLower(tok.decoded ?? "");
   if (name !== "body" && name !== "html") return false;
   const isPrefixed =
     prevSig !== null &&
-    ((prevSig.kind === "other" && (prevSig.raw === "." || prevSig.raw === "#")) ||
+    ((prevSig.kind === "other" &&
+      (prevSig.raw === "." || prevSig.raw === "#")) ||
       prevSig.kind === "colon");
   return !isPrefixed;
 }
 
-function isRootPseudoAt (tokens: CssToken[], i: number, prevSig: CssToken | null): boolean {
+function isRootPseudoAt(
+  tokens: CssToken[],
+  i: number,
+  prevSig: CssToken | null,
+): boolean {
   if (tokens[i].kind !== "colon" || prevSig?.kind === "colon") return false;
   if (i + 1 >= tokens.length || tokens[i + 1].kind !== "ident") return false;
   const nextName = asciiLower(tokens[i + 1].decoded ?? "");
@@ -547,7 +587,10 @@ function isRootPseudoAt (tokens: CssToken[], i: number, prevSig: CssToken | null
 //    such as `:has(:root)`, `:not(html)`, `:is(div, :root)`
 // 3. Sibling combinators (`+`, `~`) directly following a root selector compound
 //    (e.g. `:root + *`, `html.dark ~ nav`)
-function analyzeTopLevelPrelude (prelude: CssToken[]): { unsafe: boolean; targetsRoot: boolean } {
+function analyzeTopLevelPrelude(prelude: CssToken[]): {
+  unsafe: boolean;
+  targetsRoot: boolean;
+} {
   let bracketDepth = 0;
   let selectorFuncDepth = 0;
   const parenStack: boolean[] = []; // true if this '(' belongs to a selector-taking functional pseudo
@@ -572,7 +615,9 @@ function analyzeTopLevelPrelude (prelude: CssToken[]): { unsafe: boolean; target
       continue;
     }
     if (tok.kind === "function") {
-      const isSelFunc = prevSig?.kind === "colon" && SELECTOR_FUNC_PSEUDOS.has(tok.decoded ?? "");
+      const isSelFunc =
+        prevSig?.kind === "colon" &&
+        SELECTOR_FUNC_PSEUDOS.has(tok.decoded ?? "");
       parenStack.push(isSelFunc);
       if (isSelFunc) selectorFuncDepth++;
       prevSig = tok;
@@ -619,17 +664,27 @@ function analyzeTopLevelPrelude (prelude: CssToken[]): { unsafe: boolean; target
       }
       if (parenStack.length === 0) {
         if (tok.kind === "other" && (tok.raw === "+" || tok.raw === "~")) {
-          if (currentCompoundHasRoot || prevSig === null || prevSig.kind === "comma") {
+          if (
+            currentCompoundHasRoot ||
+            prevSig === null ||
+            prevSig.kind === "comma"
+          ) {
             return { unsafe: true, targetsRoot: false };
           }
           currentCompoundHasRoot = false;
-        } else if (tok.kind === "comma" || (tok.kind === "other" && tok.raw === ">")) {
+        } else if (
+          tok.kind === "comma" ||
+          (tok.kind === "other" && tok.raw === ">")
+        ) {
           currentCompoundHasRoot = false;
         } else if (
           i > 0 &&
           prelude[i - 1].kind === "whitespace" &&
           prevSig !== null &&
-          !(prevSig.kind === "other" && (prevSig.raw === ">" || prevSig.raw === "+" || prevSig.raw === "~")) &&
+          !(
+            prevSig.kind === "other" &&
+            (prevSig.raw === ">" || prevSig.raw === "+" || prevSig.raw === "~")
+          ) &&
           prevSig.kind !== "comma"
         ) {
           // Whitespace descendant combinator starts a new compound selector.
@@ -649,7 +704,10 @@ function analyzeTopLevelPrelude (prelude: CssToken[]): { unsafe: boolean; target
 // - Rejects `&` inside `(...)` (blocks `div { body:has(&) {} }`, `:root { *:not(&) {} }`)
 // - When the outer rule targets root (`body`/`html`/`:root`), also rejects nested
 //   `&` followed by `+`/`~` (blocks `:root { & + * {} }`).
-function hasUnsafeNestedNesting (block: CssToken[], outerTargetsRoot: boolean): boolean {
+function hasUnsafeNestedNesting(
+  block: CssToken[],
+  outerTargetsRoot: boolean,
+): boolean {
   let parenDepth = 0;
   let bracketDepth = 0;
   let compoundHasAmp = false;
@@ -696,7 +754,12 @@ function hasUnsafeNestedNesting (block: CssToken[], outerTargetsRoot: boolean): 
           }
           compoundHasAmp = false;
           atSelectorStart = false;
-        } else if (tok.kind === "comma" || tok.kind === "semicolon" || tok.kind === "lbrace" || tok.kind === "rbrace") {
+        } else if (
+          tok.kind === "comma" ||
+          tok.kind === "semicolon" ||
+          tok.kind === "lbrace" ||
+          tok.kind === "rbrace"
+        ) {
           compoundHasAmp = false;
           atSelectorStart = true;
         } else if (tok.kind === "other" && tok.raw === ">") {
@@ -711,40 +774,50 @@ function hasUnsafeNestedNesting (block: CssToken[], outerTargetsRoot: boolean): 
   return false;
 }
 
-function parseCSSRuleList (tokens: CssToken[], start: number, end: number, depth: number): CssRule[] {
+function parseCSSRuleList(
+  tokens: CssToken[],
+  start: number,
+  end: number,
+  depth: number,
+): CssRule[] {
   if (depth > MAX_CSS_NESTING_DEPTH) return [];
   const rules: CssRule[] = [];
   let i = start;
   while (i < end) {
     const tok = tokens[i];
     switch (tok.kind) {
-    case "whitespace":
-    case "semicolon":
-    case "cdo":
-    case "cdc":
-    case "rbrace":
-    case "rparen":
-    case "rbracket":
-      i++;
-      break;
-    case "at-keyword": {
-      const [rule, next] = parseCSSAtRule(tokens, i, end, depth);
-      i = next;
-      if (rule) rules.push(rule);
-      break;
-    }
-    default: {
-      const [rule, next] = parseCSSQualifiedRule(tokens, i, end, depth);
-      i = next;
-      if (rule) rules.push(rule);
-      break;
-    }
+      case "whitespace":
+      case "semicolon":
+      case "cdo":
+      case "cdc":
+      case "rbrace":
+      case "rparen":
+      case "rbracket":
+        i++;
+        break;
+      case "at-keyword": {
+        const [rule, next] = parseCSSAtRule(tokens, i, end, depth);
+        i = next;
+        if (rule) rules.push(rule);
+        break;
+      }
+      default: {
+        const [rule, next] = parseCSSQualifiedRule(tokens, i, end, depth);
+        i = next;
+        if (rule) rules.push(rule);
+        break;
+      }
     }
   }
   return rules;
 }
 
-function parseCSSAtRule (tokens: CssToken[], start: number, end: number, depth: number): [CssRule | null, number] {
+function parseCSSAtRule(
+  tokens: CssToken[],
+  start: number,
+  end: number,
+  depth: number,
+): [CssRule | null, number] {
   const atName = tokens[start].decoded ?? "";
   let i = start + 1;
   const preludeStart = i;
@@ -754,64 +827,77 @@ function parseCSSAtRule (tokens: CssToken[], start: number, end: number, depth: 
   while (i < end) {
     const tok = tokens[i];
     switch (tok.kind) {
-    case "lparen":
-    case "function":
-      parenDepth++;
-      break;
-    case "rparen":
-      if (parenDepth > 0) parenDepth--;
-      break;
-    case "lbracket":
-      bracketDepth++;
-      break;
-    case "rbracket":
-      if (bracketDepth > 0) bracketDepth--;
-      break;
-    case "semicolon":
-      if (parenDepth === 0 && bracketDepth === 0) {
-        // Drop all statement at-rules (@import, @charset, @namespace, etc.).
-        return [null, i + 1];
-      }
-      break;
-    case "lbrace":
-      if (parenDepth === 0 && bracketDepth === 0) {
-        const closeIdx = findMatchingRBrace(tokens, i, end);
-        if (closeIdx < 0) {
-          return [null, end];
+      case "lparen":
+      case "function":
+        parenDepth++;
+        break;
+      case "rparen":
+        if (parenDepth > 0) parenDepth--;
+        break;
+      case "lbracket":
+        bracketDepth++;
+        break;
+      case "rbracket":
+        if (bracketDepth > 0) bracketDepth--;
+        break;
+      case "semicolon":
+        if (parenDepth === 0 && bracketDepth === 0) {
+          // Drop all statement at-rules (@import, @charset, @namespace, etc.).
+          return [null, i + 1];
         }
-        const prelude = trimWhitespaceTokens(tokens.slice(preludeStart, i));
-        const next = closeIdx + 1;
+        break;
+      case "lbrace":
+        if (parenDepth === 0 && bracketDepth === 0) {
+          const closeIdx = findMatchingRBrace(tokens, i, end);
+          if (closeIdx < 0) {
+            return [null, end];
+          }
+          const prelude = trimWhitespaceTokens(tokens.slice(preludeStart, i));
+          const next = closeIdx + 1;
 
-        if (!validateTokenSlice(prelude, false, depth)) {
+          if (!validateTokenSlice(prelude, false, depth)) {
+            return [null, next];
+          }
+
+          if (CONDITIONAL_GROUP_AT_RULES.has(atName)) {
+            if (atName !== "starting-style" && prelude.length === 0) {
+              return [null, next];
+            }
+            const children = parseCSSRuleList(
+              tokens,
+              i + 1,
+              closeIdx,
+              depth + 1,
+            );
+            if (children.length === 0) {
+              return [null, next];
+            }
+            return [
+              { kind: "conditional-at", atName, prelude, children },
+              next,
+            ];
+          }
+
           return [null, next];
         }
-
-        if (CONDITIONAL_GROUP_AT_RULES.has(atName)) {
-          if (atName !== "starting-style" && prelude.length === 0) {
-            return [null, next];
-          }
-          const children = parseCSSRuleList(tokens, i + 1, closeIdx, depth + 1);
-          if (children.length === 0) {
-            return [null, next];
-          }
-          return [{ kind: "conditional-at", atName, prelude, children }, next];
+        break;
+      case "rbrace":
+        if (parenDepth === 0 && bracketDepth === 0) {
+          return [null, i + 1];
         }
-
-        return [null, next];
-      }
-      break;
-    case "rbrace":
-      if (parenDepth === 0 && bracketDepth === 0) {
-        return [null, i + 1];
-      }
-      break;
+        break;
     }
     i++;
   }
   return [null, end];
 }
 
-function parseCSSQualifiedRule (tokens: CssToken[], start: number, end: number, depth: number): [CssRule | null, number] {
+function parseCSSQualifiedRule(
+  tokens: CssToken[],
+  start: number,
+  end: number,
+  depth: number,
+): [CssRule | null, number] {
   let i = start;
   let parenDepth = 0;
   let bracketDepth = 0;
@@ -819,64 +905,67 @@ function parseCSSQualifiedRule (tokens: CssToken[], start: number, end: number, 
   while (i < end) {
     const tok = tokens[i];
     switch (tok.kind) {
-    case "lparen":
-    case "function":
-      parenDepth++;
-      break;
-    case "rparen":
-      if (parenDepth > 0) parenDepth--;
-      else return [null, i + 1];
-      break;
-    case "lbracket":
-      bracketDepth++;
-      break;
-    case "rbracket":
-      if (bracketDepth > 0) bracketDepth--;
-      else return [null, i + 1];
-      break;
-    case "semicolon":
-      if (parenDepth === 0 && bracketDepth === 0) {
-        return [null, i + 1];
-      }
-      break;
-    case "rbrace":
-      if (parenDepth === 0 && bracketDepth === 0) {
-        return [null, i + 1];
-      }
-      break;
-    case "lbrace":
-      if (parenDepth === 0 && bracketDepth === 0) {
-        const closeIdx = findMatchingRBrace(tokens, i, end);
-        if (closeIdx < 0) {
-          return [null, end];
+      case "lparen":
+      case "function":
+        parenDepth++;
+        break;
+      case "rparen":
+        if (parenDepth > 0) parenDepth--;
+        else return [null, i + 1];
+        break;
+      case "lbracket":
+        bracketDepth++;
+        break;
+      case "rbracket":
+        if (bracketDepth > 0) bracketDepth--;
+        else return [null, i + 1];
+        break;
+      case "semicolon":
+        if (parenDepth === 0 && bracketDepth === 0) {
+          return [null, i + 1];
         }
-        const prelude = trimWhitespaceTokens(tokens.slice(start, i));
-        const block = tokens.slice(i + 1, closeIdx);
-        const next = closeIdx + 1;
+        break;
+      case "rbrace":
+        if (parenDepth === 0 && bracketDepth === 0) {
+          return [null, i + 1];
+        }
+        break;
+      case "lbrace":
+        if (parenDepth === 0 && bracketDepth === 0) {
+          const closeIdx = findMatchingRBrace(tokens, i, end);
+          if (closeIdx < 0) {
+            return [null, end];
+          }
+          const prelude = trimWhitespaceTokens(tokens.slice(start, i));
+          const block = tokens.slice(i + 1, closeIdx);
+          const next = closeIdx + 1;
 
-        if (prelude.length === 0 || !validateTokenSlice(prelude, false, depth)) {
-          return [null, next];
+          if (
+            prelude.length === 0 ||
+            !validateTokenSlice(prelude, false, depth)
+          ) {
+            return [null, next];
+          }
+          const analysis = analyzeTopLevelPrelude(prelude);
+          if (analysis.unsafe) {
+            return [null, next];
+          }
+          if (!validateTokenSlice(block, true, depth + 1)) {
+            return [null, next];
+          }
+          if (hasUnsafeNestedNesting(block, analysis.targetsRoot)) {
+            return [null, next];
+          }
+          return [{ kind: "qualified", prelude, block }, next];
         }
-        const analysis = analyzeTopLevelPrelude(prelude);
-        if (analysis.unsafe) {
-          return [null, next];
-        }
-        if (!validateTokenSlice(block, true, depth + 1)) {
-          return [null, next];
-        }
-        if (hasUnsafeNestedNesting(block, analysis.targetsRoot)) {
-          return [null, next];
-        }
-        return [{ kind: "qualified", prelude, block }, next];
-      }
-      break;
+        break;
     }
     i++;
   }
   return [null, end];
 }
 
-function serializeTokens (tokens: CssToken[]): string {
+function serializeTokens(tokens: CssToken[]): string {
   let out = "";
   for (let i = 0; i < tokens.length; i++) {
     out += tokens[i].raw;
@@ -888,7 +977,10 @@ function serializeTokens (tokens: CssToken[]): string {
 // at parenDepth === 0 and bracketDepth === 0 inside a qualified rule's prelude
 // without touching strings, attribute values, class/ID names, functional
 // arguments (like `::part(body)` or `:lang(body)`), or declaration values.
-function serializeRewrittenSelector (prelude: CssToken[], rootReplacement: string): string {
+function serializeRewrittenSelector(
+  prelude: CssToken[],
+  rootReplacement: string,
+): string {
   let out = "";
   let bracketDepth = 0;
   let parenDepth = 0;
@@ -946,7 +1038,7 @@ function serializeRewrittenSelector (prelude: CssToken[], rootReplacement: strin
   return out;
 }
 
-function serializeRules (rules: CssRule[], rootReplacement: string): string {
+function serializeRules(rules: CssRule[], rootReplacement: string): string {
   const parts: string[] = [];
   for (const r of rules) {
     if (r.kind === "qualified") {
@@ -959,7 +1051,8 @@ function serializeRules (rules: CssRule[], rootReplacement: string): string {
           .split("\n")
           .map((line) => `  ${line}`)
           .join("\n");
-        const pre = r.prelude.length > 0 ? ` ${serializeTokens(r.prelude)}` : "";
+        const pre =
+          r.prelude.length > 0 ? ` ${serializeTokens(r.prelude)}` : "";
         parts.push(`@${r.atName}${pre} {\n${indented}\n}`);
       }
     }
@@ -969,7 +1062,7 @@ function serializeRules (rules: CssRule[], rootReplacement: string): string {
 
 // Escape HTML comment and style-close sequences WITHOUT deleting characters
 // (deleting post-lexing can corrupt CSS escapes like `"\-->"` or re-synthesize `</style>`).
-function escapeStyleBreakout (css: string): string {
+function escapeStyleBreakout(css: string): string {
   return css
     .replace(/<!--/g, "<\\!--")
     .replace(/--(!?)>/g, "--$1\\>")
@@ -983,7 +1076,7 @@ function escapeStyleBreakout (css: string): string {
  * balanced rules wrapped inside `@scope (.scopeClass)` with a CSS nesting
  * fallback.
  */
-export function scopeDashboardCSS (rawCSS: string, scopeClass: string): string {
+export function scopeDashboardCSS(rawCSS: string, scopeClass: string): string {
   if (!rawCSS || !VALID_SCOPE_CLASS.test(scopeClass)) return "";
 
   const tokens = tokenizeCSS(rawCSS);

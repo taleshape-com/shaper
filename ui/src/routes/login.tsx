@@ -1,27 +1,30 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import * as React from "react";
-import {
-  createFileRoute,
-  useRouter,
-  redirect,
-} from "@tanstack/react-router";
-import { ErrorComponent } from "../components/ErrorComponent";
-import { z } from "zod";
-import { ErrorComponentProps } from "@tanstack/react-router";
-import { Input } from "../components/tremor/Input";
 import { RiCheckLine, RiFileCopyLine } from "@remixicon/react";
 import {
-  useAuth,
-  testLogin,
+  createFileRoute,
+  type ErrorComponentProps,
+  redirect,
+  useRouter,
+} from "@tanstack/react-router";
+import * as React from "react";
+import { z } from "zod";
+import { ErrorComponent } from "../components/ErrorComponent";
+import { Button } from "../components/tremor/Button";
+import { Input } from "../components/tremor/Input";
+import {
   getFinalSSORedirectUrl,
   getSafeRedirectPath,
+  testLogin,
+  useAuth,
 } from "../lib/auth";
 import { getSystemConfig } from "../lib/system";
-import { Button } from "../components/tremor/Button";
 import { copyToClipboard } from "../lib/utils";
 
-function buildSSOLoginUrl (ssoLoginUrl: string, redirectTarget?: string): string {
+function buildSSOLoginUrl(
+  ssoLoginUrl: string,
+  redirectTarget?: string,
+): string {
   const ssoUrl = new URL(ssoLoginUrl, window.location.href);
   ssoUrl.searchParams.set("redirect", getFinalSSORedirectUrl(redirectTarget));
   return ssoUrl.toString();
@@ -36,10 +39,7 @@ export const Route = createFileRoute("/login")({
     redirectUrl: redirect,
     logout: !!logout,
   }),
-  loader: async ({
-    context,
-    deps: { redirectUrl, logout },
-  }) => {
+  loader: async ({ context, deps: { redirectUrl, logout } }) => {
     if (logout) {
       return;
     }
@@ -58,11 +58,11 @@ export const Route = createFileRoute("/login")({
   errorComponent: LoginErrorComponent as any,
 });
 
-function LoginErrorComponent ({ error }: ErrorComponentProps) {
+function LoginErrorComponent({ error }: ErrorComponentProps) {
   return <ErrorComponent error={error} />;
 }
 
-function LoginComponent () {
+function LoginComponent() {
   const auth = useAuth();
   const router = useRouter();
   const search = Route.useSearch();
@@ -101,7 +101,10 @@ function LoginComponent () {
 
   if (config.ssoLoginUrl) {
     const handleSSOLogin = () => {
-      window.location.href = buildSSOLoginUrl(config.ssoLoginUrl!, search.redirect);
+      window.location.href = buildSSOLoginUrl(
+        config.ssoLoginUrl!,
+        search.redirect,
+      );
     };
 
     return (
@@ -110,9 +113,12 @@ function LoginComponent () {
           <title>Login</title>
           <meta name="description" content="Login with SSO to continue" />
           <div className="space-y-2">
-            <h1 className="text-2xl font-bold font-display text-ctext dark:text-dtext">Logged Out</h1>
+            <h1 className="text-2xl font-bold font-display text-ctext dark:text-dtext">
+              Logged Out
+            </h1>
             <p className="text-sm text-ctext2 dark:text-dtext2">
-              You have been successfully logged out of Shaper. Click below to sign in again.
+              You have been successfully logged out of Shaper. Click below to
+              sign in again.
             </p>
           </div>
           <Button
@@ -138,9 +144,13 @@ function LoginComponent () {
           name="login"
           autoComplete="on"
         >
-          <h1 className="text-2xl font-bold font-display text-center text-ctext dark:text-dtext">Welcome</h1>
+          <h1 className="text-2xl font-bold font-display text-center text-ctext dark:text-dtext">
+            Welcome
+          </h1>
           <div>
-            <label htmlFor="email" className="sr-only">Email</label>
+            <label htmlFor="email" className="sr-only">
+              Email
+            </label>
             <Input
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -155,7 +165,9 @@ function LoginComponent () {
             />
           </div>
           <div>
-            <label htmlFor="password" className="sr-only">Password</label>
+            <label htmlFor="password" className="sr-only">
+              Password
+            </label>
             <Input
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -181,6 +193,7 @@ function LoginComponent () {
           <div className="mt-4 text-cerr dark:text-derr text-sm flex items-center justify-between">
             <span>{err}</span>
             <button
+              type="button"
               onClick={handleCopy}
               className="ml-2 text-cerr/80 dark:text-derr/80 hover:text-cerr dark:hover:text-derr transition-colors"
               title="Copy error message"

@@ -1,6 +1,5 @@
 // Tremor Select [v0.0.3]
 
-import React from "react";
 import * as SelectPrimitives from "@radix-ui/react-select";
 import {
   RiArrowDownSLine,
@@ -8,6 +7,7 @@ import {
   RiCheckLine,
   RiExpandUpDownLine,
 } from "@remixicon/react";
+import React from "react";
 
 import { cx, focusRing, hasErrorInput } from "../../lib/utils";
 
@@ -129,7 +129,14 @@ const SelectContent = React.forwardRef<
     },
     forwardedRef,
   ) => (
-    <SelectPrimitives.Portal container={document.querySelector(".shaper-scope") === document.querySelector("html") ? document.body : document.querySelector(".shaper-scope")}>
+    <SelectPrimitives.Portal
+      container={
+        document.querySelector(".shaper-scope") ===
+        document.querySelector("html")
+          ? document.body
+          : document.querySelector(".shaper-scope")
+      }
+    >
       <SelectPrimitives.Content
         ref={forwardedRef}
         className={cx(
@@ -162,7 +169,7 @@ const SelectContent = React.forwardRef<
           className={cx(
             "p-1",
             position === "popper" &&
-            "h-[var(--radix-select-trigger-height)] w-full min-w-[calc(var(--radix-select-trigger-width))]",
+              "h-[var(--radix-select-trigger-height)] w-full min-w-[calc(var(--radix-select-trigger-width))]",
           )}
         >
           {children}

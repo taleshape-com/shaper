@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 // @vitest-environment happy-dom
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./Dialog";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./Select";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "./Dialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "./Select";
 
 describe("Radix overlays inside .shaper-scope without body scroll locking", () => {
   let scopeEl: HTMLDivElement;
@@ -12,9 +23,9 @@ describe("Radix overlays inside .shaper-scope without body scroll locking", () =
   beforeEach(() => {
     if (typeof globalThis.ResizeObserver === "undefined") {
       globalThis.ResizeObserver = class {
-        observe () {}
-        unobserve () {}
-        disconnect () {}
+        observe() {}
+        unobserve() {}
+        disconnect() {}
       };
     }
     scopeEl = document.createElement("div");

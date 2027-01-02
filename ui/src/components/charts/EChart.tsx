@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useRef, useEffect, useState } from "react";
-import { debounce } from "lodash";
-
-import * as echarts from "echarts/core";
-import { BarChart, LineChart, GaugeChart, BoxplotChart, ScatterChart, PieChart } from "echarts/charts";
 import {
-  TitleComponent,
-  TooltipComponent,
-  DatasetComponent,
-  TransformComponent,
+  BarChart,
+  BoxplotChart,
+  GaugeChart,
+  LineChart,
+  PieChart,
+  ScatterChart,
+} from "echarts/charts";
+import {
   AxisPointerComponent,
+  DatasetComponent,
   GraphicComponent,
   GridComponent,
   GridSimpleComponent,
@@ -18,11 +18,18 @@ import {
   LegendPlainComponent,
   LegendScrollComponent,
   MarkLineComponent,
+  TitleComponent,
+  TooltipComponent,
+  TransformComponent,
 } from "echarts/components";
+
+import * as echarts from "echarts/core";
 import { LabelLayout, UniversalTransition } from "echarts/features";
 import { CanvasRenderer, SVGRenderer } from "echarts/renderers";
-import { getRenderMode } from "../../lib/utils";
+import { debounce } from "lodash";
+import { useEffect, useRef, useState } from "react";
 import { areChartFontsReady, waitForChartFonts } from "../../lib/chartUtils";
+import { getRenderMode } from "../../lib/utils";
 
 interface EChartProps {
   option: echarts.EChartsCoreOption;
@@ -91,6 +98,7 @@ export const EChart = ({
     onFontsReadyRef.current = onFontsReady;
   }, [onFontsReady]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: fontsVersion intentionally re-initializes ECharts once custom fonts finish loading
   useEffect(() => {
     const el = chartRef.current;
     if (!el) return;
@@ -161,19 +169,20 @@ export const EChart = ({
     };
   }, [onChartReady, onResize, fontsVersion]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: fontsVersion re-attaches event listeners after ECharts re-initializes
   useEffect(() => {
     if (!chartRef.current) return;
     const chart = echarts.getInstanceByDom(chartRef.current);
     if (!chart) return;
 
     // Remove previous event listeners
-    prevEventKeysRef.current.forEach(key => {
+    prevEventKeysRef.current.forEach((key) => {
       chart.off(key);
     });
 
     // Attach new event listeners
     const currentEventKeys = Object.keys(events);
-    currentEventKeys.forEach(key => {
+    currentEventKeys.forEach((key) => {
       const handler = events[key];
       if (typeof handler === "function") {
         chart.on(key, handler);
@@ -184,6 +193,7 @@ export const EChart = ({
     prevEventKeysRef.current = currentEventKeys;
   }, [events, fontsVersion]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: fontsVersion re-applies chart options after ECharts re-initializes
   useEffect(() => {
     const el = chartRef.current;
     if (!el) return;
@@ -218,10 +228,6 @@ export const EChart = ({
   }, [option, fontsVersion]);
 
   return (
-    <div
-      ref={chartRef}
-      style={{ imageRendering: "crisp-edges" }}
-      {...props}
-    />
+    <div ref={chartRef} style={{ imageRendering: "crisp-edges" }} {...props} />
   );
 };
