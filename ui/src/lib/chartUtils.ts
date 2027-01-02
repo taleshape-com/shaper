@@ -2,6 +2,7 @@
 
 import type { ECharts } from "echarts/core";
 import * as echarts from "echarts/core";
+import { Column, isTimeType } from "./types";
 
 const resolveScopedElement = (target?: Element | string | null): Element | null => {
   if (typeof document === "undefined") return null;
@@ -1499,3 +1500,106 @@ export const isCategoryLabelShown = (
   layout: { interval: number; offset: number },
   index: number,
 ): boolean => index >= layout.offset && (index - layout.offset) % (layout.interval + 1) === 0;
+
+export const areCompatibleHoverIndexTypes = (
+  hoveredIndexType: Column["type"] | null,
+  indexType: Column["type"],
+): boolean => {
+  if (hoveredIndexType == null) {
+    return false;
+  }
+  if (hoveredIndexType === indexType) {
+    return true;
+  }
+  return isTimeType(hoveredIndexType) && isTimeType(indexType);
+};
+
+export const truncateTimeToType = (
+  value: number,
+  targetType: Column["type"],
+): number => {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) {
+    return value;
+  }
+  const result = new Date(0);
+  switch (targetType) {
+  case "year":
+    result.setUTCFullYear(d.getUTCFullYear(), 0, 1);
+    return result.getTime();
+  case "month":
+    result.setUTCFullYear(d.getUTCFullYear(), d.getUTCMonth(), 1);
+    return result.getTime();
+  case "date":
+    result.setUTCFullYear(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    return result.getTime();
+  case "hour":
+    result.setUTCFullYear(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    result.setUTCHours(d.getUTCHours(), 0, 0, 0);
+    return result.getTime();
+  default:
+    return value;
+  }
+};
+
+export interface HoverSyncOptions {
+  hoveredIndex: string | number | null;
+  hoveredIndexType: Column["type"] | null;
+  hoveredChartId: string | null;
+  chartId: string;
+  indexType: Column["type"];
+  // When true (category axis), compatible time values are truncated to indexType granularity
+  // so they match discrete category buckets (e.g. an hourly hover matches the date bucket).
+  truncateTime?: boolean;
+}
+
+export const getSyncedHoverIndex = ({
+  hoveredIndex,
+  hoveredIndexType,
+  hoveredChartId,
+  chartId,
+  indexType,
+  truncateTime = false,
+}: HoverSyncOptions): string | number | null => {
+  if (
+    hoveredIndex == null ||
+    hoveredChartId == null ||
+    hoveredChartId === chartId ||
+    !areCompatibleHoverIndexTypes(hoveredIndexType, indexType)
+  ) {
+    return null;
+  }
+  if (isTimeType(indexType)) {
+    const ms = toContinuousNumber(hoveredIndex);
+    if (Number.isNaN(new Date(ms).getTime())) {
+      return null;
+    }
+    return truncateTime ? truncateTimeToType(ms, indexType) : ms;
+  }
+  return hoveredIndex;
+};
+
+// Returns the axis value to render for a hover reference line on a chart with only 1 data point.
+// When data has only 1 point, ECharts cannot interpolate a continuous axis, so we only show the hover line
+// if the hovered value matches that single point (or falls within its time bucket for compatible time types).
+export const getSinglePointHoverValue = (
+  singlePointValue: string | number,
+  hoveredValue: string | number,
+  indexType: Column["type"],
+): string | number | null => {
+  if (singlePointValue === hoveredValue) {
+    return singlePointValue;
+  }
+  if (isTimeType(indexType)) {
+    const pointMs = toContinuousNumber(singlePointValue);
+    const hoverMs = toContinuousNumber(hoveredValue);
+    if (
+      !Number.isNaN(new Date(pointMs).getTime()) &&
+      !Number.isNaN(new Date(hoverMs).getTime()) &&
+      truncateTimeToType(hoverMs, indexType) === truncateTimeToType(pointMs, indexType)
+    ) {
+      return singlePointValue;
+    }
+  }
+  return null;
+};
