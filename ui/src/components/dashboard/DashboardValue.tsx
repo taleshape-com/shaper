@@ -4,7 +4,8 @@ import React, { useRef, useState, useEffect } from "react";
 import { RiArrowRightUpLine, RiArrowRightDownLine } from "@remixicon/react";
 import { Column } from "../../lib/types";
 
-import { formatValue, isJSONType } from "../../lib/render";
+import { formatValue, isJSONType, isNullValue, NULL_DISPLAY } from "../../lib/render";
+import NullValue from "../NullValue";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { isDatableType } from "../../lib/types";
 import { cx, getNameIfSet } from "../../lib/utils";
@@ -14,7 +15,7 @@ import { PivotedTable } from "./DashboardTable";
 
 type ValueProps = {
   headers: Column[];
-  data: (string | number | boolean | Record<string, any>)[][];
+  data: (string | number | boolean | null | undefined | Record<string, any>)[][];
 };
 
 const calcFontSize = (width: number, text: string, max: number) => {
@@ -31,8 +32,8 @@ const calcFontSize = (width: number, text: string, max: number) => {
 };
 
 const getComparePercent = (
-  value: number | string | boolean | undefined | Record<string, any>,
-  compareValue: number | string | boolean | undefined | Record<string, any>,
+  value: number | string | boolean | null | undefined | Record<string, any>,
+  compareValue: number | string | boolean | null | undefined | Record<string, any>,
 ) => {
   if (typeof value !== "number" || typeof compareValue !== "number" || compareValue === value || compareValue === 0) {
     return undefined;
@@ -67,22 +68,23 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
 
   if (data.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center text-ctext2 dark:text-dtext2">
-        <span className="text-2xl font-medium">-</span>
+      <div className="flex h-full items-center justify-center">
+        <NullValue className="text-2xl font-medium" />
       </div>
     );
   }
   const valueIndex = headers.findIndex(header => header.tag === "value" || header.tag === "small" || header.tag === "medium" || header.tag === "large");
   const valueHeader = headers[valueIndex];
   const value = data[0][valueIndex];
+  const isNull = isNullValue(value);
   const compareIndex = headers.findIndex(header => header.tag === "compare");
   // TODO: Currently we format compare value by the value header type, but we should use the compare header type once ::COMPARE supports multiple data types
   const compareHeader = compareIndex !== -1 ? headers[compareIndex] : undefined;
   const compareValue = compareIndex !== -1 ? data[0][compareIndex] : undefined;
   const percent = getComparePercent(value, compareValue);
-  const formattedValue = formatValue(value, valueHeader.type, true, undefined, dateFormats).toString();
+  const formattedValue = isNull ? "" : formatValue(value, valueHeader.type, true, undefined, dateFormats).toString();
   const label = getNameIfSet(valueHeader.name);
-  const hasLabel = !!label && label !== (value ?? "").toString() && label !== formattedValue && label !== `'${value}'`;
+  const hasLabel = !!label && (isNull || (label !== value.toString() && label !== formattedValue && label !== `'${value}'`));
 
   const maxFontSize = valueHeader.type === "number" || valueHeader.type === "percent" || valueHeader.type === "boolean"
     ? 40
@@ -90,7 +92,7 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
       ? 36
       : 32;
 
-  let valueFontSize = calcFontSize(containerWidth, formattedValue, maxFontSize);
+  let valueFontSize = calcFontSize(containerWidth, isNull ? NULL_DISPLAY : formattedValue, maxFontSize);
 
   if (valueHeader.tag === "small") {
     valueFontSize = 16;
@@ -115,7 +117,9 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
         })}
         style={{ fontSize: `${valueFontSize}px`, lineHeight: 1.2 }}
       >
-        {typeof formattedValue === "string" && formattedValue.includes("\n")
+        {isNull ? (
+          <NullValue />
+        ) : typeof formattedValue === "string" && formattedValue.includes("\n")
           ? formattedValue.split("\n").map((line, idx, arr) => (
             <React.Fragment key={idx}>
               <TextWithLinks text={line} />
@@ -135,12 +139,16 @@ function DashboardStandardValue ({ headers, data }: ValueProps) {
         )
       }
       {
-        compareValue !== undefined && compareHeader ? (
+        compareHeader ? (
           <div className="text-sm mt-6 flex items-center justify-center font-medium">
             {getNameIfSet(compareHeader.name) && (
               <span>{getNameIfSet(compareHeader.name)}:</span>
             )}
-            <span className="ml-1">{formatValue(compareValue, valueHeader.type, true, undefined, dateFormats)}</span>
+            <span className="ml-1">
+              {isNullValue(compareValue)
+                ? <NullValue />
+                : formatValue(compareValue, valueHeader.type, true, undefined, dateFormats)}
+            </span>
             {percent !== undefined && <div
               className={cx(
                 "ml-2 rounded-sm px-1 py-1 text-sm font-medium text-ctexti dark:text-dtexti",

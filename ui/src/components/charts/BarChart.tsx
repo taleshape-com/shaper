@@ -23,6 +23,8 @@ import {
   getCategoryYAxisLabelLayout,
   measureCategoryAxisLength,
   measureContinuousAxisSpan,
+  getSyncedHoverIndex,
+  getSinglePointHoverValue,
   CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
@@ -31,7 +33,7 @@ import { useChartExport } from "../../contexts/ChartExportContext";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column, isDatableType, MarkLine } from "../../lib/types";
-import { formatValue, echartsEncode } from "../../lib/render";
+import { formatValue, echartsEncode, formatTooltipValueHtml, isNullValue } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { translate } from "../../lib/translate";
 import { EChart } from "./EChart";
@@ -185,12 +187,17 @@ const BarChart = (props: BarChartProps) => {
   const { isDarkMode } = React.useContext(DarkModeContext);
   const dateFormats = useDateFormats();
 
-  const isHovering = React.useMemo(() => {
-    if (hoveredIndex != null && hoveredIndexType === indexType && hoveredChartId != null && hoveredChartId !== chartId) {
-      return hoveredIndex;
-    }
-    return null;
-  }, [hoveredIndex, hoveredIndexType, indexType, hoveredChartId, chartId]);
+  const isHovering = React.useMemo(
+    () => getSyncedHoverIndex({
+      hoveredIndex,
+      hoveredIndexType,
+      hoveredChartId,
+      chartId,
+      indexType,
+      truncateTime: layout === "vertical",
+    }),
+    [hoveredIndex, hoveredIndexType, indexType, hoveredChartId, chartId, layout],
+  );
 
   // Update hoveredChartId ref whenever it changes
   useEffect(() => {
@@ -520,11 +527,11 @@ const BarChart = (props: BarChartProps) => {
               }
 
               // Only include valid values in the total
-              if (value === null || value === undefined || isNaN(value)) {
+              if (value === null || value === undefined || (value as unknown) === "" || isNaN(Number(value))) {
                 return sum;
               }
 
-              return sum + value;
+              return sum + Number(value);
             }, 0);
             const total = parseFloat(rawTotal.toPrecision(15));
             tooltipContent += `<div class="flex justify-between space-x-2 mt-2">
@@ -561,7 +568,9 @@ const BarChart = (props: BarChartProps) => {
                   Object.entries(fieldsObj).forEach(([fieldName, valueData]) => {
                     if (Array.isArray(valueData) && valueData.length >= 2) {
                       const [value, columnType] = valueData;
-                      const formatted = formatValue(value, columnType, true, undefined, dateFormats).toString();
+                      const formatted = isNullValue(value)
+                        ? "\0null"
+                        : formatValue(value, columnType, true, undefined, dateFormats).toString();
                       if (!fieldValuesAcrossCategories[fieldName]) {
                         fieldValuesAcrossCategories[fieldName] = [];
                         fieldRawData[fieldName] = valueData as [any, Column["type"]];
@@ -594,11 +603,11 @@ const BarChart = (props: BarChartProps) => {
                 const valueData = fieldRawData[fieldName];
                 if (valueData) {
                   const [value, columnType] = valueData;
-                  if (value) {
+                  if (value !== "") {
                     hasGlobalExtra = true;
                     globalExtraContent += `<div class="flex justify-between space-x-2">
                       <span class="font-medium">${echartsEncode(fieldName)}</span>
-                      <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                      <span>${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                     </div>`;
                   }
                 }
@@ -607,11 +616,11 @@ const BarChart = (props: BarChartProps) => {
               Object.entries(extraData).forEach(([key, valueData]) => {
                 if (Array.isArray(valueData) && valueData.length >= 2) {
                   const [value, columnType] = valueData;
-                  if (value) {
+                  if (value !== "") {
                     hasGlobalExtra = true;
                     globalExtraContent += `<div class="flex justify-between space-x-2">
                       <span class="font-medium">${echartsEncode(key)}</span>
-                      <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                      <span>${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                     </div>`;
                   }
                 }
@@ -637,7 +646,7 @@ const BarChart = (props: BarChartProps) => {
             }
 
             // Skip categories with missing or null values
-            if (value === null || value === undefined || isNaN(value)) {
+            if (value === null || value === undefined || (value as unknown) === "" || isNaN(Number(value))) {
               return;
             }
 
@@ -658,12 +667,12 @@ const BarChart = (props: BarChartProps) => {
                 }
                 if (Array.isArray(valueData) && valueData.length >= 2) {
                   const [value, columnType] = valueData;
-                  if (!value) {
+                  if (value === "") {
                     return;
                   }
                   tooltipContent += `<div class="flex items-center justify-between space-x-2 pl-4 text-xs text-muted-foreground opacity-80 mt-0.5">
                     <span>${echartsEncode(key)}</span>
-                    <span class="font-medium">${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                    <span class="font-medium">${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                   </div>`;
                 }
               });
@@ -953,6 +962,11 @@ const BarChart = (props: BarChartProps) => {
     }
     const { referenceLineColor } = getThemeColors(isDarkMode, chartId);
     const isTimestampData = isDatableType(indexType);
+    const hoverAxisValue = isHovering == null
+      ? null
+      : data.length === 1
+        ? getSinglePointHoverValue(data[0][index], isHovering, indexType)
+        : isHovering;
     const series: BarSeriesOption[] = [{
       id: "shaper-hover-reference-line",
       type: "bar" as const,
@@ -969,10 +983,10 @@ const BarChart = (props: BarChartProps) => {
           type: "solid",
           width: 0.65,
         },
-        data: isHovering != null && (data.length !== 1 || data[0][index] === isHovering) ? [{
+        data: hoverAxisValue != null ? [{
           [layout === "horizontal" ? "xAxis" : "yAxis"]: isTimestampData && layout === "vertical"
-            ? new Date(isHovering).toISOString()
-            : isHovering,
+            ? new Date(hoverAxisValue).toISOString()
+            : hoverAxisValue,
         }] : [],
       },
     }];

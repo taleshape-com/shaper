@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { Column } from "../../lib/types";
-import { formatValue, toCssId } from "../../lib/render";
+import { formatValue, isNullValue, toCssId } from "../../lib/render";
+import NullValue from "../NullValue";
 import {
   Select,
   SelectContent,
@@ -13,11 +14,12 @@ import { Label } from "../tremor/Label";
 import { cx } from "../../lib/utils";
 
 const EMPTY = "<<EMPTY>>";
+const NULL_OPTION = "<<NULL>>";
 
 type DropdownProps = {
   label?: string;
   headers: Column[];
-  data: (string | number | boolean)[][];
+  data: (string | number | boolean | null | undefined)[][];
   onChange: (newVars: Record<string, string | string[]>) => void;
   vars?: Record<string, string | string[]>;
   defaultValue?: string;
@@ -41,6 +43,17 @@ function DashboardDropdown ({
   const varField = (vars ?? {})[varName];
   const selectedValue = (Array.isArray(varField) ? varField[0] : varField) ?? defaultValue;
 
+  const getItemValue = (rawVal: string | number | boolean | null | undefined) => {
+    if (isNullValue(rawVal)) {
+      return NULL_OPTION;
+    }
+    return formatValue(rawVal, headers[valueIndex].type).toString() || EMPTY;
+  };
+  const matchedRow = selectedValue !== undefined
+    ? data.find((row) => formatValue(row[valueIndex], headers[valueIndex].type).toString() === selectedValue)
+    : undefined;
+  const activeValue = matchedRow ? getItemValue(matchedRow[valueIndex]) : (data.length > 0 ? getItemValue(data[0][valueIndex]) : EMPTY);
+
   return (
     <div className={cx("shaper-dropdown flex items-center print:hidden", className)}>
       {label && (
@@ -51,15 +64,12 @@ function DashboardDropdown ({
       <div className={cx("select-none", { ["ml-2"]: !label })}>
         <Select
           onValueChange={(value) => {
-            if (value === EMPTY) {
+            if (value === EMPTY || value === NULL_OPTION) {
               value = "";
             }
             onChange({ ...vars, [varName]: value });
           }}
-          value={selectedValue !== undefined && data.some((row) => formatValue(row[valueIndex], headers[valueIndex].type).toString() === selectedValue) ? (selectedValue || EMPTY) : formatValue(
-            data[0][valueIndex],
-            headers[valueIndex].type,
-          ).toString() || EMPTY}
+          value={activeValue}
         >
           <SelectTrigger
             id={toCssId(`${idPrefix}${varName}`)}
@@ -68,17 +78,18 @@ function DashboardDropdown ({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {data.map((row) => (
-              <SelectItem
-                key={formatValue(row[valueIndex], headers[valueIndex].type)}
-                value={formatValue(
-                  row[valueIndex],
-                  headers[valueIndex].type,
-                ).toString() || EMPTY}
-              >
-                {row[labelIndex !== -1 ? labelIndex : valueIndex]}
-              </SelectItem>
-            ))}
+            {data.map((row, rowIndex) => {
+              const displayValue = row[labelIndex !== -1 ? labelIndex : valueIndex];
+              const itemValue = getItemValue(row[valueIndex]);
+              return (
+                <SelectItem
+                  key={`${itemValue}-${rowIndex}`}
+                  value={itemValue}
+                >
+                  {isNullValue(displayValue) ? <NullValue /> : displayValue}
+                </SelectItem>
+              );
+            })}
           </SelectContent>
         </Select>
       </div>

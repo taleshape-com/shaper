@@ -4,7 +4,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as TooltipPrimitives from "@radix-ui/react-tooltip";
 import { RiArrowRightUpLine, RiArrowRightDownLine, RiBarChartFill } from "@remixicon/react";
 import { Column } from "../../lib/types";
-import { formatValue, isJSONType, type DateFormatOptions } from "../../lib/render";
+import { formatValue, isJSONType, isNullValue, NULL_DISPLAY, type DateFormatOptions } from "../../lib/render";
+import NullValue from "../NullValue";
 import {
   calculateColumnMaxChars,
   measureVisibleText,
@@ -27,7 +28,7 @@ import TextWithLinks, { TextParts } from "../TextWithLinks";
 
 type TableProps = {
   headers: Column[];
-  data: (string | number | boolean | Record<string, any>)[][];
+  data: (string | number | boolean | null | undefined | Record<string, any>)[][];
 };
 
 function TruncatedCellTooltip ({
@@ -221,6 +222,13 @@ function DashboardTable ({ headers, data }: TableProps) {
           continue;
         }
         const item = row[i];
+        if (isNullValue(item)) {
+          formattedRow[i] = "";
+          if (NULL_DISPLAY.length > naturalLengths[i]) {
+            naturalLengths[i] = NULL_DISPLAY.length;
+          }
+          continue;
+        }
         if (header.tag === "trend" && typeof item === "number") {
           formattedRow[i] = "";
           if (8 > naturalLengths[i]) {
@@ -360,6 +368,20 @@ const renderCellContent = (
   portalContainer?: HTMLElement,
   preformattedValue?: string,
 ) => {
+  const textClassName = cx({
+    "font-display": !isJSONType(header.type),
+    "font-mono":
+      isJSONType(header.type) ||
+      header.type === "number" ||
+      header.type === "boolean" ||
+      header.type === "percent",
+    "text-xs": isSmall,
+  });
+
+  if (isNullValue(item)) {
+    return <NullValue className={textClassName} />;
+  }
+
   let percent = undefined;
   let percentDisplay = undefined;
 
@@ -409,16 +431,6 @@ const renderCellContent = (
       </div>
     );
   }
-
-  const textClassName = cx({
-    "font-display": !isJSONType(header.type),
-    "font-mono":
-      isJSONType(header.type) ||
-      header.type === "number" ||
-      header.type === "boolean" ||
-      header.type === "percent",
-    "text-xs": isSmall,
-  });
 
   if (truncation?.truncated) {
     return (

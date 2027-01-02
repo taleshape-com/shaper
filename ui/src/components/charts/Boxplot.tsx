@@ -21,6 +21,7 @@ import {
   isCategoryLabelShown,
   getCategoryXAxisNameGap,
   measureCategoryAxisLength,
+  getSyncedHoverIndex,
   CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
@@ -29,7 +30,7 @@ import { useChartExport } from "../../contexts/ChartExportContext";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column, isDatableType, MarkLine } from "../../lib/types";
-import { formatValue, echartsEncode } from "../../lib/render";
+import { echartsEncode, formatTooltipValueHtml } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { translate } from "../../lib/translate";
 import { EChart } from "./EChart";
@@ -137,12 +138,20 @@ const Boxplot = (props: BoxplotProps) => {
   const { isDarkMode } = React.useContext(DarkModeContext);
   const dateFormats = useDateFormats();
   const isHovering = React.useMemo(() => {
-    if (hoveredIndex != null && hoveredIndexType === indexType && hoveredChartId != null && hoveredChartId !== chartId) {
-      return isDatableType(indexType)
-        ? new Date(hoveredIndex as number).toUTCString()
-        : hoveredIndex.toString();
+    const synced = getSyncedHoverIndex({
+      hoveredIndex,
+      hoveredIndexType,
+      hoveredChartId,
+      chartId,
+      indexType,
+      truncateTime: true,
+    });
+    if (synced == null) {
+      return null;
     }
-    return null;
+    return isDatableType(indexType)
+      ? new Date(synced as number).toUTCString()
+      : synced.toString();
   }, [hoveredIndex, hoveredIndexType, indexType, hoveredChartId, chartId]);
 
   // Update hoveredChartId ref whenever it changes
@@ -380,7 +389,7 @@ const Boxplot = (props: BoxplotProps) => {
               extraData.forEach(([key, value]) => {
                 tooltipContent += `<div class="flex justify-between space-x-2">
                   <span class="font-medium">${echartsEncode(key)}</span>
-                  <span>${echartsEncode(formatValue(value, "string", true))}</span>
+                  <span>${formatTooltipValueHtml(value, "string", dateFormats)}</span>
                 </div>`;
               });
               tooltipContent += "</div>";
@@ -400,7 +409,7 @@ const Boxplot = (props: BoxplotProps) => {
                 const [value, columnType] = valueData;
                 tooltipContent += `<div class="flex justify-between space-x-2">
                   <span class="font-medium">${echartsEncode(key)}</span>
-                  <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                  <span>${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                 </div>`;
               }
             });

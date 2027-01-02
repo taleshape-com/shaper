@@ -8,12 +8,12 @@ import { getThemeColors, getChartFont, AvailableEChartsColors, getEChartsColor, 
 import { DarkModeContext } from "../../contexts/DarkModeContext";
 import { useChartExport } from "../../contexts/ChartExportContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
-import { formatValue } from "../../lib/render";
+import { formatValue, NULL_DISPLAY } from "../../lib/render";
 
 type DashboardGaugeProps = {
   chartId: string;
   headers: Column[];
-  data: ContentSection["queries"][number]["rows"];
+  data: (ContentSection["queries"][number]["rows"][number][number] | null | undefined)[][];
   gaugeCategories: GaugeCategory[];
   label?: string;
   subtitle?: string;
@@ -45,7 +45,14 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
     // Find the value column
     const valueIndex = headers.findIndex(h => h.tag === "value");
     const valueHeader = headers[valueIndex];
-    const value = data.length > 0 ? data[0][valueIndex] : 0;
+    const rawValue = data.length > 0 ? data[0][valueIndex] : null;
+    const numericValue =
+      typeof rawValue === "number"
+        ? (Number.isFinite(rawValue) ? rawValue : null)
+        : typeof rawValue === "string" && rawValue.trim() !== ""
+          ? (Number.isFinite(Number(rawValue)) ? Number(rawValue) : null)
+          : null;
+    const hasValue = numericValue !== null;
 
     const gaugeCategoriesWithColor = gaugeCategories.map((cat, i) => {
       let color = cat.color;
@@ -129,7 +136,7 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
       },
       data: [
         {
-          value: typeof value === "number" ? value : Number(value),
+          value: hasValue ? numericValue : min,
           name: label || valueHeader?.name || "",
         },
       ],
@@ -211,14 +218,14 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
             formatter: valueLabelFormatter,
           },
           progress: {
-            show: gaugeCategories.length < 2,
+            show: hasValue && gaugeCategories.length < 2,
             width: barWidth,
             itemStyle: {
               color: theme.primaryColor,
             },
           },
           pointer: {
-            show: gaugeCategories.length >= 2,
+            show: hasValue && gaugeCategories.length >= 2,
             icon: "triangle",
             length: 14,
             width: 12,
@@ -234,9 +241,12 @@ const DashboardGauge: React.FC<DashboardGaugeProps> = ({
             fontSize: chartSize.width > 340 && chartSize.height > 340 ? 30 : 24,
             fontFamily: chartFont,
             offsetCenter: [0, "-18%"],
-            color: theme.textColor,
+            color: hasValue ? theme.textColor : theme.textColorSecondary,
             fontWeight: 500,
             formatter: function (v: number) {
+              if (!hasValue) {
+                return NULL_DISPLAY;
+              }
               return formatValue(v, valueHeader.type, true, undefined, dateFormats).toString();
             },
           },

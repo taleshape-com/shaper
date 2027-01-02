@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { Column } from "../../lib/types";
-import { formatValue, formatCellValue } from "../../lib/render";
+import { formatValue, formatCellValue, formatCategoryName } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { PieChart } from "../charts/PieChart";
 import { useCallback, useMemo } from "react";
@@ -14,7 +14,7 @@ type PieProps = {
   label?: string;
   subtitle?: string;
   headers: Column[];
-  data: (string | number | boolean)[][];
+  data: (string | number | boolean | null | undefined)[][];
   isDonut?: boolean;
 };
 
@@ -40,19 +40,20 @@ const DashboardPieChart = ({
   const extraDataByName = useMemo(() => {
     const extraData: Record<string, Record<string, [any, Column["type"]]>> = {};
 
-    // Calculate all original data first
-    const allData = data.map(row => {
-      const value = formatCellValue(row[valueIndex]) as number;
-      const name = toSingleLine(
-        categoryIndex !== -1
-          ? (row[categoryIndex] ?? "").toString()
-          : (getNameIfSet(valueHeader.name) ?? ""),
-      );
+    // Calculate all original data first (skipping rows with null/non-finite values)
+    const allData = data.flatMap(row => {
+      const rawValue = formatCellValue(row[valueIndex]);
+      if (typeof rawValue !== "number" || !Number.isFinite(rawValue)) {
+        return [];
+      }
+      const name = categoryIndex !== -1
+        ? formatCategoryName(row[categoryIndex])
+        : toSingleLine(getNameIfSet(valueHeader.name) ?? "");
 
-      return {
+      return [{
         name,
-        value,
-      };
+        value: rawValue,
+      }];
     });
 
     // Calculate total value to determine percentages
@@ -64,11 +65,9 @@ const DashboardPieChart = ({
 
     // Process original data to create extra data for significant items
     data.forEach((row) => {
-      const name = toSingleLine(
-        categoryIndex !== -1
-          ? (row[categoryIndex] ?? "").toString()
-          : (getNameIfSet(valueHeader.name) ?? ""),
-      );
+      const name = categoryIndex !== -1
+        ? formatCategoryName(row[categoryIndex])
+        : toSingleLine(getNameIfSet(valueHeader.name) ?? "");
 
       // Only add extra data for significant items (not for "Other")
       const isSignificant = significantItems.some(item => item.name === name);
@@ -84,13 +83,12 @@ const DashboardPieChart = ({
 
         const header = headers[i];
         const extraDataForName = extraData[name];
-        const formattedValue = formatCellValue(cell);
 
-        if (formattedValue) {
+        if (cell !== "") {
           if (extraDataForName != null) {
-            extraDataForName[header.name] = [formattedValue, header.type];
+            extraDataForName[header.name] = [cell, header.type];
           } else {
-            extraData[name] = { [header.name]: [formattedValue, header.type] };
+            extraData[name] = { [header.name]: [cell, header.type] };
           }
         }
       });
@@ -108,11 +106,9 @@ const DashboardPieChart = ({
     } else if (smallItems.length === 1) {
       // For single small items, add normal extra data like other significant items
       data.forEach((row) => {
-        const name = toSingleLine(
-          categoryIndex !== -1
-            ? (row[categoryIndex] ?? "").toString()
-            : (getNameIfSet(valueHeader.name) ?? ""),
-        );
+        const name = categoryIndex !== -1
+          ? formatCategoryName(row[categoryIndex])
+          : toSingleLine(getNameIfSet(valueHeader.name) ?? "");
 
         // Add extra data for the single small item
         const isSmall = smallItems.some(item => item.name === name);
@@ -125,12 +121,13 @@ const DashboardPieChart = ({
 
             const header = headers[i];
             const extraDataForName = extraData[name];
-            const formattedValue = formatCellValue(cell);
 
-            if (extraDataForName != null) {
-              extraDataForName[header.name] = [formattedValue, header.type];
-            } else {
-              extraData[name] = { [header.name]: [formattedValue, header.type] };
+            if (cell !== "") {
+              if (extraDataForName != null) {
+                extraDataForName[header.name] = [cell, header.type];
+              } else {
+                extraData[name] = { [header.name]: [cell, header.type] };
+              }
             }
           });
         }
@@ -142,22 +139,23 @@ const DashboardPieChart = ({
 
   // Transform data into pie chart format
   const pieData = useMemo(() => {
-    // First, calculate all values to determine percentages
-    const allData = data.map(row => {
-      const value = formatCellValue(row[valueIndex]) as number;
-      const name = toSingleLine(
-        categoryIndex !== -1
-          ? (row[categoryIndex] ?? "").toString()
-          : (getNameIfSet(valueHeader.name) ?? ""),
-      );
+    // First, calculate all values to determine percentages (skipping rows with null/non-finite values)
+    const allData = data.flatMap(row => {
+      const rawValue = formatCellValue(row[valueIndex]);
+      if (typeof rawValue !== "number" || !Number.isFinite(rawValue)) {
+        return [];
+      }
+      const name = categoryIndex !== -1
+        ? formatCategoryName(row[categoryIndex])
+        : toSingleLine(getNameIfSet(valueHeader.name) ?? "");
       const color =
         colorIndex !== -1 ? (row[colorIndex] ?? "").toString() : undefined;
 
-      return {
+      return [{
         name,
-        value,
+        value: rawValue,
         color: color && color.length > 0 ? color : undefined,
-      };
+      }];
     });
 
     // Calculate total value to determine percentages

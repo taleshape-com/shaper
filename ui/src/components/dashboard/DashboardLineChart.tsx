@@ -2,7 +2,7 @@
 
 import { Column, isTimeType, MarkLine } from "../../lib/types";
 import { LineChart } from "../charts/LineChart";
-import { formatValue, formatCellValue } from "../../lib/render";
+import { formatValue, formatCellValue, formatCategoryName, NULL_DISPLAY } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { getNameIfSet } from "../../lib/utils";
 import { toSingleLine } from "../../lib/chartUtils";
@@ -12,7 +12,7 @@ type LineProps = {
   label?: string;
   subtitle?: string;
   headers: Column[];
-  data: (string | number | boolean)[][];
+  data: (string | number | boolean | null | undefined)[][];
   // TODO: These are unused. We might not even need to calculate them in the backend at all.
   minTimeValue: number;
   maxTimeValue: number;
@@ -55,11 +55,11 @@ const DashboardLineChart = ({
   const dataByIndexAxis = new Map<string | number, Record<string, string | number>>();
   data.forEach((row) => {
     let key = typeof row[indexAxisIndex] === "boolean" ? row[indexAxisIndex] ? "1" : "0" : row[indexAxisIndex];
-    if (key === null) {
-      if (isTimeType(indexAxisHeader.type) || indexAxisHeader.type === "time" || indexAxisHeader.type === "duration" || indexAxisHeader.type === "number") {
+    if (key === null || key === undefined) {
+      if (isTimeType(indexAxisHeader.type) || indexAxisHeader.type === "time" || indexAxisHeader.type === "duration" || indexAxisHeader.type === "number" || indexAxisHeader.type === "percent") {
         return;
       }
-      key = "";
+      key = NULL_DISPLAY;
     }
     if (!dataByIndexAxis.get(key)) {
       dataByIndexAxis.set(key, {
@@ -86,7 +86,7 @@ const DashboardLineChart = ({
             v._color = color;
             nonCategoryColors.add(color);
           } else {
-            const category = toSingleLine((row[categoryIndex] ?? "").toString());
+            const category = formatCategoryName(row[categoryIndex]);
             colorsByCategory[category] = color;
           }
         }
@@ -98,22 +98,22 @@ const DashboardLineChart = ({
           v[defaultCategory] = c;
           return;
         }
-        const category = toSingleLine((row[categoryIndex] ?? "").toString());
+        const category = formatCategoryName(row[categoryIndex]);
         categories.add(category);
         v[category] = c;
         return;
       }
       if (i === bandLowerIndex) {
-        const category = categoryIndex === -1 ? defaultCategory : toSingleLine((row[categoryIndex] ?? "").toString());
+        const category = categoryIndex === -1 ? defaultCategory : formatCategoryName(row[categoryIndex]);
         v[category + "_band_lower"] = c;
         return;
       }
       if (i === bandUpperIndex) {
-        const category = categoryIndex === -1 ? defaultCategory : toSingleLine((row[categoryIndex] ?? "").toString());
+        const category = categoryIndex === -1 ? defaultCategory : formatCategoryName(row[categoryIndex]);
         v[category + "_band_upper"] = c;
         return;
       }
-      const category = categoryIndex === -1 ? "" : toSingleLine((row[categoryIndex] ?? "").toString());
+      const category = categoryIndex === -1 ? "" : formatCategoryName(row[categoryIndex]);
       if (!extraDataByIndexAxis[key]) {
         extraDataByIndexAxis[key] = {};
       }
@@ -121,7 +121,7 @@ const DashboardLineChart = ({
         extraDataByIndexAxis[key][category] = {};
       }
       const header = headers[i];
-      extraDataByIndexAxis[key][category][header.name] = [c, header.type];
+      extraDataByIndexAxis[key][category][header.name] = [cell, header.type];
     });
     return dataByIndexAxis;
   });
@@ -146,6 +146,9 @@ const DashboardLineChart = ({
         return formatValue(n, valueAxisHeader.type, true, shortFormat, dateFormats).toString();
       }}
       indexFormatter={(n: number | string, shortFormat?: boolean | number) => {
+        if (n === NULL_DISPLAY) {
+          return NULL_DISPLAY;
+        }
         return toSingleLine(formatValue(n, indexType, true, shortFormat, dateFormats).toString());
       }}
       xAxisLabel={toSingleLine(getNameIfSet(indexAxisHeader.name))}

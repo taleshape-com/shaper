@@ -2,7 +2,7 @@
 
 import { Column, ContentSection, isDatableType, MarkLine } from "../../lib/types";
 import { Boxplot } from "../charts/Boxplot";
-import { formatValue, formatCellValue } from "../../lib/render";
+import { formatValue, NULL_DISPLAY } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { getNameIfSet } from "../../lib/utils";
 import { toSingleLine } from "../../lib/chartUtils";
@@ -12,7 +12,7 @@ type BoxplotProps = {
   label?: string;
   subtitle?: string;
   headers: Column[];
-  data: ContentSection["queries"][number]["rows"]
+  data: (ContentSection["queries"][number]["rows"][number][number] | null | undefined)[][];
   markLines?: MarkLine[];
 };
 
@@ -49,10 +49,10 @@ const DashboardBoxplot = ({
         : toSingleLine(rawIndexValue.toString());
     }
     if (key === null) {
-      if (!indexAxisHeader || isDatableType(indexAxisHeader.type) || indexAxisHeader.type === "number") {
+      if (!indexAxisHeader || isDatableType(indexAxisHeader.type) || indexAxisHeader.type === "number" || indexAxisHeader.type === "percent") {
         return;
       }
-      key = "";
+      key = NULL_DISPLAY;
     }
     xData.push(key);
     row.forEach((cell, i) => {
@@ -76,16 +76,18 @@ const DashboardBoxplot = ({
         colorByIndex.set(rowI, color);
         return;
       }
-      const c = formatCellValue(cell);
       if (i === indexAxisIndex) {
+        return;
+      }
+      if (cell === "") {
         return;
       }
       const extraData = extraDataByIndexAxis[key];
       const header = headers[i];
       if (extraData != null) {
-        extraData[header.name] = [c, header.type];
+        extraData[header.name] = [cell, header.type];
       } else {
-        extraDataByIndexAxis[key] = { [header.name]: [c, header.type] };
+        extraDataByIndexAxis[key] = { [header.name]: [cell, header.type] };
       }
     });
   });
@@ -106,6 +108,9 @@ const DashboardBoxplot = ({
         return formatValue(n, "number", true, shortFormat, dateFormats).toString();
       }}
       indexFormatter={(n: number | string, shortFormat?: boolean | number) => {
+        if (n === NULL_DISPLAY) {
+          return NULL_DISPLAY;
+        }
         return toSingleLine(formatValue(n, indexType, true, shortFormat, dateFormats).toString());
       }}
       xAxisLabel={indexAxisHeader ? toSingleLine(getNameIfSet(indexAxisHeader.name)) : ""}

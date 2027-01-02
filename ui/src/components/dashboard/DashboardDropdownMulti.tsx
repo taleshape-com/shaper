@@ -12,7 +12,8 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "../tremor/DropdownMenu";
-import { formatValue, toCssId } from "../../lib/render";
+import { formatValue, isNullValue, toCssId } from "../../lib/render";
+import NullValue from "../NullValue";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { translate } from "../../lib/translate";
 import { cx } from "../../lib/utils";
@@ -26,7 +27,7 @@ function arraysEqual (a: string[], b: string[]): boolean {
 type DropdownProps = {
   label?: string;
   headers: Column[];
-  data: (string | number | boolean)[][];
+  data: (string | number | boolean | null | undefined)[][];
   onChange: (newVars: Record<string, string | string[]>) => void;
   vars?: Record<string, string | string[]>;
   defaultValue?: string[];
@@ -50,12 +51,12 @@ function DashboardDropdownMulti ({
   const varName = headers[valueIndex].name;
   const selectedVal = (vars ?? {})[varName];
   const isDefaultState = selectedVal === undefined || selectedVal === null;
-  const allValues = data.map((row) =>
+  const allValues = Array.from(new Set(data.map((row) =>
     formatValue(
       row[valueIndex],
       headers[valueIndex].type,
     ).toString(),
-  );
+  )));
   const externalValArr = !isDefaultState
     ? Array.isArray(selectedVal)
       ? selectedVal
@@ -113,7 +114,7 @@ function DashboardDropdownMulti ({
     throttledOnChange(newValArr);
   };
 
-  const allSelected = data.length > 0 && selectedValArr.length === data.length;
+  const allSelected = allValues.length > 0 && selectedValArr.length === allValues.length;
   const noneSelected = selectedValArr.length === 0;
 
   const dateFormats = useDateFormats();
@@ -136,16 +137,17 @@ function DashboardDropdownMulti ({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent>
-          {data.map((row) => {
+          {data.map((row, rowIndex) => {
             const value = formatValue(
               row[valueIndex],
               headers[valueIndex].type,
             );
+            const displayValue = row[labelIndex !== -1 ? labelIndex : valueIndex];
             const isChecked = selectedValArr.includes(value.toString());
 
             return (
               <DropdownMenuCheckboxItem
-                key={value}
+                key={`${value}-${rowIndex}`}
                 checked={isChecked}
                 onSelect={(e) => e.preventDefault()}
                 onCheckedChange={(checked) => {
@@ -169,7 +171,7 @@ function DashboardDropdownMulti ({
                     : undefined
                 }
               >
-                {row[labelIndex !== -1 ? labelIndex : valueIndex]}
+                {isNullValue(displayValue) ? <NullValue /> : displayValue}
               </DropdownMenuCheckboxItem>
             );
           })}
