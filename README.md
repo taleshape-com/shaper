@@ -95,4 +95,4 @@ See [Github Releases](https://github.com/taleshape-com/shaper/releases)
 
 Shaper is licensed under the [Mozilla Public License 2.0](https://github.com/taleshape-com/shaper/blob/main/LICENSE).
 
-Copyright © 2024-2026 Taleshape OÜ
+Copyright © 2024-2027 Taleshape OÜ
