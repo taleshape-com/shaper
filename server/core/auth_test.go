@@ -832,24 +832,39 @@ func TestAPIKeysRevokedOnPasswordChangeAndUserDeletion(t *testing.T) {
 	assert.True(t, ok)
 	assert.True(t, ValidateAPIKeyActor(app, ctx, "k1", "dash-1"))
 
-	// 1. Password change for u1 revokes u1's API keys but leaves u2's intact
-	pwPayload, err := json.Marshal(UpdateUserPasswordPayload{
+	// 1a. Password change for u1 without opt-in leaves u1's API keys intact
+	pwKeepPayload, err := json.Marshal(UpdateUserPasswordPayload{
 		UserID:       "u1",
 		PasswordHash: string(newHash),
 		Timestamp:    now,
 		UpdatedBy:    "user:u1",
 	})
 	require.NoError(t, err)
-	assert.True(t, HandleUpdateUserPassword(app, pwPayload))
+	assert.True(t, HandleUpdateUserPassword(app, pwKeepPayload))
 
 	ok, err = ValidateAPIKey(sdb, ctx, k1)
 	require.NoError(t, err)
-	assert.False(t, ok, "u1 key must be revoked after password change")
+	assert.True(t, ok, "u1 key must remain valid on password change unless revokeApiKeys is requested")
+
+	// 1b. Password change for u1 with RevokeAPIKeys=true revokes u1's API keys and leaves u2's intact
+	pwRevokePayload, err := json.Marshal(UpdateUserPasswordPayload{
+		UserID:        "u1",
+		PasswordHash:  string(oldHash),
+		Timestamp:     now,
+		UpdatedBy:     "user:u1",
+		RevokeAPIKeys: true,
+	})
+	require.NoError(t, err)
+	assert.True(t, HandleUpdateUserPassword(app, pwRevokePayload))
+
+	ok, err = ValidateAPIKey(sdb, ctx, k1)
+	require.NoError(t, err)
+	assert.False(t, ok, "u1 key must be revoked when revokeApiKeys is true")
 	assert.False(t, ValidateAPIKeyActor(app, ctx, "k1", "dash-1"))
 
 	ok, err = ValidateAPIKey(sdb, ctx, k2)
 	require.NoError(t, err)
-	assert.True(t, ok, "u2 key must remain valid when u1 changes password")
+	assert.True(t, ok, "u2 key must remain valid when u1 revokes their own keys on password change")
 
 	// 2. Deleting u1 revokes a new API key created by u1
 	k1b := insertKey("k1b", "user:u1")

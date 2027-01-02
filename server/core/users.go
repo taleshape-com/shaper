@@ -362,6 +362,7 @@ type UpdateUserPasswordPayload struct {
 	Timestamp           time.Time `json:"timestamp"`
 	UpdatedBy           string    `json:"updatedBy"`
 	ExcludeSessionID    string    `json:"excludeSessionId,omitempty"`
+	RevokeAPIKeys       bool      `json:"revokeApiKeys,omitempty"`
 }
 
 func getUser(app *App, ctx context.Context, id string) (*User, error) {
@@ -373,7 +374,7 @@ func getUser(app *App, ctx context.Context, id string) (*User, error) {
 	return &user, nil
 }
 
-func UpdateUserPassword(app *App, ctx context.Context, userID string, currentPassword string, newPassword string, excludeSessionID string) error {
+func UpdateUserPassword(app *App, ctx context.Context, userID string, currentPassword string, newPassword string, excludeSessionID string, revokeAPIKeys bool) error {
 	actor := ActorFromContext(ctx)
 	if actor == nil {
 		return fmt.Errorf("no actor in context")
@@ -403,6 +404,7 @@ func UpdateUserPassword(app *App, ctx context.Context, userID string, currentPas
 		Timestamp:           time.Now(),
 		UpdatedBy:           actor.String(),
 		ExcludeSessionID:    excludeSessionID,
+		RevokeAPIKeys:       revokeAPIKeys,
 	}
 
 	if err := app.SubmitState(ctx, "update_user_password", payload); err != nil {
@@ -515,16 +517,18 @@ func HandleUpdateUserPassword(app *App, data []byte) bool {
 		}
 	}
 
-	// Revoke API keys created by this user on password change
-	_, err = tx.Exec(
-		`DELETE FROM api_keys WHERE created_by = $1`,
-		(&Actor{Type: ActorUser, ID: payload.UserID}).String(),
-	)
-	if err != nil {
-		if app.Logger != nil {
-			app.Logger.Error("failed to delete user api keys on password change", slog.Any("error", err))
+	// Optionally revoke API keys created by this user on password change (opt-in)
+	if payload.RevokeAPIKeys {
+		_, err = tx.Exec(
+			`DELETE FROM api_keys WHERE created_by = $1`,
+			(&Actor{Type: ActorUser, ID: payload.UserID}).String(),
+		)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to delete user api keys on password change", slog.Any("error", err))
+			}
+			return false
 		}
-		return false
 	}
 
 	err = tx.Commit()

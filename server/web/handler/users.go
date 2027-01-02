@@ -77,6 +77,7 @@ func DeleteUser(app *core.App) echo.HandlerFunc {
 type UpdatePasswordRequest struct {
 	CurrentPassword string `json:"currentPassword"`
 	NewPassword     string `json:"newPassword"`
+	RevokeAPIKeys   bool   `json:"revokeApiKeys"`
 }
 
 func UpdatePassword(app *core.App) echo.HandlerFunc {
@@ -124,7 +125,7 @@ func UpdatePassword(app *core.App) echo.HandlerFunc {
 
 		sessionID, _ := claims["sessionId"].(string)
 
-		err := core.UpdateUserPassword(app, c.Request().Context(), userID, req.CurrentPassword, req.NewPassword, sessionID)
+		err := core.UpdateUserPassword(app, c.Request().Context(), userID, req.CurrentPassword, req.NewPassword, sessionID, req.RevokeAPIKeys)
 		if err != nil {
 			c.Logger().Error("error updating password:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusBadRequest, struct {
