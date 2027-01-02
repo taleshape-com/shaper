@@ -7,11 +7,10 @@ updates:
       interval: "monthly"
     cooldown:
       default-days: 7
-    # Disable grouping until dependencies are up to date.
-    # groups:
-    #   npm:
-    #     patterns:
-    #       - "*"
+    groups:
+      npm:
+        patterns:
+          - "*"
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -41,11 +40,17 @@ updates:
       interval: "monthly"
     cooldown:
       default-days: 7
-    # Disable grouping until we are ready to upgrade to DuckDB 2.x, likely after 2.1 release
-    # groups:
-    #   gomod:
-    #     patterns:
-    #       - "*"
+    # Stay on DuckDB 1.x until we are ready to upgrade to DuckDB 2.x, likely with Shaper 1.0 release.
+    # duckdb-go encodes the DuckDB version in the minor segment (e.g. v2.10506.0 = DuckDB 1.5.6, v2.20000.0 = DuckDB 2.0.0).
+    ignore:
+      - dependency-name: "github.com/duckdb/duckdb-go/v2"
+        versions: [">= 2.20000.0"]
+      - dependency-name: "github.com/duckdb/duckdb-go-bindings*"
+        versions: [">= 0.20000.0"]
+    groups:
+      gomod:
+        patterns:
+          - "*"
 
   - package-ecosystem: "pip"
     directory: "/pip-package"
