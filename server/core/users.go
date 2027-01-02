@@ -638,12 +638,13 @@ func ListUsers(app *App, ctx context.Context, sort string, order string) (UserLi
 }
 
 type DeleteUserPayload struct {
-	ID        string    `json:"id"`
-	Timestamp time.Time `json:"timestamp"`
-	DeletedBy string    `json:"deletedBy"`
+	ID          string    `json:"id"`
+	Timestamp   time.Time `json:"timestamp"`
+	DeletedBy   string    `json:"deletedBy"`
+	KeepAPIKeys bool      `json:"keepApiKeys,omitempty"`
 }
 
-func DeleteUser(app *App, ctx context.Context, id string) error {
+func DeleteUser(app *App, ctx context.Context, id string, revokeAPIKeys bool) error {
 	actor := ActorFromContext(ctx)
 	if actor == nil {
 		return fmt.Errorf("no actor in context")
@@ -667,9 +668,10 @@ func DeleteUser(app *App, ctx context.Context, id string) error {
 	}
 
 	err = app.SubmitState(ctx, "delete_user", DeleteUserPayload{
-		ID:        id,
-		Timestamp: time.Now(),
-		DeletedBy: actor.String(),
+		ID:          id,
+		Timestamp:   time.Now(),
+		DeletedBy:   actor.String(),
+		KeepAPIKeys: !revokeAPIKeys,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to submit delete user state: %w", err)
@@ -764,16 +766,33 @@ func HandleDeleteUser(app *App, data []byte) bool {
 		return false
 	}
 
-	// Revoke API keys created by this user
-	_, err = tx.Exec(
-		`DELETE FROM api_keys WHERE created_by = $1`,
-		(&Actor{Type: ActorUser, ID: payload.ID}).String(),
-	)
-	if err != nil {
-		if app.Logger != nil {
-			app.Logger.Error("failed to delete user api keys", slog.Any("error", err))
+	// Revoke API keys created by this user by default, or detach them into
+	// workspace-level keys if the admin explicitly opted out (KeepAPIKeys=true).
+	userActor := (&Actor{Type: ActorUser, ID: payload.ID}).String()
+	if payload.KeepAPIKeys {
+		_, err = tx.Exec(
+			`UPDATE api_keys SET created_by = NULL, updated_at = $1, updated_by = $2 WHERE created_by = $3`,
+			payload.Timestamp,
+			payload.DeletedBy,
+			userActor,
+		)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to detach user api keys on user deletion", slog.Any("error", err))
+			}
+			return false
 		}
-		return false
+	} else {
+		_, err = tx.Exec(
+			`DELETE FROM api_keys WHERE created_by = $1`,
+			userActor,
+		)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to delete user api keys", slog.Any("error", err))
+			}
+			return false
+		}
 	}
 
 	// Then soft delete the user if not already soft-deleted

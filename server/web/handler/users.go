@@ -47,7 +47,8 @@ func DeleteUser(app *core.App) echo.HandlerFunc {
 				}{Error: "Unauthorized"}, "  ")
 		}
 
-		err := core.DeleteUser(app, c.Request().Context(), c.Param("id"))
+		revokeAPIKeys := c.QueryParam("revokeApiKeys") != "false"
+		err := core.DeleteUser(app, c.Request().Context(), c.Param("id"), revokeAPIKeys)
 		if err != nil {
 			if errors.Is(err, core.ErrCannotDeleteLastUser) {
 				return c.JSONPretty(http.StatusConflict,

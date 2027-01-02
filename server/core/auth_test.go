@@ -866,7 +866,7 @@ func TestAPIKeysRevokedOnPasswordChangeAndUserDeletion(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ok, "u2 key must remain valid when u1 revokes their own keys on password change")
 
-	// 2. Deleting u1 revokes a new API key created by u1
+	// 2. Deleting u1 revokes a new API key created by u1 by default (KeepAPIKeys=false)
 	k1b := insertKey("k1b", "user:u1")
 	ok, err = ValidateAPIKey(sdb, ctx, k1b)
 	require.NoError(t, err)
@@ -885,6 +885,29 @@ func TestAPIKeysRevokedOnPasswordChangeAndUserDeletion(t *testing.T) {
 	assert.False(t, ok, "u1 key must be revoked after user deletion")
 	assert.False(t, ValidateAPIKeyActor(app, ctx, "k1b", "dash-1"))
 
+	// 2b. Deleting a user with KeepAPIKeys=true detaches their API keys so they remain active
+	_, err = sdb.Exec(`INSERT INTO users (id, email, name, password_hash, created_at, updated_at) VALUES ('u3', 'u3@example.com', 'User 3', ?, ?, ?)`,
+		string(oldHash), now, now)
+	require.NoError(t, err)
+	k3 := insertKey("k3", "user:u3")
+	delKeepPayload, err := json.Marshal(DeleteUserPayload{
+		ID:          "u3",
+		Timestamp:   now,
+		DeletedBy:   "user:u2",
+		KeepAPIKeys: true,
+	})
+	require.NoError(t, err)
+	assert.True(t, HandleDeleteUser(app, delKeepPayload))
+
+	ok, err = ValidateAPIKey(sdb, ctx, k3)
+	require.NoError(t, err)
+	assert.True(t, ok, "u3 key must remain valid when KeepAPIKeys=true")
+	assert.True(t, ValidateAPIKeyActor(app, ctx, "k3", "dash-1"))
+
+	var k3Owner *string
+	require.NoError(t, sdb.Get(&k3Owner, `SELECT created_by FROM api_keys WHERE id = 'k3'`))
+	assert.Nil(t, k3Owner, "kept API key should be detached from deleted user")
+
 	// 3. Defense in depth: even if an orphaned key row exists for a soft-deleted user,
 	// ValidateAPIKey and ValidateAPIKeyActor must reject it.
 	kOrphan := insertKey("k-orphan", "user:u1")
@@ -893,11 +916,13 @@ func TestAPIKeysRevokedOnPasswordChangeAndUserDeletion(t *testing.T) {
 	assert.False(t, ok, "orphaned key owned by soft-deleted user must be rejected")
 	assert.False(t, ValidateAPIKeyActor(app, ctx, "k-orphan", "dash-1"))
 
-	// And migration cleans up orphaned keys
+	// And migration cleans up orphaned keys while preserving intentionally detached keys
 	require.NoError(t, InitSQLite(sdb))
-	var orphanCount int
+	var orphanCount, keptCount int
 	require.NoError(t, sdb.Get(&orphanCount, `SELECT COUNT(*) FROM api_keys WHERE id = 'k-orphan'`))
+	require.NoError(t, sdb.Get(&keptCount, `SELECT COUNT(*) FROM api_keys WHERE id = 'k3'`))
 	assert.Equal(t, 0, orphanCount)
+	assert.Equal(t, 1, keptCount)
 }
 
 func TestLoginRacingPasswordChangeCannotSurvive(t *testing.T) {
