@@ -109,6 +109,29 @@ describe("parseLinkAttributes", () => {
       rel: undefined,
     });
   });
+
+  it("prevents reverse tabnabbing by stripping rel=opener and enforcing noopener noreferrer on new-context targets", () => {
+    expect(parseLinkAttributes("target=\"_blank\" rel=\"opener\"")).toEqual({
+      target: "_blank",
+      rel: "noopener noreferrer",
+    });
+    expect(parseLinkAttributes("target=\"_blank\" rel=\"OPENER nofollow\"")).toEqual({
+      target: "_blank",
+      rel: "nofollow noopener noreferrer",
+    });
+    expect(parseLinkAttributes("target=\"customTab\" rel=\"opener\"")).toEqual({
+      target: "customTab",
+      rel: "noopener noreferrer",
+    });
+    expect(parseLinkAttributes("target=\"customTab\"")).toEqual({
+      target: "customTab",
+      rel: "noopener noreferrer",
+    });
+    expect(parseLinkAttributes("target=\"_self\" rel=\"opener\"")).toEqual({
+      target: "_self",
+      rel: undefined,
+    });
+  });
 });
 
 describe("trimBareUrl", () => {
@@ -220,7 +243,7 @@ describe("splitTextAndUrls", () => {
         href: "https://example.com",
         content: "in new",
         target: "_blank",
-        rel: "nofollow",
+        rel: "nofollow noopener noreferrer",
       },
     ]);
   });

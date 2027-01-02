@@ -34,6 +34,10 @@ import {
   measureCategoryAxisLength,
   getContinuousAxisLabelValues,
   getSortedContinuousValues,
+  areCompatibleHoverIndexTypes,
+  truncateTimeToType,
+  getSyncedHoverIndex,
+  getSinglePointHoverValue,
   downloadChartAsImage,
   CHART_EXPORT_SIZES,
   type ChartExportConfig,
@@ -1591,6 +1595,270 @@ describe("downloadChartAsImage", () => {
     expect(setOptionCalls[0]).toMatchObject({
       animation: false,
       series: [{ type: "bar", data: [1, 2] }],
+    });
+  });
+});
+
+describe("hover index sync helpers", () => {
+  describe("areCompatibleHoverIndexTypes", () => {
+    it("matches exact types", () => {
+      expect(areCompatibleHoverIndexTypes("string", "string")).toBe(true);
+      expect(areCompatibleHoverIndexTypes("number", "number")).toBe(true);
+      expect(areCompatibleHoverIndexTypes("percent", "percent")).toBe(true);
+      expect(areCompatibleHoverIndexTypes("time", "time")).toBe(true);
+      expect(areCompatibleHoverIndexTypes("duration", "duration")).toBe(true);
+      expect(areCompatibleHoverIndexTypes("date", "date")).toBe(true);
+      expect(areCompatibleHoverIndexTypes("timestamp", "timestamp")).toBe(true);
+    });
+
+    it("matches all pairs of compatible calendar time types", () => {
+      const timeTypes = ["year", "month", "date", "hour", "timestamp"] as const;
+      for (const a of timeTypes) {
+        for (const b of timeTypes) {
+          expect(areCompatibleHoverIndexTypes(a, b)).toBe(true);
+        }
+      }
+    });
+
+    it("rejects incompatible types and null", () => {
+      expect(areCompatibleHoverIndexTypes(null, "date")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("time", "date")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("time", "hour")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("time", "timestamp")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("time", "duration")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("duration", "date")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("duration", "timestamp")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("number", "percent")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("string", "date")).toBe(false);
+      expect(areCompatibleHoverIndexTypes("number", "timestamp")).toBe(false);
+    });
+  });
+
+  describe("truncateTimeToType", () => {
+    const ts = Date.UTC(2026, 2, 15, 14, 35, 42, 123); // 2026-03-15T14:35:42.123Z
+
+    it("truncates to UTC calendar boundaries", () => {
+      expect(truncateTimeToType(ts, "year")).toBe(Date.UTC(2026, 0, 1));
+      expect(truncateTimeToType(ts, "month")).toBe(Date.UTC(2026, 2, 1));
+      expect(truncateTimeToType(ts, "date")).toBe(Date.UTC(2026, 2, 15));
+      expect(truncateTimeToType(ts, "hour")).toBe(Date.UTC(2026, 2, 15, 14));
+      expect(truncateTimeToType(ts, "timestamp")).toBe(ts);
+    });
+
+    it("preserves years below 100 without adding 1900", () => {
+      const earlyDate = new Date(0);
+      earlyDate.setUTCFullYear(50, 5, 10);
+      earlyDate.setUTCHours(12, 30, 0, 0);
+      const expected = new Date(0);
+      expected.setUTCFullYear(50, 0, 1);
+      expect(truncateTimeToType(earlyDate.getTime(), "year")).toBe(expected.getTime());
+    });
+
+    it("handles pre-1970 timestamps, leap days, and month boundaries", () => {
+      const pre1970 = Date.UTC(1969, 11, 31, 23, 59, 59, 999);
+      expect(truncateTimeToType(pre1970, "date")).toBe(Date.UTC(1969, 11, 31));
+      expect(truncateTimeToType(pre1970, "month")).toBe(Date.UTC(1969, 11, 1));
+      expect(truncateTimeToType(pre1970, "year")).toBe(Date.UTC(1969, 0, 1));
+
+      const leapDay = Date.UTC(2024, 1, 29, 15, 30, 0);
+      expect(truncateTimeToType(leapDay, "date")).toBe(Date.UTC(2024, 1, 29));
+      expect(truncateTimeToType(leapDay, "month")).toBe(Date.UTC(2024, 1, 1));
+
+      const monthEnd = Date.UTC(2026, 0, 31, 23, 59, 59);
+      expect(truncateTimeToType(monthEnd, "month")).toBe(Date.UTC(2026, 0, 1));
+    });
+
+    it("returns value unchanged for non-time types or NaN", () => {
+      expect(truncateTimeToType(3600000, "time")).toBe(3600000);
+      expect(truncateTimeToType(5000, "duration")).toBe(5000);
+      expect(Number.isNaN(truncateTimeToType(Number.NaN, "date"))).toBe(true);
+    });
+  });
+
+  describe("getSyncedHoverIndex", () => {
+    const hourTs = Date.UTC(2026, 0, 15, 14, 0, 0);
+    const dateTs = Date.UTC(2026, 0, 15, 0, 0, 0);
+    const monthTs = Date.UTC(2026, 0, 1, 0, 0, 0);
+
+    it("returns null for self-hover, null inputs, or incompatible types", () => {
+      expect(getSyncedHoverIndex({
+        hoveredIndex: dateTs,
+        hoveredIndexType: "date",
+        hoveredChartId: "chart-1",
+        chartId: "chart-1",
+        indexType: "date",
+      })).toBeNull();
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: null,
+        hoveredIndexType: "date",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+      })).toBeNull();
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: dateTs,
+        hoveredIndexType: "date",
+        hoveredChartId: null,
+        chartId: "chart-2",
+        indexType: "date",
+      })).toBeNull();
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: 3600000,
+        hoveredIndexType: "time",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+      })).toBeNull();
+    });
+
+    it("syncs compatible time types without truncating on continuous axes", () => {
+      expect(getSyncedHoverIndex({
+        hoveredIndex: hourTs,
+        hoveredIndexType: "hour",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+      })).toBe(hourTs);
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: dateTs,
+        hoveredIndexType: "date",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "timestamp",
+      })).toBe(dateTs);
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: "2026-01-15T14:00:00Z",
+        hoveredIndexType: "timestamp",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+      })).toBe(hourTs);
+    });
+
+    it("truncates compatible time types to target granularity when truncateTime is true", () => {
+      expect(getSyncedHoverIndex({
+        hoveredIndex: hourTs,
+        hoveredIndexType: "hour",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+        truncateTime: true,
+      })).toBe(dateTs);
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: dateTs,
+        hoveredIndexType: "date",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "month",
+        truncateTime: true,
+      })).toBe(monthTs);
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: dateTs,
+        hoveredIndexType: "date",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "year",
+        truncateTime: true,
+      })).toBe(Date.UTC(2026, 0, 1));
+    });
+
+    it("preserves exact values for non-time types including 0 and empty string", () => {
+      expect(getSyncedHoverIndex({
+        hoveredIndex: 0,
+        hoveredIndexType: "number",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "number",
+      })).toBe(0);
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: "",
+        hoveredIndexType: "string",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "string",
+      })).toBe("");
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: 3600000,
+        hoveredIndexType: "time",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "time",
+        truncateTime: true,
+      })).toBe(3600000);
+    });
+
+    it("preserves epoch 0 for time types and returns null for invalid or out-of-range dates", () => {
+      expect(getSyncedHoverIndex({
+        hoveredIndex: 0,
+        hoveredIndexType: "timestamp",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+      })).toBe(0);
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: "not-a-date",
+        hoveredIndexType: "timestamp",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+      })).toBeNull();
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: Number.POSITIVE_INFINITY,
+        hoveredIndexType: "timestamp",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+      })).toBeNull();
+
+      expect(getSyncedHoverIndex({
+        hoveredIndex: 1e20,
+        hoveredIndexType: "timestamp",
+        hoveredChartId: "chart-1",
+        chartId: "chart-2",
+        indexType: "date",
+        truncateTime: true,
+      })).toBeNull();
+    });
+  });
+
+  describe("getSinglePointHoverValue", () => {
+    const dateTs = Date.UTC(2026, 0, 15, 0, 0, 0);
+    const hourTs = Date.UTC(2026, 0, 15, 14, 0, 0);
+    const timestampInHourTs = Date.UTC(2026, 0, 15, 14, 42, 10);
+    const nextDayTs = Date.UTC(2026, 0, 16, 14, 0, 0);
+    const monthTs = Date.UTC(2026, 0, 1, 0, 0, 0);
+
+    it("matches exact values", () => {
+      expect(getSinglePointHoverValue(dateTs, dateTs, "timestamp")).toBe(dateTs);
+      expect(getSinglePointHoverValue("A", "A", "string")).toBe("A");
+      expect(getSinglePointHoverValue("A", "B", "string")).toBeNull();
+    });
+
+    it("matches finer hovered timestamps falling within the single point's time bucket", () => {
+      expect(getSinglePointHoverValue(hourTs, timestampInHourTs, "hour")).toBe(hourTs);
+      expect(getSinglePointHoverValue(dateTs, hourTs, "date")).toBe(dateTs);
+      expect(getSinglePointHoverValue(monthTs, dateTs, "month")).toBe(monthTs);
+      expect(getSinglePointHoverValue(monthTs, dateTs, "year")).toBe(monthTs);
+      expect(getSinglePointHoverValue("2026-01-15T00:00:00Z", hourTs, "date")).toBe("2026-01-15T00:00:00Z");
+    });
+
+    it("does not match timestamps outside the single point's time bucket or invalid dates", () => {
+      expect(getSinglePointHoverValue(dateTs, nextDayTs, "date")).toBeNull();
+      expect(getSinglePointHoverValue(dateTs, monthTs, "date")).toBeNull();
+      expect(getSinglePointHoverValue(dateTs, hourTs, "timestamp")).toBeNull();
+      expect(getSinglePointHoverValue(dateTs, "not-a-date", "date")).toBeNull();
+      expect(getSinglePointHoverValue(dateTs, Number.POSITIVE_INFINITY, "date")).toBeNull();
     });
   });
 });

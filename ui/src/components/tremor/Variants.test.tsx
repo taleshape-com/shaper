@@ -6,6 +6,7 @@ import { render, screen, cleanup } from "@testing-library/react";
 import { Button } from "./Button";
 import { Input } from "./Input";
 import { Callout } from "./Callout";
+import { DialogFooter } from "./Dialog";
 
 describe("tailwind-variants components merge caller className overrides", () => {
   afterEach(() => {
@@ -53,5 +54,29 @@ describe("tailwind-variants components merge caller className overrides", () => 
     expect(callout.className).toContain("bg-red-50");
     expect(callout.className).toContain("p-2");
     expect(callout.className).not.toContain("p-4");
+  });
+});
+
+describe("DialogFooter responsive layout", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("stacks buttons with vertical gap on mobile, horizontal gap on sm+, and merges caller className", () => {
+    const { container } = render(
+      <DialogFooter className="mt-4 gap-4">
+        <Button variant="secondary">Cancel</Button>
+        <Button>Confirm</Button>
+      </DialogFooter>,
+    );
+
+    const footer = container.firstElementChild as HTMLElement;
+    expect(footer.className).toContain("flex-col-reverse");
+    expect(footer.className).toContain("sm:flex-row");
+    expect(footer.className).toContain("sm:justify-end");
+    expect(footer.className).toContain("sm:gap-2");
+    expect(footer.className).toContain("mt-4");
+    expect(footer.className).toContain("gap-4");
+    expect(footer.className).not.toContain("gap-3");
   });
 });

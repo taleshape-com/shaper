@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"shaper/server/util"
 	"strings"
 
+	"github.com/duckdb/duckdb-go/v2"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -35,10 +37,10 @@ func (e *safeValidationError) Error() string {
 
 var (
 	pivotKeywordRegex       = regexp.MustCompile(`(?i)\bPIVOT\b`)
-	conversionStringRegex   = regexp.MustCompile(`(?i)Could not convert string\s+'(?:[^']|'')*'\s+to\s+([A-Za-z0-9_()\[\], ]+)`)
-	conversionTypeRegex     = regexp.MustCompile(`(?i)Unimplemented type for cast\s*\(([^)]+)\)`)
-	conversionTypeCastRegex = regexp.MustCompile(`(?i)Conversion Error:\s*Type\s+\S.*?\s+can't be cast (?:as|to)\s+`)
-	conversionGeneralRegex  = regexp.MustCompile(`(?i)Conversion Error:\s*Failed to cast value(?:[^:]*?)\s+to\s+type\s+([A-Za-z0-9_()\[\], ]+)`)
+	conversionStringRegex   = regexp.MustCompile(`(?i)^(?:duckdb:\s*)?Conversion Error:\s*Could not convert string\s+'.*'\s+to\s+([A-Za-z0-9_()\[\], ]+?)(?:\s+when casting|\r?\n|$)`)
+	conversionTypeRegex     = regexp.MustCompile(`(?i)^(?:duckdb:\s*)?Conversion Error:\s*Unimplemented type for cast\s*\(([^)\r\n]+)\)`)
+	conversionTypeCastRegex = regexp.MustCompile(`(?i)^(?:duckdb:\s*)?Conversion Error:\s*Type\s+\S.*?\s+can't be cast (?:as|to)\s+`)
+	conversionGeneralRegex  = regexp.MustCompile(`(?i)^(?:duckdb:\s*)?Conversion Error:\s*Failed to cast value.*\s+to\s+type\s+([A-Za-z0-9_()\[\], ]+?)(?:\r?\n|$)`)
 	doubleQuotedIdentRegex  = regexp.MustCompile(`"([^"]+)"`)
 	sqlWordTokenRegex       = regexp.MustCompile(`[A-Za-z0-9_]+`)
 	candidateBindingsRegex  = regexp.MustCompile(`(?is)\n?\s*Candidate (?:bindings|Entries|tables):.*$`)
@@ -46,7 +48,30 @@ var (
 	catalogNameRegex        = regexp.MustCompile(`(?is)(\bwith name\s+)(.+)(\s+(?:does not exist|already exists|not found|is not|cannot be)(?:[!.]|\s|$))`)
 	quotedCatalogObjRegex   = regexp.MustCompile(`(?is)(\b(?:Catalog|Schema|Table|Column|View|Function|Macro|Type|Sequence)\s+")(.+)("\s+(?:does not exist|already exists|not found|is not|cannot be))`)
 	configParamRegex        = regexp.MustCompile(`(?is)(\bunrecognized configuration parameter\s+")(.+)("(?:\s|$))`)
-	structTypeRegex         = regexp.MustCompile(`(?i)\bSTRUCT\s*\(`)
+	structTypeRegex         = regexp.MustCompile(`(?i)\b(?:STRUCT|ENUM)\s*\(`)
+	decimalTypeRegex        = regexp.MustCompile(`^(?:DECIMAL|NUMERIC)\(\d{1,2}(?:,\s*\d{1,2})?\)$`)
+	safeBaseDuckDBTypes     = map[string]bool{
+		"BOOLEAN": true, "BOOL": true,
+		"TINYINT": true, "INT1": true,
+		"SMALLINT": true, "INT2": true, "SHORT": true,
+		"INTEGER": true, "INT": true, "INT4": true, "INT32": true, "SIGNED": true,
+		"BIGINT": true, "INT8": true, "INT64": true, "LONG": true,
+		"HUGEINT": true, "INT128": true,
+		"UTINYINT": true, "UINT8": true,
+		"USMALLINT": true, "UINT16": true,
+		"UINTEGER": true, "UINT32": true,
+		"UBIGINT": true, "UINT64": true,
+		"UHUGEINT": true, "UINT128": true,
+		"FLOAT": true, "FLOAT4": true, "REAL": true,
+		"DOUBLE": true, "FLOAT8": true,
+		"VARCHAR": true, "TEXT": true, "STRING": true, "CHAR": true, "BPCHAR": true,
+		"BLOB": true, "BYTEA": true, "BINARY": true, "VARBINARY": true,
+		"BIT": true, "BITSTRING": true,
+		"DATE": true, "TIME": true, "TIMETZ": true, "TIME WITH TIME ZONE": true,
+		"TIMESTAMP": true, "DATETIME": true, "TIMESTAMP_S": true, "TIMESTAMP_MS": true, "TIMESTAMP_NS": true,
+		"TIMESTAMPTZ": true, "TIMESTAMP WITH TIME ZONE": true,
+		"INTERVAL": true, "UUID": true, "JSON": true, "SQLNULL": true,
+	}
 )
 
 // dynamicCatalogLookupFunctions lists DuckDB functions that resolve a runtime
@@ -67,7 +92,7 @@ func hasStructTypeName(s string) bool {
 }
 
 func usesDynamicCatalogLookup(sqlString string) bool {
-	lower := strings.ToLower(stripStringsAndComments(sqlString))
+	lower := strings.ToLower(stripStringsAndComments(util.NormalizeSQLUnicodeSpaces(sqlString)))
 	for _, fn := range dynamicCatalogLookupFunctions {
 		if matchesFunctionCall(lower, fn) {
 			return true
@@ -175,9 +200,16 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			}
 
 			// Phase 2: Execute against live DuckDB/extensions/files to catch runtime errors.
-			rows, execErr := conn.QueryxContext(queryCtx, sqlString+";")
+			execSQL, isBudgetExceeded, budgetCleanup := prepareBoundedSelectQuery(app.hasBudgetUDF(queryCtx), sqlString, app.queryMaxRows(), inEngineRenderBudget(app.queryMaxBytes()))
+			defer budgetCleanup()
+
+			rows, execErr := conn.QueryxContext(queryCtx, execSQL+";")
 			if execErr != nil {
-				execErr = wrapQueryTimeoutErr(queryCtx, ctx, execErr)
+				if isBudgetExceeded() || isBudgetExceededErr(execErr) {
+					execErr = fmt.Errorf("%w (%d bytes) in query %d", ErrQueryResultTooLarge, app.queryMaxBytes(), queryNum)
+				} else {
+					execErr = wrapQueryTimeoutErr(queryCtx, ctx, execErr)
+				}
 			}
 			if cleanupErr := cleanupVars(); cleanupErr != nil {
 				if rows != nil {
@@ -203,7 +235,11 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 
 			queryRows, colTypes, scanErr := app.scanDashboardRows(queryCtx, rows, queryIndex, "validate")
 			if scanErr != nil {
-				scanErr = wrapQueryTimeoutErr(queryCtx, ctx, scanErr)
+				if isBudgetExceeded() || isBudgetExceededErr(scanErr) {
+					scanErr = fmt.Errorf("%w (%d bytes) in query %d", ErrQueryResultTooLarge, app.queryMaxBytes(), queryNum)
+				} else {
+					scanErr = wrapQueryTimeoutErr(queryCtx, ctx, scanErr)
+				}
 				if !opts.RedactDataErrors {
 					return nil, nil, scanErr
 				}
@@ -234,7 +270,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 }
 
 func containsPivotKeyword(sqlString string) bool {
-	stripped := stripStringsAndComments(sqlString)
+	stripped := stripStringsAndComments(util.NormalizeSQLUnicodeSpaces(sqlString))
 	stripped = stripDoubleQuotedIdentifiers(stripped)
 	return pivotKeywordRegex.MatchString(stripped)
 }
@@ -265,7 +301,7 @@ func stripDoubleQuotedIdentifiers(sql string) string {
 }
 
 func isCreateTempRelation(sqlString string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	upper := strings.ToUpper(strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString)))
 	prefixes := [][]string{
 		{"CREATE", "TEMPORARY", "TABLE"},
 		{"CREATE", "TEMPORARY", "VIEW"},
@@ -287,7 +323,7 @@ func isCreateTempRelation(sqlString string) bool {
 // isNonPreparableSideEffect returns true for session/DDL side-effect statements
 // that DuckDB does not support via duckdb_prepare or that cannot read rows.
 func isNonPreparableSideEffect(sqlString string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	upper := strings.ToUpper(strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString)))
 	prefixes := [][]string{
 		{"USE"},
 		{"BEGIN"},
@@ -323,12 +359,12 @@ func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive
 	// parsing a dynamically evaluated argument (e.g. QualifiedName::Parse on a
 	// variable in query_table or pragma_table_info) and can echo raw values, so
 	// fail closed.
-	if hasDuckDBErrorPrefix(msg, "Parser Error:", "Syntax Error:") {
+	if isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeParser, duckdb.ErrorTypeSyntax}, "Parser Error:", "Syntax Error:") {
 		return fmt.Sprintf("Error in query %d: Parser Error: failed to parse dynamic input (details redacted)", queryNum)
 	}
 
 	// Safe compile-time catalog/binder/unsupported-feature errors.
-	if hasDuckDBErrorPrefix(msg, "Catalog Error:", "Binder Error:", "Not implemented Error:") {
+	if isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeCatalog, duckdb.ErrorTypeBinder, duckdb.ErrorTypeNotImplemented}, "Catalog Error:", "Binder Error:", "Not implemented Error:") {
 		return sanitizeBindError(queryNum, msg, sqlString, pivotSensitive, dynamicLookup)
 	}
 
@@ -336,7 +372,7 @@ func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive
 	// type to a Shaper UNION type like RELOAD, DATEPICKER, or LINECHART). These
 	// contain only SQL type names and no row values, except when a STRUCT type
 	// could embed data-derived field names (from PIVOT, read_json_auto, etc.).
-	if hasDuckDBErrorPrefix(msg, "Conversion Error:") && conversionTypeCastRegex.MatchString(msg) {
+	if isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeConversion}, "Conversion Error:") && conversionTypeCastRegex.MatchString(msg) {
 		if pivotSensitive {
 			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (details redacted for PIVOT query)", queryNum)
 		}
@@ -351,17 +387,69 @@ func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive
 	return sanitizeRuntimeError(queryNum, err)
 }
 
-func hasDuckDBErrorPrefix(msg string, prefixes ...string) bool {
-	for _, p := range prefixes {
-		if strings.HasPrefix(msg, p) {
-			return true
+// isDuckDBError classifies err by the typed duckdb.Error.Type when available,
+// falling back to strict leading-prefix matching (never substring matching) so
+// an Invalid Input Error wrapping a user-supplied string cannot masquerade as
+// another error category such as Conversion Error.
+func isDuckDBError(err error, msg string, types []duckdb.ErrorType, prefixes ...string) bool {
+	var duckErr *duckdb.Error
+	if errors.As(err, &duckErr) {
+		for _, t := range types {
+			if duckErr.Type == t {
+				return true
+			}
 		}
-		// duckdb-go sometimes wraps errors like "duckdb: Binder Error: ..."
-		if idx := strings.Index(msg, p); idx >= 0 && idx < 40 {
+		return false
+	}
+	return hasDuckDBErrorPrefix(msg, prefixes...)
+}
+
+func hasDuckDBErrorPrefix(msg string, prefixes ...string) bool {
+	trimmed := strings.TrimSpace(msg)
+	for {
+		switch {
+		case strings.HasPrefix(trimmed, "duckdb: "):
+			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "duckdb: "))
+		case strings.HasPrefix(trimmed, "database/sql: "):
+			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "database/sql: "))
+		default:
+			goto done
+		}
+	}
+done:
+	for _, p := range prefixes {
+		if strings.HasPrefix(trimmed, p) {
 			return true
 		}
 	}
 	return false
+}
+
+// isSafeTargetTypeName strictly allowlists built-in DuckDB SQL type names
+// (plus optional [] array suffixes and DECIMAL(p,s)) so attacker-controlled
+// substrings embedded inside a failed string value can never be echoed as a
+// target type name.
+func isSafeTargetTypeName(target string) bool {
+	if target == "" || len(target) > 64 || hasStructTypeName(target) {
+		return false
+	}
+	upper := strings.ToUpper(strings.TrimSpace(target))
+	for strings.HasSuffix(upper, "[]") {
+		upper = strings.TrimSpace(strings.TrimSuffix(upper, "[]"))
+	}
+	if safeBaseDuckDBTypes[upper] {
+		return true
+	}
+	return decimalTypeRegex.MatchString(upper)
+}
+
+func isSafeCastPair(pair string) bool {
+	// DuckDB formats unimplemented cast pairs as "<src> -> <dst>"
+	parts := strings.Split(pair, "->")
+	if len(parts) != 2 {
+		return false
+	}
+	return isSafeTargetTypeName(strings.TrimSpace(parts[0])) && isSafeTargetTypeName(strings.TrimSpace(parts[1]))
 }
 
 func extractSQLTokens(sqlString string) map[string]bool {
@@ -460,45 +548,46 @@ func sanitizeRuntimeError(queryNum int, err error) string {
 	case errors.Is(err, ErrQueryResultTooLarge):
 		return fmt.Sprintf("Error in query %d: Query result exceeded maximum size limit", queryNum)
 
-	case hasDuckDBErrorPrefix(msg, "Conversion Error:"):
+	case isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeConversion}, "Conversion Error:"):
 		if m := conversionStringRegex.FindStringSubmatch(msg); len(m) > 1 {
 			target := strings.TrimSpace(m[1])
-			if hasStructTypeName(target) {
+			if !isSafeTargetTypeName(target) {
 				target = "<redacted type>"
 			}
 			return fmt.Sprintf("Error in query %d: Conversion Error: could not convert string <redacted> to %s (consider using TRY_CAST)", queryNum, target)
 		}
 		if m := conversionGeneralRegex.FindStringSubmatch(msg); len(m) > 1 {
 			target := strings.TrimSpace(m[1])
-			if hasStructTypeName(target) {
+			if !isSafeTargetTypeName(target) {
 				target = "<redacted type>"
 			}
 			return fmt.Sprintf("Error in query %d: Conversion Error: failed to cast value <redacted> to %s (consider using TRY_CAST)", queryNum, target)
 		}
 		if m := conversionTypeRegex.FindStringSubmatch(msg); len(m) > 1 {
-			if hasStructTypeName(m[1]) {
+			target := strings.TrimSpace(m[1])
+			if !isSafeCastPair(target) {
 				return fmt.Sprintf("Error in query %d: Conversion Error: unimplemented type for cast (type details redacted)", queryNum)
 			}
-			return fmt.Sprintf("Error in query %d: Conversion Error: unimplemented type for cast (%s)", queryNum, strings.TrimSpace(m[1]))
+			return fmt.Sprintf("Error in query %d: Conversion Error: unimplemented type for cast (%s)", queryNum, target)
 		}
 		return fmt.Sprintf("Error in query %d: Conversion Error: runtime type conversion failed (value redacted; consider using TRY_CAST)", queryNum)
 
-	case hasDuckDBErrorPrefix(msg, "Invalid Input Error:"):
+	case isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeInvalidInput}, "Invalid Input Error:"):
 		return fmt.Sprintf("Error in query %d: Invalid Input Error: runtime value parsing failed (value redacted; consider TRY_CAST, TRY_STRPTIME, or json_valid)", queryNum)
 
-	case hasDuckDBErrorPrefix(msg, "Out of Range Error:"):
+	case isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeOutOfRange}, "Out of Range Error:"):
 		return fmt.Sprintf("Error in query %d: Out of Range Error: value out of range for target type (value redacted)", queryNum)
 
-	case hasDuckDBErrorPrefix(msg, "Constraint Error:"):
+	case isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeConstraint}, "Constraint Error:"):
 		return fmt.Sprintf("Error in query %d: Constraint Error: data violated a constraint (value redacted)", queryNum)
 
-	case hasDuckDBErrorPrefix(msg, "IO Error:", "HTTP Error:"):
+	case isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeIO, duckdb.ErrorTypeHTTP}, "IO Error:", "HTTP Error:"):
 		return fmt.Sprintf("Error in query %d: IO Error: failed accessing external data source (details redacted)", queryNum)
 
-	case hasDuckDBErrorPrefix(msg, "Out of Memory Error:"):
+	case isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeOutOfMemory}, "Out of Memory Error:"):
 		return fmt.Sprintf("Error in query %d: Out of Memory Error: query exceeded memory limit", queryNum)
 
-	case hasDuckDBErrorPrefix(msg, "Interrupt Error:", "TransactionContext Error:"):
+	case isDuckDBError(err, msg, []duckdb.ErrorType{duckdb.ErrorTypeInterrupt, duckdb.ErrorTypeTransaction}, "Interrupt Error:", "TransactionContext Error:"):
 		return fmt.Sprintf("Error in query %d: Runtime Error: query execution was interrupted", queryNum)
 
 	default:

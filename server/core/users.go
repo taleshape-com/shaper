@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -355,11 +356,13 @@ func HandleDeleteInvite(app *App, data []byte) bool {
 }
 
 type UpdateUserPasswordPayload struct {
-	UserID           string    `json:"userId"`
-	PasswordHash     string    `json:"passwordHash"`
-	Timestamp        time.Time `json:"timestamp"`
-	UpdatedBy        string    `json:"updatedBy"`
-	ExcludeSessionID string    `json:"excludeSessionId,omitempty"`
+	UserID              string    `json:"userId"`
+	PasswordHash        string    `json:"passwordHash"`
+	PreviousPasswordRev string    `json:"previousPasswordRev,omitempty"`
+	Timestamp           time.Time `json:"timestamp"`
+	UpdatedBy           string    `json:"updatedBy"`
+	ExcludeSessionID    string    `json:"excludeSessionId,omitempty"`
+	RevokeAPIKeys       bool      `json:"revokeApiKeys,omitempty"`
 }
 
 func getUser(app *App, ctx context.Context, id string) (*User, error) {
@@ -371,7 +374,7 @@ func getUser(app *App, ctx context.Context, id string) (*User, error) {
 	return &user, nil
 }
 
-func UpdateUserPassword(app *App, ctx context.Context, userID string, currentPassword string, newPassword string, excludeSessionID string) error {
+func UpdateUserPassword(app *App, ctx context.Context, userID string, currentPassword string, newPassword string, excludeSessionID string, revokeAPIKeys bool) error {
 	actor := ActorFromContext(ctx)
 	if actor == nil {
 		return fmt.Errorf("no actor in context")
@@ -395,30 +398,82 @@ func UpdateUserPassword(app *App, ctx context.Context, userID string, currentPas
 	}
 
 	payload := UpdateUserPasswordPayload{
-		UserID:           userID,
-		PasswordHash:     string(passwordHash),
-		Timestamp:        time.Now(),
-		UpdatedBy:        actor.String(),
-		ExcludeSessionID: excludeSessionID,
+		UserID:              userID,
+		PasswordHash:        string(passwordHash),
+		PreviousPasswordRev: ComputePasswordRevision(user.PasswordHash),
+		Timestamp:           time.Now(),
+		UpdatedBy:           actor.String(),
+		ExcludeSessionID:    excludeSessionID,
+		RevokeAPIKeys:       revokeAPIKeys,
 	}
 
-	return app.SubmitState(ctx, "update_user_password", payload)
+	if err := app.SubmitState(ctx, "update_user_password", payload); err != nil {
+		return err
+	}
+
+	var storedHash string
+	if err := app.Sqlite.GetContext(ctx, &storedHash, `SELECT password_hash FROM users WHERE id = $1 AND deleted_at IS NULL`, userID); err != nil {
+		return fmt.Errorf("failed to verify password update: %w", err)
+	}
+	if storedHash != string(passwordHash) {
+		return fmt.Errorf("invalid current password")
+	}
+	return nil
 }
 
 func HandleUpdateUserPassword(app *App, data []byte) bool {
 	var payload UpdateUserPasswordPayload
 	err := json.Unmarshal(data, &payload)
 	if err != nil {
-		app.Logger.Error("failed to unmarshal update user password payload", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to unmarshal update user password payload", slog.Any("error", err))
+		}
 		return false
 	}
 
 	tx, err := app.Sqlite.Begin()
 	if err != nil {
-		app.Logger.Error("failed to begin transaction", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to begin transaction", slog.Any("error", err))
+		}
 		return false
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Verify user is active and (when PreviousPasswordRev is provided) password has not changed concurrently.
+	var currentHash sql.NullString
+	var deletedAt sql.NullTime
+	err = tx.QueryRow(`SELECT password_hash, deleted_at FROM users WHERE id = $1`, payload.UserID).Scan(&currentHash, &deletedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			if app.Logger != nil {
+				app.Logger.Warn("ignoring update_user_password event for unknown user", slog.String("user_id", payload.UserID))
+			}
+			return true
+		}
+		if app.Logger != nil {
+			app.Logger.Error("failed to check user in HandleUpdateUserPassword", slog.Any("error", err))
+		}
+		return false
+	}
+	if deletedAt.Valid {
+		if app.Logger != nil {
+			app.Logger.Warn("ignoring update_user_password event for deleted user", slog.String("user_id", payload.UserID))
+		}
+		return true
+	}
+	if payload.PreviousPasswordRev != "" {
+		currentRev := ""
+		if currentHash.Valid {
+			currentRev = ComputePasswordRevision(currentHash.String)
+		}
+		if subtle.ConstantTimeCompare([]byte(currentRev), []byte(payload.PreviousPasswordRev)) != 1 {
+			if app.Logger != nil {
+				app.Logger.Warn("ignoring stale update_user_password event after concurrent password change", slog.String("user_id", payload.UserID))
+			}
+			return true
+		}
+	}
 
 	// Update password hash
 	_, err = tx.Exec(
@@ -426,7 +481,9 @@ func HandleUpdateUserPassword(app *App, data []byte) bool {
 		payload.PasswordHash, payload.Timestamp, payload.UpdatedBy, payload.UserID,
 	)
 	if err != nil {
-		app.Logger.Error("failed to update user password in DB", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to update user password in DB", slog.Any("error", err))
+		}
 		return false
 	}
 
@@ -439,13 +496,46 @@ func HandleUpdateUserPassword(app *App, data []byte) bool {
 	}
 	_, err = tx.Exec(query, args...)
 	if err != nil {
-		app.Logger.Error("failed to delete user sessions", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to delete user sessions", slog.Any("error", err))
+		}
 		return false
+	}
+
+	// Keep the session that initiated the password change bound to the new password revision
+	if payload.ExcludeSessionID != "" {
+		newRev := ComputePasswordRevision(payload.PasswordHash)
+		_, err = tx.Exec(
+			`UPDATE sessions SET password_rev = $1 WHERE id = $2 AND user_id = $3`,
+			newRev, payload.ExcludeSessionID, payload.UserID,
+		)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to update session password revision", slog.Any("error", err))
+			}
+			return false
+		}
+	}
+
+	// Optionally revoke API keys created by this user on password change (opt-in)
+	if payload.RevokeAPIKeys {
+		_, err = tx.Exec(
+			`DELETE FROM api_keys WHERE created_by = $1`,
+			(&Actor{Type: ActorUser, ID: payload.UserID}).String(),
+		)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to delete user api keys on password change", slog.Any("error", err))
+			}
+			return false
+		}
 	}
 
 	err = tx.Commit()
 	if err != nil {
-		app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to commit transaction", slog.Any("error", err))
+		}
 		return false
 	}
 	return true
@@ -548,12 +638,13 @@ func ListUsers(app *App, ctx context.Context, sort string, order string) (UserLi
 }
 
 type DeleteUserPayload struct {
-	ID        string    `json:"id"`
-	Timestamp time.Time `json:"timestamp"`
-	DeletedBy string    `json:"deletedBy"`
+	ID          string    `json:"id"`
+	Timestamp   time.Time `json:"timestamp"`
+	DeletedBy   string    `json:"deletedBy"`
+	KeepAPIKeys bool      `json:"keepApiKeys,omitempty"`
 }
 
-func DeleteUser(app *App, ctx context.Context, id string) error {
+func DeleteUser(app *App, ctx context.Context, id string, revokeAPIKeys bool) error {
 	actor := ActorFromContext(ctx)
 	if actor == nil {
 		return fmt.Errorf("no actor in context")
@@ -577,9 +668,10 @@ func DeleteUser(app *App, ctx context.Context, id string) error {
 	}
 
 	err = app.SubmitState(ctx, "delete_user", DeleteUserPayload{
-		ID:        id,
-		Timestamp: time.Now(),
-		DeletedBy: actor.String(),
+		ID:          id,
+		Timestamp:   time.Now(),
+		DeletedBy:   actor.String(),
+		KeepAPIKeys: !revokeAPIKeys,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to submit delete user state: %w", err)
@@ -672,6 +764,35 @@ func HandleDeleteUser(app *App, data []byte) bool {
 			app.Logger.Error("failed to delete user invites", slog.Any("error", err))
 		}
 		return false
+	}
+
+	// Revoke API keys created by this user by default, or detach them into
+	// workspace-level keys if the admin explicitly opted out (KeepAPIKeys=true).
+	userActor := (&Actor{Type: ActorUser, ID: payload.ID}).String()
+	if payload.KeepAPIKeys {
+		_, err = tx.Exec(
+			`UPDATE api_keys SET created_by = NULL, updated_at = $1, updated_by = $2 WHERE created_by = $3`,
+			payload.Timestamp,
+			payload.DeletedBy,
+			userActor,
+		)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to detach user api keys on user deletion", slog.Any("error", err))
+			}
+			return false
+		}
+	} else {
+		_, err = tx.Exec(
+			`DELETE FROM api_keys WHERE created_by = $1`,
+			userActor,
+		)
+		if err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to delete user api keys", slog.Any("error", err))
+			}
+			return false
+		}
 	}
 
 	// Then soft delete the user if not already soft-deleted

@@ -17,7 +17,7 @@ import {
   TableRow,
 } from "../components/tremor/Table";
 import { RiGroupLine, RiSortAsc, RiSortDesc, RiUserAddFill, RiUserAddLine } from "@remixicon/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "../components/tremor/Button";
 import { useToast } from "../hooks/useToast";
 import { useRouter } from "@tanstack/react-router";
@@ -49,6 +49,12 @@ interface IUser {
 interface IInvite {
   email: string;
   createdAt: string;
+}
+
+interface APIKeySummary {
+  id: string;
+  name: string;
+  createdBy?: string;
 }
 
 type UserListResponse = {
@@ -129,9 +135,36 @@ function UsersManagement () {
     email: string;
   } | null>(null);
   const [deleteUserDialog, setDeleteUserDialog] = useState<IUser | null>(null);
+  const [deleteUserApiKeys, setDeleteUserApiKeys] = useState<APIKeySummary[]>([]);
+  const [revokeUserApiKeys, setRevokeUserApiKeys] = useState(true);
   const [deleteInviteDialog, setDeleteInviteDialog] = useState<IInvite | null>(null);
   const { toast } = useToast();
   const queryApi = useQueryApi();
+
+  const openDeleteUserDialog = (user: IUser) => {
+    setDeleteUserApiKeys([]);
+    setRevokeUserApiKeys(true);
+    setDeleteUserDialog(user);
+  };
+
+  useEffect(() => {
+    if (!deleteUserDialog || !getSystemConfig().apiKeysEnabled) {
+      return;
+    }
+    let cancelled = false;
+    const targetActor = `user:${deleteUserDialog.id}`;
+    (queryApi("keys") as Promise<{ keys: APIKeySummary[] }>)
+      .then((res) => {
+        if (cancelled || !res?.keys) return;
+        setDeleteUserApiKeys(res.keys.filter((k) => k.createdBy === targetActor));
+      })
+      .catch(() => {
+        // Non-critical: fall back to default revocation behavior
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [deleteUserDialog, queryApi]);
 
   const handleSort = (field: "name" | "email" | "created") => {
     const newOrder =
@@ -162,9 +195,12 @@ function UsersManagement () {
     );
   };
 
-  const handleDelete = async (user: IUser) => {
+  const handleDelete = async (user: IUser, revokeApiKeys: boolean) => {
     try {
-      await queryApi(`users/${user.id}`, {
+      const endpoint = revokeApiKeys
+        ? `users/${user.id}`
+        : `users/${user.id}?revokeApiKeys=false`;
+      await queryApi(endpoint, {
         method: "DELETE",
       });
       // Reload the page to refresh the list
@@ -457,7 +493,7 @@ function UsersManagement () {
                       Cancel
                     </Button>
                   </DialogClose>
-                  <Button type="submit" className="mb-4 sm:mb-0">Create Invite</Button>
+                  <Button type="submit">Create Invite</Button>
                 </DialogFooter>
               </form>
             )}
@@ -470,12 +506,36 @@ function UsersManagement () {
           <DialogHeader>
             <DialogTitle>Confirm Deletion</DialogTitle>
             <DialogDescription>
-              {deleteUserDialog && ("Are you sure you want to delete the user %%?").replace(
+              {deleteUserDialog && ("Are you sure you want to delete the user %%? This will also revoke their active sessions.").replace(
                 "%%",
                 deleteUserDialog.email,
               )}
             </DialogDescription>
           </DialogHeader>
+          {deleteUserApiKeys.length > 0 && (
+            <div className="my-3 space-y-2 rounded-sm border border-cb dark:border-db p-3 text-sm">
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={revokeUserApiKeys}
+                  onChange={(e) => setRevokeUserApiKeys(e.target.checked)}
+                  className="mt-0.5 rounded-sm border-cb dark:border-db text-blue-600 focus:ring-blue-500"
+                />
+                <span>
+                  Also revoke{" "}
+                  {deleteUserApiKeys.length === 1
+                    ? "the API key"
+                    : `all ${deleteUserApiKeys.length} API keys`}{" "}
+                  created by this user
+                </span>
+              </label>
+              <ul className="list-disc list-inside text-xs text-ctext2 dark:text-dtext2 pl-5">
+                {deleteUserApiKeys.map((k) => (
+                  <li key={k.id}>{k.name || k.id}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           <DialogFooter>
             <Button onClick={() => setDeleteUserDialog(null)} variant="secondary">
               Cancel
@@ -484,7 +544,7 @@ function UsersManagement () {
               variant="destructive"
               onClick={() => {
                 if (deleteUserDialog) {
-                  handleDelete(deleteUserDialog);
+                  handleDelete(deleteUserDialog, revokeUserApiKeys);
                   setDeleteUserDialog(null);
                 }
               }}
@@ -654,7 +714,7 @@ function UsersManagement () {
                     </TableCell>
                     <TableCell>
                       <button
-                        onClick={() => setDeleteUserDialog(user)}
+                        onClick={() => openDeleteUserDialog(user)}
                         className="text-cerr dark:text-derr opacity-90 hover:opacity-100 hover:underline"
                       >
                         Delete

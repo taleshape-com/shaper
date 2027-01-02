@@ -3,6 +3,7 @@
 package core
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"io"
@@ -261,7 +262,8 @@ GROUP BY ALL ORDER BY ALL;`
 		t.Fatalf("StreamQueryXLSX failed: %v", err)
 	}
 
-	xlsx, err := excelize.OpenReader(buf)
+	rawXLSX := buf.Bytes()
+	xlsx, err := excelize.OpenReader(bytes.NewReader(rawXLSX))
 	if err != nil {
 		t.Fatalf("failed to open generated xlsx: %v", err)
 	}
@@ -274,11 +276,11 @@ GROUP BY ALL ORDER BY ALL;`
 		wantType excelize.CellType
 	}
 	expected := []expectedCell{
-		{cell: "A2", wantVal: "a", wantType: excelize.CellTypeSharedString},
+		{cell: "A2", wantVal: "a", wantType: excelize.CellTypeInlineString},
 		{cell: "B2", wantVal: "2", wantType: excelize.CellTypeUnset}, // numbers in Excel have unset or number cell type
 		{cell: "C2", wantVal: "5", wantType: excelize.CellTypeUnset},
 		{cell: "D2", wantVal: "14.75", wantType: excelize.CellTypeUnset},
-		{cell: "A3", wantVal: "b", wantType: excelize.CellTypeSharedString},
+		{cell: "A3", wantVal: "b", wantType: excelize.CellTypeInlineString},
 		{cell: "B3", wantVal: "1", wantType: excelize.CellTypeUnset},
 		{cell: "C3", wantVal: "1", wantType: excelize.CellTypeUnset},
 		{cell: "D3", wantVal: "7", wantType: excelize.CellTypeUnset},
@@ -299,6 +301,32 @@ GROUP BY ALL ORDER BY ALL;`
 		if val != exp.wantVal {
 			t.Errorf("cell %s value = %q, want %q", exp.cell, val, exp.wantVal)
 		}
+	}
+
+	// Verify autoFilter was serialized into Sheet1 XML (must be configured before StreamWriter.Flush)
+	zr, err := zip.NewReader(bytes.NewReader(rawXLSX), int64(len(rawXLSX)))
+	if err != nil {
+		t.Fatalf("failed to open xlsx as zip: %v", err)
+	}
+	foundAutoFilter := false
+	for _, f := range zr.File {
+		if f.Name == "xl/worksheets/sheet1.xml" {
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatalf("failed to open sheet1.xml: %v", err)
+			}
+			xmlBytes, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatalf("failed to read sheet1.xml: %v", err)
+			}
+			if strings.Contains(string(xmlBytes), "<autoFilter") {
+				foundAutoFilter = true
+			}
+		}
+	}
+	if !foundAutoFilter {
+		t.Errorf("expected <autoFilter> element in xl/worksheets/sheet1.xml")
 	}
 }
 
