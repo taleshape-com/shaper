@@ -27,27 +27,27 @@ const (
 
 // Config holds the configuration for the snapshots service
 type Config struct {
-	Logger          *slog.Logger
-	Sqlite          *sqlx.DB
-	DuckDB          *sqlx.DB
-	Nats            *nats.Conn
-	DuckDBExtDir    string
-	DuckDBSecretDir string
+	Logger                      *slog.Logger
+	Sqlite                      *sqlx.DB
+	DuckDB                      *sqlx.DB
+	Nats                        *nats.Conn
+	DuckDBExtDir                string
+	DuckDBSecretDir             string
 	AllowedDuckDBExtensions     string
 	NoDuckDBCommunityExtensions bool
-	InitSQL         string
-	InitSQLFile     string
-	S3Bucket        string
-	S3Region        string
-	S3Endpoint      string
-	S3AccessKey     string // Optional - if empty, will use credential chain
-	S3SecretKey     string // Optional - if empty, will use credential chain
-	EnableSnapshots bool
-	EnableRestore   bool
-	Stream          string
-	ConsumerName    string
-	SubjectPrefix   string
-	ScheduledTime   string // Format: "HH:MM"
+	InitSQL                     string
+	InitSQLFile                 string
+	S3Bucket                    string
+	S3Region                    string
+	S3Endpoint                  string
+	S3AccessKey                 string // Optional - if empty, will use credential chain
+	S3SecretKey                 string // Optional - if empty, will use credential chain
+	EnableSnapshots             bool
+	EnableRestore               bool
+	Stream                      string
+	ConsumerName                string
+	SubjectPrefix               string
+	ScheduledTime               string // Format: "HH:MM"
 }
 
 type Service struct {

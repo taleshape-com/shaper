@@ -337,6 +337,24 @@ func DownloadRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Durat
 	})
 }
 
+// DashboardCreateRateLimiter returns an Echo middleware that rate limits POST /api/dashboards
+// requests per authenticated actor (or client IP) to bound temporary dashboard creation.
+func DashboardCreateRateLimiter() echo.MiddlewareFunc {
+	return createRateLimiterWithRetryAfter(30.0/60.0, 30, 3*time.Minute, "Too many dashboard creation requests, please try again later", retryAfterForRate(30.0/60.0), func(ctx *echo.Context) (string, error) {
+		actor := core.ActorFromContext(ctx.Request().Context())
+		if actor != nil && actor.ID != "" {
+			return "actor:" + actor.String(), nil
+		}
+		return "ip:" + webutil.ExtractClientIP(ctx), nil
+	})
+}
+
+// PublicStatusRateLimiter returns an Echo middleware that rate limits unauthenticated
+// GET /api/public/:id/status requests per client IP.
+func PublicStatusRateLimiter() echo.MiddlewareFunc {
+	return createRateLimiter(120.0/60.0, 60, 3*time.Minute, "Too many status requests, please try again later")
+}
+
 // ThumbnailRateLimiter returns an Echo middleware that rate limits public dashboard thumbnail screenshot requests per client IP.
 // By default, it allows up to 30 requests per minute with a burst of 30 requests.
 func ThumbnailRateLimiter() echo.MiddlewareFunc {
@@ -365,6 +383,19 @@ func ValidateRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Durat
 		}
 		return "ip:" + webutil.ExtractClientIP(ctx), nil
 	})
+}
+
+// limitTmpDashboardOnly applies limiter only when the :id route parameter targets a temporary dashboard (tmp_*).
+func limitTmpDashboardOnly(limiter echo.MiddlewareFunc) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		limited := limiter(next)
+		return func(c *echo.Context) error {
+			if strings.HasPrefix(c.Param("id"), core.TMP_DASHBOARD_PREFIX) {
+				return limited(c)
+			}
+			return next(c)
+		}
+	}
 }
 
 // skipRateLimitForDataReaders skips the wrapped rate limiter for actors that already
@@ -464,6 +495,9 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	inviteLimiter := InviteRateLimiter()
 	downloadLimiter := DownloadRateLimiter()
 	thumbnailLimiter := ThumbnailRateLimiter()
+	publicStatusLimiter := PublicStatusRateLimiter()
+	dashboardCreateLimiter := DashboardCreateRateLimiter()
+	tmpDashboardMutateLimiter := limitTmpDashboardOnly(DashboardCreateRateLimiter())
 	validateLimiter := ValidateRateLimiter()
 	publicAuthLimiter := PublicAuthRateLimiterStore()
 	loginLimiter := LoginRateLimiter()
@@ -497,7 +531,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		e.POST("/api/download/:filename", handler.DownloadSQL(app, internalUrl, pdfDateFormat), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionQueryData), downloadLimiter)
 	}
 	e.GET("/api/apps", handler.ListApps(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDeploy, core.PermissionDeployValidate))
-	e.GET("/api/public/:id/status", handler.GetDashboardStatus(app))
+	e.GET("/api/public/:id/status", handler.GetDashboardStatus(app), publicStatusLimiter)
 	e.GET("/api/public/:id/thumbnail.png", thumbnailCache.Handler(), thumbnailLimiter)
 	e.HEAD("/api/public/:id/thumbnail.png", thumbnailCache.Handler(), thumbnailLimiter)
 	apiWithAuth.GET("/version", handler.GetVersion(app))
@@ -508,12 +542,12 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	apiWithAuth.DELETE("/folders/:id", handler.DeleteFolder(app))
 	apiWithAuth.POST("/folders/:id/name", handler.RenameFolder(app))
 	apiWithAuth.POST("/move", handler.MoveItems(app))
-	e.POST("/api/dashboards", handler.CreateDashboard(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview, core.PermissionQueryData))
+	e.POST("/api/dashboards", handler.CreateDashboard(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview, core.PermissionQueryData), dashboardCreateLimiter)
 
 	apiWithAuth.GET("/dashboards/:id", handler.GetDashboard(app))
-	apiWithAuth.DELETE("/dashboards/:id", handler.DeleteDashboard(app))
+	e.DELETE("/api/dashboards/:id", handler.DeleteDashboard(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview, core.PermissionQueryData), tmpDashboardMutateLimiter)
 	apiWithAuth.GET("/dashboards/:id/info", handler.GetDashboardInfo(app))
-	e.POST("/api/dashboards/:id/query", handler.SaveDashboardQuery(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview))
+	e.POST("/api/dashboards/:id/query", handler.SaveDashboardQuery(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview), tmpDashboardMutateLimiter)
 	apiWithAuth.POST("/dashboards/:id/name", handler.SaveDashboardName(app))
 	apiWithAuth.POST("/dashboards/:id/visibility", handler.SaveDashboardVisibility(app))
 	apiWithAuth.POST("/dashboards/:id/password", handler.SaveDashboardPassword(app))

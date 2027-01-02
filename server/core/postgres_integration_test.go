@@ -294,4 +294,125 @@ func TestPostgresBackendIntegration(t *testing.T) {
 		assert.Equal(t, "migrated-secret-xyz", string(sec.Value))
 		assert.True(t, IsDBMigratedFromNATS(ctx, pgDB))
 	})
+
+	t.Run("v1 to v2 schema migration repairs folder cycles and deduplicates siblings", func(t *testing.T) {
+		schema := "shaper_v1v2_" + cuid2.Generate()[:8]
+		pgDB, _, err := OpenPostgres(ctx, connStr, schema)
+		require.NoError(t, err)
+		defer pgDB.Close()
+
+		// Simulate a v1 Postgres schema before migration v2 (no idx_folders_parent_name,
+		// no sessions.password_rev, no kv_store.owner / kv_store.byte_size).
+		_, err = pgDB.ExecContext(ctx, `
+			CREATE TABLE schema_migrations (
+				version INTEGER PRIMARY KEY,
+				applied_at TIMESTAMPTZ NOT NULL
+			);
+			INSERT INTO schema_migrations (version, applied_at) VALUES (1, NOW());
+			CREATE TABLE folders (
+				id TEXT PRIMARY KEY,
+				parent_folder_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
+				name TEXT NOT NULL,
+				created_at TIMESTAMPTZ NOT NULL,
+				updated_at TIMESTAMPTZ NOT NULL,
+				created_by TEXT,
+				updated_by TEXT
+			);
+			CREATE TABLE apps (
+				id TEXT PRIMARY KEY,
+				folder_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
+				name TEXT NOT NULL,
+				content TEXT NOT NULL,
+				type TEXT NOT NULL,
+				created_at TIMESTAMPTZ NOT NULL,
+				updated_at TIMESTAMPTZ NOT NULL
+			);
+			CREATE TABLE sessions (
+				id TEXT PRIMARY KEY,
+				user_id TEXT NOT NULL,
+				hash TEXT NOT NULL,
+				salt TEXT NOT NULL,
+				created_at TIMESTAMPTZ NOT NULL
+			);
+			CREATE TABLE users (
+				id TEXT PRIMARY KEY,
+				email TEXT NOT NULL,
+				name TEXT NOT NULL,
+				password_hash TEXT,
+				created_at TIMESTAMPTZ NOT NULL,
+				updated_at TIMESTAMPTZ NOT NULL,
+				deleted_at TIMESTAMPTZ
+			);
+			CREATE TABLE api_keys (
+				id TEXT PRIMARY KEY,
+				hash TEXT NOT NULL,
+				salt TEXT NOT NULL,
+				name TEXT NOT NULL,
+				permissions TEXT NOT NULL DEFAULT '[]',
+				created_at TIMESTAMPTZ NOT NULL,
+				updated_at TIMESTAMPTZ NOT NULL,
+				created_by TEXT,
+				updated_by TEXT
+			);
+			CREATE TABLE kv_store (
+				bucket TEXT NOT NULL,
+				key TEXT NOT NULL,
+				value BYTEA NOT NULL,
+				created_at TIMESTAMPTZ NOT NULL,
+				expires_at TIMESTAMPTZ,
+				PRIMARY KEY (bucket, key)
+			);
+		`)
+		require.NoError(t, err)
+
+		now := time.Now().UTC()
+		// Insert a 2-node folder cycle (c1 <-> c2) and duplicate root siblings ("Reports").
+		_, err = pgDB.ExecContext(ctx, `INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('c1', NULL, 'CycleA', $1, $1)`, now)
+		require.NoError(t, err)
+		_, err = pgDB.ExecContext(ctx, `INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('c2', 'c1', 'CycleB', $1, $1)`, now)
+		require.NoError(t, err)
+		_, err = pgDB.ExecContext(ctx, `UPDATE folders SET parent_folder_id = 'c2' WHERE id = 'c1'`)
+		require.NoError(t, err)
+		_, err = pgDB.ExecContext(ctx, `INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('dup-1', NULL, 'Reports', $1, $1)`, now)
+		require.NoError(t, err)
+		_, err = pgDB.ExecContext(ctx, `INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('dup-2', NULL, 'Reports', $1, $1)`, now.Add(time.Second))
+		require.NoError(t, err)
+		_, err = pgDB.ExecContext(ctx, `INSERT INTO apps (id, folder_id, name, content, type, created_at, updated_at) VALUES ('app-in-dup', 'dup-2', 'MovedDash', 'SELECT 1;', 'dashboard', $1, $1)`, now)
+		require.NoError(t, err)
+		_, err = pgDB.ExecContext(ctx, `INSERT INTO kv_store (bucket, key, value, created_at) VALUES ('config', 'k1', $1, $2)`, []byte("hello"), now)
+		require.NoError(t, err)
+
+		// Running InitStateDB must repair cycles, merge duplicate siblings, create unique index, and upgrade to v2.
+		require.NoError(t, InitStateDB(pgDB))
+
+		var ver int
+		require.NoError(t, pgDB.GetContext(ctx, &ver, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`))
+		assert.Equal(t, 2, ver)
+
+		// Cycle must be broken: at least one of c1/c2 now has NULL parent_folder_id.
+		var rootCycleNodes int
+		require.NoError(t, pgDB.GetContext(ctx, &rootCycleNodes, `SELECT COUNT(*) FROM folders WHERE id IN ('c1', 'c2') AND parent_folder_id IS NULL`))
+		assert.Equal(t, 1, rootCycleNodes)
+
+		// Duplicate sibling dup-2 must be merged into dup-1, its app re-parented, and unique index enforced.
+		var dupIDs []string
+		require.NoError(t, pgDB.SelectContext(ctx, &dupIDs, `SELECT id FROM folders WHERE id IN ('dup-1', 'dup-2') ORDER BY id`))
+		assert.Equal(t, []string{"dup-1"}, dupIDs)
+		var appFolderID string
+		require.NoError(t, pgDB.GetContext(ctx, &appFolderID, `SELECT folder_id FROM apps WHERE id = 'app-in-dup'`))
+		assert.Equal(t, "dup-1", appFolderID)
+
+		_, dupInsertErr := pgDB.ExecContext(ctx, `INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at) VALUES ('dup-3', NULL, 'Reports', $1, $1)`, now)
+		assert.Error(t, dupInsertErr, "unique index idx_folders_parent_name must reject duplicate sibling names")
+
+		// kv_store.byte_size must be backfilled and sessions.password_rev must exist.
+		var byteSize int64
+		require.NoError(t, pgDB.GetContext(ctx, &byteSize, `SELECT byte_size FROM kv_store WHERE bucket = 'config' AND key = 'k1'`))
+		assert.Equal(t, int64(5), byteSize)
+		var pwdRev string
+		_, err = pgDB.ExecContext(ctx, `INSERT INTO sessions (id, user_id, hash, salt, created_at, password_rev) VALUES ('s-v2', 'u1', 'h', 's', $1, 'rev1')`, now)
+		require.NoError(t, err)
+		require.NoError(t, pgDB.GetContext(ctx, &pwdRev, `SELECT password_rev FROM sessions WHERE id = 's-v2'`))
+		assert.Equal(t, "rev1", pwdRev)
+	})
 }

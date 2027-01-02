@@ -33,6 +33,7 @@ const (
 	pgLockNameFolderMutation  = "folder_mutation"
 	pgLockNameNATSMigration   = "nats_migration"
 	pgLockNameStartupDeploy   = "startup_deploy"
+	pgLockNameTmpDashboard    = "tmp_dashboard"
 )
 
 // Restrict to lowercase unquoted PostgreSQL identifiers (max 63 bytes) so search_path

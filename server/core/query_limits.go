@@ -4,13 +4,21 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"shaper/server/util"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
+	"github.com/jmoiron/sqlx"
 )
 
 const (
@@ -24,11 +32,15 @@ const (
 	DefaultDownloadMaxRows  = 10_000_000
 	DefaultDownloadMaxBytes = 1024 * 1024 * 1024 // 1 GiB
 
-	// XLSX files are built entirely in memory by excelize, so cap them more tightly
-	DefaultXLSXMaxRows  = 1_000_000
-	DefaultXLSXMaxBytes = 250 * 1024 * 1024 // 250 MiB of cell data
+	// XLSX files are streamed via excelize.StreamWriter; account for per-cell XML/workbook overhead
+	DefaultXLSXMaxRows    = 1_000_000
+	DefaultXLSXMaxBytes   = 250 * 1024 * 1024 // 250 MiB of estimated workbook/cell bytes
+	xlsxCellOverheadBytes = 128               // per-cell XML/style/struct overhead in XLSX workbooks
 
 	varCleanupTimeout = 5 * time.Second
+
+	shaperBudgetUDFName         = "_shaper_check_budget"
+	shaperBudgetExceededMessage = "SHAPER_RESULT_BUDGET_EXCEEDED"
 )
 
 var (
@@ -234,4 +246,251 @@ func estimateStackBytes(stack []any, total int64, budget int64) (int64, bool) {
 		}
 	}
 	return total, false
+}
+
+// estimateXLSXRowBytesBounded estimates the workbook footprint of a row written
+// to an XLSX sheet, charging per-cell overhead and XML entity expansion in
+// addition to cell value bytes so millions of small, NULL, or XML-escaped cells
+// cannot undercount real memory/disk usage.
+func estimateXLSXRowBytesBounded(row []any, budget int64) (int64, bool) {
+	overhead := int64(len(row)) * xlsxCellOverheadBytes
+	if budget > 0 && overhead > budget {
+		return overhead, true
+	}
+	remaining := int64(0)
+	if budget > 0 {
+		remaining = budget - overhead
+	}
+	valBytes, exceeded := estimateRowBytesBounded(row, remaining)
+	total := overhead + valBytes
+	if exceeded || (budget > 0 && total > budget) {
+		return total, true
+	}
+	// Account for XML entity expansion (&, <, >, ", ' expand by up to 5 bytes each).
+	for _, cell := range row {
+		switch v := cell.(type) {
+		case string:
+			for i := 0; i < len(v); i++ {
+				switch v[i] {
+				case '&', '<', '>', '"', '\'':
+					total += 5
+					if budget > 0 && total > budget {
+						return total, true
+					}
+				}
+			}
+		case []byte:
+			for i := 0; i < len(v); i++ {
+				switch v[i] {
+				case '&', '<', '>', '"', '\'':
+					total += 5
+					if budget > 0 && total > budget {
+						return total, true
+					}
+				}
+			}
+		}
+	}
+	return total, false
+}
+
+type queryBudgetState struct {
+	rem      atomic.Int64
+	exceeded atomic.Bool
+}
+
+var (
+	activeQueryBudgets  sync.Map // int64 -> *queryBudgetState
+	registeredBudgetDBs sync.Map // *sqlx.DB -> bool
+	budgetUDFRegMu      sync.Mutex
+)
+
+type queryBudgetScalarUDF struct{}
+
+func (*queryBudgetScalarUDF) Config() duckdb.ScalarFuncConfig {
+	int64Type, _ := duckdb.NewTypeInfo(duckdb.TYPE_BIGINT)
+	varcharType, _ := duckdb.NewTypeInfo(duckdb.TYPE_VARCHAR)
+	boolType, _ := duckdb.NewTypeInfo(duckdb.TYPE_BOOLEAN)
+	return duckdb.ScalarFuncConfig{
+		InputTypeInfos:      []duckdb.TypeInfo{int64Type, varcharType},
+		ResultTypeInfo:      boolType,
+		Volatile:            true,
+		SpecialNullHandling: true,
+	}
+}
+
+func (*queryBudgetScalarUDF) Executor() duckdb.ScalarFuncExecutor {
+	return duckdb.ScalarFuncExecutor{
+		RowExecutor: func(values []driver.Value) (any, error) {
+			if len(values) < 2 || values[0] == nil {
+				return true, nil
+			}
+			id, ok := values[0].(int64)
+			if !ok {
+				return true, nil
+			}
+			raw, loaded := activeQueryBudgets.Load(id)
+			if !loaded {
+				return true, nil
+			}
+			state := raw.(*queryBudgetState)
+			var n int64 = 16
+			if values[1] != nil {
+				switch v := values[1].(type) {
+				case string:
+					n += int64(len(v))
+				case []byte:
+					n += int64(len(v))
+				}
+			}
+			if state.rem.Add(-n) < 0 {
+				state.exceeded.Store(true)
+				return nil, errors.New(shaperBudgetExceededMessage)
+			}
+			return true, nil
+		},
+	}
+}
+
+func randomBudgetToken() int64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		// Keep positive non-zero int64
+		v := int64(binary.LittleEndian.Uint64(b[:]) & 0x7fffffffffffffff)
+		if v != 0 {
+			return v
+		}
+	}
+	return time.Now().UnixNano()
+}
+
+// ensureBudgetUDFForDB registers _shaper_check_budget once per *sqlx.DB in
+// system.main so per-query connections never leak cgo handles, contend on the
+// catalog write lock, or fail inside read-only transactions.
+func ensureBudgetUDFForDB(ctx context.Context, db *sqlx.DB) bool {
+	if db == nil {
+		return false
+	}
+	if _, ok := registeredBudgetDBs.Load(db); ok {
+		return true
+	}
+	budgetUDFRegMu.Lock()
+	defer budgetUDFRegMu.Unlock()
+	if _, ok := registeredBudgetDBs.Load(db); ok {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	err = duckdb.RegisterScalarUDF(conn, shaperBudgetUDFName, &queryBudgetScalarUDF{})
+	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "already exists") {
+		return false
+	}
+	registeredBudgetDBs.Store(db, true)
+	return true
+}
+
+func unregisterBudgetUDFForDB(db *sqlx.DB) {
+	if db != nil {
+		registeredBudgetDBs.Delete(db)
+	}
+}
+
+func (app *App) hasBudgetUDF(ctx context.Context) bool {
+	if app == nil {
+		return false
+	}
+	if app.DuckDB != nil {
+		return ensureBudgetUDFForDB(ctx, app.DuckDB)
+	}
+	rt := app.rt()
+	rt.duckDBInitMu.Lock()
+	lazy := rt.lazyDuckDB
+	rt.duckDBInitMu.Unlock()
+	if lazy != nil {
+		return ensureBudgetUDFForDB(ctx, lazy)
+	}
+	return util.IsMemoryDuckDBDSN(app.DuckDBDSN)
+}
+
+// isBudgetExceededErr reports whether err was raised by the in-engine DuckDB
+// streaming byte budget guard.
+func isBudgetExceededErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), shaperBudgetExceededMessage)
+}
+
+// prepareBoundedSelectQuery wraps a single SELECT-class statement so DuckDB
+// itself enforces the row limit (LIMIT maxRows+1) and, when inEngineMaxBytes > 0
+// and useBudgetUDF is true, aborts execution mid-stream via a scalar UDF in
+// system.main as soon as cumulative row bytes exceed the in-engine budget.
+//
+// Non-SELECT statements (CREATE TEMP, SET, PIVOT, EXPLAIN, SHOW, DESCRIBE,
+// SUMMARIZE, CALL, etc.) are returned unchanged with no-op callbacks.
+func prepareBoundedSelectQuery(useBudgetUDF bool, sqlString string, maxRows int, inEngineMaxBytes int64) (wrappedSQL string, isExceeded func() bool, cleanup func()) {
+	noop := func() {}
+	neverExceeded := func() bool { return false }
+	trimmed := strings.TrimSpace(sqlString)
+	for strings.HasSuffix(trimmed, ";") {
+		trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, ";"))
+	}
+	if trimmed == "" || (maxRows <= 0 && inEngineMaxBytes <= 0) {
+		return sqlString, neverExceeded, noop
+	}
+	// DuckDB's serializer parses SHOW/DESCRIBE/DESC/SUMMARIZE as SELECT_NODE,
+	// which cannot safely be wrapped inside a derived table subquery.
+	normUpper := strings.ToUpper(strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(trimmed)))
+	if matchesPrefix(normUpper, []string{"SHOW"}) ||
+		matchesPrefix(normUpper, []string{"DESCRIBE"}) ||
+		matchesPrefix(normUpper, []string{"DESC"}) ||
+		matchesPrefix(normUpper, []string{"SUMMARIZE"}) {
+		return sqlString, neverExceeded, noop
+	}
+	isSelect, _, err := inspectSQLAST(trimmed)
+	if err != nil || !isSelect {
+		return sqlString, neverExceeded, noop
+	}
+
+	token := randomBudgetToken()
+	inner := fmt.Sprintf("SELECT * FROM (%s\n) AS _shaper_q_%d", trimmed, token)
+	if maxRows > 0 {
+		inner = fmt.Sprintf("%s LIMIT %d", inner, maxRows+1)
+	}
+	if inEngineMaxBytes > 0 && useBudgetUDF {
+		state := &queryBudgetState{}
+		state.rem.Store(inEngineMaxBytes)
+		activeQueryBudgets.Store(token, state)
+		wrapped := fmt.Sprintf(
+			"SELECT * FROM (%s) AS _shaper_lim_%d WHERE system.main.%s(%d, CAST(_shaper_lim_%d AS VARCHAR))",
+			inner, token, shaperBudgetUDFName, token, token,
+		)
+		return wrapped, state.exceeded.Load, func() { activeQueryBudgets.Delete(token) }
+	}
+	return inner, neverExceeded, noop
+}
+
+func inEngineRenderBudget(effectiveMaxBytes int64) int64 {
+	if effectiveMaxBytes <= 0 {
+		return 0
+	}
+	slack := effectiveMaxBytes / 8
+	if slack > 1024*1024 {
+		slack = 1024 * 1024
+	}
+	return effectiveMaxBytes + slack
+}
+
+func inEngineDownloadBudget(maxBytes int64) int64 {
+	if maxBytes <= 0 {
+		return 0
+	}
+	slack := maxBytes * 2
+	if slack > 128*1024*1024 {
+		slack = 128 * 1024 * 1024
+	}
+	return maxBytes + slack
 }

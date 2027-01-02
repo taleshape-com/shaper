@@ -156,7 +156,6 @@ func TestEscapeSQLIdentifier(t *testing.T) {
 	assert.Equal(t, "mycol", EscapeSQLIdentifier("my\x00col"))
 }
 
-
 func TestSplitSQLQueriesStringLiterals(t *testing.T) {
 	tests := []struct {
 		name     string

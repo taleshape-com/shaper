@@ -560,9 +560,12 @@ func CheckTasksForPostgresLocalWrites(ctx context.Context, sqliteDbx *sqlx.DB, d
 			return
 		}
 		for _, s := range stmts {
-			trimmed := strings.TrimSpace(s)
+			trimmed := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(s))
+			if matchesPrefix(strings.ToUpper(trimmed), []string{"EXPLAIN"}) {
+				trimmed = unwrapExplainStatement(trimmed)
+			}
 			if matchesPrefix(strings.ToUpper(trimmed), []string{"ATTACH"}) {
-				if alias, _, aErr := validateTaskAttachForPostgres(trimmed, localCatalogs); aErr == nil && alias != "" {
+				if alias, _, aErr := validateTaskAttachForPostgres(trimmed, localCatalogs, DefaultPostgresSchema); aErr == nil && alias != "" {
 					baseRemote[strings.ToLower(alias)] = true
 				}
 			}
@@ -600,13 +603,24 @@ func CheckTasksForPostgresLocalWrites(ctx context.Context, sqliteDbx *sqlx.DB, d
 		currentCatalog := localCatalog
 		writesLocal := false
 		for _, s := range stmts {
-			trimmed := strings.TrimSpace(s)
+			trimmed := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(s))
 			if trimmed == "" {
 				continue
 			}
 			upper := strings.ToUpper(trimmed)
-			if matchesPrefix(upper, []string{"ATTACH"}) {
-				alias, _, aErr := validateTaskAttachForPostgres(trimmed, localCatalogs)
+			unwrapped := trimmed
+			wasExplain := false
+			if matchesPrefix(upper, []string{"EXPLAIN"}) {
+				wasExplain = true
+				unwrapped = unwrapExplainStatement(trimmed)
+			}
+			unwrappedUpper := strings.ToUpper(unwrapped)
+			if matchesPrefix(unwrappedUpper, []string{"ATTACH"}) {
+				if wasExplain {
+					writesLocal = true
+					break
+				}
+				alias, _, aErr := validateTaskAttachForPostgres(unwrapped, localCatalogs, DefaultPostgresSchema)
 				if aErr != nil {
 					writesLocal = true
 					break
@@ -616,8 +630,12 @@ func CheckTasksForPostgresLocalWrites(ctx context.Context, sqliteDbx *sqlx.DB, d
 				}
 				continue
 			}
-			if matchesPrefix(upper, []string{"DETACH"}) {
-				if alias := parseDetachAlias(trimmed); alias != "" {
+			if matchesPrefix(unwrappedUpper, []string{"DETACH"}) {
+				if wasExplain {
+					writesLocal = true
+					break
+				}
+				if alias := parseDetachAlias(unwrapped); alias != "" {
 					la := strings.ToLower(alias)
 					delete(remoteCatalogs, la)
 					if currentCatalog == la {
@@ -626,8 +644,12 @@ func CheckTasksForPostgresLocalWrites(ctx context.Context, sqliteDbx *sqlx.DB, d
 				}
 				continue
 			}
-			if matchesPrefix(upper, []string{"USE"}) {
-				rest := strings.TrimSpace(trimmed[len("USE"):])
+			if matchesPrefix(unwrappedUpper, []string{"USE"}) {
+				if wasExplain {
+					writesLocal = true
+					break
+				}
+				rest := strings.TrimSpace(unwrapped[len("USE"):])
 				if tok, _, uErr := readQualifiedIdentifier(rest); uErr == nil && len(tok) > 0 {
 					cand := strings.ToLower(tok[0])
 					if cand == "temp" {
@@ -932,16 +954,24 @@ func copyFoldersToPostgres(ctx context.Context, tx *sqlx.Tx, sqliteDbx *sqlx.DB)
 		remaining = next
 	}
 
+	actualInserted := make(map[string]bool, len(ordered))
 	for _, f := range ordered {
-		if _, err := tx.ExecContext(ctx,
+		if f.ParentFolderID != nil && !actualInserted[*f.ParentFolderID] {
+			f.ParentFolderID = nil
+		}
+		res, err := tx.ExecContext(ctx,
 			`INSERT INTO folders (id, parent_folder_id, name, created_at, updated_at, created_by, updated_by)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING`,
 			f.ID, f.ParentFolderID, f.Name, f.CreatedAt.UTC(), f.UpdatedAt.UTC(), f.CreatedBy, f.UpdatedBy,
-		); err != nil {
+		)
+		if err != nil {
 			return nil, fmt.Errorf("failed to copy folder %s to postgres: %w", f.ID, err)
 		}
+		if rowsAffected, _ := res.RowsAffected(); rowsAffected > 0 {
+			actualInserted[f.ID] = true
+		}
 	}
-	return inserted, nil
+	return actualInserted, nil
 }
 
 func copyAppsToPostgres(ctx context.Context, tx *sqlx.Tx, sqliteDbx *sqlx.DB, validFolders map[string]bool) (map[string]bool, error) {
@@ -1050,15 +1080,16 @@ func copyUsersToPostgres(ctx context.Context, tx *sqlx.Tx, sqliteDbx *sqlx.DB) (
 
 func copySessionsToPostgres(ctx context.Context, tx *sqlx.Tx, sqliteDbx *sqlx.DB, validUsers map[string]bool) error {
 	type sessRow struct {
-		ID        string    `db:"id"`
-		UserID    string    `db:"user_id"`
-		Hash      string    `db:"hash"`
-		Salt      string    `db:"salt"`
-		CreatedAt time.Time `db:"created_at"`
+		ID          string    `db:"id"`
+		UserID      string    `db:"user_id"`
+		Hash        string    `db:"hash"`
+		Salt        string    `db:"salt"`
+		CreatedAt   time.Time `db:"created_at"`
+		PasswordRev *string   `db:"password_rev"`
 	}
 	var rows []sessRow
 	if err := sqliteDbx.SelectContext(ctx, &rows,
-		`SELECT id, user_id, hash, salt, created_at FROM sessions`,
+		`SELECT id, user_id, hash, salt, created_at, password_rev FROM sessions`,
 	); err != nil {
 		return fmt.Errorf("failed to read sessions from sqlite: %w", err)
 	}
@@ -1067,9 +1098,9 @@ func copySessionsToPostgres(ctx context.Context, tx *sqlx.Tx, sqliteDbx *sqlx.DB
 			continue
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO sessions (id, user_id, hash, salt, created_at)
-			 VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-			r.ID, r.UserID, r.Hash, r.Salt, r.CreatedAt.UTC(),
+			`INSERT INTO sessions (id, user_id, hash, salt, created_at, password_rev)
+			 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+			r.ID, r.UserID, r.Hash, r.Salt, r.CreatedAt.UTC(), r.PasswordRev,
 		); err != nil {
 			return fmt.Errorf("failed to copy session %s to postgres: %w", r.ID, err)
 		}

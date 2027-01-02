@@ -556,3 +556,173 @@ func TestScheduleProbeInitToSingleDesyncRejected(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, res.Success, "runtime switch from init to non-init schedule must fail execution")
 }
+
+func TestCreateAPIKeyRejectsRevokedSessionAndStaleJWT(t *testing.T) {
+	ctx := context.Background()
+	app := setupDirectSQLiteApp(t)
+
+	// Create user + session
+	userID, err := CreateAdminUser(app, ctx, "owner@example.com", "strong-pass-123", "Owner")
+	require.NoError(t, err)
+	sessionID := "sess-active-1"
+	now := time.Now().UTC()
+	var pwdHash string
+	require.NoError(t, app.Sqlite.GetContext(ctx, &pwdHash, `SELECT password_hash FROM users WHERE id = $1`, userID))
+	pwdRev := ComputePasswordRevision(pwdHash)
+
+	_, err = app.Sqlite.ExecContext(ctx,
+		`INSERT INTO sessions (id, user_id, hash, salt, created_at, password_rev) VALUES ($1, $2, 'h', 's', $3, $4)`,
+		sessionID, userID, now, pwdRev)
+	require.NoError(t, err)
+
+	// Active session can create API key
+	actorCtx := ContextWithActor(ctx, &Actor{
+		Type:        ActorUser,
+		ID:          userID,
+		SessionID:   sessionID,
+		PasswordRev: pwdRev,
+	})
+	keyID, _, err := CreateAPIKey(app, actorCtx, "valid-key", []string{PermissionQueryData})
+	require.NoError(t, err)
+	assert.NotEmpty(t, keyID)
+
+	// Revoke session via delete_session
+	require.NoError(t, app.SubmitState(ctx, "delete_session", DeleteSessionPayload{
+		ID:        sessionID,
+		Timestamp: time.Now().UTC(),
+	}))
+
+	// Direct DB path: creating API key with revoked SessionID must fail
+	_, _, err = CreateAPIKey(app, actorCtx, "revoked-session-key", []string{PermissionQueryData})
+	require.Error(t, err)
+
+	// NATS handler path: HandleCreateAPIKey with revoked SessionID must ignore the event
+	stalePayload, err := json.Marshal(CreateAPIKeyPayload{
+		ID:          "k-nats-revoked",
+		Timestamp:   time.Now().UTC(),
+		Name:        "nats-revoked",
+		Hash:        "h",
+		Salt:        "s",
+		Permissions: []string{PermissionQueryData},
+		CreatedBy:   string(ActorUser) + ":" + userID,
+		PasswordRev: pwdRev,
+		SessionID:   sessionID,
+	})
+	require.NoError(t, err)
+	assert.True(t, HandleCreateAPIKey(app, stalePayload))
+	var exists bool
+	require.NoError(t, app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = 'k-nats-revoked')`))
+	assert.False(t, exists, "HandleCreateAPIKey must ignore revoked session")
+
+	// Stale PasswordRev in Actor must not re-read rotated password_hash from users table
+	_, err = app.Sqlite.ExecContext(ctx,
+		`INSERT INTO sessions (id, user_id, hash, salt, created_at, password_rev) VALUES ('sess-2', $1, 'h', 's', $2, $3)`,
+		userID, now, pwdRev)
+	require.NoError(t, err)
+	staleRevCtx := ContextWithActor(ctx, &Actor{
+		Type:        ActorUser,
+		ID:          userID,
+		SessionID:   "sess-2",
+		PasswordRev: "stale-rev-from-old-jwt",
+	})
+	_, _, err = CreateAPIKey(app, staleRevCtx, "stale-rev-key", []string{PermissionQueryData})
+	require.Error(t, err)
+}
+
+func TestTmpDashboardDirectMetadataAndMonotonicEviction(t *testing.T) {
+	ctx := context.Background()
+	app := setupDirectSQLiteApp(t)
+	actorCtx := ContextWithActor(ctx, &Actor{Type: ActorUser, ID: "u-tmp-1"})
+
+	// Create 3 initial temp dashboards in a tight loop to verify monotonic created_at + metadata.
+	firstIDs := make([]string, 0, 3)
+	for i := 0; i < 3; i++ {
+		id, err := CreateDashboard(app, actorCtx, fmt.Sprintf("Tmp %d", i), "SELECT 1;", "", true, "")
+		require.NoError(t, err)
+		firstIDs = append(firstIDs, id)
+	}
+
+	var firstRows []struct {
+		Key       string    `db:"key"`
+		Owner     string    `db:"owner"`
+		ByteSize  int64     `db:"byte_size"`
+		CreatedAt time.Time `db:"created_at"`
+	}
+	require.NoError(t, app.Sqlite.SelectContext(ctx, &firstRows,
+		`SELECT key, owner, byte_size, created_at FROM kv_store WHERE bucket = $1 ORDER BY created_at ASC`,
+		KVBucketTmpDashboards))
+	require.Len(t, firstRows, 3)
+	for i, r := range firstRows {
+		assert.Equal(t, firstIDs[i], r.Key, "created_at ordering must match insertion order")
+		assert.Equal(t, "user:u-tmp-1", r.Owner)
+		assert.Greater(t, r.ByteSize, int64(0))
+		if i > 0 {
+			assert.True(t, r.CreatedAt.After(firstRows[i-1].CreatedAt), "created_at must be strictly monotonic")
+		}
+	}
+
+	// Pre-fill up to MaxTmpDashboardsPerActor entries with newer timestamps, then create 2 more
+	// and verify oldest two (firstIDs[0], firstIDs[1]) are evicted deterministically.
+	baseTS := firstRows[2].CreatedAt.Add(time.Millisecond)
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	tx, err := app.Sqlite.BeginTxx(ctx, nil)
+	require.NoError(t, err)
+	for i := 3; i < MaxTmpDashboardsPerActor; i++ {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO kv_store (bucket, key, value, owner, byte_size, created_at, expires_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			KVBucketTmpDashboards, fmt.Sprintf("seed-%04d", i), []byte(`{}`), "user:u-tmp-1", 2,
+			baseTS.Add(time.Duration(i)*time.Microsecond), expiresAt)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+
+	newID1, err := CreateDashboard(app, actorCtx, "New 1", "SELECT 2;", "", true, "")
+	require.NoError(t, err)
+	newID2, err := CreateDashboard(app, actorCtx, "New 2", "SELECT 3;", "", true, "")
+	require.NoError(t, err)
+
+	var totalCount int
+	require.NoError(t, app.Sqlite.GetContext(ctx, &totalCount,
+		`SELECT COUNT(*) FROM kv_store WHERE bucket = $1 AND owner = 'user:u-tmp-1'`, KVBucketTmpDashboards))
+	assert.Equal(t, MaxTmpDashboardsPerActor, totalCount)
+
+	var evicted0, evicted1, kept2, keptNew1, keptNew2 bool
+	require.NoError(t, app.Sqlite.GetContext(ctx, &evicted0, `SELECT EXISTS(SELECT 1 FROM kv_store WHERE bucket = $1 AND key = $2)`, KVBucketTmpDashboards, firstIDs[0]))
+	require.NoError(t, app.Sqlite.GetContext(ctx, &evicted1, `SELECT EXISTS(SELECT 1 FROM kv_store WHERE bucket = $1 AND key = $2)`, KVBucketTmpDashboards, firstIDs[1]))
+	require.NoError(t, app.Sqlite.GetContext(ctx, &kept2, `SELECT EXISTS(SELECT 1 FROM kv_store WHERE bucket = $1 AND key = $2)`, KVBucketTmpDashboards, firstIDs[2]))
+	require.NoError(t, app.Sqlite.GetContext(ctx, &keptNew1, `SELECT EXISTS(SELECT 1 FROM kv_store WHERE bucket = $1 AND key = $2)`, KVBucketTmpDashboards, newID1))
+	require.NoError(t, app.Sqlite.GetContext(ctx, &keptNew2, `SELECT EXISTS(SELECT 1 FROM kv_store WHERE bucket = $1 AND key = $2)`, KVBucketTmpDashboards, newID2))
+	assert.False(t, evicted0, "oldest temp dashboard should be evicted")
+	assert.False(t, evicted1, "second oldest temp dashboard should be evicted")
+	assert.True(t, kept2, "third temp dashboard should remain")
+	assert.True(t, keptNew1, "newID1 should remain")
+	assert.True(t, keptNew2, "newID2 should remain")
+}
+
+func TestScheduleProbeAndMigrationUnicodeHardening(t *testing.T) {
+	ctx := context.Background()
+	pgApp := &App{
+		StateBackend:   StateBackendPostgres,
+		PostgresSchema: "shaper",
+		DuckDBDSN:      ":memory:",
+	}
+	assert.False(t, isSafeScheduleProbe(pgApp, "SELECT * FROM postgres_query('pgdb', 'SELECT 1')"))
+
+	// Migration pre-flight catches Unicode whitespace + EXPLAIN wrapped local writes.
+	sdb, err := sqlx.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer sdb.Close()
+	require.NoError(t, InitStateDB(sdb))
+
+	now := time.Now().UTC()
+	_, err = sdb.ExecContext(ctx, `
+		INSERT INTO apps (id, name, content, type, created_at, updated_at)
+		VALUES ('t-unicode', 'Unicode Local', $1, 'task', $2, $2)`,
+		"EXPLAIN\u00a0CREATE\u00a0TABLE sneak (id INT);", now)
+	require.NoError(t, err)
+
+	err = CheckTasksForPostgresLocalWrites(ctx, sdb, ":memory:", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Unicode Local")
+}

@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -31,7 +32,6 @@ func IsValidVariableName(name string) bool {
 	}
 	return validVariableNameRegex.MatchString(name)
 }
-
 
 // Human-readable random string
 func GenerateRandomString(length int) string {
@@ -83,13 +83,82 @@ func isSQLIdentChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80
 }
 
+// IsDuckDBUnicodeSpace reports whether r is one of the exact 18 non-ASCII
+// Unicode space characters that DuckDB's Parser::StripUnicodeSpaces rewrites
+// to ASCII space (0x20) before lexing (U+00A0, U+2000-U+200B, U+202F, U+205F,
+// U+2060, U+3000, U+FEFF). Code points outside this set (such as U+0085,
+// U+1680, U+2028, U+2029) are NOT stripped by DuckDB and are treated as
+// identifier bytes by DuckDB's lexer, so we must NOT classify them as spaces.
+func IsDuckDBUnicodeSpace(r rune) bool {
+	if r < 0x80 {
+		return false
+	}
+	switch {
+	case r == 0x00A0,
+		r >= 0x2000 && r <= 0x200B,
+		r == 0x202F,
+		r == 0x205F,
+		r == 0x2060,
+		r == 0x3000,
+		r == 0xFEFF:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeSQLUnicodeSpaces replaces all Unicode space characters that DuckDB's
+// parser treats as whitespace with ASCII space (0x20). Callers should use this
+// before running Go-side SQL validators/scanners so they agree with DuckDB's
+// lexer on whitespace and string-literal boundaries.
+func NormalizeSQLUnicodeSpaces(sql string) string {
+	hasNonASCII := false
+	for i := 0; i < len(sql); i++ {
+		if sql[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return sql
+	}
+	var sb strings.Builder
+	sb.Grow(len(sql))
+	for _, r := range sql {
+		if IsDuckDBUnicodeSpace(r) {
+			sb.WriteByte(' ')
+		} else {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+// isPrecededBySQLIdentChar reports whether the character immediately before
+// sql[pos] is an SQL identifier character (or '$'), accounting for multi-byte
+// UTF-8 Unicode spaces that DuckDB rewrites to ASCII space before lexing.
+func isPrecededBySQLIdentChar(sql string, pos int) bool {
+	if pos <= 0 {
+		return false
+	}
+	prev := sql[pos-1]
+	if prev < 0x80 {
+		return isSQLIdentChar(prev) || prev == '$'
+	}
+	r, _ := utf8.DecodeLastRuneInString(sql[:pos])
+	if IsDuckDBUnicodeSpace(r) {
+		return false
+	}
+	return true
+}
+
 // isEscapeStringQuote reports whether the single quote at sql[i] opens a
 // DuckDB E'...' escape string, in which a backslash escapes the next byte.
 func isEscapeStringQuote(sql string, i int) bool {
 	if i < 1 || (sql[i-1] != 'E' && sql[i-1] != 'e') {
 		return false
 	}
-	return i == 1 || !(isSQLIdentChar(sql[i-2]) || sql[i-2] == '$')
+	return !isPrecededBySQLIdentChar(sql, i-1)
 }
 
 // dollarQuoteTag returns the dollar-quote delimiter ($$ or $tag$) starting at
@@ -101,7 +170,7 @@ func dollarQuoteTag(sql string, i int) string {
 	if sql[i] != '$' {
 		return ""
 	}
-	if i > 0 && (isSQLIdentChar(sql[i-1]) || sql[i-1] == '$') {
+	if isPrecededBySQLIdentChar(sql, i) {
 		return ""
 	}
 	j := i + 1
@@ -109,6 +178,14 @@ func dollarQuoteTag(sql string, i int) string {
 		return ""
 	}
 	for j < len(sql) && isSQLIdentChar(sql[j]) {
+		if sql[j] >= 0x80 {
+			r, size := utf8.DecodeRuneInString(sql[j:])
+			if IsDuckDBUnicodeSpace(r) {
+				break
+			}
+			j += size
+			continue
+		}
 		j++
 	}
 	if j < len(sql) && sql[j] == '$' {

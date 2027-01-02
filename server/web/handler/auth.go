@@ -462,7 +462,7 @@ func PublicAuth(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Missing dashboardId"})
 		}
 
-		dashboard, err := core.GetDashboardInfo(app, c.Request().Context(), loginRequest.DashboardID)
+		dashboard, err := core.GetDashboardShareInfo(app, c.Request().Context(), loginRequest.DashboardID)
 		if err != nil {
 			c.Logger().Error("error getting dashboard:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusNotFound, struct {

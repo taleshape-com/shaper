@@ -115,4 +115,3 @@ type Enum struct {
 	Name   string   `json:"name"`
 	Values []string `json:"values"`
 }
-

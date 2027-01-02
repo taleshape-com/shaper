@@ -44,7 +44,7 @@ func GetInitTasks(app *App, ctx context.Context) ([]InitTask, error) {
 			SELECT f.id, f.name, fp.full_path || '/' || f.name, fp.depth + 1
 			FROM folders f
 			JOIN folder_paths fp ON f.parent_folder_id = fp.id
-			WHERE fp.depth < 100
+			WHERE fp.depth < 256
 		)
 		SELECT
 			a.content,
@@ -89,7 +89,7 @@ var scheduleSetupSQLStatements = [][]string{
 }
 
 func isScheduleSetupStatement(sqlString string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	upper := strings.ToUpper(strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString)))
 	for _, stmt := range scheduleSetupSQLStatements {
 		if matchesPrefix(upper, stmt) {
 			return true
@@ -141,7 +141,7 @@ func isScheduleQueryStart(sqlString string) bool {
 }
 
 func isScheduleQueryCandidate(sqlString string) bool {
-	trimmed := strings.TrimSpace(sqlString)
+	trimmed := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString))
 	strippedUpper := strings.ToUpper(stripStringsAndComments(trimmed))
 	if !strings.Contains(strippedUpper, "SCHEDULE") {
 		return false
@@ -155,10 +155,11 @@ func isScheduleQueryCandidate(sqlString string) bool {
 // isSafeScheduleProbe ensures getNextTaskRun never executes mutating SQL or side-effecting
 // functions while probing candidate SCHEDULE queries prior to backend validation.
 func isSafeScheduleProbe(app *App, sqlString string) bool {
-	if _, isWrite := extractWriteTarget(sqlString); isWrite {
+	norm := util.NormalizeSQLUnicodeSpaces(sqlString)
+	if _, isWrite := extractWriteTarget(norm); isWrite {
 		return false
 	}
-	lower := strings.ToLower(stripStringsAndComments(sqlString))
+	lower := strings.ToLower(stripStringsAndComments(norm))
 	for _, fn := range disallowedDashboardFunctions {
 		if matchesFunctionCall(lower, fn) {
 			return false
@@ -175,6 +176,16 @@ func isSafeScheduleProbe(app *App, sqlString string) bool {
 			if normalized != "" && matchesFunctionCall(lower, normalized) {
 				return false
 			}
+		}
+	}
+	if app != nil && app.IsPostgres() {
+		for _, fn := range postgresDisallowedTaskFunctions {
+			if matchesFunctionCall(lower, fn) {
+				return false
+			}
+		}
+		if err := checkPostgresStateSchemaAccess(app, context.Background(), norm, nil); err != nil {
+			return false
 		}
 	}
 	return true
@@ -305,6 +316,9 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			continue
 		}
 		if err := ValidateTaskStatement(app, sqlString); err != nil {
+			return nil, "", err
+		}
+		if err := checkPostgresStateSchemaAccess(app, ctx, sqlString, nil); err != nil {
 			return nil, "", err
 		}
 		if !isSafeScheduleProbe(app, sqlString) {
@@ -810,7 +824,7 @@ func scheduleExistingTasks(app *App, ctx context.Context) error {
 			SELECT f.id, f.name, fp.full_path || '/' || f.name, fp.depth + 1
 			FROM folders f
 			JOIN folder_paths fp ON f.parent_folder_id = fp.id
-			WHERE fp.depth < 100
+			WHERE fp.depth < 256
 		)
 		SELECT
 			t.task_id,

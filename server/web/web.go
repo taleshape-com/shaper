@@ -112,6 +112,12 @@ func newEchoWithCleanup(
 		XFrameOptions: "SAMEORIGIN",
 		HSTSMaxAge:    2592000, // 30 days
 	}))
+	e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			c.Response().Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+			return next(c)
+		}
+	})
 	// CORS restricted
 	corsMid, err := NewCORSConfig(corsDomains, webLogger).ToMiddleware()
 	if err != nil {

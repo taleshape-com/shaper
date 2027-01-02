@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import postcss, { type Node, type Root, type Rule } from "postcss";
 import { describe, it, expect, beforeAll } from "vitest";
 
@@ -9,13 +10,25 @@ const DIST_DIR = path.resolve(import.meta.dirname, "../../dist");
 const DIST_ASSETS_DIR = path.join(DIST_DIR, "assets");
 const EMBED_BUNDLE_PATH = path.join(DIST_DIR, "embed/shaper.js");
 
+function readDistUtf8 (filePath: string): string {
+  if (fs.existsSync(filePath)) {
+    return fs.readFileSync(filePath, "utf8");
+  }
+  const gzPath = `${filePath}.gz`;
+  if (fs.existsSync(gzPath)) {
+    return zlib.gunzipSync(fs.readFileSync(gzPath)).toString("utf8");
+  }
+  throw new Error(`Could not find ${filePath} or ${gzPath}`);
+}
+
 function findMainCssPath (): string {
   const files = fs.readdirSync(DIST_ASSETS_DIR);
-  const cssFile = files.find((f) => f.startsWith("index-") && f.endsWith(".css"));
+  const cssFile = files.find((f) => f.startsWith("index-") && (f.endsWith(".css") || f.endsWith(".css.gz")));
   if (!cssFile) {
-    throw new Error(`Could not find main index-*.css in ${DIST_ASSETS_DIR}`);
+    throw new Error(`Could not find main index-*.css(.gz) in ${DIST_ASSETS_DIR}`);
   }
-  return path.join(DIST_ASSETS_DIR, cssFile);
+  const plainName = cssFile.endsWith(".gz") ? cssFile.slice(0, -3) : cssFile;
+  return path.join(DIST_ASSETS_DIR, plainName);
 }
 
 function extractEmbedCss (bundleJs: string): string {
@@ -83,8 +96,8 @@ describe("built CSS contracts (main + embed)", () => {
   let embedRoot: Root;
 
   beforeAll(() => {
-    mainCss = fs.readFileSync(findMainCssPath(), "utf8");
-    const embedBundle = fs.readFileSync(EMBED_BUNDLE_PATH, "utf8");
+    mainCss = readDistUtf8(findMainCssPath());
+    const embedBundle = readDistUtf8(EMBED_BUNDLE_PATH);
     embedCss = extractEmbedCss(embedBundle);
     mainRoot = postcss.parse(mainCss);
     embedRoot = postcss.parse(embedCss);
@@ -95,7 +108,7 @@ describe("built CSS contracts (main + embed)", () => {
   });
 
   it("replaces react-remove-scroll with the no-op shim in dist/embed/shaper.js", () => {
-    const embedBundle = fs.readFileSync(EMBED_BUNDLE_PATH, "utf8");
+    const embedBundle = readDistUtf8(EMBED_BUNDLE_PATH);
     expect(embedBundle).not.toContain("data-scroll-locked");
   });
 

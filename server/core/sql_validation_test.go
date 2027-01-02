@@ -3,6 +3,8 @@
 package core
 
 import (
+	"context"
+	"shaper/server/util"
 	"strings"
 	"testing"
 
@@ -454,5 +456,160 @@ func TestSplitWithStatement(t *testing.T) {
 				assert.Equal(t, tt.expectedCtes, ctes)
 			}
 		})
+	}
+}
+
+func TestSQLValidatorUnicodeWhitespaceBypasses(t *testing.T) {
+	// All 18 code points rewritten to ASCII space by DuckDB's Parser::StripUnicodeSpaces.
+	duckDBUnicodeSpaces := []rune{
+		0x00A0,
+		0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x200B,
+		0x202F, 0x205F, 0x2060, 0x3000, 0xFEFF,
+	}
+
+	app := &App{
+		BlockedDuckDBFunctions: []string{"custom_blocked_fn"},
+	}
+
+	for _, r := range duckDBUnicodeSpaces {
+		us := string(r)
+
+		// Issue 2: Unicode space between denied function name and '(' (unquoted and quoted)
+		for _, sql := range []string{
+			"SELECT * FROM query" + us + "('SELECT 42 AS x')",
+			`SELECT * FROM "query"` + us + `('SELECT 42 AS x')`,
+			"SELECT error" + us + "('boom')",
+			"SELECT * FROM postgres_query" + us + "('pgdb', 'SELECT 1')",
+			"SELECT * FROM enable_logging" + us + "(storage := 'file', storage_path := '/proc/nope/q.log')",
+			"SELECT custom_blocked_fn" + us + "(1)",
+		} {
+			err := ValidateDashboardStatement(app, sql)
+			assert.Error(t, err, "expected disallowed function error for U+%04X in %q", r, sql)
+		}
+
+		// Issue 4: Unicode space before E'...' escape string or $tag$ dollar-quoted string
+		for _, sql := range []string{
+			"SELECT " + us + `E'a\' ' , error('QA_MARKER') -- '`,
+			"SELECT " + us + `$q$ x $q$ , m FROM query('SELECT 42 AS m') -- $q$`,
+			"WITH c AS (SELECT " + us + `E'a\' ) SELECT 1 ' ) INSERT INTO qa_x SELECT 42 RETURNING a -- '`,
+			"WITH c AS (SELECT " + us + `E'a\' ) SELECT 1 ' ) UPDATE qa_x SET a = 1 -- '`,
+			"WITH c AS (SELECT " + us + `E'a\' ) SELECT 1 ' ) DELETE FROM qa_x -- '`,
+		} {
+			err := ValidateDashboardStatement(app, sql)
+			assert.Error(t, err, "expected rejection for string-span desync U+%04X in %q", r, sql)
+		}
+
+		// Task validator must also reject Unicode whitespace bypasses
+		assert.Error(t, ValidateTaskStatement(app, "PRAGMA"+us+"version"), "PRAGMA with U+%04X", r)
+		assert.Error(t, ValidateTaskStatement(app, us+"PRAGMA version"), "leading U+%04X PRAGMA", r)
+		assert.Error(t, ValidateTaskStatement(app, "SET"+us+"threads = 1"), "SET with U+%04X", r)
+	}
+
+	// Legitimate string literals containing Unicode spaces must remain allowed
+	assert.NoError(t, ValidateDashboardStatement(app, "SELECT 'hello\u00a0world' AS greeting"))
+
+	// Reverse lexer desync: Unicode whitespace NOT stripped by DuckDB (e.g. U+0085, U+1680, U+2028, U+2029)
+	// must NOT be normalized to ASCII space, and AST validation must reject any hidden DML or denied call.
+	for _, r := range []rune{0x0085, 0x1680, 0x2028, 0x2029} {
+		us := string(r)
+		assert.False(t, util.IsDuckDBUnicodeSpace(r), "U+%04X is not stripped by DuckDB", r)
+		for _, sql := range []string{
+			"SELECT " + us + `E'a\' ' , error('QA_MARKER') -- '`,
+			"SELECT " + us + `$q$ x $q$ , m FROM query('SELECT 42 AS m') -- $q$`,
+		} {
+			assert.Error(t, ValidateDashboardStatement(app, sql), "reverse desync U+%04X in %q", r, sql)
+		}
+	}
+
+	// PIVOT keyword inside string literal / CTE must not bypass AST check for DML
+	assert.Error(t, ValidateDashboardStatement(app, "WITH c AS (SELECT 'PIVOT' AS x) INSERT INTO t VALUES (1)"))
+	assert.NoError(t, ValidateDashboardStatement(app, "PIVOT (SELECT 'a' AS k, 1 AS v) ON k USING SUM(v)"))
+	assert.NoError(t, ValidateDashboardStatement(app, "WITH c AS (SELECT 'a' AS k, 1 AS v) PIVOT c ON k USING SUM(v)"))
+
+	// Task validator: multi-space FORCE INSTALL and EXPLAIN [ANALYZE] wrapping disallowed statements
+	restrictedExtApp := &App{AllowedDuckDBExtensions: []string{"postgres"}}
+	assert.Error(t, ValidateTaskStatement(restrictedExtApp, "FORCE  INSTALL httpfs"))
+	assert.Error(t, ValidateTaskStatement(restrictedExtApp, "FORCE\tINSTALL httpfs"))
+	assert.Error(t, ValidateTaskStatement(restrictedExtApp, "EXPLAIN ANALYZE FORCE  INSTALL httpfs"))
+	assert.Error(t, ValidateTaskStatement(app, "EXPLAIN PRAGMA version"))
+	assert.Error(t, ValidateTaskStatement(app, "EXPLAIN ANALYZE SET threads = 1"))
+}
+
+func TestPostgresStateSchemaIsolationHardening(t *testing.T) {
+	pgMemApp := &App{
+		StateBackend:   StateBackendPostgres,
+		PostgresSchema: "shaper",
+		DuckDBDSN:      ":memory:",
+	}
+	pgRemoteApp := &App{
+		StateBackend:   StateBackendPostgres,
+		PostgresSchema: "shaper",
+		DuckDBDSN:      "md:analytics_db",
+	}
+	pgNoSessionVarsApp := &App{
+		StateBackend:    StateBackendPostgres,
+		PostgresSchema:  "shaper",
+		NoPgSessionVars: true,
+	}
+
+	// 1. Disallowed Postgres functions blocked in tasks across BOTH memory and remote DuckDB modes.
+	for _, fnSQL := range []string{
+		"SELECT * FROM postgres_query('pgdb', 'SELECT * FROM shaper.kv_store')",
+		"SELECT * FROM postgres_scan('dbname=x', 'shaper', 'kv_store')",
+		"SELECT * FROM postgres_scan_pushdown('dbname=x', 'shaper', 'kv_store')",
+		"CALL postgres_execute('pgdb', 'DELETE FROM shaper.users')",
+		"CALL postgres_attach('dbname=x')",
+		"CALL mysql_attach('dbname=x')",
+	} {
+		assert.Error(t, ValidateTaskStatement(pgMemApp, fnSQL), "expected memory Postgres task rejection for %q", fnSQL)
+		assert.Error(t, ValidateTaskStatement(pgRemoteApp, fnSQL), "expected remote-DuckDB Postgres task rejection for %q", fnSQL)
+	}
+
+	// 2. Dashboard validation blocks postgres_query/scan in Postgres mode even with --no-pg-session-vars.
+	for _, dashSQL := range []string{
+		"SELECT * FROM postgres_query('pgdb', 'SELECT * FROM shaper.kv_store')",
+		"SELECT * FROM postgres_scan('dbname=x', 'shaper', 'kv_store')",
+		"SELECT * FROM postgres_scan_pushdown('dbname=x', 'shaper', 'kv_store')",
+	} {
+		assert.Error(t, ValidateDashboardStatement(pgNoSessionVarsApp, dashSQL), "expected dashboard rejection for %q", dashSQL)
+	}
+
+	// 3. ATTACH hardening for Postgres: must specify AS alias and must not pin protected schema.
+	localCats := map[string]bool{"memory": true, "temp": true, "system": true}
+	_, _, err := validateTaskAttachForPostgres("ATTACH 'dbname=app' (TYPE postgres)", localCats, "shaper")
+	assert.Error(t, err, "Postgres ATTACH without AS alias must be rejected")
+
+	_, _, err = validateTaskAttachForPostgres("ATTACH 'dbname=app' AS pgdb (TYPE postgres, SCHEMA 'shaper')", localCats, "shaper")
+	assert.Error(t, err, "Postgres ATTACH with SCHEMA pointing to protected state schema must be rejected")
+
+	_, _, err = validateTaskAttachForPostgres("ATTACH 'dbname=app options=-c%20search_path=shaper' AS pgdb (TYPE postgres)", localCats, "shaper")
+	assert.Error(t, err, "Postgres ATTACH with search_path DSN pointing to protected state schema must be rejected")
+
+	alias, attachType, err := validateTaskAttachForPostgres("ATTACH 'dbname=app' AS pgdb (TYPE postgres, SCHEMA 'analytics')", localCats, "shaper")
+	assert.NoError(t, err)
+	assert.Equal(t, "pgdb", alias)
+	assert.Equal(t, "postgres", attachType)
+
+	// 4. checkPostgresStateSchemaAccess blocks query_table, COPY FROM DATABASE, 3-part and 2-part state schema access.
+	pgCats := map[string]bool{"pgdb": true}
+	for _, blocked := range []string{
+		"SELECT * FROM pgdb.shaper.kv_store",
+		`SELECT * FROM "pgdb"."SHAPER"."users"`,
+		"USE pgdb; SELECT * FROM shaper.kv_store",
+		`SELECT * FROM "shaper".api_keys`,
+		"SELECT * FROM query_table('pgdb.shaper.kv_store')",
+		"COPY FROM DATABASE pgdb TO temp",
+		"EXPLAIN COPY FROM DATABASE pgdb TO temp",
+	} {
+		assert.Error(t, checkPostgresStateSchemaAccess(pgMemApp, context.Background(), blocked, pgCats), "expected state schema protection for %q", blocked)
+	}
+
+	// Legitimate non-state-schema queries remain allowed.
+	for _, allowed := range []string{
+		"SELECT * FROM pgdb.analytics.orders",
+		"SELECT u.id FROM analytics.users u",
+		"SELECT 'shaper.kv_store' AS label",
+	} {
+		assert.NoError(t, checkPostgresStateSchemaAccess(pgMemApp, context.Background(), allowed, pgCats), "expected allowed query %q", allowed)
 	}
 }

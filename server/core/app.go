@@ -232,8 +232,18 @@ type App struct {
 	ThumbnailCacheDir          string
 	ThumbnailTTL               time.Duration
 	thumbnailInvalidator       *thumbnailInvalidator
+	tmpDashboardTracker        *tmpDashboardTracker
 
 	runtime *appRuntime
+}
+
+var fallbackTmpDashboardTracker tmpDashboardTracker
+
+func (app *App) getTmpDashboardTracker() *tmpDashboardTracker {
+	if app != nil && app.tmpDashboardTracker != nil {
+		return app.tmpDashboardTracker
+	}
+	return &fallbackTmpDashboardTracker
 }
 
 // SetOnDashboardThumbnailInvalidate registers a thread-safe callback invoked when a dashboard's
@@ -561,6 +571,7 @@ func New(
 		AllowedSQLFunctions:         allowedSQLFuncs,
 		ThumbnailTTL:                DefaultThumbnailTTL,
 		thumbnailInvalidator:        &thumbnailInvalidator{},
+		tmpDashboardTracker:         &tmpDashboardTracker{},
 	}
 	rt := &appRuntime{}
 	rt.loginRequired.Store(loginRequired)
@@ -616,6 +627,7 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 	db.SetMaxIdleConns(0)
 	dbx := sqlx.NewDb(db, "duckdb")
 
+	// Always disable persistent secrets for in-memory mode to ensure isolation from central secret store
 	if _, err := dbx.Exec("SET allow_persistent_secrets = false"); err != nil {
 		_ = dbx.Close()
 		return nil, nil, fmt.Errorf("failed to disable persistent secrets: %w", err)
@@ -653,6 +665,7 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 		varPrefix, _ := buildVarPrefixWithDBName(dbName, nil, nil)
 		conn, err := dbx.Conn(ctx)
 		if err != nil {
+			unregisterBudgetUDFForDB(dbx)
 			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to get connection for init-sql: %w", err)
 		}
@@ -660,6 +673,7 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 		getenv.Enable()
 		if err := duckdb.RegisterScalarUDF(conn, "getenv", getenv); err != nil {
 			_ = conn.Close()
+			unregisterBudgetUDFForDB(dbx)
 			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to register getenv UDF: %w", err)
 		}
@@ -667,6 +681,7 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 		getenv.Disable()
 		_ = conn.Close()
 		if execErr != nil {
+			unregisterBudgetUDFForDB(dbx)
 			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to execute init-sql: %w", execErr)
 		}
@@ -674,11 +689,13 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 
 	if !app.NoPgSessionVars {
 		if err := disablePgCtidScanIfAvailable(ctx, dbx); err != nil {
+			unregisterBudgetUDFForDB(dbx)
 			_ = dbx.Close()
 			return nil, nil, fmt.Errorf("failed to configure PostgreSQL session variables: %w", err)
 		}
 	}
 	if _, err := dbx.Exec("SET lock_configuration = true"); err != nil {
+		unregisterBudgetUDFForDB(dbx)
 		_ = dbx.Close()
 		return nil, nil, fmt.Errorf("failed to lock configuration: %w", err)
 	}
@@ -786,8 +803,10 @@ func (app *App) setupStreamAndConsumer() error {
 	app.ConfigKV = configKV
 
 	tmpDashboardsKV, err := app.JetStream.CreateOrUpdateKeyValue(initCtx, jetstream.KeyValueConfig{
-		Bucket: app.TmpDashboardsKVBucketName,
-		TTL:    app.TmpDashboardsTTL,
+		Bucket:       app.TmpDashboardsKVBucketName,
+		TTL:          app.TmpDashboardsTTL,
+		MaxBytes:     256 * 1024 * 1024,        // 256 MiB total cap for temporary dashboards
+		MaxValueSize: MaxTmpDashboardValueSize, // 2 MiB max per temporary dashboard
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create or update temporary dashboards KV: %w", err)
@@ -985,6 +1004,7 @@ func (app *App) Close() {
 		rt.bgWG.Wait()
 		rt.duckDBInitMu.Lock()
 		if rt.lazyDuckDB != nil {
+			unregisterBudgetUDFForDB(rt.lazyDuckDB)
 			_ = rt.lazyDuckDB.Close()
 			rt.lazyDuckDB = nil
 		}
@@ -1020,6 +1040,7 @@ func initDuckDB(duckDbx *sqlx.DB) (string, error) {
 	if err := createBoxlotFunction(duckDbx); err != nil {
 		return "", fmt.Errorf("failed to create BOXPLOT function: %w", err)
 	}
+	ensureBudgetUDFForDB(context.Background(), duckDbx)
 	return name, nil
 }
 

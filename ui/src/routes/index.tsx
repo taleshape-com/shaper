@@ -24,6 +24,7 @@ import {
   RiLayoutFill,
   RiGlobalLine,
   RiCodeSSlashFill,
+  RiFileCodeLine,
   RiBarChart2Line,
   RiUserSharedLine,
   RiFolderFill,
@@ -33,6 +34,7 @@ import {
   RiArrowDownSLine,
   RiArrowUpSLine,
   RiFolderAddLine,
+  RiDraggable,
 } from "@remixicon/react";
 
 import { useQueryApi } from "../hooks/useQueryApi";
@@ -41,7 +43,7 @@ import { MenuTrigger } from "../components/MenuTrigger";
 import { Button } from "../components/tremor/Button";
 import { Tooltip } from "../components/tremor/Tooltip";
 import { Input } from "../components/tremor/Input";
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -55,6 +57,13 @@ import { RelativeDate } from "../components/RelativeDate";
 import { cx } from "../lib/utils";
 import { getSystemConfig } from "../lib/system";
 import { NatsDeprecationBanner } from "../components/NatsDeprecationBanner";
+import {
+  DropTargetInfo,
+  getFolderTargetPath,
+  normalizeFolderPath,
+  validateDropTarget,
+} from "../lib/folderDragUtils";
+import { useFolderTouchDrag } from "../hooks/useFolderTouchDrag";
 
 type DashboardListResponse = {
   apps: IApp[];
@@ -108,6 +117,8 @@ function Index () {
   const [renameName, setRenameName] = useState("");
   const [draggedItem, setDraggedItem] = useState<IApp | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+  const tableRootRef = useRef<HTMLDivElement | null>(null);
+  const editEnabled = getSystemConfig().editEnabled;
 
   const handleSort = (field: "name" | "created" | "updated") => {
     const newOrder =
@@ -307,7 +318,91 @@ function Index () {
     return breadcrumbs;
   };
 
+  const performDrop = useCallback(
+    async (item: IApp, target: DropTargetInfo) => {
+      const validation = validateDropTarget(item, target);
+      if (!validation.valid) {
+        toast({
+          title: "Error",
+          description: validation.reason,
+          variant: "error",
+        });
+        setDraggedItem(null);
+        setDragOverTarget(null);
+        return;
+      }
+
+      setDraggedItem(null);
+      setDragOverTarget(null);
+
+      try {
+        const requestBody = {
+          apps: item.type !== "_folder" ? [item.id] : [],
+          folders: item.type === "_folder" ? [item.id] : [],
+          path: target.path,
+        };
+
+        await queryApi("move", {
+          method: "POST",
+          body: requestBody,
+        });
+
+        toast({
+          title: "Success",
+          description: `"${item.name}" moved to ${target.path}`,
+        });
+
+        // Refresh the list
+        router.invalidate();
+      } catch (err) {
+        if (isRedirect(err)) {
+          return navigate(err.options);
+        }
+
+        toast({
+          title: "Error",
+          description: err instanceof Error ? err.message : "Unknown error",
+          variant: "error",
+        });
+      }
+    },
+    [navigate, queryApi, router, toast],
+  );
+
+  const handleTouchDragStart = useCallback((item: IApp) => {
+    setDraggedItem(item);
+  }, []);
+
+  const handleTouchDragOverChange = useCallback((targetPath: string | null) => {
+    setDragOverTarget(targetPath);
+  }, []);
+
+  const handleTouchDragEnd = useCallback(() => {
+    setDraggedItem(null);
+    setDragOverTarget(null);
+  }, []);
+
+  const {
+    touchDraggedItem,
+    ghostRef,
+    isTouchDragActive,
+    handleRowTouchStart,
+    handleHandleTouchStart,
+  } = useFolderTouchDrag({
+    enabled: editEnabled,
+    scrollContainerRef: tableRootRef,
+    onDragStart: handleTouchDragStart,
+    onDragOverChange: handleTouchDragOverChange,
+    onDrop: performDrop,
+    onDragEnd: handleTouchDragEnd,
+  });
+
   const handleDragStart = (e: React.DragEvent, item: IApp) => {
+    if (isTouchDragActive()) {
+      e.preventDefault();
+      return;
+    }
+
     setDraggedItem(item);
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", ""); // Required for some browsers
@@ -327,8 +422,8 @@ function Index () {
     dragTable.style.top = "-9999px";
     dragTable.style.left = "-9999px";
     dragTable.style.width = originalTable.offsetWidth + "px";
-    dragTable.style.backgroundColor = "var(--cbgs)";
-    dragTable.style.border = "1px solid var(--cbga)";
+    dragTable.style.backgroundColor = "var(--shaper-background-color-secondary)";
+    dragTable.style.border = "1px solid var(--shaper-background-color-alternate)";
     dragTable.style.borderRadius = "4px";
     dragTable.style.opacity = "0.9";
     dragTable.style.transform = "rotate(1deg)";
@@ -338,8 +433,10 @@ function Index () {
 
     // Add dark mode styles
     if (document.documentElement.classList.contains("dark")) {
-      dragTable.style.backgroundColor = "var(--dbgs)";
-      dragTable.style.borderColor = "var(--dbga)";
+      dragTable.style.backgroundColor =
+        "var(--shaper-dark-mode-background-color-secondary)";
+      dragTable.style.borderColor =
+        "var(--shaper-dark-mode-background-color-alternate)";
     }
 
     // Copy column widths from original table
@@ -384,37 +481,33 @@ function Index () {
     targetPath: string,
     targetItem?: IApp,
   ) => {
-    e.preventDefault();
-
     if (!draggedItem) return;
 
-    // Prevent dropping item onto its current location
-    if (targetPath === draggedItem.path) {
+    e.preventDefault();
+
+    const validation = validateDropTarget(draggedItem, {
+      path: targetPath,
+      itemId: targetItem?.id,
+      itemType: targetItem?.type,
+    });
+
+    if (!validation.valid) {
       e.dataTransfer.dropEffect = "none";
       return;
-    }
-
-    // Prevent drag over on invalid targets
-    if (targetItem) {
-      // Prevent dragging onto itself
-      if (draggedItem.id === targetItem.id) {
-        e.dataTransfer.dropEffect = "none";
-        return;
-      }
-
-      // Prevent dragging onto non-folders
-      if (targetItem.type !== "_folder") {
-        e.dataTransfer.dropEffect = "none";
-        return;
-      }
     }
 
     e.dataTransfer.dropEffect = "move";
     setDragOverTarget(targetPath);
   };
 
-  const handleDragLeave = () => {
-    setDragOverTarget(null);
+  const handleDragLeave = (e: React.DragEvent, targetPath: string) => {
+    if (
+      e.relatedTarget &&
+      e.currentTarget.contains(e.relatedTarget as Node)
+    ) {
+      return;
+    }
+    setDragOverTarget((prev) => (prev === targetPath ? null : prev));
   };
 
   const handleDrop = async (
@@ -426,131 +519,11 @@ function Index () {
 
     if (!draggedItem) return;
 
-    // Prevent dropping item onto its current location
-    if (targetPath === draggedItem.path) {
-      toast({
-        title: "Error",
-        description: "Item is already in this location",
-        variant: "error",
-      });
-      setDragOverTarget(null);
-      return;
-    }
-
-    // Prevent dropping item onto itself
-    if (targetItem && draggedItem.id === targetItem.id) {
-      toast({
-        title: "Error",
-        description: "Cannot drop an item onto itself",
-        variant: "error",
-      });
-      setDragOverTarget(null);
-      return;
-    }
-
-    // Prevent dropping onto non-folder items (only allow breadcrumb paths and folders)
-    if (targetItem && targetItem.type !== "_folder") {
-      toast({
-        title: "Error",
-        description: "Can only drop items into folders",
-        variant: "error",
-      });
-      setDragOverTarget(null);
-      return;
-    }
-
-    // Prevent dropping folder into itself or its children
-    if (draggedItem.type === "_folder") {
-      const draggedPath = draggedItem.path;
-      if (
-        targetPath === draggedPath ||
-        targetPath.startsWith(draggedPath + "/")
-      ) {
-        toast({
-          title: "Error",
-          description: "Cannot drop a folder into itself or its subfolders",
-          variant: "error",
-        });
-        setDragOverTarget(null);
-        return;
-      }
-    }
-
-    try {
-      const requestBody = {
-        apps: draggedItem.type !== "_folder" ? [draggedItem.id] : [],
-        folders: draggedItem.type === "_folder" ? [draggedItem.id] : [],
-        path: targetPath,
-      };
-
-      await queryApi("move", {
-        method: "POST",
-        body: requestBody,
-      });
-
-      toast({
-        title: "Success",
-        description: `"${draggedItem.name}" move to ${targetPath}`,
-      });
-
-      // Refresh the list
-      router.invalidate();
-    } catch (err) {
-      if (isRedirect(err)) {
-        return navigate(err.options);
-      }
-
-      toast({
-        title: "Error",
-        description: err instanceof Error ? err.message : "Unknown error",
-        variant: "error",
-      });
-    }
-
-    setDragOverTarget(null);
-  };
-
-  // Touch support for mobile devices
-  const handleTouchStart = (e: React.TouchEvent, item: IApp) => {
-    // Prevent default to avoid scrolling
-    e.preventDefault();
-    setDraggedItem(item);
-  };
-
-  const handleTouchEnd = () => {
-    setDraggedItem(null);
-    setDragOverTarget(null);
-  };
-
-  const handleTouchMove = (
-    e: React.TouchEvent,
-    targetPath: string,
-    targetItem?: IApp,
-  ) => {
-    if (!draggedItem) return;
-
-    // Prevent dropping item onto its current location
-    if (targetPath === draggedItem.path) {
-      setDragOverTarget(null);
-      return;
-    }
-
-    // Apply same validation logic as handleDragOver
-    if (targetItem) {
-      if (draggedItem.id === targetItem.id || targetItem.type !== "_folder") {
-        setDragOverTarget(null);
-        return;
-      }
-    }
-
-    const touch = e.touches[0];
-    const element = document.elementFromPoint(touch.clientX, touch.clientY);
-
-    if (element && element.closest("[data-drop-target]")) {
-      setDragOverTarget(targetPath);
-    } else {
-      setDragOverTarget(null);
-    }
+    await performDrop(draggedItem, {
+      path: targetPath,
+      itemId: targetItem?.id,
+      itemType: targetItem?.type,
+    });
   };
 
   if (!data) {
@@ -591,14 +564,15 @@ function Index () {
                       {
                         "outline-2 outline-dashed -outline-offset-2 outline-cprimary dark:outline-dprimary":
                           dragOverTarget === breadcrumb.path,
-                        "bg-cbga dark:bg-dbga": draggedItem != null && draggedItem.path !== breadcrumb.path,
+                        "bg-cbga dark:bg-dbga":
+                          draggedItem != null &&
+                          normalizeFolderPath(draggedItem.path) !== breadcrumb.path,
                       },
                     )}
-                    onDragOver={(e) => getSystemConfig().editEnabled && handleDragOver(e, breadcrumb.path)}
-                    onDragLeave={handleDragLeave}
-                    onDrop={(e) => getSystemConfig().editEnabled && handleDrop(e, breadcrumb.path)}
-                    onTouchMove={(e) => getSystemConfig().editEnabled && handleTouchMove(e, breadcrumb.path)}
-                    data-drop-target
+                    onDragOver={(e) => editEnabled && handleDragOver(e, breadcrumb.path)}
+                    onDragLeave={(e) => handleDragLeave(e, breadcrumb.path)}
+                    onDrop={(e) => editEnabled && handleDrop(e, breadcrumb.path)}
+                    data-drop-target="true"
                     data-target-path={breadcrumb.path}
                   >
                     {breadcrumb.name}
@@ -607,7 +581,7 @@ function Index () {
               ))}
             </nav>
           </div>
-          {getSystemConfig().editEnabled && (
+          {editEnabled && (
             <div className="flex">
               <Tooltip showArrow={false} content="New Folder">
                 <Button
@@ -635,11 +609,11 @@ function Index () {
                 aria-hidden={true}
               />
               <p className="mt-2 mb-3 font-medium text-ctext dark:text-dtext">
-                {getSystemConfig().editEnabled
+                {editEnabled
                   ? getSystemConfig().tasksEnabled ? "Create a dashboard or task" : "Create a dashboard"
                   : "System is set to read-only. Create a first dashboard or task as file, deploy them and they will show up here."}
               </p>
-              {getSystemConfig().editEnabled ? (
+              {editEnabled ? (
                 <Link to="/new" search={{ path }}>
                   <Button>
                     <RiAddFill
@@ -662,11 +636,17 @@ function Index () {
               )}
             </div>
           ) : (
-            <TableRoot className="h-full overflow-y-auto">
+            <TableRoot ref={tableRootRef} className="h-full overflow-y-auto">
               <Table>
                 <TableHead>
                   <TableRow className="bg-cbgs dark:bg-dbgs">
-                    <TableHeaderCell className="text-ctext">
+                    {editEnabled && (
+                      <TableHeaderCell
+                        className="w-10 p-0! pl-2!"
+                        aria-hidden={true}
+                      />
+                    )}
+                    <TableHeaderCell className="text-ctext dark:text-dtext">
                       Type
                     </TableHeaderCell>
                     <TableHeaderCell
@@ -691,330 +671,365 @@ function Index () {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {data.apps.map((app) => (
-                    <TableRow
-                      key={app.id}
-                      className={cx(
-                        "group",
-                        {
-                          "opacity-50": draggedItem?.id === app.id,
-                          "outline-2 outline-dashed outline-cprimary dark:outline-dprimary -outline-offset-2":
-                            app.type === "_folder" &&
-                            app.path + app.name + "/" === dragOverTarget,
-                          "bg-cbga dark:bg-dbga [tbody_&]:odd:bg-cbga [tbody_&]:odd:dark:bg-dbga": draggedItem != null && app.type === "_folder" && draggedItem.id !== app.id,
-                        },
-                      )}
-                      draggable={getSystemConfig().editEnabled}
-                      onDragStart={(e) => getSystemConfig().editEnabled && handleDragStart(e, app)}
-                      onDragEnd={handleDragEnd}
-                      onTouchStart={(e) => getSystemConfig().editEnabled && handleTouchStart(e, app)}
-                      onTouchEnd={handleTouchEnd}
-                      {...(app.type === "_folder"
-                        ? {
-                          onDragOver: (e: React.DragEvent) =>
-                            getSystemConfig().editEnabled && handleDragOver(e, app.path + app.name + "/", app),
-                          onDragLeave: handleDragLeave,
-                          onDrop: (e: React.DragEvent) =>
-                            getSystemConfig().editEnabled && handleDrop(e, app.path + app.name + "/", app),
-                          onTouchMove: (e: React.TouchEvent) =>
-                            getSystemConfig().editEnabled && handleTouchMove(e, app.path + app.name + "/"),
-                          "data-drop-target": true,
-                          "data-target-path": app.path + app.name + "/",
-                        }
-                        : {})}
-                    >
-                      <TableCell className="font-medium text-ctext dark:text-dtext p-0! group-hover:underline">
-                        {app.type === "_folder" ? (
-                          <Link
-                            to={"/"}
-                            search={{ path: app.path + app.name + "/" }}
-                            className={cx(
-                              "p-4 block w-full text-left rounded-sm transition-colors duration-200",
-                              {
-                                "bg-blue-100 dark:bg-blue-900":
-                                  dragOverTarget === app.path,
-                              },
-                            )}
-                          >
-                            <Tooltip
-                              showArrow={false}
-                              content={
-                                <span className="capitalize">{app.type}</span>
-                              }
+                  {data.apps.map((app) => {
+                    const folderTargetPath =
+                      app.type === "_folder" ? getFolderTargetPath(app) : "";
+                    return (
+                      <TableRow
+                        key={app.id}
+                        className={cx(
+                          "group",
+                          {
+                            "[-webkit-touch-callout:none] select-none": editEnabled,
+                            "opacity-50": draggedItem?.id === app.id,
+                            "outline-2 outline-dashed outline-cprimary dark:outline-dprimary -outline-offset-2":
+                              app.type === "_folder" &&
+                              folderTargetPath === dragOverTarget,
+                            "bg-cbga dark:bg-dbga [tbody_&]:odd:bg-cbga [tbody_&]:odd:dark:bg-dbga":
+                              draggedItem != null &&
+                              app.type === "_folder" &&
+                              draggedItem.id !== app.id,
+                          },
+                        )}
+                        draggable={editEnabled}
+                        onDragStart={(e) => editEnabled && handleDragStart(e, app)}
+                        onDragEnd={handleDragEnd}
+                        onTouchStart={(e) => editEnabled && handleRowTouchStart(e, app)}
+                        {...(app.type === "_folder"
+                          ? {
+                            onDragOver: (e: React.DragEvent) =>
+                              editEnabled &&
+                              handleDragOver(e, folderTargetPath, app),
+                            onDragLeave: (e: React.DragEvent) =>
+                              handleDragLeave(e, folderTargetPath),
+                            onDrop: (e: React.DragEvent) =>
+                              editEnabled &&
+                              handleDrop(e, folderTargetPath, app),
+                            "data-drop-target": "true",
+                            "data-target-path": folderTargetPath,
+                            "data-target-id": app.id,
+                            "data-target-type": app.type,
+                          }
+                          : {})}
+                      >
+                        {editEnabled && (
+                          <TableCell className="w-10 p-0! pl-2!">
+                            <span
+                              data-drag-handle="true"
+                              aria-hidden={true}
+                              onTouchStart={(e) => handleHandleTouchStart(e, app)}
+                              className="flex items-center justify-center py-4 px-2.5 cursor-grab active:cursor-grabbing touch-none select-none text-ctext2/60 dark:text-dtext2/60 hover:text-ctext dark:hover:text-dtext"
                             >
-                              <RiFolderFill
-                                className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1"
+                              <RiDraggable
+                                className="size-4 shrink-0"
                                 aria-hidden={true}
                               />
-                            </Tooltip>
-                          </Link>
-                        ) : (
-                          <Link
-                            to={
-                              app.type === "dashboard"
-                                ? "/dashboards/$id"
-                                : "/tasks/$id"
-                            }
-                            params={{ id: app.id }}
-                            className="p-4 block"
-                          >
-                            <Tooltip
-                              showArrow={false}
-                              content={
-                                <span className="capitalize">{app.type}</span>
-                              }
-                            >
-                              {app.type === "dashboard" ? (
-                                <RiBarChart2Line
-                                  className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1"
-                                  aria-hidden={true}
-                                />
-                              ) : (
-                                <RiCodeSSlashFill
-                                  className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1"
-                                  aria-hidden={true}
-                                />
-                              )}
-                            </Tooltip>
-                          </Link>
+                            </span>
+                          </TableCell>
                         )}
-                      </TableCell>
-                      <TableCell className="font-medium text-ctext dark:text-dtext p-0!">
-                        {app.type === "_folder" ? (
-                          <Link
-                            to={"/"}
-                            search={{ path: app.path + app.name + "/" }}
-                            className={cx(
-                              "p-4 block w-full text-left rounded-sm transition-colors duration-200",
-                              {
-                                "bg-blue-100 dark:bg-blue-900":
-                                  dragOverTarget === app.path,
-                              },
-                            )}
-                          >
-                            <span className="group-hover:underline">
-                              {app.name}
-                            </span>
-                          </Link>
-                        ) : (
-                          <Link
-                            to={
-                              app.type === "dashboard"
-                                ? "/dashboards/$id"
-                                : "/tasks/$id"
-                            }
-                            params={{ id: app.id }}
-                            className="p-4 block"
-                          >
-                            <span className="group-hover:underline">
-                              {app.name}
-                            </span>
-                            {app.type === "task" ? (
-                              app.taskInfo &&
-                              (!(app.taskInfo.lastRunSuccess ?? true) ? (
-                                <RuntimeTooltip
-                                  lastRunAt={app.taskInfo.lastRunAt}
-                                  nextRunAt={app.taskInfo.nextRunAt}
-                                  nextRunType={app.taskInfo.nextRunType}
-                                >
-                                  <span className="bg-cerr dark:bg-derr text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
-                                    Task Error
-                                  </span>
-                                </RuntimeTooltip>
-                              ) : (
-                                app.taskInfo.nextRunType === "init" ? (
-                                  <RuntimeTooltip
-                                    lastRunAt={app.taskInfo.lastRunAt}
-                                    nextRunType={app.taskInfo.nextRunType}
-                                  >
-                                    <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
-                                      Init Task
-                                    </span>
-                                  </RuntimeTooltip>
-                                ) : app.taskInfo.nextRunAt != null && (
-                                  <RuntimeTooltip
-                                    lastRunAt={app.taskInfo.lastRunAt}
-                                  >
-                                    <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
-                                      Next Run:{" "}
-                                      <RelativeDate
-                                        refresh
-                                        date={new Date(app.taskInfo.nextRunAt)}
-                                      />
-                                    </span>
-                                  </RuntimeTooltip>
-                                )
-                              ))
-                            ) : app.visibility === "public" ? (
+                        <TableCell className="font-medium text-ctext dark:text-dtext p-0! group-hover:underline">
+                          {app.type === "_folder" ? (
+                            <Link
+                              to={"/"}
+                              search={{ path: folderTargetPath }}
+                              draggable={false}
+                              className="p-4 block w-full text-left rounded-sm transition-colors duration-200"
+                            >
                               <Tooltip
                                 showArrow={false}
-                                content="This dashboard is public"
+                                content={
+                                  <span className="capitalize">{app.type}</span>
+                                }
                               >
-                                <RiGlobalLine className="size-4 inline-block ml-2 -mt-0.5 fill-ctext dark:fill-dtext" />
+                                <RiFolderFill
+                                  className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1"
+                                  aria-hidden={true}
+                                />
                               </Tooltip>
-                            ) : (
-                              app.visibility === "password-protected" && (
-                                <Tooltip
-                                  showArrow={false}
-                                  content={
-                                    "This dashboard has a share link protected with a password"
-                                  }
-                                >
-                                  <RiUserSharedLine className="size-4 inline-block ml-2 -mt-0.5 fill-ctext dark:fill-dtext" />
-                                </Tooltip>
-                              )
-                            )}
-                          </Link>
-                        )}
-                      </TableCell>
-                      <TableCell className="hidden md:table-cell text-ctext2 dark:text-dtext2 p-0">
-                        {app.type === "_folder" ? (
-                          <Link
-                            to={"/"}
-                            search={{ path: app.path + app.name + "/" }}
-                            className={cx(
-                              "p-4 block w-full text-left rounded-sm transition-colors duration-200",
-                              {
-                                "bg-blue-100 dark:bg-blue-900":
-                                  dragOverTarget === app.path,
-                              },
-                            )}
-                          >
-                            <Tooltip
-                              showArrow={false}
-                              content={new Date(app.createdAt).toLocaleString()}
+                            </Link>
+                          ) : (
+                            <Link
+                              to={
+                                app.type === "dashboard"
+                                  ? "/dashboards/$id"
+                                  : "/tasks/$id"
+                              }
+                              params={{ id: app.id }}
+                              draggable={false}
+                              className="p-4 block"
                             >
-                              {new Date(app.createdAt).toLocaleDateString()}
-                            </Tooltip>
-                          </Link>
-                        ) : (
-                          <Link
-                            to={
-                              app.type === "dashboard"
-                                ? "/dashboards/$id"
-                                : "/tasks/$id"
-                            }
-                            params={{ id: app.id }}
-                            className="block p-4"
-                          >
-                            <Tooltip
-                              showArrow={false}
-                              content={new Date(app.createdAt).toLocaleString()}
-                            >
-                              {new Date(app.createdAt).toLocaleDateString()}
-                            </Tooltip>
-                          </Link>
-                        )}
-                      </TableCell>
-                      <TableCell className="hidden md:table-cell text-ctext2 dark:text-dtext2 p-0">
-                        {app.type === "_folder" ? (
-                          <Link
-                            to={"/"}
-                            search={{ path: app.path + app.name + "/" }}
-                            className={cx(
-                              "p-4 block w-full text-left rounded-sm transition-colors duration-200",
-                              {
-                                "bg-blue-100 dark:bg-blue-900":
-                                  dragOverTarget === app.path,
-                              },
-                            )}
-                          >
-                            <Tooltip
-                              showArrow={false}
-                              content={new Date(app.updatedAt).toLocaleString()}
-                            >
-                              {new Date(app.updatedAt).toLocaleDateString()}
-                            </Tooltip>
-                          </Link>
-                        ) : (
-                          <Link
-                            to={
-                              app.type === "dashboard"
-                                ? "/dashboards/$id"
-                                : "/tasks/$id"
-                            }
-                            params={{ id: app.id }}
-                            className="block p-4"
-                          >
-                            <Tooltip
-                              showArrow={false}
-                              content={new Date(app.updatedAt).toLocaleString()}
-                            >
-                              {new Date(app.updatedAt).toLocaleDateString()}
-                            </Tooltip>
-                          </Link>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <div className="flex gap-4 justify-end">
-                          {getSystemConfig().editEnabled ? (
-                            <>
-                              {app.type === "_folder" ? (
-                                <button
-                                  onClick={() => {
-                                    setRenameDialog(app);
-                                    setRenameName(app.name);
-                                  }}
-                                >
-                                  <Tooltip showArrow={false} content="Rename">
-                                    <RiPencilLine className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
-                                  </Tooltip>
-                                </button>
-                              ) : (
-                                <Link
-                                  to={
-                                    app.type === "dashboard"
-                                      ? "/dashboards/$id/edit"
-                                      : "/tasks/$id"
-                                  }
-                                  params={{ id: app.id }}
-                                  className={cx(
-                                    "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
-                                    "hover:underline transition-colors duration-200",
-                                  )}
-                                >
-                                  <Tooltip showArrow={false} content="Edit">
-                                    <RiPencilLine className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
-                                  </Tooltip>
-                                </Link>
-                              )}
-                              <button
-                                onClick={() => {
-                                  setDeleteDialog(app);
-                                }}
+                              <Tooltip
+                                showArrow={false}
+                                content={
+                                  <span className="capitalize">{app.type}</span>
+                                }
                               >
-                                <Tooltip showArrow={false} content="Delete">
-                                  <RiDeleteBinLine
-                                    className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cerr dark:hover:fill-derr transition-colors duration-200"
+                                {app.type === "dashboard" ? (
+                                  <RiBarChart2Line
+                                    className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1"
                                     aria-hidden={true}
                                   />
-                                </Tooltip>
-                              </button>
-                            </>
-                          ) : getSystemConfig().customSqlEnabled && app.type === "dashboard" && (
-                            <Link
-                              to="/dashboards/$id/edit"
-                              params={{ id: app.id }}
-                              className={cx(
-                                "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
-                                "hover:underline transition-colors duration-200",
-                              )}
-                            >
-                              <Tooltip showArrow={false} content="Test SQL">
-                                <RiCodeSSlashFill className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
+                                ) : (
+                                  <RiCodeSSlashFill
+                                    className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1"
+                                    aria-hidden={true}
+                                  />
+                                )}
                               </Tooltip>
                             </Link>
                           )}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                        </TableCell>
+                        <TableCell className="font-medium text-ctext dark:text-dtext p-0!">
+                          {app.type === "_folder" ? (
+                            <Link
+                              to={"/"}
+                              search={{ path: folderTargetPath }}
+                              draggable={false}
+                              className="p-4 block w-full text-left rounded-sm transition-colors duration-200"
+                            >
+                              <span className="group-hover:underline">
+                                {app.name}
+                              </span>
+                            </Link>
+                          ) : (
+                            <Link
+                              to={
+                                app.type === "dashboard"
+                                  ? "/dashboards/$id"
+                                  : "/tasks/$id"
+                              }
+                              params={{ id: app.id }}
+                              draggable={false}
+                              className="p-4 block"
+                            >
+                              <span className="group-hover:underline">
+                                {app.name}
+                              </span>
+                              {app.type === "task" ? (
+                                app.taskInfo &&
+                                (!(app.taskInfo.lastRunSuccess ?? true) ? (
+                                  <RuntimeTooltip
+                                    lastRunAt={app.taskInfo.lastRunAt}
+                                    nextRunAt={app.taskInfo.nextRunAt}
+                                    nextRunType={app.taskInfo.nextRunType}
+                                  >
+                                    <span className="bg-cerr dark:bg-derr text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
+                                      Task Error
+                                    </span>
+                                  </RuntimeTooltip>
+                                ) : (
+                                  app.taskInfo.nextRunType === "init" ? (
+                                    <RuntimeTooltip
+                                      lastRunAt={app.taskInfo.lastRunAt}
+                                      nextRunType={app.taskInfo.nextRunType}
+                                    >
+                                      <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
+                                        Init Task
+                                      </span>
+                                    </RuntimeTooltip>
+                                  ) : app.taskInfo.nextRunAt != null && (
+                                    <RuntimeTooltip
+                                      lastRunAt={app.taskInfo.lastRunAt}
+                                    >
+                                      <span className="bg-cprimary dark:bg-dprimary text-ctextb dark:text-dtextb text-xs rounded-sm p-1 ml-2 opacity-60 group-hover:opacity-100 transition-opacity duration-200">
+                                        Next Run:{" "}
+                                        <RelativeDate
+                                          refresh
+                                          date={new Date(app.taskInfo.nextRunAt)}
+                                        />
+                                      </span>
+                                    </RuntimeTooltip>
+                                  )
+                                ))
+                              ) : app.visibility === "public" ? (
+                                <Tooltip
+                                  showArrow={false}
+                                  content="This dashboard is public"
+                                >
+                                  <RiGlobalLine className="size-4 inline-block ml-2 -mt-0.5 fill-ctext dark:fill-dtext" />
+                                </Tooltip>
+                              ) : (
+                                app.visibility === "password-protected" && (
+                                  <Tooltip
+                                    showArrow={false}
+                                    content={
+                                      "This dashboard has a share link protected with a password"
+                                    }
+                                  >
+                                    <RiUserSharedLine className="size-4 inline-block ml-2 -mt-0.5 fill-ctext dark:fill-dtext" />
+                                  </Tooltip>
+                                )
+                              )}
+                            </Link>
+                          )}
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell text-ctext2 dark:text-dtext2 p-0">
+                          {app.type === "_folder" ? (
+                            <Link
+                              to={"/"}
+                              search={{ path: folderTargetPath }}
+                              draggable={false}
+                              className="p-4 block w-full text-left rounded-sm transition-colors duration-200"
+                            >
+                              <Tooltip
+                                showArrow={false}
+                                content={new Date(app.createdAt).toLocaleString()}
+                              >
+                                {new Date(app.createdAt).toLocaleDateString()}
+                              </Tooltip>
+                            </Link>
+                          ) : (
+                            <Link
+                              to={
+                                app.type === "dashboard"
+                                  ? "/dashboards/$id"
+                                  : "/tasks/$id"
+                              }
+                              params={{ id: app.id }}
+                              draggable={false}
+                              className="block p-4"
+                            >
+                              <Tooltip
+                                showArrow={false}
+                                content={new Date(app.createdAt).toLocaleString()}
+                              >
+                                {new Date(app.createdAt).toLocaleDateString()}
+                              </Tooltip>
+                            </Link>
+                          )}
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell text-ctext2 dark:text-dtext2 p-0">
+                          {app.type === "_folder" ? (
+                            <Link
+                              to={"/"}
+                              search={{ path: folderTargetPath }}
+                              draggable={false}
+                              className="p-4 block w-full text-left rounded-sm transition-colors duration-200"
+                            >
+                              <Tooltip
+                                showArrow={false}
+                                content={new Date(app.updatedAt).toLocaleString()}
+                              >
+                                {new Date(app.updatedAt).toLocaleDateString()}
+                              </Tooltip>
+                            </Link>
+                          ) : (
+                            <Link
+                              to={
+                                app.type === "dashboard"
+                                  ? "/dashboards/$id"
+                                  : "/tasks/$id"
+                              }
+                              params={{ id: app.id }}
+                              draggable={false}
+                              className="block p-4"
+                            >
+                              <Tooltip
+                                showArrow={false}
+                                content={new Date(app.updatedAt).toLocaleString()}
+                              >
+                                {new Date(app.updatedAt).toLocaleDateString()}
+                              </Tooltip>
+                            </Link>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex gap-4 justify-end" data-no-drag>
+                            {editEnabled ? (
+                              <>
+                                {app.type === "_folder" ? (
+                                  <button
+                                    onClick={() => {
+                                      setRenameDialog(app);
+                                      setRenameName(app.name);
+                                    }}
+                                  >
+                                    <Tooltip showArrow={false} content="Rename">
+                                      <RiPencilLine className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
+                                    </Tooltip>
+                                  </button>
+                                ) : (
+                                  <Link
+                                    to={
+                                      app.type === "dashboard"
+                                        ? "/dashboards/$id/edit"
+                                        : "/tasks/$id"
+                                    }
+                                    params={{ id: app.id }}
+                                    className={cx(
+                                      "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
+                                      "hover:underline transition-colors duration-200",
+                                    )}
+                                  >
+                                    <Tooltip showArrow={false} content="Edit">
+                                      <RiPencilLine className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
+                                    </Tooltip>
+                                  </Link>
+                                )}
+                                <button
+                                  onClick={() => {
+                                    setDeleteDialog(app);
+                                  }}
+                                >
+                                  <Tooltip showArrow={false} content="Delete">
+                                    <RiDeleteBinLine
+                                      className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cerr dark:hover:fill-derr transition-colors duration-200"
+                                      aria-hidden={true}
+                                    />
+                                  </Tooltip>
+                                </button>
+                              </>
+                            ) : getSystemConfig().customSqlEnabled && app.type === "dashboard" && (
+                              <Link
+                                to="/dashboards/$id/edit"
+                                params={{ id: app.id }}
+                                className={cx(
+                                  "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
+                                  "hover:underline transition-colors duration-200",
+                                )}
+                              >
+                                <Tooltip showArrow={false} content="View SQL">
+                                  <RiFileCodeLine className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
+                                </Tooltip>
+                              </Link>
+                            )}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
                 </TableBody>
               </Table>
             </TableRoot>
           )}
         </div>
       </div>
+
+      {touchDraggedItem && (
+        <div
+          ref={ghostRef}
+          aria-hidden={true}
+          className="pointer-events-none fixed left-0 top-0 z-50 flex items-center gap-2 max-w-[260px] rounded-md border border-cprimary dark:border-dprimary bg-cbgs dark:bg-dbgs px-3 py-2 text-sm font-medium text-ctext dark:text-dtext shadow-lg opacity-95"
+        >
+          {touchDraggedItem.type === "_folder" ? (
+            <RiFolderFill
+              className="size-4 shrink-0 fill-ctext2 dark:fill-dtext2"
+              aria-hidden={true}
+            />
+          ) : touchDraggedItem.type === "dashboard" ? (
+            <RiBarChart2Line
+              className="size-4 shrink-0 fill-ctext2 dark:fill-dtext2"
+              aria-hidden={true}
+            />
+          ) : (
+            <RiCodeSSlashFill
+              className="size-4 shrink-0 fill-ctext2 dark:fill-dtext2"
+              aria-hidden={true}
+            />
+          )}
+          <span className="truncate">{touchDraggedItem.name}</span>
+        </div>
+      )}
 
       <Dialog
         open={deleteDialog !== null}

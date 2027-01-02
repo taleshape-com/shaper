@@ -16,6 +16,7 @@ import (
 	"shaper/server/util"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/duckdb/duckdb-go/v2"
 	"github.com/jmoiron/sqlx"
@@ -28,6 +29,374 @@ const MICROSECONDS_PER_DAY = 24.0 * 60.0 * 60.0 * 1_000_000.0
 const EXCEL_INTERVAL_FORMAT = "[h]:mm:ss"
 
 var excludedTypesRegex = regexp.MustCompile(`\b(LABEL|SUBTITLE|TOOLTIP|CLASS|LINK|LINK_NEWTAB|SECTION|TAB|TAB_END|XLINE|YLINE|DROPDOWN|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|PLACEHOLDER|INPUT|RELOAD|HEADER_IMAGE|FOOTER_LINK|CSS)\b`)
+
+const controlUnionTagSQLRegex = `(dropdown_varchar|dropdown_multi_varchar|datepicker_(?:from_|to_)?(?:date|timestamp|timestamptz)|input_varchar|tab_varchar|tab_end_varchar|section_varchar|download_(?:csv|xlsx|json|pdf)_varchar)`
+
+var shaperBuiltinTypeNames = func() map[string]bool {
+	m := make(map[string]bool, len(dbTypes))
+	for _, t := range dbTypes {
+		m[strings.ToUpper(t.Name)] = true
+	}
+	return m
+}()
+
+// isEffectiveSideEffect reports whether sqlString is a side-effect statement,
+// including EXPLAIN [ANALYZE] / EXPLAIN (...) wrappers around side-effect
+// DDL/session statements (DuckDB executes the wrapped statement under
+// EXPLAIN ANALYZE / EXPLAIN (ANALYZE)).
+func isEffectiveSideEffect(app *App, sqlString string) bool {
+	s := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString))
+	if s == "" {
+		return false
+	}
+	if isSideEffect(app, s) {
+		return true
+	}
+	upper := strings.ToUpper(s)
+	if matchesPrefix(upper, []string{"EXPLAIN"}) {
+		rest := strings.TrimSpace(s[len("EXPLAIN"):])
+		if strings.HasPrefix(rest, "(") {
+			if _, afterParens, err := splitParenthesized(rest); err == nil {
+				rest = strings.TrimSpace(afterParens)
+			}
+		} else if matchesPrefix(strings.ToUpper(rest), []string{"ANALYZE"}) {
+			rest = strings.TrimSpace(rest[len("ANALYZE"):])
+		}
+		return isEffectiveSideEffect(app, rest)
+	}
+	return false
+}
+
+// hasCatalogControlObjects inspects the connection's DuckDB catalog for any
+// persistent or temporary table/view column, session variable, user-defined
+// compound/UNION type alias, or user macro that could produce or reference a
+// Shaper variable/control/download type. Fails closed (returns true) on any error.
+func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) bool {
+	primaryDB := ""
+	if app != nil {
+		primaryDB = app.GetInternalDBName()
+	}
+	if primaryDB == "" {
+		var dbs []string
+		if err := conn.SelectContext(ctx, &dbs, `SELECT database_name FROM duckdb_databases() WHERE NOT internal`); err == nil && len(dbs) == 1 {
+			primaryDB = dbs[0]
+		}
+	}
+
+	var hasColOrVar bool
+	err := conn.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM duckdb_columns()
+			WHERE NOT internal
+			  AND database_name IN (SELECT database_name FROM duckdb_databases() WHERE type IS NULL OR type NOT IN ('postgres', 'mysql', 'sqlite'))
+			  AND (data_type IS NULL OR regexp_matches(lower(data_type), $1))
+		) OR EXISTS (
+			SELECT 1 FROM duckdb_variables()
+			WHERE type IS NULL OR regexp_matches(lower(type), $1)
+		)
+	`, controlUnionTagSQLRegex).Scan(&hasColOrVar)
+	if err != nil || hasColOrVar {
+		return true
+	}
+
+	typeRows, err := conn.QueryContext(ctx, `
+		SELECT database_name, schema_name, upper(type_name), logical_type
+		FROM duckdb_types()
+		WHERE NOT internal
+		  AND database_name IN (SELECT database_name FROM duckdb_databases() WHERE type IS NULL OR type NOT IN ('postgres', 'mysql', 'sqlite'))
+		  AND logical_type IN ('UNION', 'STRUCT', 'LIST', 'ARRAY', 'MAP')
+	`)
+	if err != nil {
+		return true
+	}
+	defer typeRows.Close()
+	for typeRows.Next() {
+		var dbName, schemaName, typeName, logicalType sql.NullString
+		if err := typeRows.Scan(&dbName, &schemaName, &typeName, &logicalType); err != nil {
+			return true
+		}
+		isShaperBuiltin := primaryDB != "" &&
+			dbName.Valid && dbName.String == primaryDB &&
+			schemaName.Valid && schemaName.String == "main" &&
+			logicalType.Valid && logicalType.String == "UNION" &&
+			typeName.Valid && shaperBuiltinTypeNames[typeName.String]
+		if !isShaperBuiltin {
+			return true
+		}
+	}
+	if err := typeRows.Err(); err != nil {
+		return true
+	}
+
+	// Because duckdb_functions() does not expose macro default parameter
+	// expressions, fail closed whenever any non-internal user macro exists
+	// other than Shaper's own persistent BOXPLOT macro.
+	var hasUserMacro bool
+	err = conn.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM duckdb_functions()
+			WHERE NOT internal
+			  AND database_name IN (SELECT database_name FROM duckdb_databases() WHERE type IS NULL OR type NOT IN ('postgres', 'mysql', 'sqlite'))
+			  AND function_type IN ('macro', 'table_macro')
+			  AND NOT (
+			      $1 <> ''
+			      AND database_name = $1
+			      AND schema_name = 'main'
+			      AND upper(function_name) = 'BOXPLOT'
+			  )
+		)
+	`, primaryDB).Scan(&hasUserMacro)
+	if err != nil || hasUserMacro {
+		return true
+	}
+
+	return false
+}
+
+func hasMatchingDownloadDef(sqls []string, downloadType string) bool {
+	for _, s := range sqls {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		info := classifySQLCustomTypes(trimmed)
+		if info.parsedOK && info.hasDownloadType(downloadType) {
+			return true
+		}
+	}
+	return false
+}
+
+func nextNonEmptySQLIndex(sqls []string, start int) int {
+	for i := start; i < len(sqls); i++ {
+		if strings.TrimSpace(sqls[i]) != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// newDownloadSkipHook returns a sqlExecHooks.shouldSkipQuery predicate that
+// restricts execution to statements that can affect session state (via
+// isEffectiveSideEffect), define variables, or control active execution flow
+// (tabs/hidden sections). Non-variable render queries (charts, tables, labels,
+// CSS, etc.) and unnecessary DOWNLOAD_* definitions are skipped.
+// When includeDataDownloads is true (used by query_id=-1 discovery), active
+// DOWNLOAD_CSV/XLSX/JSON definitions are executed so their following data
+// queries are recorded as activeDownloadTargets.
+func newDownloadSkipHook(
+	app *App,
+	ctx context.Context,
+	conn *sqlx.Conn,
+	sqls []string,
+	targetQueryID int,
+	includeDataDownloads bool,
+) (func(int, string, bool) bool, func() bool) {
+	catalogChecked := false
+	disableSkipping := false
+	skippedAny := false
+
+	canSkipByCatalog := func() bool {
+		if !catalogChecked {
+			disableSkipping = hasCatalogControlObjects(app, ctx, conn)
+			catalogChecked = true
+		}
+		return !disableSkipping
+	}
+
+	hook := func(queryIndex int, sqlString string, hideNextContentSection bool) bool {
+		if isEffectiveSideEffect(app, sqlString) {
+			catalogChecked = false
+			return false
+		}
+		info := classifySQLCustomTypes(sqlString)
+		if !info.parsedOK {
+			// Fail closed for non-SELECT statements (e.g. PIVOT, EXPLAIN) and
+			// invalidate catalog check in case the statement mutated session state.
+			catalogChecked = false
+			return false
+		}
+		if info.hasVarOrControl {
+			return false
+		}
+		if info.hasDataDownload {
+			if includeDataDownloads || hideNextContentSection {
+				return false
+			}
+			nextIdx := nextNonEmptySQLIndex(sqls, queryIndex+1)
+			if nextIdx >= 0 && (targetQueryID < 0 || nextIdx < targetQueryID) {
+				nextSQL := strings.TrimSpace(sqls[nextIdx])
+				if isEffectiveSideEffect(app, nextSQL) {
+					return false
+				}
+				nextInfo := classifySQLCustomTypes(nextSQL)
+				if !nextInfo.parsedOK || nextInfo.hasVarOrControl || nextInfo.hasDataDownload || nextInfo.hasPDFDownload {
+					return false
+				}
+			}
+			if !canSkipByCatalog() {
+				return false
+			}
+			skippedAny = true
+			return true
+		}
+		if info.hasPDFDownload {
+			if hideNextContentSection {
+				return false
+			}
+			if !canSkipByCatalog() {
+				return false
+			}
+			skippedAny = true
+			return true
+		}
+		if !canSkipByCatalog() {
+			return false
+		}
+		skippedAny = true
+		return true
+	}
+
+	return hook, func() bool { return skippedAny }
+}
+
+func discoverDownloadQueryID(
+	app *App,
+	ctx context.Context,
+	dashboardID string,
+	sqls []string,
+	downloadType string,
+	params url.Values,
+	variables map[string]any,
+	skipNonPrep bool,
+) ([]int, []int, bool, error) {
+	discConn, discInPgTx, discCleanup, err := app.getDashboardConn(ctx, variables)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer discCleanup()
+
+	var activeDownloadTargets []int
+	var activeContentQueries []int
+	pendingDownloadType := ""
+	var discExec *sqlExecRunner
+	discHooks := sqlExecHooks{
+		runQuery: func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
+			varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
+			if varPrefix != "" {
+				if _, err := discConn.ExecContext(ctx, varPrefix); err != nil {
+					if varCleanup != "" {
+						cCtx, cCancel := cleanupContext(ctx)
+						_, _ = discConn.ExecContext(cCtx, varCleanup)
+						cCancel()
+					}
+					return nil, nil, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
+				}
+			}
+			boundedDiscSQL, isDiscBudgetExceeded, discBudgetCleanup := prepareBoundedSelectQuery(
+				app.hasBudgetUDF(ctx),
+				sqlString,
+				app.downloadMaxRows(),
+				inEngineDownloadBudget(app.downloadMaxBytes()),
+			)
+			defer discBudgetCleanup()
+			rows, err := discConn.QueryxContext(ctx, boundedDiscSQL+";")
+			if err != nil && (isDiscBudgetExceeded() || isBudgetExceededErr(err)) {
+				err = fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, app.downloadMaxBytes())
+			}
+			if varCleanup != "" {
+				cCtx, cCancel := cleanupContext(ctx)
+				_, cleanupErr := discConn.ExecContext(cCtx, varCleanup)
+				cCancel()
+				if cleanupErr != nil {
+					if rows != nil {
+						_ = rows.Close()
+					}
+					if err != nil {
+						return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
+					}
+					return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %w", queryIndex, cleanupErr)
+				}
+			}
+			if err != nil {
+				return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
+			}
+			defer rows.Close()
+
+			colTypes, err := rows.ColumnTypes()
+			if err != nil {
+				return nil, nil, err
+			}
+			// Control queries (TAB, DROPDOWN, DROPDOWN_MULTI) need their full option rows;
+			// content queries only need column types (and at most 1 row for metadata checks)
+			// during discovery so large downloadable queries are not rejected by render limits.
+			needsAllRows := isTab(colTypes)
+			if !needsAllRows {
+				for _, ct := range colTypes {
+					if isTag(ct, "DROPDOWN") || isTag(ct, "DROPDOWN_MULTI") {
+						needsAllRows = true
+						break
+					}
+				}
+			}
+			if needsAllRows {
+				scannedRows, scannedCols, scanErr := app.scanDashboardRows(ctx, rows, queryIndex, dashboardID)
+				if scanErr != nil && (isDiscBudgetExceeded() || isBudgetExceededErr(scanErr)) {
+					return nil, nil, fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, app.downloadMaxBytes())
+				}
+				return scannedRows, scannedCols, scanErr
+			}
+			// For non-control queries, inspect at most 1 row (for LABEL/SECTION/DOWNLOAD_* metadata)
+			// without buffering the entire result set.
+			if rows.Next() {
+				row, err := rows.SliceScan()
+				if err != nil {
+					return nil, nil, err
+				}
+				if _, exceeded := estimateRowBytesBounded(row, app.downloadMaxBytes()); exceeded {
+					return nil, nil, fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, app.downloadMaxBytes())
+				}
+				return Rows{row}, colTypes, nil
+			}
+			if err := rows.Err(); err != nil {
+				if isDiscBudgetExceeded() || isBudgetExceededErr(err) {
+					return nil, nil, fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, app.downloadMaxBytes())
+				}
+				return nil, nil, err
+			}
+			return Rows{}, colTypes, nil
+		},
+		onDownloadDataQuery: func(queryIndex int, _ string) {
+			if pendingDownloadType == downloadType {
+				activeDownloadTargets = append(activeDownloadTargets, queryIndex)
+			}
+			pendingDownloadType = ""
+		},
+		onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
+				pendingDownloadType = rInfo.Download
+			} else if !isHeaderRenderType(rInfo.Type) {
+				activeContentQueries = append(activeContentQueries, queryIndex)
+			}
+			_, err := discExec.collectVarsForQuery(colTypes, queryRows, rInfo)
+			return false, err
+		},
+	}
+
+	didSkip := func() bool { return false }
+	if skipNonPrep {
+		discHooks.shouldSkipQuery, didSkip = newDownloadSkipHook(app, ctx, discConn, sqls, -1, true)
+	}
+
+	discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks, discInPgTx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if err := discExec.runRange(0, len(sqls), 0); err != nil {
+		return nil, nil, false, err
+	}
+	return activeDownloadTargets, activeContentQueries, didSkip(), nil
+}
 
 func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, error) {
 	upperType := "DOWNLOAD_" + strings.ToUpper(downloadType)
@@ -99,110 +468,24 @@ func prepareDownloadQuery(
 	}
 
 	if queryID == -1 {
-		discConn, discInPgTx, discCleanup, err := app.getDashboardConn(ctx, variables)
-		if err != nil {
-			return nil, nil, "", "", "", err
-		}
 		var activeDownloadTargets []int
 		var activeContentQueries []int
-		pendingDownloadType := ""
-		var discExec *sqlExecRunner
-		discHooks := sqlExecHooks{
-			runQuery: func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
-				varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
-				if varPrefix != "" {
-					if _, err := discConn.ExecContext(ctx, varPrefix); err != nil {
-						if varCleanup != "" {
-							cCtx, cCancel := cleanupContext(ctx)
-							_, _ = discConn.ExecContext(cCtx, varCleanup)
-							cCancel()
-						}
-						return nil, nil, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
-					}
-				}
-				rows, err := discConn.QueryxContext(ctx, sqlString+";")
-				if varCleanup != "" {
-					cCtx, cCancel := cleanupContext(ctx)
-					_, cleanupErr := discConn.ExecContext(cCtx, varCleanup)
-					cCancel()
-					if cleanupErr != nil {
-						if rows != nil {
-							_ = rows.Close()
-						}
-						if err != nil {
-							return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
-						}
-						return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %w", queryIndex, cleanupErr)
-					}
-				}
-				if err != nil {
-					return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
-				}
-				defer rows.Close()
-
-				colTypes, err := rows.ColumnTypes()
-				if err != nil {
-					return nil, nil, err
-				}
-				// Control queries (TAB, DROPDOWN, DROPDOWN_MULTI) need their full option rows;
-				// content queries only need column types (and at most 1 row for metadata checks)
-				// during discovery so large downloadable queries are not rejected by render limits.
-				needsAllRows := isTab(colTypes)
-				if !needsAllRows {
-					for _, ct := range colTypes {
-						dt := ct.DatabaseTypeName()
-						if dt == "DROPDOWN" || dt == "DROPDOWN_MULTI" {
-							needsAllRows = true
-							break
-						}
-					}
-				}
-				if needsAllRows {
-					return app.scanDashboardRows(ctx, rows, queryIndex, dashboardID)
-				}
-				// For non-control queries, inspect at most 1 row (for LABEL/SECTION/DOWNLOAD_* metadata)
-				// without buffering the entire result set.
-				if rows.Next() {
-					row, err := rows.SliceScan()
-					if err != nil {
-						return nil, nil, err
-					}
-					if _, exceeded := estimateRowBytesBounded(row, app.downloadMaxBytes()); exceeded {
-						return nil, nil, fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, app.downloadMaxBytes())
-					}
-					return Rows{row}, colTypes, nil
-				}
-				if err := rows.Err(); err != nil {
-					return nil, nil, err
-				}
-				return Rows{}, colTypes, nil
-			},
-			onDownloadDataQuery: func(queryIndex int, _ string) {
-				if pendingDownloadType == downloadType {
-					activeDownloadTargets = append(activeDownloadTargets, queryIndex)
-				}
-				pendingDownloadType = ""
-			},
-			onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
-				if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
-					pendingDownloadType = rInfo.Download
-				} else if !isHeaderRenderType(rInfo.Type) {
-					activeContentQueries = append(activeContentQueries, queryIndex)
-				}
-				_, err := discExec.collectVarsForQuery(colTypes, queryRows, rInfo)
-				return false, err
-			},
+		var skippedAny bool
+		var err error
+		if hasMatchingDownloadDef(sqls, downloadType) {
+			activeDownloadTargets, activeContentQueries, skippedAny, err = discoverDownloadQueryID(app, ctx, dashboardID, sqls, downloadType, params, variables, true)
+			if err != nil {
+				return nil, nil, "", "", "", err
+			}
+		} else {
+			skippedAny = true
 		}
-		discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks, discInPgTx)
-		if err != nil {
-			discCleanup()
-			return nil, nil, "", "", "", err
+		if len(activeDownloadTargets) == 0 && skippedAny {
+			activeDownloadTargets, activeContentQueries, _, err = discoverDownloadQueryID(app, ctx, dashboardID, sqls, downloadType, params, variables, false)
+			if err != nil {
+				return nil, nil, "", "", "", err
+			}
 		}
-		if err := discExec.runRange(0, len(sqls), 0); err != nil {
-			discCleanup()
-			return nil, nil, "", "", "", err
-		}
-		discCleanup()
 
 		if len(activeDownloadTargets) == 1 {
 			queryID = activeDownloadTargets[0]
@@ -235,6 +518,7 @@ func prepareDownloadQuery(
 	}
 
 	targetReached := false
+	skipHook, _ := newDownloadSkipHook(app, ctx, conn, sqls, queryID, false)
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
 		onBeforeQuery: func(queryIndex int, _ string) (bool, error) {
@@ -244,6 +528,7 @@ func prepareDownloadQuery(
 			}
 			return false, nil
 		},
+		shouldSkipQuery: skipHook,
 		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
 			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
 			return false, err
@@ -308,7 +593,9 @@ func StreamQueryCSV(
 		}
 	}()
 
-	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+query+";", writer)
+	boundedQuery, isBudgetExceeded, budgetCleanup := prepareBoundedSelectQuery(app.hasBudgetUDF(dlCtx), query, app.downloadMaxRows(), inEngineDownloadBudget(app.downloadMaxBytes()))
+	defer budgetCleanup()
+	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes(), isBudgetExceeded), varPrefix+boundedQuery+";", writer)
 }
 
 // StreamSQLToCSV executes a single SQL query and streams the result as CSV.
@@ -332,6 +619,7 @@ func StreamSQLToCSV(
 		return fmt.Errorf("Error getting DB: %w", wrapQueryTimeoutErr(dlCtx, ctx, err))
 	}
 	defer cleanup()
+	hasBudget := ensureBudgetUDFForDB(dlCtx, db)
 	conn, err := db.Connx(dlCtx)
 	if err != nil {
 		return fmt.Errorf("Error getting conn: %w", wrapQueryTimeoutErr(dlCtx, ctx, err))
@@ -339,7 +627,9 @@ func StreamSQLToCSV(
 	defer conn.Close()
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
-	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+sqlQuery, writer)
+	boundedQuery, isBudgetExceeded, budgetCleanup := prepareBoundedSelectQuery(hasBudget, sqlQuery, app.downloadMaxRows(), inEngineDownloadBudget(app.downloadMaxBytes()))
+	defer budgetCleanup()
+	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes(), isBudgetExceeded), varPrefix+boundedQuery+";", writer)
 }
 
 // Stream the result of a dashboard query as JSON file to client.
@@ -382,7 +672,9 @@ func StreamQueryJSON(
 		}
 	}()
 
-	return streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+query+";", writer, app.downloadMaxRows(), app.downloadMaxBytes())
+	boundedQuery, isBudgetExceeded, budgetCleanup := prepareBoundedSelectQuery(app.hasBudgetUDF(dlCtx), query, app.downloadMaxRows(), inEngineDownloadBudget(app.downloadMaxBytes()))
+	defer budgetCleanup()
+	return streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+boundedQuery+";", writer, app.downloadMaxRows(), app.downloadMaxBytes(), isBudgetExceeded)
 }
 
 // StreamSQLToJSON executes a single SQL query and streams the result as JSON.
@@ -406,6 +698,7 @@ func StreamSQLToJSON(
 		return fmt.Errorf("Error getting DB: %w", wrapQueryTimeoutErr(dlCtx, ctx, err))
 	}
 	defer cleanup()
+	hasBudget := ensureBudgetUDFForDB(dlCtx, db)
 	conn, err := db.Connx(dlCtx)
 	if err != nil {
 		return fmt.Errorf("Error getting conn: %w", wrapQueryTimeoutErr(dlCtx, ctx, err))
@@ -413,7 +706,9 @@ func StreamSQLToJSON(
 	defer conn.Close()
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
-	return streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+sqlQuery, writer, app.downloadMaxRows(), app.downloadMaxBytes())
+	boundedQuery, isBudgetExceeded, budgetCleanup := prepareBoundedSelectQuery(hasBudget, sqlQuery, app.downloadMaxRows(), inEngineDownloadBudget(app.downloadMaxBytes()))
+	defer budgetCleanup()
+	return streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+boundedQuery+";", writer, app.downloadMaxRows(), app.downloadMaxBytes(), isBudgetExceeded)
 }
 
 // StreamSQLToJSONWithConn executes a single SQL query using an existing connection and streams the result as JSON.
@@ -425,7 +720,7 @@ func StreamSQLToJSONWithConn(
 ) error {
 	dlCtx, cancel := withQueryTimeout(ctx, DefaultDownloadTimeout)
 	defer cancel()
-	return streamSQLToJSONWithConn(conn, dlCtx, ctx, sqlQuery, writer, DefaultDownloadMaxRows, DefaultDownloadMaxBytes)
+	return streamSQLToJSONWithConn(conn, dlCtx, ctx, sqlQuery, writer, DefaultDownloadMaxRows, DefaultDownloadMaxBytes, nil)
 }
 
 func streamSQLToJSONWithConn(
@@ -436,9 +731,13 @@ func streamSQLToJSONWithConn(
 	writer io.Writer,
 	maxRows int,
 	maxBytes int64,
+	isBudgetExceeded func() bool,
 ) error {
 	rows, err := conn.QueryContext(queryCtx, sqlQuery)
 	if err != nil {
+		if (isBudgetExceeded != nil && isBudgetExceeded()) || isBudgetExceededErr(err) {
+			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxBytes)
+		}
 		return fmt.Errorf("error executing query: %w", wrapQueryTimeoutErr(queryCtx, parentCtx, err))
 	}
 	defer rows.Close()
@@ -508,6 +807,9 @@ func streamSQLToJSONWithConn(
 	}
 
 	if err := rows.Err(); err != nil {
+		if (isBudgetExceeded != nil && isBudgetExceeded()) || isBudgetExceededErr(err) {
+			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxBytes)
+		}
 		return wrapQueryTimeoutErr(queryCtx, parentCtx, err)
 	}
 
@@ -554,16 +856,18 @@ func jsonValue(value any) any {
 type csvStreamLimitsKeyType struct{}
 
 type csvStreamLimits struct {
-	parentCtx context.Context
-	maxRows   int
-	maxBytes  int64
+	parentCtx        context.Context
+	maxRows          int
+	maxBytes         int64
+	isBudgetExceeded func() bool
 }
 
-func withCSVStreamLimits(queryCtx, parentCtx context.Context, maxRows int, maxBytes int64) context.Context {
+func withCSVStreamLimits(queryCtx, parentCtx context.Context, maxRows int, maxBytes int64, isBudgetExceeded func() bool) context.Context {
 	return context.WithValue(queryCtx, csvStreamLimitsKeyType{}, csvStreamLimits{
-		parentCtx: parentCtx,
-		maxRows:   maxRows,
-		maxBytes:  maxBytes,
+		parentCtx:        parentCtx,
+		maxRows:          maxRows,
+		maxBytes:         maxBytes,
+		isBudgetExceeded: isBudgetExceeded,
 	})
 }
 
@@ -578,10 +882,12 @@ func StreamSQLToCSVWithConn(
 	parentCtx := ctx
 	maxRows := DefaultDownloadMaxRows
 	maxBytes := int64(DefaultDownloadMaxBytes)
+	var isBudgetExceeded func() bool
 	if cfg, ok := ctx.Value(csvStreamLimitsKeyType{}).(csvStreamLimits); ok {
 		parentCtx = cfg.parentCtx
 		maxRows = cfg.maxRows
 		maxBytes = cfg.maxBytes
+		isBudgetExceeded = cfg.isBudgetExceeded
 	} else {
 		var cancel context.CancelFunc
 		queryCtx, cancel = withQueryTimeout(ctx, DefaultDownloadTimeout)
@@ -590,6 +896,9 @@ func StreamSQLToCSVWithConn(
 
 	rows, err := conn.QueryContext(queryCtx, sqlQuery)
 	if err != nil {
+		if (isBudgetExceeded != nil && isBudgetExceeded()) || isBudgetExceededErr(err) {
+			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxBytes)
+		}
 		return fmt.Errorf("error executing query: %w", wrapQueryTimeoutErr(queryCtx, parentCtx, err))
 	}
 	defer rows.Close()
@@ -647,6 +956,9 @@ func StreamSQLToCSVWithConn(
 	}
 
 	if err := rows.Err(); err != nil {
+		if (isBudgetExceeded != nil && isBudgetExceeded()) || isBudgetExceededErr(err) {
+			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxBytes)
+		}
 		return wrapQueryTimeoutErr(queryCtx, parentCtx, err)
 	}
 
@@ -739,9 +1051,19 @@ func StreamQueryXLSX(
 		}),
 	}
 
-	rows, err := conn.QueryContext(dlCtx, varPrefix+query+";")
+	maxRows := app.xlsxMaxRows()
+	maxCellBytes := app.xlsxMaxBytes()
+
+	boundedQuery, isBudgetExceeded, budgetCleanup := prepareBoundedSelectQuery(app.hasBudgetUDF(dlCtx), query, maxRows, inEngineRenderBudget(maxCellBytes))
+	defer budgetCleanup()
+
+	rows, err := conn.QueryContext(dlCtx, varPrefix+boundedQuery+";")
 	if err != nil {
-		err = wrapQueryTimeoutErr(dlCtx, ctx, err)
+		if isBudgetExceeded() || isBudgetExceededErr(err) {
+			err = fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxCellBytes)
+		} else {
+			err = wrapQueryTimeoutErr(dlCtx, ctx, err)
+		}
 	}
 	if varCleanup != "" {
 		cCtx, cCancel := cleanupContext(ctx)
@@ -768,26 +1090,36 @@ func StreamQueryXLSX(
 		return fmt.Errorf("error getting columns: %w", err)
 	}
 
-	// Initialize maxWidths slice to track maximum width for each column
-	maxWidths := make([]float64, len(columns))
+	sw, err := xlsx.NewStreamWriter(sheetName)
+	if err != nil {
+		return fmt.Errorf("error creating XLSX stream writer: %w", err)
+	}
 
-	maxRows := app.xlsxMaxRows()
-	maxCellBytes := app.xlsxMaxBytes()
 	var totalBytes int64
 
-	// Write headers
+	// Configure column widths and frozen header pane before writing rows
+	headerCells := make([]any, len(columns))
 	for colIdx, column := range columns {
-		totalBytes += int64(len(column)) + 16
+		totalBytes += int64(len(column)) + xlsxCellOverheadBytes
 		if maxCellBytes > 0 && totalBytes > maxCellBytes {
 			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxCellBytes)
 		}
-		cell, err := excelize.CoordinatesToCellName(colIdx+1, 1)
-		if err != nil {
-			return fmt.Errorf("error converting coordinates: %w", err)
+		width := math.Max(12, math.Min(50, float64(utf8.RuneCountInString(column))+4))
+		_ = sw.SetColWidth(colIdx+1, colIdx+1, width)
+		headerCells[colIdx] = excelize.Cell{StyleID: headerStyle, Value: column}
+	}
+	_ = sw.SetPanes(&excelize.Panes{
+		Freeze:      true,
+		Split:       false,
+		XSplit:      0,
+		YSplit:      1,
+		TopLeftCell: "A2",
+		ActivePane:  "bottomLeft",
+	})
+	if len(headerCells) > 0 {
+		if err := sw.SetRow("A1", headerCells); err != nil {
+			return fmt.Errorf("error writing XLSX headers: %w", err)
 		}
-		_ = xlsx.SetCellValue(sheetName, cell, column)
-		_ = xlsx.SetCellStyle(sheetName, cell, cell, headerStyle)
-		maxWidths[colIdx] = float64(len(column)) + 2 // Start with header width + padding
 	}
 
 	// Prepare containers for row data
@@ -796,8 +1128,10 @@ func StreamQueryXLSX(
 	for i := range values {
 		valuePtrs[i] = &values[i]
 	}
+	rowCells := make([]any, len(columns))
 
-	// Stream rows
+	// Stream rows directly through excelize's StreamWriter (which spills chunks
+	// to temporary files past 16 MiB instead of holding all cells in Go heap).
 	rowCount := 0
 	rowIdx := 2 // Start from row 2 (after headers)
 	for rows.Next() {
@@ -822,126 +1156,79 @@ func StreamQueryXLSX(
 				rowBudget = 0
 			}
 		}
-		rowBytes, exceeded := estimateRowBytesBounded(values, rowBudget)
+		rowBytes, exceeded := estimateXLSXRowBytesBounded(values, rowBudget)
 		totalBytes += rowBytes
 		if exceeded || (maxCellBytes > 0 && totalBytes > maxCellBytes) {
 			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxCellBytes)
 		}
 
-		// Write values to cells
 		for colIdx, value := range values {
-			cell, err := excelize.CoordinatesToCellName(colIdx+1, rowIdx)
-			if err != nil {
-				if closeErr := rows.Close(); closeErr != nil {
-					return fmt.Errorf("Error closing rows after excel error. Excel Err: %w. Close Err: %v", err, closeErr)
-				}
-				return fmt.Errorf("error converting coordinates: %w", err)
-			}
-			// Apply appropriate formatting based on data type
-			handleCellValue(value, xlsx, sheetName, cell, styles)
+			rowCells[colIdx] = buildStreamCell(value, styles)
+		}
 
-			// Update maximum width for this column
-			width := getDisplayWidth(value) + 2 // +2 for padding
-			maxWidths[colIdx] = math.Max(maxWidths[colIdx], width)
+		cell, err := excelize.CoordinatesToCellName(1, rowIdx)
+		if err != nil {
+			return fmt.Errorf("error converting coordinates: %w", err)
+		}
+		if err := sw.SetRow(cell, rowCells); err != nil {
+			return fmt.Errorf("error writing XLSX row: %w", err)
 		}
 
 		rowIdx++
 	}
 
 	if err := rows.Err(); err != nil {
+		if isBudgetExceeded() || isBudgetExceededErr(err) {
+			return fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, maxCellBytes)
+		}
 		return wrapQueryTimeoutErr(dlCtx, ctx, err)
 	}
 
-	// Set column widths based on content
-	for colIdx := range columns {
-		colName, err := excelize.ColumnNumberToName(colIdx + 1)
-		if err != nil {
-			return fmt.Errorf("error converting column number: %w", err)
-		}
-		// Clamp width between minimum of 6 and maximum of 100
-		width := math.Max(6, math.Min(100, maxWidths[colIdx]))
-		_ = xlsx.SetColWidth(sheetName, colName, colName, width)
+	// Configure autofilter before flushing StreamWriter so it is serialized into the worksheet XML.
+	if len(columns) > 0 {
+		lastCol, _ := excelize.ColumnNumberToName(len(columns))
+		filterRange := fmt.Sprintf("A1:%s%d", lastCol, rowIdx-1)
+		_ = xlsx.AutoFilter(sheetName, filterRange, []excelize.AutoFilterOptions{})
 	}
 
-	// Set up autofilter
-	lastCol, _ := excelize.ColumnNumberToName(len(columns))
-	filterRange := fmt.Sprintf("A1:%s%d", lastCol, rowIdx-1)
-	_ = xlsx.AutoFilter(sheetName, filterRange, []excelize.AutoFilterOptions{})
-
-	// Freeze the header row
-	_ = xlsx.SetPanes(sheetName, &excelize.Panes{
-		Freeze:      true,
-		Split:       false,
-		XSplit:      0,
-		YSplit:      1,
-		TopLeftCell: "A2",
-		ActivePane:  "bottomLeft",
-	})
+	if err := sw.Flush(); err != nil {
+		return fmt.Errorf("error flushing XLSX stream writer: %w", err)
+	}
 
 	// Write the XLSX file to the writer under the download byte cap
 	lw := &limitedWriter{w: writer, max: app.downloadMaxBytes()}
 	return xlsx.Write(lw)
 }
 
-// getDisplayWidth returns the approximate display width of a value.
-// This is a simple implementation that could be enhanced for better accuracy.
-func getDisplayWidth(value any) float64 {
+func buildStreamCell(value any, styles map[string]int) excelize.Cell {
 	if value == nil {
-		return 4 // Width of "null"
-	}
-
-	switch v := value.(type) {
-	case time.Time:
-		return 20 // Approximate width for RFC3339 format
-	case duckdb.Interval:
-		return float64(len(intervalToString(v)))
-	case duckdb.Union:
-		return getDisplayWidth(v.Value)
-	default:
-		str := fmt.Sprintf("%v", value)
-		return float64(len(str))
-	}
-}
-
-func handleCellValue(value any, xlsx *excelize.File, sheetName string, cell string, styles map[string]int) {
-	if value == nil {
-		_ = xlsx.SetCellValue(sheetName, cell, "")
-		_ = xlsx.SetCellStyle(sheetName, cell, cell, styles["text"])
-		return
+		return excelize.Cell{StyleID: styles["text"], Value: ""}
 	}
 	switch v := value.(type) {
 	case int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64,
 		float32, float64:
-		_ = xlsx.SetCellValue(sheetName, cell, v)
-		_ = xlsx.SetCellStyle(sheetName, cell, cell, styles["number"])
+		return excelize.Cell{StyleID: styles["number"], Value: v}
 	case *big.Int:
 		if v == nil {
-			_ = xlsx.SetCellValue(sheetName, cell, "")
-			_ = xlsx.SetCellStyle(sheetName, cell, cell, styles["text"])
-			return
+			return excelize.Cell{StyleID: styles["text"], Value: ""}
 		}
 		if v.IsInt64() {
-			_ = xlsx.SetCellValue(sheetName, cell, v.Int64())
-		} else if v.IsUint64() {
-			_ = xlsx.SetCellValue(sheetName, cell, v.Uint64())
-		} else {
-			f, _ := v.Float64()
-			_ = xlsx.SetCellValue(sheetName, cell, f)
+			return excelize.Cell{StyleID: styles["number"], Value: v.Int64()}
 		}
-		_ = xlsx.SetCellStyle(sheetName, cell, cell, styles["number"])
+		if v.IsUint64() {
+			return excelize.Cell{StyleID: styles["number"], Value: v.Uint64()}
+		}
+		f, _ := v.Float64()
+		return excelize.Cell{StyleID: styles["number"], Value: f}
 	case duckdb.Decimal:
-		_ = xlsx.SetCellValue(sheetName, cell, v.Float64())
-		_ = xlsx.SetCellStyle(sheetName, cell, cell, styles["number"])
+		return excelize.Cell{StyleID: styles["number"], Value: v.Float64()}
 	case time.Time:
-		_ = xlsx.SetCellValue(sheetName, cell, v)
-		_ = xlsx.SetCellStyle(sheetName, cell, cell, styles["datetime"])
+		return excelize.Cell{StyleID: styles["datetime"], Value: v}
 	case duckdb.Interval:
-		_ = xlsx.SetCellFloat(sheetName, cell, intervalToDays(v), 6, 64) // 6 decimal places precision
-		_ = xlsx.SetCellStyle(sheetName, cell, cell, styles["interval"])
+		return excelize.Cell{StyleID: styles["interval"], Value: intervalToDays(v)}
 	default:
-		_ = xlsx.SetCellValue(sheetName, cell, formatValue(v))
-		_ = xlsx.SetCellStyle(sheetName, cell, cell, styles["text"])
+		return excelize.Cell{StyleID: styles["text"], Value: formatValue(v)}
 	}
 }
 
@@ -1030,15 +1317,17 @@ func createStyle(xlsx *excelize.File, style *excelize.Style) int {
 }
 
 func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []string, queryParams url.Values, variables map[string]any) (string, string, error) {
-	if app.InternalDBName != "" {
-		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
+	if internalDBName := app.GetInternalDBName(); internalDBName != "" {
+		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(internalDBName))
 		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
 			return "", "", fmt.Errorf("Error setting search path: %v", err)
 		}
 	}
 
+	skipHook, _ := newDownloadSkipHook(app, ctx, conn, sqlQueries, len(sqlQueries), false)
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
+		shouldSkipQuery: skipHook,
 		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
 			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
 			return false, err

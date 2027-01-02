@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -90,7 +91,7 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 
 	var lockName string
 	switch action {
-	case "create_user", "delete_user", "update_user_password", "create_session", "create_invite", "claim_invite", "delete_invite":
+	case "create_user", "delete_user", "update_user_password", "create_session", "delete_session", "create_api_key", "create_invite", "claim_invite", "delete_invite":
 		lockName = pgLockNameAuthMutation
 	case "create_folder", "delete_folder", "move_items", "rename_folder":
 		lockName = pgLockNameFolderMutation
@@ -392,6 +393,53 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to unmarshal create_api_key payload: %w", err)
 		}
 		auditTS = payload.Timestamp
+		if strings.HasPrefix(payload.CreatedBy, string(ActorUser)+":") {
+			ownerID := strings.TrimPrefix(payload.CreatedBy, string(ActorUser)+":")
+			var userRow struct {
+				PasswordHash sql.NullString `db:"password_hash"`
+				DeletedAt    sql.NullTime   `db:"deleted_at"`
+			}
+			err := tx.GetContext(ctx, &userRow, `SELECT password_hash, deleted_at FROM users WHERE id = $1`, ownerID)
+			if err != nil {
+				if !errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("failed to check user for api key creation: %w", err)
+				}
+				if payload.PasswordRev != "" {
+					recordAudit = false
+					break
+				}
+			} else {
+				if userRow.DeletedAt.Valid {
+					recordAudit = false
+					break
+				}
+				if payload.PasswordRev != "" {
+					currentRev := ""
+					if userRow.PasswordHash.Valid {
+						currentRev = ComputePasswordRevision(userRow.PasswordHash.String)
+					}
+					if subtle.ConstantTimeCompare([]byte(currentRev), []byte(payload.PasswordRev)) != 1 {
+						recordAudit = false
+						break
+					}
+				}
+				if payload.SessionID != "" {
+					var sessCreatedAt time.Time
+					sessErr := tx.GetContext(ctx, &sessCreatedAt, `SELECT created_at FROM sessions WHERE id = $1 AND user_id = $2`, payload.SessionID, ownerID)
+					if sessErr != nil {
+						if errors.Is(sessErr, sql.ErrNoRows) {
+							recordAudit = false
+							break
+						}
+						return fmt.Errorf("failed to verify session for api key creation: %w", sessErr)
+					}
+					if app.SessionExp > 0 && time.Since(sessCreatedAt) > app.SessionExp {
+						recordAudit = false
+						break
+					}
+				}
+			}
+		}
 		perms, err := json.Marshal(payload.Permissions)
 		if err != nil {
 			return fmt.Errorf("failed to marshal api key permissions: %w", err)
@@ -478,23 +526,46 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to unmarshal create_session payload: %w", err)
 		}
 		auditTS = payload.Timestamp.UTC()
-		var activeUser bool
-		if err := tx.GetContext(ctx, &activeUser, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL)`, payload.UserID); err != nil {
+		var userRow struct {
+			PasswordHash sql.NullString `db:"password_hash"`
+			DeletedAt    sql.NullTime   `db:"deleted_at"`
+		}
+		if err := tx.GetContext(ctx, &userRow, `SELECT password_hash, deleted_at FROM users WHERE id = $1`, payload.UserID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				recordAudit = false
+				break
+			}
 			return fmt.Errorf("failed to verify active user for session: %w", err)
 		}
-		if !activeUser {
+		if userRow.DeletedAt.Valid {
 			recordAudit = false
 			break
 		}
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM sessions WHERE user_id = $1 AND created_at < $2`,
-			payload.UserID, time.Now().UTC().Add(-app.SessionExp),
-		); err != nil {
-			return fmt.Errorf("failed to delete expired sessions: %w", err)
+		if payload.PasswordRev != "" {
+			currentRev := ""
+			if userRow.PasswordHash.Valid {
+				currentRev = ComputePasswordRevision(userRow.PasswordHash.String)
+			}
+			if subtle.ConstantTimeCompare([]byte(currentRev), []byte(payload.PasswordRev)) != 1 {
+				recordAudit = false
+				break
+			}
+		}
+		if app.SessionExp > 0 {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM sessions WHERE user_id = $1 AND created_at < $2`,
+				payload.UserID, time.Now().UTC().Add(-app.SessionExp),
+			); err != nil {
+				return fmt.Errorf("failed to delete expired sessions: %w", err)
+			}
+		}
+		var pwdRevArg any
+		if payload.PasswordRev != "" {
+			pwdRevArg = payload.PasswordRev
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO sessions (id, user_id, hash, salt, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-			payload.ID, payload.UserID, payload.Hash, payload.Salt, payload.Timestamp.UTC(),
+			`INSERT INTO sessions (id, user_id, hash, salt, created_at, password_rev) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+			payload.ID, payload.UserID, payload.Hash, payload.Salt, payload.Timestamp.UTC(), pwdRevArg,
 		); err != nil {
 			return fmt.Errorf("failed to insert session: %w", err)
 		}
@@ -537,8 +608,21 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = $1`, payload.ID); err != nil {
 			return fmt.Errorf("failed to delete user sessions: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM invites WHERE created_by = $1`, (&Actor{Type: ActorUser, ID: payload.ID}).String()); err != nil {
+		userActor := (&Actor{Type: ActorUser, ID: payload.ID}).String()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM invites WHERE created_by = $1`, userActor); err != nil {
 			return fmt.Errorf("failed to delete user invites: %w", err)
+		}
+		if payload.KeepAPIKeys {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE api_keys SET created_by = NULL, updated_at = $1, updated_by = $2 WHERE created_by = $3`,
+				payload.Timestamp.UTC(), payload.DeletedBy, userActor,
+			); err != nil {
+				return fmt.Errorf("failed to detach user api keys: %w", err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM api_keys WHERE created_by = $1`, userActor); err != nil {
+				return fmt.Errorf("failed to delete user api keys: %w", err)
+			}
 		}
 		if !alreadyDeleted {
 			if _, err := tx.ExecContext(ctx,
@@ -555,6 +639,31 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to unmarshal update_user_password payload: %w", err)
 		}
 		auditTS = payload.Timestamp
+		var userRow struct {
+			PasswordHash sql.NullString `db:"password_hash"`
+			DeletedAt    sql.NullTime   `db:"deleted_at"`
+		}
+		if err := tx.GetContext(ctx, &userRow, `SELECT password_hash, deleted_at FROM users WHERE id = $1`, payload.UserID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				recordAudit = false
+				break
+			}
+			return fmt.Errorf("failed to check user for password update: %w", err)
+		}
+		if userRow.DeletedAt.Valid {
+			recordAudit = false
+			break
+		}
+		if payload.PreviousPasswordRev != "" {
+			currentRev := ""
+			if userRow.PasswordHash.Valid {
+				currentRev = ComputePasswordRevision(userRow.PasswordHash.String)
+			}
+			if subtle.ConstantTimeCompare([]byte(currentRev), []byte(payload.PreviousPasswordRev)) != 1 {
+				recordAudit = false
+				break
+			}
+		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE users SET password_hash = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
 			payload.PasswordHash, payload.Timestamp.UTC(), payload.UpdatedBy, payload.UserID,
@@ -569,6 +678,23 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		}
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 			return fmt.Errorf("failed to delete user sessions: %w", err)
+		}
+		if payload.ExcludeSessionID != "" {
+			newRev := ComputePasswordRevision(payload.PasswordHash)
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE sessions SET password_rev = $1 WHERE id = $2 AND user_id = $3`,
+				newRev, payload.ExcludeSessionID, payload.UserID,
+			); err != nil {
+				return fmt.Errorf("failed to update session password revision: %w", err)
+			}
+		}
+		if payload.RevokeAPIKeys {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM api_keys WHERE created_by = $1`,
+				(&Actor{Type: ActorUser, ID: payload.UserID}).String(),
+			); err != nil {
+				return fmt.Errorf("failed to delete user api keys on password change: %w", err)
+			}
 		}
 
 	case "update_user_name":
@@ -594,13 +720,15 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 		if codeHash == "" {
 			codeHash = normalizeInviteCodeHash(payload.Code)
 		}
-		// Reject if the inviting user was concurrently soft-deleted.
+		// Reject if the inviting user was concurrently soft-deleted (users are only soft-deleted;
+		// SSO users may not have a local users row, so sql.ErrNoRows is allowed).
 		if creator := ActorFromString(payload.CreatedBy); creator != nil && creator.Type == ActorUser && creator.ID != "" {
-			var creatorActive bool
-			if err := tx.GetContext(ctx, &creatorActive, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL)`, creator.ID); err != nil {
+			var deletedAt sql.NullTime
+			err := tx.GetContext(ctx, &deletedAt, `SELECT deleted_at FROM users WHERE id = $1`, creator.ID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("failed to verify invite creator: %w", err)
 			}
-			if !creatorActive {
+			if err == nil && deletedAt.Valid {
 				recordAudit = false
 				break
 			}
@@ -713,6 +841,22 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to unmarshal create_folder payload: %w", err)
 		}
 		auditTS = payload.Timestamp
+		if payload.ParentFolderID != nil {
+			var parentExists bool
+			if err := tx.GetContext(ctx, &parentExists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, *payload.ParentFolderID); err != nil {
+				return fmt.Errorf("failed to verify parent folder: %w", err)
+			}
+			if !parentExists {
+				return fmt.Errorf("parent folder no longer exists")
+			}
+			parentDepth, err := getFolderDepth(tx, ctx, payload.ParentFolderID)
+			if err != nil {
+				return fmt.Errorf("failed to check parent folder depth: %w", err)
+			}
+			if parentDepth >= maxFolderDepth {
+				return fmt.Errorf("folder nesting depth exceeds maximum (%d)", maxFolderDepth)
+			}
+		}
 		var dupExists bool
 		if err := tx.GetContext(ctx, &dupExists,
 			`SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3)`,
@@ -742,11 +886,10 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			Type string `db:"type"`
 		}
 		if err := tx.SelectContext(ctx, &deletedApps, `
-			WITH RECURSIVE folder_tree(id, depth) AS (
-				SELECT id, 0 FROM folders WHERE id = $1
+			WITH RECURSIVE folder_tree(id) AS (
+				SELECT id FROM folders WHERE id = $1
 				UNION
-				SELECT f.id, ft.depth + 1 FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
-				WHERE ft.depth < 100
+				SELECT f.id FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
 			)
 			DELETE FROM apps WHERE folder_id IN (SELECT id FROM folder_tree)
 			RETURNING id, type
@@ -754,11 +897,10 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to delete apps in folder: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `
-			WITH RECURSIVE folder_tree(id, depth) AS (
-				SELECT id, 0 FROM folders WHERE id = $1
+			WITH RECURSIVE folder_tree(id) AS (
+				SELECT id FROM folders WHERE id = $1
 				UNION
-				SELECT f.id, ft.depth + 1 FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
-				WHERE ft.depth < 100
+				SELECT f.id FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
 			)
 			DELETE FROM folders WHERE id IN (SELECT id FROM folder_tree)
 		`, payload.ID); err != nil {
@@ -810,6 +952,19 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			return fmt.Errorf("failed to unmarshal move_items payload: %w", err)
 		}
 		auditTS = payload.Timestamp
+		if payload.ToFolderID != nil {
+			var destExists bool
+			if err := tx.GetContext(ctx, &destExists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, *payload.ToFolderID); err != nil {
+				return fmt.Errorf("failed to check destination folder existence: %w", err)
+			}
+			if !destExists {
+				return fmt.Errorf("destination folder no longer exists")
+			}
+		}
+		destDepth, err := getFolderDepth(tx, ctx, payload.ToFolderID)
+		if err != nil {
+			return fmt.Errorf("failed to check destination folder depth: %w", err)
+		}
 		for _, appID := range payload.Apps {
 			if appID == "" {
 				continue
@@ -825,33 +980,28 @@ func (app *App) submitStateDirect(ctx context.Context, action string, rawPayload
 			if folderID == "" {
 				continue
 			}
-			if payload.ToFolderID != nil {
-				if *payload.ToFolderID == folderID {
-					return fmt.Errorf("cannot move folder into itself")
-				}
-				var isCircular bool
-				if err := tx.GetContext(ctx, &isCircular, `
-					WITH RECURSIVE folder_ancestors(id, depth) AS (
-						SELECT parent_folder_id, 0 FROM folders WHERE id = $1
-						UNION
-						SELECT f.parent_folder_id, fa.depth + 1 FROM folders f
-						JOIN folder_ancestors fa ON f.id = fa.id
-						WHERE f.parent_folder_id IS NOT NULL AND fa.depth < 100
-					)
-					SELECT COUNT(*) > 0 FROM folder_ancestors WHERE id = $2
-				`, *payload.ToFolderID, folderID); err != nil {
-					return fmt.Errorf("failed to check circular reference for folder %s: %w", folderID, err)
-				}
-				if isCircular {
-					return fmt.Errorf("cannot move folder into its own subtree")
-				}
-			}
 			var folderName string
 			if err := tx.GetContext(ctx, &folderName, `SELECT name FROM folders WHERE id = $1`, folderID); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					continue
 				}
 				return fmt.Errorf("failed to look up folder %s: %w", folderID, err)
+			}
+			if payload.ToFolderID != nil {
+				isCircular, err := isFolderInSubtree(tx, ctx, folderID, *payload.ToFolderID)
+				if err != nil {
+					return fmt.Errorf("failed to check circular reference for folder %s: %w", folderID, err)
+				}
+				if isCircular {
+					return fmt.Errorf("cannot move folder into its own subtree")
+				}
+			}
+			subHeight, err := getFolderSubtreeHeight(tx, ctx, folderID)
+			if err != nil {
+				return fmt.Errorf("failed to check subtree height for folder %s: %w", folderID, err)
+			}
+			if destDepth+1+subHeight > maxFolderDepth {
+				return fmt.Errorf("folder nesting depth exceeds maximum (%d)", maxFolderDepth)
 			}
 			var dupExists bool
 			if err := tx.GetContext(ctx, &dupExists,

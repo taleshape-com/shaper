@@ -173,9 +173,19 @@ func TestThreeBackendParitySuite(t *testing.T) {
 				assert.True(t, ValidateUserSession(app, ctx, adminID, info1.SessionID, info1.PasswordRev))
 				assert.True(t, ValidateUserSession(app, ctx, adminID, info2.SessionID, info2.PasswordRev))
 
-				// Password change excluding sess1 keeps sess1 in DB (with updated pwdRev) and deletes sess2
+				// Password change excluding sess1 keeps sess1 in DB (with updated pwdRev) and deletes sess2.
+				// With revokeAPIKeys=false, user-created API keys are preserved; with revokeAPIKeys=true, they are revoked.
 				actorCtx := ContextWithActor(ctx, &Actor{Type: ActorUser, ID: adminID})
-				require.NoError(t, UpdateUserPassword(app, actorCtx, adminID, "strong-pass-123", "newer-strong-pass-456", info1.SessionID))
+				keyIDKeep, keyTokenKeep, err := CreateAPIKey(app, actorCtx, "keep-me", []string{PermissionQueryData})
+				require.NoError(t, err)
+				valid, err := ValidateAPIKey(app.Sqlite, ctx, keyTokenKeep)
+				require.NoError(t, err)
+				assert.True(t, valid)
+
+				require.NoError(t, UpdateUserPassword(app, actorCtx, adminID, "strong-pass-123", "newer-strong-pass-456", info1.SessionID, false))
+				valid, err = ValidateAPIKey(app.Sqlite, ctx, keyTokenKeep)
+				require.NoError(t, err)
+				assert.True(t, valid, "API key should remain valid when revokeAPIKeys=false")
 				// Old password revision is invalidated
 				assert.False(t, ValidateUserSession(app, ctx, adminID, info1.SessionID, info1.PasswordRev))
 				// Re-checking sess1 via ValidToken succeeds (excluded session preserved), while sess2 is revoked
@@ -186,6 +196,13 @@ func TestThreeBackendParitySuite(t *testing.T) {
 				info2After, err := ValidToken(app, ctx, sess2)
 				require.NoError(t, err)
 				assert.False(t, info2After.Valid, "other session should be revoked on password change")
+
+				// Opt-in API key revocation on password change removes the user's API keys
+				require.NoError(t, UpdateUserPassword(app, actorCtx, adminID, "newer-strong-pass-456", "newest-strong-pass-789", info1.SessionID, true))
+				valid, err = ValidateAPIKey(app.Sqlite, ctx, keyTokenKeep)
+				require.NoError(t, err)
+				assert.False(t, valid, "API key should be revoked when revokeAPIKeys=true")
+				_ = keyIDKeep
 
 				// Concurrent invite claim: exactly 1 succeeds
 				inv, err := CreateInvite(app, actorCtx, "invitee@example.com")
@@ -209,16 +226,29 @@ func TestThreeBackendParitySuite(t *testing.T) {
 				assert.Equal(t, int32(1), claimWins.Load())
 				require.NotEmpty(t, user2ID)
 
+				// Create a 3rd user to test DeleteUser with KeepAPIKeys=true (revokeAPIKeys=false)
+				inv3, err := CreateInvite(app, actorCtx, "keepkeys@example.com")
+				require.NoError(t, err)
+				user3ID, err := ClaimInvite(app, ctx, inv3.Code, "KeepKeys", "keepkeys-pass-123")
+				require.NoError(t, err)
+				actor3Ctx := ContextWithActor(ctx, &Actor{Type: ActorUser, ID: user3ID})
+				_, detachedKeyToken, err := CreateAPIKey(app, actor3Ctx, "workspace-key", []string{PermissionQueryData})
+				require.NoError(t, err)
+				require.NoError(t, DeleteUser(app, actorCtx, user3ID, false))
+				valid, err = ValidateAPIKey(app.Sqlite, ctx, detachedKeyToken)
+				require.NoError(t, err)
+				assert.True(t, valid, "detached workspace API key should remain valid when DeleteUser has revokeAPIKeys=false")
+
 				// Concurrent DeleteUser on the last 2 users: at least 1 active user must survive
 				actor2Ctx := ContextWithActor(ctx, &Actor{Type: ActorUser, ID: user2ID})
 				wg.Add(2)
 				go func() {
 					defer wg.Done()
-					_ = DeleteUser(app, actorCtx, user2ID)
+					_ = DeleteUser(app, actorCtx, user2ID, true)
 				}()
 				go func() {
 					defer wg.Done()
-					_ = DeleteUser(app, actor2Ctx, adminID)
+					_ = DeleteUser(app, actor2Ctx, adminID, true)
 				}()
 				wg.Wait()
 				var activeCount int
@@ -311,16 +341,48 @@ func TestThreeBackendParitySuite(t *testing.T) {
 
 			t.Run("kv_temp_dashboard_and_download_intents", func(t *testing.T) {
 				app := bf.newApp(t)
-				ctx := ContextWithActor(context.Background(), &Actor{Type: ActorUser, ID: "u1"})
+				key1Ctx := ContextWithActor(context.Background(), &Actor{Type: ActorAPIKey, ID: "key-1"})
+				key2Ctx := ContextWithActor(context.Background(), &Actor{Type: ActorAPIKey, ID: "key-2"})
 
-				tmpID, err := CreateDashboard(app, ctx, "Ephemeral", "SELECT 99", "/", true, "")
+				tmpID, err := CreateDashboard(app, key1Ctx, "Ephemeral", "SELECT 99", "/", true, "")
 				require.NoError(t, err)
-				info, err := GetDashboardInfo(app, ctx, tmpID)
+				info, err := GetDashboardInfo(app, key1Ctx, tmpID)
 				require.NoError(t, err)
 				assert.Equal(t, "SELECT 99", info.Content)
 
-				require.NoError(t, app.KVPut(ctx, KVBucketDownloads, "dl-key-1", []byte(`{"file":"a.csv"}`)))
-				entry, err := app.KVGet(ctx, KVBucketDownloads, "dl-key-1")
+				// Update by owner succeeds; update/delete by another API key returns ErrForbidden
+				require.NoError(t, SaveDashboardQuery(app, key1Ctx, tmpID, "SELECT 100"))
+				info, err = GetDashboardInfo(app, key1Ctx, tmpID)
+				require.NoError(t, err)
+				assert.Equal(t, "SELECT 100", info.Content)
+
+				err = SaveDashboardQuery(app, key2Ctx, tmpID, "SELECT 999")
+				assert.ErrorIs(t, err, ErrForbidden)
+				err = DeleteDashboard(app, key2Ctx, tmpID)
+				assert.ErrorIs(t, err, ErrForbidden)
+
+				// Delete by owner removes the temporary dashboard
+				require.NoError(t, DeleteDashboard(app, key1Ctx, tmpID))
+				_, err = GetDashboardInfo(app, key1Ctx, tmpID)
+				assert.ErrorIs(t, err, ErrDashboardNotFound)
+
+				// PurgeTmpDashboard removes temporary dashboard (used by DownloadSQL cleanup)
+				tmpID2, err := CreateDashboard(app, key1Ctx, "Download", "SELECT 1", "/", true, "")
+				require.NoError(t, err)
+				require.NoError(t, PurgeTmpDashboard(app, key1Ctx, tmpID2))
+				_, err = GetDashboardInfo(app, key1Ctx, tmpID2)
+				assert.ErrorIs(t, err, ErrDashboardNotFound)
+
+				// Oversized temporary dashboard hits ErrTmpDashboardQuotaExceeded
+				oversized := make([]byte, MaxTmpDashboardValueSize+10)
+				for i := range oversized {
+					oversized[i] = 'a'
+				}
+				_, err = CreateDashboard(app, key1Ctx, "Huge", string(oversized), "/", true, "")
+				assert.ErrorIs(t, err, ErrTmpDashboardQuotaExceeded)
+
+				require.NoError(t, app.KVPut(key1Ctx, KVBucketDownloads, "dl-key-1", []byte(`{"file":"a.csv"}`)))
+				entry, err := app.KVGet(key1Ctx, KVBucketDownloads, "dl-key-1")
 				require.NoError(t, err)
 				assert.Equal(t, `{"file":"a.csv"}`, string(entry.Value))
 			})

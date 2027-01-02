@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"shaper/server/core"
@@ -28,6 +29,16 @@ func ListApps(app *core.App) echo.HandlerFunc {
 		order := c.QueryParam("order")
 		path := c.QueryParam("path")
 		query := c.QueryParam("query")
+		if len(query) > core.MaxSearchQueryLength {
+			return c.JSONPretty(http.StatusBadRequest, struct {
+				Error string `json:"error"`
+			}{Error: "search query is too long"}, "  ")
+		}
+		if len(path) > core.MaxFolderPathLength {
+			return c.JSONPretty(http.StatusBadRequest, struct {
+				Error string `json:"error"`
+			}{Error: "path is too long"}, "  ")
+		}
 
 		includeSubfolders := false
 		if recursive := c.QueryParam("recursive"); recursive != "" {
@@ -85,9 +96,14 @@ func ListApps(app *core.App) echo.HandlerFunc {
 		})
 		if err != nil {
 			c.Logger().Error("error listing apps:", slog.Any("error", err))
-			return c.JSONPretty(http.StatusBadRequest, struct {
+			if errors.Is(err, core.ErrInvalidListAppsInput) {
+				return c.JSONPretty(http.StatusBadRequest, struct {
+					Error string `json:"error"`
+				}{Error: err.Error()}, "  ")
+			}
+			return c.JSONPretty(http.StatusInternalServerError, struct {
 				Error string `json:"error"`
-			}{Error: err.Error()}, "  ")
+			}{Error: "Failed to list apps"}, "  ")
 		}
 		return c.JSONPretty(http.StatusOK, result, "  ")
 	}

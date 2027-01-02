@@ -4,11 +4,25 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"shaper/server/api"
 	"strings"
 	"time"
 )
+
+const (
+	// MaxObjectNameLength bounds dashboard, folder, and task names.
+	MaxObjectNameLength = 255
+	// MaxSearchQueryLength bounds the GET /api/apps query parameter.
+	MaxSearchQueryLength = 256
+	// MaxFolderPathLength bounds folder path query parameters.
+	MaxFolderPathLength = 4096
+
+	listAppsQueryTimeout = 10 * time.Second
+)
+
+var ErrInvalidListAppsInput = errors.New("invalid list apps parameter")
 
 type AppDbRecord struct {
 	ID              string     `db:"id"`
@@ -67,9 +81,27 @@ type FolderListResponse struct {
 }
 
 func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResponse, error) {
+	if len(opts.Query) > MaxSearchQueryLength {
+		return api.AppsResponse{}, fmt.Errorf("%w: search query exceeds maximum length (%d characters)", ErrInvalidListAppsInput, MaxSearchQueryLength)
+	}
+	if len(opts.Path) > MaxFolderPathLength {
+		return api.AppsResponse{}, fmt.Errorf("%w: path exceeds maximum length (%d characters)", ErrInvalidListAppsInput, MaxFolderPathLength)
+	}
+
+	ctx, cancel := withQueryTimeout(ctx, listAppsQueryTimeout)
+	defer cancel()
+
 	sort := opts.Sort
 	order := opts.Order
 	path := opts.Path
+	if path != "" && path != "/" {
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		if !strings.HasSuffix(path, "/") {
+			path += "/"
+		}
+	}
 	var orderColumn string
 
 	switch sort {
@@ -95,28 +127,14 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		if path == "/" || path == "" {
 			folderIDFilter = "WHERE 1=1"
 		} else {
-			folderIDFilter = "WHERE (COALESCE(fp.path, '/') = ? OR COALESCE(fp.path, '/') LIKE ?)"
-			folderIDArgs = append(folderIDArgs, path, path+"%")
+			folderIDFilter = "WHERE SUBSTR(COALESCE(fp.path, '/'), 1, LENGTH(?)) = ?"
+			folderIDArgs = append(folderIDArgs, path, path)
 		}
 	} else {
 		if path == "/" || path == "" {
 			folderIDFilter = "WHERE a.folder_id IS NULL"
 		} else {
-			folderIDFilter = `WHERE a.folder_id = (
-			WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
-				SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
-				FROM folders
-				WHERE parent_folder_id IS NULL
-
-				UNION ALL
-
-				SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
-				FROM folders f
-				JOIN folder_path fp ON f.parent_folder_id = fp.id
-				WHERE fp.depth < 100
-			)
-			SELECT id FROM folder_path WHERE path = ? LIMIT 1
-		)`
+			folderIDFilter = "WHERE a.folder_id = (SELECT id FROM folder_path WHERE path = ? LIMIT 1)"
 			folderIDArgs = append(folderIDArgs, path)
 		}
 	}
@@ -134,16 +152,22 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		}
 	}
 
+	// PostgreSQL uses STRPOS(str, substr) while SQLite uses INSTR(str, substr).
+	substrPosFn := "INSTR"
+	if IsPostgresDB(app.Sqlite) {
+		substrPosFn = "STRPOS"
+	}
+
 	// Build query filter for name search
 	var queryFilter string
 	if opts.Query != "" {
 		if strings.Contains(folderIDFilter, "WHERE") {
-			queryFilter = " AND LOWER(a.name) LIKE ?"
+			queryFilter = fmt.Sprintf(" AND %s(LOWER(a.name), ?) > 0", substrPosFn)
 		} else {
-			queryFilter = "WHERE LOWER(a.name) LIKE ?"
+			queryFilter = fmt.Sprintf("WHERE %s(LOWER(a.name), ?) > 0", substrPosFn)
 		}
 		folderIDFilter += queryFilter
-		folderIDArgs = append(folderIDArgs, "%"+strings.ToLower(opts.Query)+"%")
+		folderIDArgs = append(folderIDArgs, strings.ToLower(opts.Query))
 	}
 
 	var paginationClause string
@@ -170,7 +194,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		}
 		querySearch := fmt.Sprintf(`
 			WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
-				SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
+				SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0 as depth
 				FROM folders
 				WHERE parent_folder_id IS NULL
 
@@ -179,7 +203,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 				SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
 				FROM folders f
 				JOIN folder_path fp ON f.parent_folder_id = fp.id
-				WHERE fp.depth < 100
+				WHERE fp.depth < 256
 			),
 			ranked AS (
 				SELECT
@@ -201,24 +225,24 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 					t.next_run_type,
 					CASE
 						WHEN LOWER(a.name) = ? THEN 1
-						WHEN LOWER(a.name) LIKE ? THEN 2
+						WHEN %s(LOWER(a.name), ?) = 1 THEN 2
 						ELSE 3
 					END as relevance
 				FROM apps a
 				LEFT JOIN folder_path fp ON a.folder_id = fp.id
 				LEFT JOIN task_runs t ON t.task_id = a.id AND a.type = 'task'
-				WHERE LOWER(a.name) LIKE ?%s
+				WHERE %s(LOWER(a.name), ?) > 0%s
 			)
 			SELECT
 				id, path, folder_id, name, content, created_at, updated_at,
 				created_by, updated_by, visibility, type,
 				last_run_at, last_run_success, last_run_duration, next_run_at, next_run_type
 			FROM ranked
-			ORDER BY relevance ASC, name ASC%s`, typeFilter, paginationClause)
+			ORDER BY relevance ASC, name ASC%s`, substrPosFn, substrPosFn, typeFilter, paginationClause)
 
 		// Args: apps exact, apps prefix, apps contains
 		searchArgs := []interface{}{
-			lowerQuery, lowerQuery + "%", "%" + lowerQuery + "%",
+			lowerQuery, lowerQuery, lowerQuery,
 		}
 		if opts.Limit > 0 {
 			searchArgs = append(searchArgs, opts.Limit)
@@ -291,7 +315,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 	// Build the query with recursive CTE for folder paths
 	queryWithFolders := fmt.Sprintf(`
 		WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
-			SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
+			SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0 as depth
 			FROM folders
 			WHERE parent_folder_id IS NULL
 
@@ -300,7 +324,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
 			FROM folders f
 			JOIN folder_path fp ON f.parent_folder_id = fp.id
-			WHERE fp.depth < 100
+			WHERE fp.depth < 256
 		)
 		SELECT
 			a.id,
@@ -351,26 +375,12 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			if path == "/" || path == "" {
 				return "IS NULL"
 			}
-			return `= (
-					WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
-						SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
-						FROM folders
-						WHERE parent_folder_id IS NULL
-
-						UNION ALL
-
-						SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
-						FROM folders f
-						JOIN folder_path fp ON f.parent_folder_id = fp.id
-						WHERE fp.depth < 100
-					)
-					SELECT id FROM folder_path WHERE path = ? LIMIT 1
-				)`
+			return "= (SELECT id FROM folder_path WHERE path = ? LIMIT 1)"
 		}(), orderColumn, order, paginationClause)
 
 	queryAppsOnly := fmt.Sprintf(`
 		WITH RECURSIVE folder_path(id, parent_folder_id, name, path, depth) AS (
-			SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0
+			SELECT id, parent_folder_id, name, '/' || name || '/' as path, 0 as depth
 			FROM folders
 			WHERE parent_folder_id IS NULL
 
@@ -379,7 +389,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			SELECT f.id, f.parent_folder_id, f.name, fp.path || f.name || '/' as path, fp.depth + 1
 			FROM folders f
 			JOIN folder_path fp ON f.parent_folder_id = fp.id
-			WHERE fp.depth < 100
+			WHERE fp.depth < 256
 		)
 		SELECT
 			a.id,
@@ -432,7 +442,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 				return "1=1" // Include all folders
 			} else {
 				// Include folders at the path or in subfolders
-				return "(COALESCE(fp.path, '/') = ? OR COALESCE(fp.path, '/') LIKE ?)"
+				return "SUBSTR(COALESCE(fp.path, '/'), 1, LENGTH(?)) = ?"
 			}
 		}(), orderColumn, order, paginationClause)
 
@@ -440,7 +450,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 	args := folderIDArgs
 	if opts.IncludeSubfolders && path != "/" && path != "" {
 		// For recursive mode, we need to duplicate path args for the folder query part
-		args = append(args, path, path+"%")
+		args = append(args, path, path)
 	} else if !opts.IncludeSubfolders && path != "/" && path != "" {
 		args = append(args, path) // For the folder query in non-recursive mode
 	}

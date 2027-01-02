@@ -53,6 +53,17 @@ func (app *App) kvBucketTTL(bucket string) time.Duration {
 	}
 }
 
+// KVHasBucket reports whether the given KV bucket is configured and available.
+func (app *App) KVHasBucket(bucket string) bool {
+	if app == nil {
+		return false
+	}
+	if app.IsNATSMode() {
+		return app.natsKVBucket(bucket) != nil
+	}
+	return app.Sqlite != nil
+}
+
 // KVGet retrieves a value from the configured KV store (NATS KV in NATS mode, kv_store table in direct DB mode).
 func (app *App) KVGet(ctx context.Context, bucket, key string) (KVEntry, error) {
 	if app.IsNATSMode() {
@@ -150,10 +161,10 @@ func dbKVPut(ctx context.Context, db *sqlx.DB, bucket, key string, value []byte,
 		expiresAt = &t
 	}
 	_, err := db.ExecContext(ctx,
-		`INSERT INTO kv_store (bucket, key, value, created_at, expires_at)
-		 VALUES ($1, $2, $3, $4, $5)
-		 ON CONFLICT(bucket, key) DO UPDATE SET value = $3, created_at = $4, expires_at = $5`,
-		bucket, key, value, now, expiresAt,
+		`INSERT INTO kv_store (bucket, key, value, created_at, expires_at, byte_size)
+		 VALUES ($1, $2, $3, $4, $5, $6)
+		 ON CONFLICT(bucket, key) DO UPDATE SET value = $3, created_at = $4, expires_at = $5, byte_size = $6`,
+		bucket, key, value, now, expiresAt, len(value),
 	)
 	return err
 }

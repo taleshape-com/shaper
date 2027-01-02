@@ -113,6 +113,7 @@ function Admin () {
               }
               className="hover:underline"
               target="shaper-version"
+              rel="noopener noreferrer"
             >Shaper {version === "dev" ? "dev" : `v${version}`}</a>
           </div>
         )}

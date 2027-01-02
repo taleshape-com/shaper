@@ -73,9 +73,9 @@ func TestFetchSystemConfig_SendsAuthAndCustomHeaders(t *testing.T) {
 
 func TestRunLoginCommand_ProceedsWhenSystemConfigBlockedByProxy(t *testing.T) {
 	testCases := []struct {
-		name      string
-		usePost   bool
-		handler   http.HandlerFunc
+		name    string
+		usePost bool
+		handler http.HandlerFunc
 	}{
 		{
 			name: "401 Unauthorized from proxy (GET redirect callback)",
@@ -546,4 +546,3 @@ func TestCLI_NoCustomSQL(t *testing.T) {
 		}
 	})
 }
-

@@ -4,13 +4,16 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +24,7 @@ import (
 	"shaper/server/web/webutil"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v5"
@@ -38,14 +42,196 @@ var pdfViewHTML []byte
 //go:embed pdfview.js
 var pdfViewJS []byte
 
+var fallbackContentTypes = map[string]string{
+	".js":   "text/javascript; charset=utf-8",
+	".css":  "text/css; charset=utf-8",
+	".html": "text/html; charset=utf-8",
+	".json": "application/json",
+	".map":  "application/json",
+	".svg":  "image/svg+xml",
+	".ttf":  "font/ttf",
+}
+
+func contentTypeForFilename(filename string) string {
+	ext := strings.ToLower(path.Ext(filename))
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		return ct
+	}
+	return fallbackContentTypes[ext]
+}
+
+// acceptsGzip reports whether the request's Accept-Encoding header allows gzip
+// with a non-zero quality value.
+func acceptsGzip(r *http.Request) bool {
+	for _, header := range r.Header.Values(echo.HeaderAcceptEncoding) {
+		for part := range strings.SplitSeq(header, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			coding, params, hasParams := strings.Cut(part, ";")
+			if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+				continue
+			}
+			if !hasParams {
+				return true
+			}
+			q := 1.0
+			for param := range strings.SplitSeq(params, ";") {
+				k, v, ok := strings.Cut(param, "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err != nil {
+						q = 0
+					} else {
+						q = parsed
+					}
+				}
+			}
+			return q > 0 && q <= 1
+		}
+	}
+	return false
+}
+
+func ensureVaryAcceptEncoding(h http.Header) {
+	for _, v := range h.Values(echo.HeaderVary) {
+		for token := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), echo.HeaderAcceptEncoding) {
+				return
+			}
+		}
+	}
+	h.Add(echo.HeaderVary, echo.HeaderAcceptEncoding)
+}
+
+func openStaticFile(fsys fs.FS, relPath string) (fs.File, fs.FileInfo, bool, error) {
+	if f, err := fsys.Open(relPath); err == nil {
+		stat, statErr := f.Stat()
+		if statErr == nil && !stat.IsDir() {
+			return f, stat, false, nil
+		}
+		_ = f.Close()
+		if statErr != nil {
+			return nil, nil, false, statErr
+		}
+		return nil, nil, false, fs.ErrNotExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, false, err
+	}
+
+	if !strings.HasSuffix(relPath, ".gz") {
+		if f, err := fsys.Open(relPath + ".gz"); err == nil {
+			stat, statErr := f.Stat()
+			if statErr == nil && !stat.IsDir() {
+				return f, stat, true, nil
+			}
+			_ = f.Close()
+			if statErr != nil {
+				return nil, nil, false, statErr
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, false, err
+		}
+	}
+
+	return nil, nil, false, fs.ErrNotExist
+}
+
+// maxDecompressedAssetBytes bounds gunzip output as defense-in-depth against
+// malformed or corrupted embedded .gz payloads.
+const maxDecompressedAssetBytes = 32 * 1024 * 1024
+
+func gunzipFile(f fs.File) ([]byte, error) {
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
+	data, err := io.ReadAll(io.LimitReader(gr, maxDecompressedAssetBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxDecompressedAssetBytes {
+		return nil, errors.New("decompressed asset exceeds maximum allowed size")
+	}
+	return data, nil
+}
+
+type decompressedEntry struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// decompressedAssetCache caches gunzipped bytes for existing static files so
+// repeated or concurrent requests without Accept-Encoding: gzip cannot cause
+// per-request heap/CPU amplification DoS. Keys are only inserted after the
+// corresponding .gz file has already been opened from the static fs.FS.
+type decompressedAssetCache struct {
+	entries sync.Map // map[string]*decompressedEntry
+}
+
+func (c *decompressedAssetCache) get(key string, f fs.File) ([]byte, error) {
+	val, _ := c.entries.LoadOrStore(key, &decompressedEntry{})
+	entry := val.(*decompressedEntry)
+	entry.once.Do(func() {
+		entry.data, entry.err = gunzipFile(f)
+	})
+	return entry.data, entry.err
+}
+
+func etagMatches(headerVal, etag string) bool {
+	if strings.TrimSpace(headerVal) == "*" {
+		return true
+	}
+	return strings.Contains(headerVal, `"`+etag+`"`)
+}
+
 func frontend(frontendFS fs.FS) echo.HandlerFunc {
 	fsys, err := fs.Sub(frontendFS, "dist")
 	if err != nil {
 		fmt.Printf("Error creating frontend filesystem: %v\n", err)
 		os.Exit(1)
 	}
-	assetHandler := http.FileServer(http.FS(fsys))
-	return echo.WrapHandler(http.HandlerFunc(assetHandler.ServeHTTP))
+	var cache decompressedAssetCache
+	return func(c *echo.Context) error {
+		cleanPath := strings.TrimPrefix(path.Clean("/"+c.Request().URL.Path), "/")
+		if !fs.ValidPath(cleanPath) || !strings.HasPrefix(cleanPath, "assets/") || strings.HasSuffix(strings.ToLower(cleanPath), ".gz") {
+			return echo.NewHTTPError(http.StatusNotFound, "File not found")
+		}
+		file, stat, isGzipped, err := openStaticFile(fsys, cleanPath)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) {
+				return echo.NewHTTPError(http.StatusNotFound, "File not found")
+			}
+			return echo.NewHTTPError(http.StatusInternalServerError, "Error reading asset")
+		}
+		defer file.Close()
+
+		filename := path.Base(cleanPath)
+		if !isGzipped {
+			http.ServeContent(c.Response(), c.Request(), filename, stat.ModTime(), file.(io.ReadSeeker))
+			return nil
+		}
+
+		ensureVaryAcceptEncoding(c.Response().Header())
+		if ct := contentTypeForFilename(filename); ct != "" {
+			c.Response().Header().Set(echo.HeaderContentType, ct)
+		}
+		if acceptsGzip(c.Request()) {
+			c.Response().Header().Set(echo.HeaderContentEncoding, "gzip")
+			http.ServeContent(c.Response(), c.Request(), filename, stat.ModTime(), file.(io.ReadSeeker))
+			return nil
+		}
+
+		data, err := cache.get(cleanPath, file)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "Error decompressing asset")
+		}
+		http.ServeContent(c.Response(), c.Request(), filename, stat.ModTime(), bytes.NewReader(data))
+		return nil
+	}
 }
 
 func serveFavicon(frontendFS fs.FS, favicon string, modTime time.Time) echo.HandlerFunc {
@@ -122,6 +308,7 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 		"view.js":    viewJS,
 		"pdfview.js": pdfViewJS,
 	}
+	var cache decompressedAssetCache
 
 	return func(c *echo.Context) error {
 		filename := path.Base(c.Request().URL.Path)
@@ -152,28 +339,31 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 			return echo.NewHTTPError(http.StatusNotFound, "File not found")
 		}
 
-		file, err := fsys.Open(path.Join("embed", filename))
+		file, stat, isGzipped, err := openStaticFile(fsys, path.Join("embed", filename))
 		if err != nil {
-			return echo.NewHTTPError(http.StatusNotFound, "File not found")
+			if errors.Is(err, fs.ErrNotExist) {
+				return echo.NewHTTPError(http.StatusNotFound, "File not found")
+			}
+			return echo.NewHTTPError(http.StatusInternalServerError, "Error reading file stat")
 		}
 		defer file.Close()
 
-		stat, err := file.Stat()
-		if err != nil {
-			return echo.NewHTTPError(http.StatusInternalServerError, "Error reading file stat")
-		}
-
+		serveCompressed := isGzipped && acceptsGzip(c.Request())
 		etag := generateETag(modTime, stat.Size())
+		if serveCompressed {
+			etag += "-gz"
+		}
+		if isGzipped {
+			ensureVaryAcceptEncoding(c.Response().Header())
+		}
 		c.Response().Header().Set("ETag", `"`+etag+`"`)
 		c.Response().Header().Set("Last-Modified", lastModified)
 
 		if match := c.Request().Header.Get("If-None-Match"); match != "" {
-			if strings.Contains(match, etag) {
+			if etagMatches(match, etag) {
 				return c.NoContent(http.StatusNotModified)
 			}
-		}
-
-		if ifModifiedSince := c.Request().Header.Get("If-Modified-Since"); ifModifiedSince != "" {
+		} else if ifModifiedSince := c.Request().Header.Get("If-Modified-Since"); ifModifiedSince != "" {
 			if m, err := time.Parse(http.TimeFormat, ifModifiedSince); err == nil {
 				if modTime.Unix() <= m.Unix() {
 					return c.NoContent(http.StatusNotModified)
@@ -181,7 +371,25 @@ func serveEmbedJS(frontendFS fs.FS, modTime time.Time) echo.HandlerFunc {
 			}
 		}
 
-		http.ServeContent(c.Response(), c.Request(), filename, modTime, file.(io.ReadSeeker))
+		if !isGzipped {
+			http.ServeContent(c.Response(), c.Request(), filename, modTime, file.(io.ReadSeeker))
+			return nil
+		}
+
+		if ct := contentTypeForFilename(filename); ct != "" {
+			c.Response().Header().Set(echo.HeaderContentType, ct)
+		}
+		if serveCompressed {
+			c.Response().Header().Set(echo.HeaderContentEncoding, "gzip")
+			http.ServeContent(c.Response(), c.Request(), filename, modTime, file.(io.ReadSeeker))
+			return nil
+		}
+
+		data, err := cache.get(filename, file)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "Error decompressing file")
+		}
+		http.ServeContent(c.Response(), c.Request(), filename, modTime, bytes.NewReader(data))
 		return nil
 	}
 }

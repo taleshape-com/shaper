@@ -6,8 +6,11 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"shaper/server/util"
@@ -121,6 +124,8 @@ type CreateAPIKeyPayload struct {
 	Salt        string    `json:"salt"`
 	Permissions []string  `json:"permissions"`
 	CreatedBy   string    `json:"createdBy"`
+	PasswordRev string    `json:"passwordRev,omitempty"`
+	SessionID   string    `json:"sessionId,omitempty"`
 }
 
 func ListAPIKeys(app *App, ctx context.Context) (APIKeyListResult, error) {
@@ -199,6 +204,26 @@ func CreateAPIKey(app *App, ctx context.Context, name string, permissions []stri
 	mac.Write([]byte(key))
 	hash := hex.EncodeToString(mac.Sum(nil))
 
+	var passwordRev string
+	var sessionID string
+	if actor.Type == ActorUser {
+		if actor.PasswordRev != "" || actor.SessionID != "" {
+			// Bind directly to the caller's validated JWT credentials so an in-flight request
+			// from a concurrently revoked session cannot re-read a rotated password_hash.
+			passwordRev = actor.PasswordRev
+			sessionID = actor.SessionID
+		} else if app.Sqlite != nil {
+			var passwordHash sql.NullString
+			err := app.Sqlite.GetContext(ctx, &passwordHash, `SELECT password_hash FROM users WHERE id = $1 AND deleted_at IS NULL`, actor.ID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return "", "", fmt.Errorf("failed to verify user state: %w", err)
+			}
+			if passwordHash.Valid {
+				passwordRev = ComputePasswordRevision(passwordHash.String)
+			}
+		}
+	}
+
 	payload := CreateAPIKeyPayload{
 		ID:          id,
 		Timestamp:   time.Now(),
@@ -207,34 +232,132 @@ func CreateAPIKey(app *App, ctx context.Context, name string, permissions []stri
 		Salt:        salt,
 		Permissions: validatedPerms,
 		CreatedBy:   actor.String(),
+		PasswordRev: passwordRev,
+		SessionID:   sessionID,
 	}
 	err = app.SubmitState(ctx, "create_api_key", payload)
-	return id, key, err
+	if err != nil {
+		return "", "", err
+	}
+	if app.Sqlite != nil {
+		var exists bool
+		if checkErr := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = $1)`, id); checkErr != nil {
+			return "", "", fmt.Errorf("failed to verify api key creation: %w", checkErr)
+		}
+		if !exists {
+			return "", "", fmt.Errorf("api key could not be created because account credentials changed")
+		}
+	}
+	return id, key, nil
 }
 
 func HandleCreateAPIKey(app *App, data []byte) bool {
 	var payload CreateAPIKeyPayload
 	err := json.Unmarshal(data, &payload)
 	if err != nil {
-		app.Logger.Error("failed to unmarshal create api key payload", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to unmarshal create api key payload", slog.Any("error", err))
+		}
 		return false
 	}
 
 	perms, err := json.Marshal(payload.Permissions)
 	if err != nil {
-		app.Logger.Error("failed to marshal api key permissions", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to marshal api key permissions", slog.Any("error", err))
+		}
 		return false
 	}
 
+	tx, err := app.Sqlite.Begin()
+	if err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to begin transaction for api key creation", slog.Any("error", err))
+		}
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if strings.HasPrefix(payload.CreatedBy, string(ActorUser)+":") {
+		ownerID := strings.TrimPrefix(payload.CreatedBy, string(ActorUser)+":")
+		var passwordHash sql.NullString
+		var deletedAt sql.NullTime
+		err := tx.QueryRow(`SELECT password_hash, deleted_at FROM users WHERE id = $1`, ownerID).Scan(&passwordHash, &deletedAt)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				if app.Logger != nil {
+					app.Logger.Error("failed to check user in HandleCreateAPIKey", slog.Any("error", err))
+				}
+				return false
+			}
+			// No local user row: valid for SSO users (PasswordRev is empty); reject if bound to a local password revision.
+			if payload.PasswordRev != "" {
+				if app.Logger != nil {
+					app.Logger.Warn("ignoring create_api_key event for missing user", slog.String("user_id", ownerID))
+				}
+				return true
+			}
+		} else {
+			if deletedAt.Valid {
+				if app.Logger != nil {
+					app.Logger.Warn("ignoring create_api_key event for deleted user", slog.String("user_id", ownerID))
+				}
+				return true
+			}
+			if payload.PasswordRev != "" {
+				currentRev := ""
+				if passwordHash.Valid {
+					currentRev = ComputePasswordRevision(passwordHash.String)
+				}
+				if subtle.ConstantTimeCompare([]byte(currentRev), []byte(payload.PasswordRev)) != 1 {
+					if app.Logger != nil {
+						app.Logger.Warn("ignoring stale create_api_key event after password rotation", slog.String("user_id", ownerID))
+					}
+					return true
+				}
+			}
+			if payload.SessionID != "" {
+				var sessCreatedAt time.Time
+				sessErr := tx.QueryRow(`SELECT created_at FROM sessions WHERE id = $1 AND user_id = $2`, payload.SessionID, ownerID).Scan(&sessCreatedAt)
+				if sessErr != nil {
+					if errors.Is(sessErr, sql.ErrNoRows) {
+						if app.Logger != nil {
+							app.Logger.Warn("ignoring create_api_key event for revoked session", slog.String("user_id", ownerID))
+						}
+						return true
+					}
+					if app.Logger != nil {
+						app.Logger.Error("failed to verify session in HandleCreateAPIKey", slog.Any("error", sessErr))
+					}
+					return false
+				}
+				if app.SessionExp > 0 && payload.Timestamp.Sub(sessCreatedAt) > app.SessionExp {
+					if app.Logger != nil {
+						app.Logger.Warn("ignoring create_api_key event for expired session", slog.String("user_id", ownerID))
+					}
+					return true
+				}
+			}
+		}
+	}
+
 	// Insert into DB
-	_, err = app.Sqlite.Exec(
+	_, err = tx.Exec(
 		`INSERT INTO api_keys (
 			id, hash, salt, name, permissions, created_at, updated_at, created_by, updated_by
 		) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $7) ON CONFLICT DO NOTHING`,
 		payload.ID, payload.Hash, payload.Salt, payload.Name, string(perms), payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {
-		app.Logger.Error("failed to insert api key into DB", slog.Any("error", err))
+		if app.Logger != nil {
+			app.Logger.Error("failed to insert api key into DB", slog.Any("error", err))
+		}
+		return false
+	}
+	if err := tx.Commit(); err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("failed to commit api key creation", slog.Any("error", err))
+		}
 		return false
 	}
 	return true

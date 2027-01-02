@@ -47,7 +47,8 @@ func DeleteUser(app *core.App) echo.HandlerFunc {
 				}{Error: "Unauthorized"}, "  ")
 		}
 
-		err := core.DeleteUser(app, c.Request().Context(), c.Param("id"))
+		revokeAPIKeys := c.QueryParam("revokeApiKeys") != "false"
+		err := core.DeleteUser(app, c.Request().Context(), c.Param("id"), revokeAPIKeys)
 		if err != nil {
 			if errors.Is(err, core.ErrCannotDeleteLastUser) {
 				return c.JSONPretty(http.StatusConflict,
@@ -77,6 +78,7 @@ func DeleteUser(app *core.App) echo.HandlerFunc {
 type UpdatePasswordRequest struct {
 	CurrentPassword string `json:"currentPassword"`
 	NewPassword     string `json:"newPassword"`
+	RevokeAPIKeys   bool   `json:"revokeApiKeys"`
 }
 
 func UpdatePassword(app *core.App) echo.HandlerFunc {
@@ -124,7 +126,7 @@ func UpdatePassword(app *core.App) echo.HandlerFunc {
 
 		sessionID, _ := claims["sessionId"].(string)
 
-		err := core.UpdateUserPassword(app, c.Request().Context(), userID, req.CurrentPassword, req.NewPassword, sessionID)
+		err := core.UpdateUserPassword(app, c.Request().Context(), userID, req.CurrentPassword, req.NewPassword, sessionID, req.RevokeAPIKeys)
 		if err != nil {
 			c.Logger().Error("error updating password:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusBadRequest, struct {

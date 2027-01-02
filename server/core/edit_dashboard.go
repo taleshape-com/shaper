@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -131,6 +132,54 @@ type PublicDashboardInfo struct {
 	UpdatedAt time.Time `db:"updated_at"`
 }
 
+type DashboardShareInfo struct {
+	ID            string
+	Visibility    *string
+	ShareRevision string
+}
+
+// GetDashboardShareInfo fetches only visibility and share-revision metadata for a dashboard,
+// avoiding folder-path resolution and content reads on unauthenticated public routes.
+func GetDashboardShareInfo(app *App, ctx context.Context, id string) (DashboardShareInfo, error) {
+	if strings.HasPrefix(id, TMP_DASHBOARD_PREFIX) {
+		return DashboardShareInfo{}, ErrDashboardNotFound
+	}
+	var row struct {
+		ID             string     `db:"id"`
+		Visibility     *string    `db:"visibility"`
+		PasswordHash   *string    `db:"password_hash"`
+		ShareUpdatedAt *time.Time `db:"share_updated_at"`
+	}
+	err := app.Sqlite.GetContext(ctx, &row,
+		`SELECT id, visibility, password_hash, share_updated_at
+		FROM apps
+		WHERE id = $1 AND type = 'dashboard'`, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return DashboardShareInfo{}, ErrDashboardNotFound
+		}
+		return DashboardShareInfo{}, fmt.Errorf("failed to get dashboard share info: %w", err)
+	}
+	vis := row.Visibility
+	if vis == nil {
+		v := "private"
+		vis = &v
+	} else if app.NoPublicSharing && *vis == "public" {
+		vis = nil
+	} else if app.NoPasswordProtectedSharing && *vis == "password-protected" {
+		vis = nil
+	}
+	var shareRev string
+	if vis != nil {
+		shareRev = ComputeShareRevision(*vis, row.PasswordHash, row.ShareUpdatedAt)
+	}
+	return DashboardShareInfo{
+		ID:            row.ID,
+		Visibility:    vis,
+		ShareRevision: shareRev,
+	}, nil
+}
+
 // GetPublicDashboardInfo returns metadata for a dashboard only when its visibility is "public"
 // and public sharing is enabled. Private and password-protected dashboards return nil.
 func GetPublicDashboardInfo(app *App, ctx context.Context, id string) *PublicDashboardInfo {
@@ -174,6 +223,9 @@ func SaveDashboardName(app *App, ctx context.Context, id string, name string) er
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return fmt.Errorf("dashboard name cannot be empty")
+	}
+	if len(name) > MaxObjectNameLength {
+		return fmt.Errorf("dashboard name exceeds maximum length (%d characters)", MaxObjectNameLength)
 	}
 	// Get current dashboard to find its folder
 	var folderID *string
@@ -255,23 +307,49 @@ func SaveDashboardQuery(app *App, ctx context.Context, id string, content string
 		if app.NoCustomSQL {
 			return fmt.Errorf("custom SQL is disabled")
 		}
-		entry, err := app.KVGet(ctx, KVBucketTmpDashboards, id)
+		if !app.KVHasBucket(KVBucketTmpDashboards) {
+			return ErrDashboardNotFound
+		}
+		if !app.IsNATSMode() {
+			return putTmpDashboardDirect(app, ctx, actor, id, "", "", content, true)
+		}
+		tracker := app.getTmpDashboardTracker()
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		entry, err := app.TmpDashboardsKv.Get(ctx, id)
 		if err != nil {
-			if errors.Is(err, ErrKVKeyNotFound) {
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				tracker.deleteLocked(id)
 				return ErrDashboardNotFound
 			}
 			return fmt.Errorf("failed to get dashboard: %w", err)
 		}
 		var d TmpDashboard
-		if err := json.Unmarshal(entry.Value, &d); err != nil {
+		if err := json.Unmarshal(entry.Value(), &d); err != nil {
 			return fmt.Errorf("failed to unmarshal temporary dashboard: %w", err)
+		}
+		isRestrictedCaller := actor.Type == ActorAPIKey || actor.Type == ActorAPIToken || actor.IsScoped()
+		if isRestrictedCaller && d.CreatedBy != "" && d.CreatedBy != actor.String() {
+			return fmt.Errorf("%w: cannot modify temporary dashboard owned by another caller", ErrForbidden)
 		}
 		d.Content = content
 		j, err := json.Marshal(d)
 		if err != nil {
 			return err
 		}
-		return app.KVPut(ctx, KVBucketTmpDashboards, id, j)
+		ownerKey := d.CreatedBy
+		if ownerKey == "" {
+			ownerKey = actor.String()
+		}
+		if err := tracker.enforceQuotaAndEvictLocked(app, ctx, ownerKey, id, int64(len(j)), true); err != nil {
+			return err
+		}
+		_, err = app.TmpDashboardsKv.Put(ctx, id, j)
+		if err != nil {
+			return err
+		}
+		tracker.recordLocked(id, ownerKey, int64(len(j)))
+		return nil
 	}
 
 	var count int
@@ -295,10 +373,15 @@ func SaveDashboardQuery(app *App, ctx context.Context, id string, content string
 	return nil
 }
 
+const MinSharePasswordLength = 8
+
 func SaveDashboardPassword(app *App, ctx context.Context, id string, password string) error {
 	actor := ActorFromContext(ctx)
 	if actor == nil {
 		return fmt.Errorf("no actor in context")
+	}
+	if len(password) < MinSharePasswordLength {
+		return fmt.Errorf("password must be at least %d characters long", MinSharePasswordLength)
 	}
 	var count int
 	err := app.Sqlite.GetContext(ctx, &count, `SELECT COUNT(*) FROM apps WHERE id = $1 AND type = 'dashboard'`, id)
