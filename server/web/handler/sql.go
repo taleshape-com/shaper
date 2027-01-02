@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"shaper/server/core"
+	"shaper/server/metrics"
 	"shaper/server/util"
+	"shaper/server/web/webutil"
 	"strings"
 
 	"github.com/labstack/echo/v5"
@@ -32,6 +34,7 @@ func (t *writeTracker) Write(p []byte) (int, error) {
 func ExecuteSQL(app *core.App) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		if app.NoCustomSQL {
+			webutil.SetErrorReason(c, metrics.ReasonFeatureDisabled)
 			return c.JSONPretty(http.StatusForbidden,
 				struct {
 					Error string `json:"error"`
@@ -42,6 +45,7 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 			SQL string `json:"sql"`
 		}
 		if err := c.Bind(&request); err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonInvalidRequest)
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
 					Error string `json:"error"`
@@ -50,6 +54,7 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 
 		sql := strings.TrimSpace(request.SQL)
 		if sql == "" {
+			webutil.SetErrorReason(c, metrics.ReasonInvalidRequest)
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
 					Error string `json:"error"`
@@ -60,6 +65,7 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 		cleanSQL := util.StripSQLComments(sql)
 		queries, err := util.SplitSQLQueries(cleanSQL)
 		if err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonInvalidSQL)
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
 					Error string `json:"error"`
@@ -67,6 +73,7 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 		}
 
 		if len(queries) != 1 {
+			webutil.SetErrorReason(c, metrics.ReasonInvalidSQL)
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
 					Error string `json:"error"`
@@ -74,6 +81,7 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 		}
 
 		if err := core.ValidateDashboardStatement(app, queries[0]); err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonValidationError)
 			return c.JSONPretty(http.StatusBadRequest,
 				struct {
 					Error string `json:"error"`
@@ -96,8 +104,12 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 				statusCode := http.StatusBadRequest
 				if errors.Is(err, core.ErrQueryTimeout) {
 					statusCode = http.StatusRequestTimeout
+					webutil.SetErrorReason(c, metrics.ReasonQueryTimeout)
 				} else if errors.Is(err, core.ErrDownloadTooLarge) || errors.Is(err, core.ErrDownloadTooManyRows) {
 					statusCode = http.StatusRequestEntityTooLarge
+					webutil.SetErrorReason(c, metrics.ReasonResultTooLarge)
+				} else {
+					webutil.SetErrorReason(c, metrics.ReasonQueryError)
 				}
 				return c.JSONPretty(statusCode,
 					struct {
@@ -105,6 +117,7 @@ func ExecuteSQL(app *core.App) echo.HandlerFunc {
 					}{Error: err.Error()}, "  ")
 			}
 			// If already committed, we can't do much but log
+			webutil.SetErrorReason(c, metrics.ReasonStreamError)
 			c.Logger().Error("Error streaming SQL result:", slog.Any("error", err))
 			return err
 		}

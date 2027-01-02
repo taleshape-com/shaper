@@ -169,12 +169,19 @@ func TestWebMiddlewareStack(t *testing.T) {
 		assert.Contains(t, parsed, "loginRequired")
 	})
 
-	t.Run("echoprometheus middleware records HTTP metrics exposed at /metrics", func(t *testing.T) {
+	t.Run("httpMetrics middleware records HTTP metrics exposed at /metrics without default Go metrics", func(t *testing.T) {
 		// Ensure at least one request has been recorded
 		reqCfg := httptest.NewRequest(http.MethodGet, "/api/system/config", nil)
 		recCfg := httptest.NewRecorder()
 		e.ServeHTTP(recCfg, reqCfg)
 		require.Equal(t, http.StatusOK, recCfg.Code)
+
+		// Trigger an auth error so error reason metrics are exercised
+		reqBadKey := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		reqBadKey.Header.Set("Authorization", "Bearer invalid-key-value")
+		recBadKey := httptest.NewRecorder()
+		e.ServeHTTP(recBadKey, reqBadKey)
+		require.Equal(t, http.StatusUnauthorized, recBadKey.Code)
 
 		reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 		reqMetrics.Header.Set("Authorization", "Bearer "+app.APIToken)
@@ -183,8 +190,16 @@ func TestWebMiddlewareStack(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, recMetrics.Code)
 		metricsBody := recMetrics.Body.String()
-		assert.Contains(t, metricsBody, app.Name+"_requests_total")
-		assert.Contains(t, metricsBody, app.Name+"_request_duration_seconds")
+		assert.Contains(t, metricsBody, `shaper_http_requests_total{method="GET",route="/api/system/config",status="200"}`)
+		assert.Contains(t, metricsBody, `shaper_http_request_duration_seconds_count{method="GET",route="/api/system/config",status="200"}`)
+		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="GET",reason="panic",route="/test/panic",status="500"}`)
+		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="POST",reason="body_too_large",route="/test/echo-size",status="413"}`)
+		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="GET",reason="invalid_api_key",route="/metrics",status="401"}`)
+		assert.Contains(t, metricsBody, "shaper_build_info{")
+		assert.Contains(t, metricsBody, "shaper_start_time_seconds ")
+		assert.NotContains(t, metricsBody, "go_goroutines")
+		assert.NotContains(t, metricsBody, "go_memstats_")
+		assert.NotContains(t, metricsBody, "process_cpu_seconds_total")
 	})
 
 	t.Run("slogecho logs /api/ routes at info level and filters non-API routes until debug", func(t *testing.T) {

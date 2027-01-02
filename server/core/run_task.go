@@ -5,8 +5,10 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
+	"shaper/server/metrics"
 	"shaper/server/util"
 	"strings"
 	"time"
@@ -139,6 +141,7 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 		queryResult.Duration = duration
 
 		if err != nil {
+			metrics.RecordDBQuery(ctx, "task", "", time.Since(start), err)
 			errorMessage := err.Error()
 			queryResult.Error = &errorMessage
 			success = false
@@ -148,6 +151,7 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
+			metrics.RecordDBQuery(ctx, "task", "", time.Since(start), err)
 			errorMessage := err.Error()
 			queryResult.Error = &errorMessage
 			success = false
@@ -160,9 +164,11 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 			queryResult.ResultColumns = append(queryResult.ResultColumns, col.Name())
 		}
 
+		var scanErr error
 		for rows.Next() {
 			row, err := rows.SliceScan()
 			if err != nil {
+				scanErr = err
 				errorMessage := err.Error()
 				queryResult.Error = &errorMessage
 				success = false
@@ -184,10 +190,16 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 			queryResult.ResultRows = append(queryResult.ResultRows, row)
 		}
 		rows.Close()
-		if err := rows.Err(); err != nil {
-			errorMessage := err.Error()
+		rowsErr := rows.Err()
+		if rowsErr != nil {
+			errorMessage := rowsErr.Error()
 			queryResult.Error = &errorMessage
 			success = false
+		}
+		if scanErr != nil {
+			metrics.RecordDBQuery(ctx, "task", "", time.Since(start), scanErr)
+		} else {
+			metrics.RecordDBQuery(ctx, "task", "", time.Since(start), rowsErr)
 		}
 
 		// Check for early termination: single row, single column, boolean false
@@ -257,4 +269,39 @@ func RunTask(app *App, ctx context.Context, content string) (TaskResult, error) 
 	defer cleanup()
 
 	return executeTaskOnDB(app, ctx, db, content)
+}
+
+func classifyTaskErrorReason(res TaskResult, err error) string {
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return metrics.TaskReasonTimeout
+		}
+		if errors.Is(err, context.Canceled) {
+			return metrics.TaskReasonCanceled
+		}
+		return metrics.TaskReasonDBError
+	}
+	for i := len(res.Queries) - 1; i >= 0; i-- {
+		if res.Queries[i].Error != nil {
+			msg := *res.Queries[i].Error
+			lower := strings.ToLower(msg)
+			if strings.Contains(lower, "multiple schedule queries") {
+				return metrics.TaskReasonScheduleError
+			}
+			if strings.Contains(lower, "not allowed") || strings.Contains(lower, "disallowed") || strings.Contains(lower, "blocked") {
+				return metrics.TaskReasonValidationError
+			}
+			return metrics.TaskReasonSQLError
+		}
+	}
+	return metrics.TaskReasonUnknown
+}
+
+func recordTaskExecutionMetrics(ctx context.Context, taskID, taskName, runType string, start time.Time, res TaskResult, err error) {
+	success := err == nil && res.Success
+	var reason string
+	if !success {
+		reason = classifyTaskErrorReason(res, err)
+	}
+	metrics.RecordTaskRun(ctx, taskID, taskName, runType, time.Since(start), success, reason)
 }

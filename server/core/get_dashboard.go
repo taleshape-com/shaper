@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"shaper/server/metrics"
 	"shaper/server/util"
 	"sort"
 	"strconv"
@@ -2724,7 +2725,7 @@ func (app *App) runDashboardQuery(ctx context.Context, conn *sqlx.Conn, sqlStrin
 	return rows, colTypes, err
 }
 
-func (app *App) runDashboardQueryWithBudget(ctx context.Context, conn *sqlx.Conn, sqlString string, queryIndex int, dashboardID string, singleVars map[string]string, multiVars map[string][]string, remainingDashboardBytes int64) (Rows, []*sql.ColumnType, int64, error) {
+func (app *App) runDashboardQueryWithBudget(ctx context.Context, conn *sqlx.Conn, sqlString string, queryIndex int, dashboardID string, singleVars map[string]string, multiVars map[string][]string, remainingDashboardBytes int64) (retRows Rows, retColTypes []*sql.ColumnType, retBytes int64, retErr error) {
 	queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
 	defer cancel()
 
@@ -2740,6 +2741,10 @@ func (app *App) runDashboardQueryWithBudget(ctx context.Context, conn *sqlx.Conn
 			return nil, nil, 0, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
 		}
 	}
+	queryStart := time.Now()
+	defer func() {
+		metrics.RecordDBQuery(ctx, "dashboard", dashboardID, time.Since(queryStart), retErr)
+	}()
 	rows, err := conn.QueryxContext(queryCtx, sqlString+";")
 	if err != nil {
 		err = wrapQueryTimeoutErr(queryCtx, ctx, err)

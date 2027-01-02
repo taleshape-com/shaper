@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"shaper/server/core"
+	"shaper/server/metrics"
 	"shaper/server/web/webutil"
 	"strings"
 	"time"
@@ -76,6 +77,7 @@ func Login(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.Handl
 			}
 			allow, err := store.Allow(identifier)
 			if err != nil || !allow {
+				webutil.SetErrorReason(c, metrics.ReasonRateLimited)
 				c.Response().Header().Set("Retry-After", "60")
 				return c.JSONPretty(http.StatusTooManyRequests, struct {
 					Error string `json:"error"`
@@ -86,8 +88,10 @@ func Login(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.Handl
 		sessionToken, err := core.Login(app, c.Request().Context(), loginRequest.Email, loginRequest.Password)
 		if err != nil {
 			if errors.Is(err, core.ErrInvalidCredentials) {
+				webutil.SetErrorReason(c, metrics.ReasonInvalidCredentials)
 				return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid email or password"})
 			}
+			webutil.SetErrorReason(c, metrics.ReasonInternalError)
 			if app.Logger != nil {
 				app.Logger.Error("error during login", slog.Any("error", err))
 			} else {
@@ -95,6 +99,7 @@ func Login(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.Handl
 			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Internal server error"})
 		} else if sessionToken == "" {
+			webutil.SetErrorReason(c, metrics.ReasonInvalidCredentials)
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "Invalid email or password"})
 		}
 		return c.JSON(http.StatusOK, map[string]string{"token": sessionToken})

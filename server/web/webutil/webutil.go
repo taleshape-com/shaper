@@ -175,3 +175,25 @@ func GetRequestURL(r *http.Request) *url.URL {
 
 	return &fullURL
 }
+
+const errorReasonContextKey = "shaper_error_reason"
+
+// SetErrorReason attaches a bounded, low-cardinality error reason to the Echo context
+// so HTTP metrics can classify what went wrong.
+func SetErrorReason(c *echo.Context, reason string) {
+	if c == nil || reason == "" {
+		return
+	}
+	c.Set(errorReasonContextKey, reason)
+}
+
+// ErrorReason returns any error reason previously attached via SetErrorReason.
+func ErrorReason(c *echo.Context) string {
+	if c == nil {
+		return ""
+	}
+	if reason, ok := c.Get(errorReasonContextKey).(string); ok {
+		return reason
+	}
+	return ""
+}

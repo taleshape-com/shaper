@@ -3,40 +3,19 @@
 package snapshots
 
 import (
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
+	"context"
+	"shaper/server/metrics"
+	"time"
 )
 
-var (
-	metricSnapshotCounter = promauto.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "shaper_snapshot_total",
-			Help: "Total number of snapshots",
-		},
-		[]string{"status"},
-	)
+func recordSnapshotMetrics(ctx context.Context, success bool, totalDuration time.Duration) {
+	metrics.RecordSnapshot(ctx, success, totalDuration)
+}
 
-	metricSnapshotTotalDuration = promauto.NewHistogram(
-		prometheus.HistogramOpts{
-			Name:    "shaper_snapshot_duration_total_seconds",
-			Help:    "Duration of snapshots in seconds",
-			Buckets: []float64{1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600},
-		},
-	)
+func recordSQLiteSnapshotDuration(ctx context.Context, duration time.Duration) {
+	metrics.RecordSnapshotSQLiteDuration(ctx, duration)
+}
 
-	metricSqliteSnapshotDuration = promauto.NewHistogram(
-		prometheus.HistogramOpts{
-			Name:    "shaper_snapshot_sqlite_duration_seconds",
-			Help:    "Duration of SQLite snapshot in seconds",
-			Buckets: []float64{1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600},
-		},
-	)
-
-	metricDuckdbSnapshotDuration = promauto.NewHistogram(
-		prometheus.HistogramOpts{
-			Name:    "shaper_snapshot_duckdb_duration_seconds",
-			Help:    "Duration of DuckDB snapshot in seconds",
-			Buckets: []float64{1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600},
-		},
-	)
-)
+func recordDuckDBSnapshotDuration(ctx context.Context, duration time.Duration) {
+	metrics.RecordSnapshotDuckDBDuration(ctx, duration)
+}

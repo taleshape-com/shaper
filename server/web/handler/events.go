@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"shaper/server/core"
+	"shaper/server/metrics"
+	"shaper/server/web/webutil"
 
 	"github.com/labstack/echo/v5"
 )
@@ -28,6 +30,7 @@ func PostEvent(app *core.App) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		var rawJSON json.RawMessage
 		if err := c.Bind(&rawJSON); err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonInvalidRequest)
 			return c.JSON(http.StatusBadRequest, SingleEventResponse{
 				Status: "error",
 				Error:  "Invalid JSON payload",
@@ -40,6 +43,7 @@ func PostEvent(app *core.App) echo.HandlerFunc {
 			// Handle array of events
 			ids, err := core.PublishEvents(c.Request().Context(), app, c.Param("table_name"), arrayPayload)
 			if err != nil {
+				webutil.SetErrorReason(c, metrics.ReasonNATSError)
 				c.Logger().Error("Failed to ingest JSON array via HTTP", slog.Any("error", err))
 				return c.JSON(http.StatusPartialContent, MultiEventResponse{
 					Status:   "error",
@@ -56,6 +60,7 @@ func PostEvent(app *core.App) echo.HandlerFunc {
 		// Try as single object
 		var singlePayload map[string]any
 		if err := json.Unmarshal(rawJSON, &singlePayload); err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonInvalidRequest)
 			return c.JSON(http.StatusBadRequest, SingleEventResponse{
 				Status: "error",
 				Error:  "Invalid JSON payload: must be object or array of objects",
@@ -65,6 +70,7 @@ func PostEvent(app *core.App) echo.HandlerFunc {
 		// Handle single event
 		id, err := core.PublishEvent(c.Request().Context(), app, c.Param("table_name"), singlePayload)
 		if err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonNATSError)
 			c.Logger().Error("Failed to ingest JSON via HTTP", slog.Any("error", err))
 			return c.JSON(http.StatusBadRequest, SingleEventResponse{
 				Status: "error",

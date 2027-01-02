@@ -174,12 +174,10 @@ func (s *Service) handleSnapshot(msg jetstream.Msg) {
 	s.config.Logger.Info("Processing snapshot")
 	success := s.performSnapshot()
 	duration := time.Since(startTime)
-	metricSnapshotTotalDuration.Observe(duration.Seconds())
+	recordSnapshotMetrics(context.Background(), success, duration)
 	if success {
-		metricSnapshotCounter.WithLabelValues("success").Inc()
 		s.config.Logger.Info("Snapshot completed successfully", slog.Duration("duration", duration))
 	} else {
-		metricSnapshotCounter.WithLabelValues("failed").Inc()
 		s.config.Logger.Error("Snapshot failed", slog.Duration("duration", duration))
 	}
 }
@@ -220,7 +218,7 @@ func (s *Service) snapshotSQLite(ctx context.Context, timestamp string) bool {
 		return false
 	}
 	duration := time.Since(startTime)
-	metricSqliteSnapshotDuration.Observe(duration.Seconds())
+	recordSQLiteSnapshotDuration(ctx, duration)
 	s.config.Logger.Info("SQLite snapshot completed", slog.Duration("duration", duration), slog.String("s3_key", s3Key))
 	return true
 }
@@ -240,7 +238,7 @@ func (s *Service) snapshotDuckDB(ctx context.Context, timestamp string) bool {
 	}
 
 	duration := time.Since(startTime)
-	metricDuckdbSnapshotDuration.Observe(duration.Seconds())
+	recordDuckDBSnapshotDuration(ctx, duration)
 	s.config.Logger.Info("DuckDB snapshot completed", slog.Duration("duration", duration), slog.String("s3_path", s3Path))
 
 	return true

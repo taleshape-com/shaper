@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	echoprometheus "github.com/labstack/echo-prometheus"
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
 	slogecho "github.com/samber/slog-echo/v2"
@@ -72,8 +71,8 @@ func newEchoWithCleanup(
 	e.IPExtractor = echo.ExtractIPFromXFFHeader()
 
 	// Middlewares
-	// Order: slogecho -> echoprometheus -> Recover -> BodyLimit -> Gzip -> Secure -> CORS
-	// Keeping slogecho and echoprometheus outside Recover and Gzip ensures recovered panics
+	// Order: slogecho -> httpMetrics -> Recover -> BodyLimit -> Gzip -> Secure -> CORS
+	// Keeping slogecho and httpMetrics outside Recover and Gzip ensures recovered panics
 	// are logged and counted as 500s, and Gzip finalizes status/bytes before metrics record them.
 	e.Use(slogecho.NewWithFilters(
 		webLogger,
@@ -91,14 +90,8 @@ func newEchoWithCleanup(
 			return logger.Enabled(ctx.Request().Context(), slog.LevelDebug)
 		}),
 	))
-	// Prometheus metrics (bound label cardinality on 404 paths and Host header)
-	e.Use(echoprometheus.NewMiddlewareWithConfig(echoprometheus.MiddlewareConfig{
-		Subsystem:                 app.Name,
-		DoNotUseRequestPathFor404: true,
-		LabelFuncs: map[string]echoprometheus.LabelValueFunc{
-			"host": func(*echo.Context, error) string { return "" },
-		},
-	}))
+	// Unified OpenTelemetry + Prometheus HTTP metrics (bounded route & error reason cardinality)
+	e.Use(httpMetricsMiddleware())
 	e.Use(middleware.RecoverWithConfig(middleware.RecoverConfig{
 		StackSize: 1 << 10, // 1 KB
 	}))

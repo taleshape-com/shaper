@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"shaper/server/core"
+	"shaper/server/metrics"
 	"shaper/server/web/handler"
 	"shaper/server/web/webutil"
 	"strconv"
@@ -17,7 +18,6 @@ import (
 
 	jwt "github.com/golang-jwt/jwt/v5"
 	echojwt "github.com/labstack/echo-jwt/v5"
-	echoprometheus "github.com/labstack/echo-prometheus"
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
 	"golang.org/x/time/rate"
@@ -73,6 +73,7 @@ func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 
 			actor := core.ValidateJWTClaims(app, c.Request().Context(), claims)
 			if actor == nil {
+				webutil.SetErrorReason(c, metrics.ReasonInvalidToken)
 				return c.JSONPretty(http.StatusUnauthorized, struct {
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
@@ -83,6 +84,7 @@ func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 			// Reject any dashboard-scoped JWTs on routes other than the allowed dashboard routes.
 			if _, hasDashboardID := claims["dashboardId"]; hasDashboardID {
 				if !isAllowedDashboardRoute(c) {
+					webutil.SetErrorReason(c, metrics.ReasonPermissionDenied)
 					return c.JSONPretty(http.StatusUnauthorized, struct {
 						Error string `json:"error"`
 					}{Error: "Unauthorized"}, "  ")
@@ -91,6 +93,7 @@ func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 
 			if actor.Type == core.ActorPublic {
 				if !isAllowedDashboardRoute(c) {
+					webutil.SetErrorReason(c, metrics.ReasonPermissionDenied)
 					return c.JSONPretty(http.StatusUnauthorized, struct {
 						Error string `json:"error"`
 					}{Error: "Unauthorized"}, "  ")
@@ -159,6 +162,7 @@ func RejectScopedTokens() echo.MiddlewareFunc {
 		return func(c *echo.Context) error {
 			actor := core.ActorFromContext(c.Request().Context())
 			if actor != nil && actor.IsScoped() {
+				webutil.SetErrorReason(c, metrics.ReasonPermissionDenied)
 				return c.JSONPretty(http.StatusForbidden, struct {
 					Error string `json:"error"`
 				}{Error: "Missing required permission"}, "  ")
@@ -180,6 +184,7 @@ func RequirePermission(app *core.App, permissions ...string) echo.MiddlewareFunc
 					return next(c)
 				}
 			}
+			webutil.SetErrorReason(c, metrics.ReasonPermissionDenied)
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Missing required permission"}, "  ")
@@ -210,6 +215,7 @@ func createRateLimiterWithRetryAfter(r rate.Limit, burst int, expiresIn time.Dur
 			}{Error: "Failed to determine client IP"}, "  ")
 		},
 		DenyHandler: func(c *echo.Context, identifier string, err error) error {
+			webutil.SetErrorReason(c, metrics.ReasonRateLimited)
 			c.Response().Header().Set("Retry-After", retryAfter)
 			return c.JSONPretty(http.StatusTooManyRequests, struct {
 				Error string `json:"error"`
@@ -424,6 +430,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		KeyLookup: "header:" + echo.HeaderAuthorization + ":Bearer ",
 		Validator: func(c *echo.Context, key string, _ middleware.ExtractorSource) (bool, error) {
 			if len(c.Request().Header.Values(echo.HeaderAuthorization)) > 1 {
+				webutil.SetErrorReason(c, metrics.ReasonInvalidAPIKey)
 				return false, nil
 			}
 			if core.ValidateAPIToken(app, key) {
@@ -431,14 +438,18 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 				return true, nil
 			}
 			if app.NoAPIKeys {
+				webutil.SetErrorReason(c, metrics.ReasonInvalidAPIKey)
 				return false, nil
 			}
 			ok, err := core.ValidateAPIKey(app.Sqlite, c.Request().Context(), key)
 			if err != nil {
+				webutil.SetErrorReason(c, metrics.ReasonDBError)
 				return false, err
 			}
 			if ok {
 				c.Set(keyAuthContextKey, key)
+			} else {
+				webutil.SetErrorReason(c, metrics.ReasonInvalidAPIKey)
 			}
 			return ok, nil
 		},
@@ -457,7 +468,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 		return c.NoContent(http.StatusOK)
 	})
 	if hasAPIKeyAuth {
-		e.GET("/metrics", echoprometheus.NewHandler(), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionReadMetrics))
+		e.GET("/metrics", metricsHandler(), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor, RequirePermission(app, core.PermissionReadMetrics))
 	}
 
 	inviteLimiter := InviteRateLimiter()

@@ -31,6 +31,8 @@ type BroadCastPayload struct {
 }
 
 type InitTask struct {
+	ID      string  `db:"id"`
+	Name    string  `db:"name"`
 	Content string  `db:"content"`
 	Path    *string `db:"path"`
 }
@@ -46,6 +48,8 @@ func GetInitTasks(app *App, ctx context.Context) ([]InitTask, error) {
 			JOIN folder_paths fp ON f.parent_folder_id = fp.id
 		)
 		SELECT
+			a.id,
+			a.name,
 			a.content,
 			fp.full_path as path
 		FROM task_runs t
@@ -442,7 +446,11 @@ func scheduleAndTrackNextTaskRun(app *App, ctx context.Context, taskID string, c
 		}
 
 		go func() {
+			var taskName string
+			_ = app.Sqlite.GetContext(ctx, &taskName, `SELECT name FROM apps WHERE id = $1 AND type = 'task'`, taskID)
+			runStart := time.Now()
 			runResult, err := RunTask(app, ctx, content)
+			recordTaskExecutionMetrics(ctx, taskID, taskName, "init", runStart, runResult, err)
 			if err != nil {
 				app.Logger.WithGroup("tasks").Error("Error running init task", slog.String("task", taskID), slog.Any("error", err))
 			}
@@ -541,7 +549,9 @@ func (app *App) HandleTask(msg jetstream.Msg) {
 		}
 		return
 	}
+	runStart := time.Now()
 	runResult, err := RunTask(app, ctx, task.Content)
+	recordTaskExecutionMetrics(ctx, task.ID, task.Name, "single", runStart, runResult, err)
 	if err != nil {
 		app.Logger.WithGroup("tasks").Error("Error running task", slog.String("task", taskID), slog.Any("error", err))
 	}
@@ -583,7 +593,9 @@ func runAll(app *App, taskID string, runTime time.Time) {
 		app.Logger.WithGroup("tasks").Error("Error getting task", slog.String("task", taskID), slog.Any("error", err))
 		return
 	}
+	runStart := time.Now()
 	runResult, err := RunTask(app, ctx, task.Content)
+	recordTaskExecutionMetrics(ctx, task.ID, task.Name, "all", runStart, runResult, err)
 	if err != nil {
 		app.Logger.WithGroup("tasks").Error("Error running task", slog.String("task", taskID), slog.Any("error", err))
 	}
@@ -708,7 +720,9 @@ func scheduleExistingTasks(app *App, ctx context.Context) error {
 	for _, r := range tasks {
 		if r.NextRunType == "init" {
 			app.Logger.WithGroup("tasks").Info("Running init task", slog.String("task", r.TaskID), slog.String("path", r.FolderPath+"/"+r.TaskName))
+			runStart := time.Now()
 			runResult, err := RunTask(app, ctx, r.Content)
+			recordTaskExecutionMetrics(ctx, r.TaskID, r.TaskName, "init", runStart, runResult, err)
 			if err != nil {
 				app.Logger.WithGroup("tasks").Error("Error running init task", slog.String("task", r.TaskID), slog.Any("error", err))
 			}
@@ -786,7 +800,10 @@ func ManualTaskRun(app *App, ctx context.Context, content string) (TaskResult, e
 	} else if scheduleType == "all" || scheduleType == "init" {
 		broadcastManualTask(app, content)
 	}
-	return RunTask(app, ctx, content)
+	runStart := time.Now()
+	res, err := RunTask(app, ctx, content)
+	recordTaskExecutionMetrics(ctx, "manual", "manual", "manual", runStart, res, err)
+	return res, err
 }
 
 func broadcastManualTask(app *App, content string) {
@@ -821,7 +838,9 @@ func (app *App) HandleTaskBroadcast(msg *nats.Msg) {
 	}
 	app.Logger.WithGroup("tasks").Debug("Running broadcasted task", slog.String("origin", payload.NodeID))
 	ctx := ContextWithActor(context.Background(), &Actor{Type: ActorTask})
-	_, err = RunTask(app, ctx, payload.Content)
+	runStart := time.Now()
+	res, err := RunTask(app, ctx, payload.Content)
+	recordTaskExecutionMetrics(ctx, "manual", "manual", "manual", runStart, res, err)
 	if err != nil {
 		app.Logger.WithGroup("tasks").Error("Error running broadcasted task", slog.Any("error", err))
 		return

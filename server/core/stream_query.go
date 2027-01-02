@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/url"
 	"regexp"
+	"shaper/server/metrics"
 	"shaper/server/util"
 	"strings"
 	"time"
@@ -108,7 +109,7 @@ func prepareDownloadQuery(
 		pendingDownloadType := ""
 		var discExec *sqlExecRunner
 		discHooks := sqlExecHooks{
-			runQuery: func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
+			runQuery: func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (retRows Rows, retCols []*sql.ColumnType, retErr error) {
 				varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
 				if varPrefix != "" {
 					if _, err := discConn.ExecContext(ctx, varPrefix); err != nil {
@@ -120,6 +121,10 @@ func prepareDownloadQuery(
 						return nil, nil, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
 					}
 				}
+				qStart := time.Now()
+				defer func() {
+					metrics.RecordDBQuery(ctx, "download", dashboardID, time.Since(qStart), retErr)
+				}()
 				rows, err := discConn.QueryxContext(ctx, sqlString+";")
 				if varCleanup != "" {
 					cCtx, cCancel := cleanupContext(ctx)
@@ -308,7 +313,10 @@ func StreamQueryCSV(
 		}
 	}()
 
-	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+query+";", writer)
+	qStart := time.Now()
+	err = StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+query+";", writer)
+	metrics.RecordDBQuery(ctx, "download", dashboardId, time.Since(qStart), err)
+	return err
 }
 
 // StreamSQLToCSV executes a single SQL query and streams the result as CSV.
@@ -339,7 +347,10 @@ func StreamSQLToCSV(
 	defer conn.Close()
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
-	return StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+sqlQuery, writer)
+	qStart := time.Now()
+	err = StreamSQLToCSVWithConn(conn, withCSVStreamLimits(dlCtx, ctx, app.downloadMaxRows(), app.downloadMaxBytes()), varPrefix+sqlQuery, writer)
+	metrics.RecordDBQuery(ctx, "sql", "", time.Since(qStart), err)
+	return err
 }
 
 // Stream the result of a dashboard query as JSON file to client.
@@ -382,7 +393,10 @@ func StreamQueryJSON(
 		}
 	}()
 
-	return streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+query+";", writer, app.downloadMaxRows(), app.downloadMaxBytes())
+	qStart := time.Now()
+	err = streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+query+";", writer, app.downloadMaxRows(), app.downloadMaxBytes())
+	metrics.RecordDBQuery(ctx, "download", dashboardId, time.Since(qStart), err)
+	return err
 }
 
 // StreamSQLToJSON executes a single SQL query and streams the result as JSON.
@@ -413,7 +427,10 @@ func StreamSQLToJSON(
 	defer conn.Close()
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
-	return streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+sqlQuery, writer, app.downloadMaxRows(), app.downloadMaxBytes())
+	qStart := time.Now()
+	err = streamSQLToJSONWithConn(conn, dlCtx, ctx, varPrefix+sqlQuery, writer, app.downloadMaxRows(), app.downloadMaxBytes())
+	metrics.RecordDBQuery(ctx, "sql", "", time.Since(qStart), err)
+	return err
 }
 
 // StreamSQLToJSONWithConn executes a single SQL query using an existing connection and streams the result as JSON.
@@ -671,7 +688,7 @@ func StreamQueryXLSX(
 	queryID int,
 	variables map[string]any,
 	writer io.Writer,
-) error {
+) (retErr error) {
 	// Get dashboard content
 	dashboard, err := GetDashboardInfo(app, ctx, dashboardId)
 	if err != nil {
@@ -738,6 +755,11 @@ func StreamQueryXLSX(
 			},
 		}),
 	}
+
+	qStart := time.Now()
+	defer func() {
+		metrics.RecordDBQuery(ctx, "download", dashboardId, time.Since(qStart), retErr)
+	}()
 
 	rows, err := conn.QueryContext(dlCtx, varPrefix+query+";")
 	if err != nil {

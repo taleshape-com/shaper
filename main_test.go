@@ -359,4 +359,46 @@ func TestAPITokenFlagValidation(t *testing.T) {
 	})
 }
 
+func TestOTelMetricsFlags(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("otel metrics flags are registered on root command", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		for _, name := range []string{
+			"otel-metrics-endpoint",
+			"otel-metrics-protocol",
+			"otel-metrics-headers",
+			"otel-metrics-interval",
+			"otel-metrics-insecure",
+		} {
+			if _, ok := rootCmd.Flags.GetFlag(name); !ok {
+				t.Fatalf("expected --%s flag to be registered on root command", name)
+			}
+		}
+	})
+
+	t.Run("rejects invalid otel-metrics-protocol", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{"--otel-metrics-protocol", "invalid"})
+		if err == nil || !strings.Contains(err.Error(), "otel-metrics-protocol") {
+			t.Fatalf("expected invalid protocol error, got %v", err)
+		}
+	})
+
+	t.Run("rejects malformed otel-metrics-headers", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{"--otel-metrics-headers", "no-equals-sign"})
+		if err == nil || !strings.Contains(err.Error(), "otel-metrics-headers") {
+			t.Fatalf("expected invalid headers error, got %v", err)
+		}
+	})
+
+	t.Run("rejects negative otel-metrics-interval", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{"--otel-metrics-interval", "-5s"})
+		if err == nil || !strings.Contains(err.Error(), "otel-metrics-interval") {
+			t.Fatalf("expected negative interval error, got %v", err)
+		}
+	})
+}
 

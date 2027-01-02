@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"shaper/server/core"
+	"shaper/server/metrics"
 	"shaper/server/pdf"
 	"shaper/server/web/webutil"
 	"strconv"
@@ -95,11 +96,13 @@ func CreateDashboard(app *core.App) echo.HandlerFunc {
 
 		// Allow creating temporary dashboards even if editing is disabled (unless custom SQL is disabled).
 		if request.Temporary && app.NoCustomSQL {
+			webutil.SetErrorReason(c, metrics.ReasonFeatureDisabled)
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Custom SQL is disabled"}, "  ")
 		}
 		if (app.NoEdit || app.NoCustomSQL) && !request.Temporary {
+			webutil.SetErrorReason(c, metrics.ReasonFeatureDisabled)
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
@@ -408,17 +411,20 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 		result, err := core.GetDashboard(app, c.Request().Context(), idParam, c.QueryParams(), variables)
 		if err != nil {
 			if errors.Is(err, core.ErrDashboardNotFound) {
+				webutil.SetErrorReason(c, metrics.ReasonNotFound)
 				return c.JSONPretty(http.StatusNotFound, struct {
 					Error string `json:"error"`
 				}{Error: err.Error()}, "  ")
 			}
 			if errors.Is(err, core.ErrQueryTimeout) {
+				webutil.SetErrorReason(c, metrics.ReasonQueryTimeout)
 				c.Logger().Error("dashboard query timed out:", slog.Any("error", err))
 				return c.JSONPretty(http.StatusRequestTimeout, struct {
 					Error string `json:"error"`
 				}{Error: core.ErrQueryTimeout.Error()}, "  ")
 			}
 			if errors.Is(err, core.ErrQueryResultTooLarge) {
+				webutil.SetErrorReason(c, metrics.ReasonResultTooLarge)
 				c.Logger().Error("dashboard query result too large:", slog.Any("error", err))
 				errMsg := err.Error()
 				if hasId && !strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
@@ -428,6 +434,7 @@ func GetDashboard(app *core.App) echo.HandlerFunc {
 					Error string `json:"error"`
 				}{Error: errMsg}, "  ")
 			}
+			webutil.SetErrorReason(c, metrics.ReasonQueryError)
 			c.Logger().Error("error getting dashboard:", slog.Any("error", err))
 			// If the JWT is restricted to a dashboardId, we don't return the actual error to the client.
 			// But if the JWT is generic, we return it.
@@ -643,6 +650,7 @@ func RequestDashboardDownload(app *core.App, internalUrl string, pdfDateFormat s
 		}
 		_, err = app.DownloadsKv.Put(c.Request().Context(), token, j)
 		if err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonNATSError)
 			c.Logger().Error("failed to put download intent into KV:", slog.Any("error", err))
 			errMsg := "Internal server error"
 			if strings.HasPrefix(idParam, core.TMP_DASHBOARD_PREFIX) {
@@ -804,6 +812,7 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 		}
 		_, err = app.DownloadsKv.Put(c.Request().Context(), token, j)
 		if err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonNATSError)
 			c.Logger().Error("failed to put download intent into KV:", slog.Any("error", err))
 			return c.JSONPretty(http.StatusInternalServerError, struct {
 				Error string `json:"error"`
@@ -963,6 +972,7 @@ func streamFile(app *core.App, c *echo.Context, internalUrl string, pdfDateForma
 	if streamErr != nil {
 		resp, unwrapErr := echo.UnwrapResponse(c.Response())
 		if tracker.written || (unwrapErr == nil && resp.Committed) {
+			webutil.SetErrorReason(c, metrics.ReasonStreamError)
 			// If we've already started streaming, log the error since we can't modify the response
 			c.Logger().Error("streaming error after response started:", slog.Any("error", streamErr))
 			return streamErr
@@ -976,8 +986,10 @@ func streamFile(app *core.App, c *echo.Context, internalUrl string, pdfDateForma
 		if errors.Is(streamErr, core.ErrQueryTimeout) {
 			statusCode = http.StatusRequestTimeout
 			errMsg = core.ErrQueryTimeout.Error()
+			webutil.SetErrorReason(c, metrics.ReasonQueryTimeout)
 		} else if errors.Is(streamErr, core.ErrDownloadTooLarge) || errors.Is(streamErr, core.ErrDownloadTooManyRows) || errors.Is(streamErr, core.ErrQueryResultTooLarge) {
 			statusCode = http.StatusRequestEntityTooLarge
+			webutil.SetErrorReason(c, metrics.ReasonResultTooLarge)
 			if hasId && !strings.HasPrefix(intent.DashboardID, core.TMP_DASHBOARD_PREFIX) {
 				switch {
 				case errors.Is(streamErr, core.ErrDownloadTooManyRows):
@@ -988,8 +1000,15 @@ func streamFile(app *core.App, c *echo.Context, internalUrl string, pdfDateForma
 					errMsg = core.ErrQueryResultTooLarge.Error()
 				}
 			}
-		} else if hasId && !strings.HasPrefix(intent.DashboardID, core.TMP_DASHBOARD_PREFIX) {
-			errMsg = "error downloading file"
+		} else {
+			if fileType == "pdf" || fileType == "png" {
+				webutil.SetErrorReason(c, metrics.ReasonPDFError)
+			} else {
+				webutil.SetErrorReason(c, metrics.ReasonDownloadError)
+			}
+			if hasId && !strings.HasPrefix(intent.DashboardID, core.TMP_DASHBOARD_PREFIX) {
+				errMsg = "error downloading file"
+			}
 		}
 		// TODO: since these downloads are handled by the browser, the user won't see the JSON. The browser doesn't even load the body for error responses here. need some better experience for errors for downloads. maybe we have to go back to doing downloads via JS?
 		return c.JSONPretty(

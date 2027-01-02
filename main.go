@@ -160,6 +160,11 @@ type Config struct {
 	PgSessionVarsPrefix         string
 	AllowedSQLFunctions         string
 	Deploy                      string
+	OTLPMetricsEndpoint         string
+	OTLPMetricsProtocol         string
+	OTLPMetricsHeaders          string
+	OTLPMetricsInterval         time.Duration
+	OTLPMetricsInsecure         bool
 }
 
 func main() {
@@ -502,6 +507,11 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	taskBroadcastSubject := flags.StringLong("task-broadcast-subject", "shaper.task-broadcast", "subject to broadcast tasks to run on all nodes in a cluster when running manual task")
 	snapshotSubjectPrefix := flags.StringLong("snapshots-subject-prefix", "shaper.snapshots.", "prefix for snapshots NATS subjects")
 	deployDir := flags.StringLong("deploy", "", "Directory path containing dashboards and tasks to deploy on startup")
+	otelMetricsEndpoint := flags.StringLong("otel-metrics-endpoint", "", "OpenTelemetry OTLP endpoint URL to push metrics to (e.g. http://localhost:4318). Also honors OTEL_EXPORTER_OTLP_METRICS_ENDPOINT and OTEL_EXPORTER_OTLP_ENDPOINT")
+	otelMetricsProtocol := flags.StringLong("otel-metrics-protocol", "", "OpenTelemetry OTLP protocol for metrics: 'http/protobuf' (default) or 'grpc'. Also honors OTEL_EXPORTER_OTLP_METRICS_PROTOCOL and OTEL_EXPORTER_OTLP_PROTOCOL")
+	otelMetricsHeaders := flags.StringLong("otel-metrics-headers", "", "Comma-separated key=value headers for OTLP metrics export (e.g. 'Authorization=Bearer token'). Also honors OTEL_EXPORTER_OTLP_METRICS_HEADERS and OTEL_EXPORTER_OTLP_HEADERS")
+	otelMetricsInterval := flags.DurationLong("otel-metrics-interval", 0, "Interval for pushing OTLP metrics (default: 60s, or OTEL_METRIC_EXPORT_INTERVAL)")
+	otelMetricsInsecure := flags.BoolLong("otel-metrics-insecure", "Allow insecure (plaintext) connection to OTLP metrics endpoint")
 	_ = flags.StringLong("config-file", "", "path to config file")
 
 	// Collect subcommands so we can include them in help output
@@ -607,6 +617,22 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 		}
 		if *downloadMaxBytes <= 0 {
 			return fmt.Errorf("--download-max-bytes must be greater than 0")
+		}
+		if *otelMetricsInterval < 0 {
+			return fmt.Errorf("--otel-metrics-interval must not be negative")
+		}
+		if *otelMetricsProtocol != "" {
+			switch strings.ToLower(strings.TrimSpace(*otelMetricsProtocol)) {
+			case "http/protobuf", "http", "grpc":
+				// valid
+			default:
+				return fmt.Errorf("invalid --otel-metrics-protocol %q: must be 'http/protobuf' or 'grpc'", *otelMetricsProtocol)
+			}
+		}
+		if *otelMetricsHeaders != "" {
+			if _, err := metrics.ParseOTLPHeaders(*otelMetricsHeaders); err != nil {
+				return fmt.Errorf("invalid --otel-metrics-headers: %w", err)
+			}
 		}
 
 		tlsCacheDir := *tlsCache
@@ -740,6 +766,11 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			PgSessionVarsPrefix:         *pgSessionVarsPrefix,
 			AllowedSQLFunctions:         *allowedSQLFunctions,
 			Deploy:                      *deployDir,
+			OTLPMetricsEndpoint:         *otelMetricsEndpoint,
+			OTLPMetricsProtocol:         *otelMetricsProtocol,
+			OTLPMetricsHeaders:          *otelMetricsHeaders,
+			OTLPMetricsInterval:         *otelMetricsInterval,
+			OTLPMetricsInsecure:         *otelMetricsInsecure,
 		}
 		signals.HandleInterrupt(Run(config))
 		return nil
@@ -1252,6 +1283,23 @@ func Run(cfg Config) func(context.Context) {
 	nodeID := getOrGenerateNodeID(cfg.DataDir, cfg.NodeIDFile, "node-id.txt")
 	ingestConsumerName := getOrGenerateConsumerName(cfg.DataDir, cfg.IngestConsumerNameFile, "ingest-consumer-name.txt", "shaper-ingest-consumer-", nodeID)
 
+	metricsProvider, err := metrics.Init(ctx, metrics.Config{
+		ServiceName:  APP_NAME,
+		Version:      Version,
+		NodeID:       nodeID,
+		DataDir:      cfg.DataDir,
+		Logger:       logger,
+		OTLPEndpoint: cfg.OTLPMetricsEndpoint,
+		OTLPProtocol: cfg.OTLPMetricsProtocol,
+		OTLPHeaders:  cfg.OTLPMetricsHeaders,
+		OTLPInterval: cfg.OTLPMetricsInterval,
+		OTLPInsecure: cfg.OTLPMetricsInsecure,
+	})
+	if err != nil {
+		logger.Error("Failed to initialize metrics", slog.Any("error", err))
+		os.Exit(1)
+	}
+
 	app, err := core.New(
 		APP_NAME,
 		nodeID,
@@ -1398,8 +1446,6 @@ func Run(cfg Config) func(context.Context) {
 		_ = cssStore.Reload()
 	})
 
-	metrics.Init(cfg.DataDir)
-
 	return func(ctx context.Context) {
 		logger.Info("Initiating shutdown...")
 		stopHUP()
@@ -1419,6 +1465,10 @@ func Run(cfg Config) func(context.Context) {
 		}
 		if err := sqliteDbx.Close(); err != nil {
 			logger.ErrorContext(ctx, "Error closing SQLite connection", slog.Any("error", err))
+		}
+		logger.Info("Flushing metrics...")
+		if err := metricsProvider.Shutdown(ctx); err != nil {
+			logger.ErrorContext(ctx, "Error shutting down metrics", slog.Any("error", err))
 		}
 	}
 }

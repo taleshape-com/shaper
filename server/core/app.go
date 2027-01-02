@@ -507,7 +507,9 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 					continue
 				}
 			}
+			runStart := time.Now()
 			res, err := executeTaskOnDB(app, ctx, dbx, task.Content)
+			recordTaskExecutionMetrics(ctx, task.ID, task.Name, "memory_init", runStart, res, err)
 			if err != nil {
 				app.Logger.WithGroup("tasks").Error("Error running init task on memory db", slog.Any("error", err))
 			} else if !res.Success {
