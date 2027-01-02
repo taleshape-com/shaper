@@ -310,11 +310,13 @@ func SaveDashboardQuery(app *App, ctx context.Context, id string, content string
 		if app.TmpDashboardsKv == nil {
 			return ErrDashboardNotFound
 		}
-		unlock := app.lockTmpDashboard()
-		defer unlock()
+		tracker := app.getTmpDashboardTracker()
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
 		entry, err := app.TmpDashboardsKv.Get(ctx, id)
 		if err != nil {
 			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				tracker.deleteLocked(id)
 				return ErrDashboardNotFound
 			}
 			return fmt.Errorf("failed to get dashboard: %w", err)
@@ -336,11 +338,15 @@ func SaveDashboardQuery(app *App, ctx context.Context, id string, content string
 		if ownerKey == "" {
 			ownerKey = actor.String()
 		}
-		if err := checkTmpDashboardQuota(app, ctx, ownerKey, id, int64(len(j)), true); err != nil {
+		if err := tracker.enforceQuotaAndEvictLocked(app, ctx, ownerKey, id, int64(len(j)), true); err != nil {
 			return err
 		}
 		_, err = app.TmpDashboardsKv.Put(ctx, id, j)
-		return err
+		if err != nil {
+			return err
+		}
+		tracker.recordLocked(id, ownerKey, int64(len(j)))
+		return nil
 	}
 
 	var count int

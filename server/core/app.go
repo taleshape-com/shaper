@@ -108,18 +108,16 @@ type App struct {
 	ThumbnailCacheDir          string
 	ThumbnailTTL               time.Duration
 	thumbnailInvalidator       *thumbnailInvalidator
-	tmpDashboardMu             *sync.Mutex
+	tmpDashboardTracker        *tmpDashboardTracker
 }
 
-var fallbackTmpDashboardMu sync.Mutex
+var fallbackTmpDashboardTracker tmpDashboardTracker
 
-func (app *App) lockTmpDashboard() func() {
-	mu := &fallbackTmpDashboardMu
-	if app != nil && app.tmpDashboardMu != nil {
-		mu = app.tmpDashboardMu
+func (app *App) getTmpDashboardTracker() *tmpDashboardTracker {
+	if app != nil && app.tmpDashboardTracker != nil {
+		return app.tmpDashboardTracker
 	}
-	mu.Lock()
-	return mu.Unlock
+	return &fallbackTmpDashboardTracker
 }
 
 // SetOnDashboardThumbnailInvalidate registers a thread-safe callback invoked when a dashboard's
@@ -418,7 +416,7 @@ func New(
 		AllowedSQLFunctions:         allowedSQLFuncs,
 		ThumbnailTTL:                DefaultThumbnailTTL,
 		thumbnailInvalidator:        &thumbnailInvalidator{},
-		tmpDashboardMu:              &sync.Mutex{},
+		tmpDashboardTracker:         &tmpDashboardTracker{},
 	}
 	return app, nil
 }
@@ -642,8 +640,8 @@ func (app *App) setupStreamAndConsumer() error {
 	tmpDashboardsKV, err := app.JetStream.CreateOrUpdateKeyValue(initCtx, jetstream.KeyValueConfig{
 		Bucket:       app.TmpDashboardsKVBucketName,
 		TTL:          app.TmpDashboardsTTL,
-		MaxBytes:     100 * 1024 * 1024, // 100 MiB total cap for temporary dashboards
-		MaxValueSize: 2 * 1024 * 1024,   // 2 MiB max per temporary dashboard
+		MaxBytes:     256 * 1024 * 1024,        // 256 MiB total cap for temporary dashboards
+		MaxValueSize: MaxTmpDashboardValueSize, // 2 MiB max per temporary dashboard
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create or update temporary dashboards KV: %w", err)

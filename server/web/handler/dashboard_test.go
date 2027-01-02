@@ -1094,7 +1094,8 @@ func TestTemporaryDashboardQuotaAndDeleteLifecycle(t *testing.T) {
 	app := setupTestApp(t)
 	app.NoEdit = true
 	app.NoCustomSQL = false
-	app.TmpDashboardsKv = &MockKV{data: make(map[string][]byte)}
+	mockKV := &MockKV{data: make(map[string][]byte)}
+	app.TmpDashboardsKv = mockKV
 
 	keyA := &core.Actor{Type: core.ActorAPIKey, ID: "key-preview-a"}
 	keyB := &core.Actor{Type: core.ActorAPIKey, ID: "key-preview-b"}
@@ -1116,7 +1117,7 @@ func TestTemporaryDashboardQuotaAndDeleteLifecycle(t *testing.T) {
 	}
 
 	// Fill keyA's per-caller quota
-	var firstID string
+	var firstID, secondID string
 	for i := 0; i < core.MaxTmpDashboardsPerActor; i++ {
 		code, id := createTmp(keyA)
 		if code != http.StatusCreated {
@@ -1124,27 +1125,38 @@ func TestTemporaryDashboardQuotaAndDeleteLifecycle(t *testing.T) {
 		}
 		if i == 0 {
 			firstID = id
+		} else if i == 1 {
+			secondID = id
 		}
 	}
 
-	// Next creation by keyA must fail with 429 Too Many Requests
-	code, _ := createTmp(keyA)
-	if code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 when actor exceeds MaxTmpDashboardsPerActor, got %d", code)
+	// Next creation by keyA succeeds by auto-evicting keyA's oldest temporary dashboard (firstID)
+	code, newestID := createTmp(keyA)
+	if code != http.StatusCreated || newestID == "" {
+		t.Fatalf("expected 201 with auto-eviction when actor exceeds MaxTmpDashboardsPerActor, got %d", code)
+	}
+	if _, exists := mockKV.data[firstID]; exists {
+		t.Fatalf("expected oldest tmp dashboard %s to be auto-evicted", firstID)
+	}
+	if _, exists := mockKV.data[secondID]; !exists {
+		t.Fatalf("expected second tmp dashboard %s to still exist", secondID)
+	}
+	if len(mockKV.data) != core.MaxTmpDashboardsPerActor {
+		t.Fatalf("expected KV count to remain capped at %d, got %d", core.MaxTmpDashboardsPerActor, len(mockKV.data))
 	}
 
-	// keyB still has its own quota and can create a temporary dashboard
+	// keyB still has its own quota and can create a temporary dashboard without being evicted by keyA
 	codeB, idB := createTmp(keyB)
 	if codeB != http.StatusCreated || idB == "" {
 		t.Fatalf("expected keyB to create tmp dashboard independently, got %d", codeB)
 	}
 
 	// keyB cannot delete or overwrite keyA's temporary dashboard (403)
-	reqDelOther := httptest.NewRequest(http.MethodDelete, "/api/dashboards/"+firstID, nil)
+	reqDelOther := httptest.NewRequest(http.MethodDelete, "/api/dashboards/"+secondID, nil)
 	reqDelOther = reqDelOther.WithContext(core.ContextWithActor(reqDelOther.Context(), keyB))
 	recDelOther := httptest.NewRecorder()
 	cDelOther := e.NewContext(reqDelOther, recDelOther)
-	cDelOther.SetPathValues(echo.PathValues{{Name: "id", Value: firstID}})
+	cDelOther.SetPathValues(echo.PathValues{{Name: "id", Value: secondID}})
 	if err := DeleteDashboard(app)(cDelOther); err != nil {
 		t.Fatalf("DeleteDashboard failed: %v", err)
 	}
@@ -1165,12 +1177,12 @@ func TestTemporaryDashboardQuotaAndDeleteLifecycle(t *testing.T) {
 		t.Fatalf("expected 403 when API key deletes persistent dashboard, got %d", recDelPersist.Code)
 	}
 
-	// keyA deletes its own temporary dashboard (200), freeing a quota slot
-	reqDelOwn := httptest.NewRequest(http.MethodDelete, "/api/dashboards/"+firstID, nil)
+	// keyA deletes its own temporary dashboard (200)
+	reqDelOwn := httptest.NewRequest(http.MethodDelete, "/api/dashboards/"+secondID, nil)
 	reqDelOwn = reqDelOwn.WithContext(core.ContextWithActor(reqDelOwn.Context(), keyA))
 	recDelOwn := httptest.NewRecorder()
 	cDelOwn := e.NewContext(reqDelOwn, recDelOwn)
-	cDelOwn.SetPathValues(echo.PathValues{{Name: "id", Value: firstID}})
+	cDelOwn.SetPathValues(echo.PathValues{{Name: "id", Value: secondID}})
 	if err := DeleteDashboard(app)(cDelOwn); err != nil {
 		t.Fatalf("DeleteDashboard failed: %v", err)
 	}
@@ -1178,10 +1190,22 @@ func TestTemporaryDashboardQuotaAndDeleteLifecycle(t *testing.T) {
 		t.Fatalf("expected 200 when keyA deletes own tmp dashboard, got %d: %s", recDelOwn.Code, recDelOwn.Body.String())
 	}
 
-	// keyA can now create a new temporary dashboard again
-	codeAfterDel, _ := createTmp(keyA)
-	if codeAfterDel != http.StatusCreated {
-		t.Fatalf("expected 201 after deleting a tmp dashboard, got %d", codeAfterDel)
+	// Oversized single temporary dashboard exceeding MaxTmpDashboardValueSize is rejected with 429
+	bigBody, _ := json.Marshal(map[string]any{
+		"name":      "too-big",
+		"content":   string(bytes.Repeat([]byte("A"), core.MaxTmpDashboardValueSize+1)),
+		"temporary": true,
+	})
+	reqBig := httptest.NewRequest(http.MethodPost, "/api/dashboards", bytes.NewReader(bigBody))
+	reqBig.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	reqBig = reqBig.WithContext(core.ContextWithActor(reqBig.Context(), keyA))
+	recBig := httptest.NewRecorder()
+	cBig := e.NewContext(reqBig, recBig)
+	if err := CreateDashboard(app)(cBig); err != nil {
+		t.Fatalf("CreateDashboard failed: %v", err)
+	}
+	if recBig.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for oversized single tmp dashboard, got %d", recBig.Code)
 	}
 }
 

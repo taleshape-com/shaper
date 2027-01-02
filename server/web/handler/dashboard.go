@@ -842,7 +842,7 @@ func DownloadSQL(app *core.App, internalUrl string, pdfDateFormat string) echo.H
 				defer func() {
 					purgeCtx, purgeCancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), 5*time.Second)
 					defer purgeCancel()
-					_ = app.TmpDashboardsKv.Purge(purgeCtx, id)
+					_ = core.PurgeTmpDashboard(app, purgeCtx, id)
 				}()
 			}
 			return streamFile(app, c, internalUrl, pdfDateFormat, intent, filename)

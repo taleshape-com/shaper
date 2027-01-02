@@ -33,9 +33,13 @@ func DeleteDashboard(app *App, ctx context.Context, id string) error {
 		if app.TmpDashboardsKv == nil {
 			return ErrDashboardNotFound
 		}
+		tracker := app.getTmpDashboardTracker()
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
 		entry, err := app.TmpDashboardsKv.Get(ctx, id)
 		if err != nil {
 			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				tracker.deleteLocked(id)
 				return ErrDashboardNotFound
 			}
 			return fmt.Errorf("failed to get temporary dashboard: %w", err)
@@ -51,6 +55,7 @@ func DeleteDashboard(app *App, ctx context.Context, id string) error {
 		if err := app.TmpDashboardsKv.Purge(ctx, id); err != nil {
 			return fmt.Errorf("failed to delete temporary dashboard: %w", err)
 		}
+		tracker.deleteLocked(id)
 		return nil
 	}
 	var count int
