@@ -438,7 +438,7 @@ function Admin () {
                 <DialogClose asChild>
                   <Button type="button" variant="secondary">Cancel</Button>
                 </DialogClose>
-                <Button type="submit" className="mb-4 sm:mb-0">Create Key</Button>
+                <Button type="submit">Create Key</Button>
               </DialogFooter>
             </form>
           )}

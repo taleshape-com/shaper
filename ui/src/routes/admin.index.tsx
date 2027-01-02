@@ -457,7 +457,7 @@ function UsersManagement () {
                       Cancel
                     </Button>
                   </DialogClose>
-                  <Button type="submit" className="mb-4 sm:mb-0">Create Invite</Button>
+                  <Button type="submit">Create Invite</Button>
                 </DialogFooter>
               </form>
             )}
