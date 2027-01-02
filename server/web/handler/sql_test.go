@@ -227,8 +227,10 @@ func TestExecuteSQL(t *testing.T) {
 			DuckDB:           db,
 			DownloadMaxBytes: 150,
 		}
+		// 3 rows (~170 bytes CSV) passes the in-engine pre-materialisation margin and hits
+		// the streaming limitedWriter mid-stream, exercising partial-stream error handling.
 		reqBody, _ := json.Marshal(map[string]string{
-			"sql": "SELECT range AS id, repeat('B', 40) AS payload FROM range(20)",
+			"sql": "SELECT range AS id, repeat('B', 50) AS payload FROM range(3)",
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/sql", bytes.NewReader(reqBody))
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
@@ -248,6 +250,22 @@ func TestExecuteSQL(t *testing.T) {
 		}
 		if int64(rec.Body.Len()) > limitedApp.DownloadMaxBytes {
 			t.Errorf("stream exceeded DownloadMaxBytes: %d > %d", rec.Body.Len(), limitedApp.DownloadMaxBytes)
+		}
+
+		// A larger result (20 rows) is aborted inside DuckDB before any bytes are committed,
+		// returning a clean HTTP 413 JSON response.
+		reqBodyLarge, _ := json.Marshal(map[string]string{
+			"sql": "SELECT range AS id, repeat('B', 40) AS payload FROM range(20)",
+		})
+		reqLarge := httptest.NewRequest(http.MethodPost, "/api/sql", bytes.NewReader(reqBodyLarge))
+		reqLarge.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		recLarge := httptest.NewRecorder()
+		cLarge := e.NewContext(reqLarge, recLarge)
+		if err := ExecuteSQL(limitedApp)(cLarge); err != nil {
+			t.Fatalf("expected clean 413 response, got error: %v", err)
+		}
+		if recLarge.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("expected status 413, got %d: %s", recLarge.Code, recLarge.Body.String())
 		}
 	})
 }

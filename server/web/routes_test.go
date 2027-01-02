@@ -1230,6 +1230,27 @@ func (m *memKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, e
 	return nil, jetstream.ErrKeyNotFound
 }
 
+func (m *memKV) Keys(ctx context.Context, opts ...jetstream.WatchOpt) ([]string, error) {
+	if len(m.data) == 0 {
+		return nil, jetstream.ErrNoKeysFound
+	}
+	keys := make([]string, 0, len(m.data))
+	for k := range m.data {
+		keys = append(keys, k)
+	}
+	return keys, nil
+}
+
+func (m *memKV) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	delete(m.data, key)
+	return nil
+}
+
+func (m *memKV) Purge(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	delete(m.data, key)
+	return nil
+}
+
 func TestRoutes_StateAwareTokenRevocation(t *testing.T) {
 	sdb, err := sqlx.Open("sqlite", ":memory:")
 	require.NoError(t, err)

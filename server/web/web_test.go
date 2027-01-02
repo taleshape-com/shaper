@@ -271,7 +271,7 @@ func TestWebMiddlewareStack_SQLStreamingCommittedThroughGzip(t *testing.T) {
 
 	t.Run("mid-stream byte limit error through gzip does not append JSON error", func(t *testing.T) {
 		app.DownloadMaxBytes = 150
-		req := httptest.NewRequest(http.MethodPost, "/api/sql", strings.NewReader(`{"sql":"SELECT range AS id, repeat('B', 40) AS payload FROM range(20)"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/sql", strings.NewReader(`{"sql":"SELECT range AS id, repeat('B', 50) AS payload FROM range(3)"}`))
 		req.Header.Set("Authorization", "Bearer "+app.APIToken)
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		req.Header.Set("Accept-Encoding", "gzip")

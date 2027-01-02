@@ -52,6 +52,27 @@ func (m *MockKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, 
 	return nil, jetstream.ErrKeyNotFound
 }
 
+func (m *MockKV) Keys(ctx context.Context, opts ...jetstream.WatchOpt) ([]string, error) {
+	if len(m.data) == 0 {
+		return nil, jetstream.ErrNoKeysFound
+	}
+	keys := make([]string, 0, len(m.data))
+	for k := range m.data {
+		keys = append(keys, k)
+	}
+	return keys, nil
+}
+
+func (m *MockKV) Delete(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	delete(m.data, key)
+	return nil
+}
+
+func (m *MockKV) Purge(ctx context.Context, key string, opts ...jetstream.KVDeleteOpt) error {
+	delete(m.data, key)
+	return nil
+}
+
 func TestDownloadSQL(t *testing.T) {
 	e := echo.New()
 
