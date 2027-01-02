@@ -215,7 +215,7 @@ describe("NULL visualization in dashboard components", () => {
   });
 
   describe("Charts", () => {
-    it("DashboardBarChart renders em-dash for NULL index/category, skips NULL values in stacked tooltip without crashing, and formats NULL extraData", () => {
+    it("DashboardBarChart renders em-dash for NULL index, hides NULL category from legend, skips NULL values in stacked tooltip without crashing, and formats NULL extraData", () => {
       const headers: Column[] = [
         { name: "Region", type: "string", nullable: true, tag: "index" },
         { name: "Group", type: "string", nullable: true, tag: "category" },
@@ -238,11 +238,11 @@ describe("NULL visualization in dashboard components", () => {
       );
 
       expect(capturedOption.xAxis.data).toEqual([NULL_DISPLAY]);
-      expect(capturedOption.series.map((s: any) => s.name)).toEqual([NULL_DISPLAY, "B"]);
+      expect(capturedOption.series.map((s: any) => s.name)).toEqual(["", "B"]);
 
       // Invoke tooltip formatter with a stacked bar where series B has "" (from formatCellValue(null))
       const html = capturedOption.tooltip.formatter([
-        { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: NULL_DISPLAY, value: 10, color: "#4c68bf" },
+        { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: "", value: 10, color: "#4c68bf" },
         { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: "B", value: "", color: "#7ca7d4" },
       ]);
       expect(html).toContain("10");
@@ -287,7 +287,7 @@ describe("NULL visualization in dashboard components", () => {
       expect(capturedOption.xAxis.axisLabel.formatter(NULL_DISPLAY)).toBe(NULL_DISPLAY);
     });
 
-    it("DashboardLineChart handles NULL category, skips NULL values in tooltip, and formats NULL extraData", () => {
+    it("DashboardLineChart hides NULL category from legend, skips NULL values in tooltip, and formats NULL extraData", () => {
       const headers: Column[] = [
         { name: "Step", type: "string", nullable: true, tag: "index" },
         { name: "Series", type: "string", nullable: true, tag: "category" },
@@ -307,16 +307,16 @@ describe("NULL visualization in dashboard components", () => {
         />,
       );
       expect(capturedOption.xAxis.data).toEqual([NULL_DISPLAY]);
-      expect(capturedOption.legend.data).toEqual([NULL_DISPLAY, "S2"]);
+      expect(capturedOption.legend.data).toEqual(["", "S2"]);
       const html = capturedOption.tooltip.formatter([
-        { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: NULL_DISPLAY, value: 20, color: "#4c68bf" },
+        { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: "", value: 20, color: "#4c68bf" },
         { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: "S2", value: "", color: "#7ca7d4" },
       ]);
       expect(html).toContain(NULL_TOOLTIP_HTML);
       expect(html).not.toContain(">S2<");
     });
 
-    it("DashboardScatterplot handles NULL category and skips NULL values in tooltip", () => {
+    it("DashboardScatterplot hides NULL category from legend and skips NULL values in tooltip", () => {
       const headers: Column[] = [
         { name: "Bucket", type: "string", nullable: true, tag: "index" },
         { name: "Group", type: "string", nullable: true, tag: "category" },
@@ -335,9 +335,9 @@ describe("NULL visualization in dashboard components", () => {
           maxTimeValue={0}
         />,
       );
-      expect(capturedOption.legend.data).toEqual([NULL_DISPLAY, "G2"]);
+      expect(capturedOption.legend.data).toEqual(["", "G2"]);
       const html = capturedOption.tooltip.formatter([
-        { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: NULL_DISPLAY, value: 15, color: "#4c68bf" },
+        { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: "", value: 15, color: "#4c68bf" },
         { axisDim: "x", axisValue: NULL_DISPLAY, seriesName: "G2", value: "", color: "#7ca7d4" },
       ]);
       expect(html).toContain(NULL_TOOLTIP_HTML);

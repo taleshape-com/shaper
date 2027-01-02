@@ -2,7 +2,7 @@
 
 import { Column, isTimeType, MarkLine } from "../../lib/types";
 import { LineChart } from "../charts/LineChart";
-import { formatValue, formatCellValue, formatCategoryName, NULL_DISPLAY } from "../../lib/render";
+import { formatValue, formatCellValue, NULL_DISPLAY } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { getNameIfSet } from "../../lib/utils";
 import { toSingleLine } from "../../lib/chartUtils";
@@ -86,7 +86,7 @@ const DashboardLineChart = ({
             v._color = color;
             nonCategoryColors.add(color);
           } else {
-            const category = formatCategoryName(row[categoryIndex]);
+            const category = toSingleLine((row[categoryIndex] ?? "").toString());
             colorsByCategory[category] = color;
           }
         }
@@ -98,22 +98,22 @@ const DashboardLineChart = ({
           v[defaultCategory] = c;
           return;
         }
-        const category = formatCategoryName(row[categoryIndex]);
+        const category = toSingleLine((row[categoryIndex] ?? "").toString());
         categories.add(category);
         v[category] = c;
         return;
       }
       if (i === bandLowerIndex) {
-        const category = categoryIndex === -1 ? defaultCategory : formatCategoryName(row[categoryIndex]);
+        const category = categoryIndex === -1 ? defaultCategory : toSingleLine((row[categoryIndex] ?? "").toString());
         v[category + "_band_lower"] = c;
         return;
       }
       if (i === bandUpperIndex) {
-        const category = categoryIndex === -1 ? defaultCategory : formatCategoryName(row[categoryIndex]);
+        const category = categoryIndex === -1 ? defaultCategory : toSingleLine((row[categoryIndex] ?? "").toString());
         v[category + "_band_upper"] = c;
         return;
       }
-      const category = categoryIndex === -1 ? "" : formatCategoryName(row[categoryIndex]);
+      const category = categoryIndex === -1 ? "" : toSingleLine((row[categoryIndex] ?? "").toString());
       if (!extraDataByIndexAxis[key]) {
         extraDataByIndexAxis[key] = {};
       }

@@ -2,7 +2,7 @@
 
 import { Column, isTimeType, MarkLine } from "../../lib/types";
 import { Scatterplot } from "../charts/Scatterplot";
-import { formatValue, formatCellValue, formatCategoryName, NULL_DISPLAY } from "../../lib/render";
+import { formatValue, formatCellValue, NULL_DISPLAY } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { getNameIfSet } from "../../lib/utils";
 import { toSingleLine } from "../../lib/chartUtils";
@@ -80,7 +80,7 @@ const DashboardScatterplot = ({
             v._color = color;
             nonCategoryColors.add(color);
           } else {
-            const category = formatCategoryName(row[categoryIndex]);
+            const category = toSingleLine((row[categoryIndex] ?? "").toString());
             colorsByCategory[category] = color;
           }
         }
@@ -92,12 +92,12 @@ const DashboardScatterplot = ({
           v[defaultCategory] = c;
           return;
         }
-        const category = formatCategoryName(row[categoryIndex]);
+        const category = toSingleLine((row[categoryIndex] ?? "").toString());
         categories.add(category);
         v[category] = c;
         return;
       }
-      const category = categoryIndex === -1 ? "" : formatCategoryName(row[categoryIndex]);
+      const category = categoryIndex === -1 ? "" : toSingleLine((row[categoryIndex] ?? "").toString());
       if (!extraDataByIndexAxis[key]) {
         extraDataByIndexAxis[key] = {};
       }
