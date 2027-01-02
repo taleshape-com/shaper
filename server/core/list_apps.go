@@ -43,7 +43,6 @@ type AppDbRecord struct {
 	NextRunType     *string    `db:"next_run_type"`
 }
 
-
 type ListAppsOptions struct {
 	Sort              string
 	Order             string
@@ -135,7 +134,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		if path == "/" || path == "" {
 			folderIDFilter = "WHERE a.folder_id IS NULL"
 		} else {
-			folderIDFilter = "WHERE a.folder_id = (SELECT id FROM folder_path WHERE path = ?)"
+			folderIDFilter = "WHERE a.folder_id = (SELECT id FROM folder_path WHERE path = ? LIMIT 1)"
 			folderIDArgs = append(folderIDArgs, path)
 		}
 	}
@@ -153,13 +152,19 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		}
 	}
 
+	// PostgreSQL uses STRPOS(str, substr) while SQLite uses INSTR(str, substr).
+	substrPosFn := "INSTR"
+	if IsPostgresDB(app.Sqlite) {
+		substrPosFn = "STRPOS"
+	}
+
 	// Build query filter for name search
 	var queryFilter string
 	if opts.Query != "" {
 		if strings.Contains(folderIDFilter, "WHERE") {
-			queryFilter = " AND INSTR(LOWER(a.name), ?) > 0"
+			queryFilter = fmt.Sprintf(" AND %s(LOWER(a.name), ?) > 0", substrPosFn)
 		} else {
-			queryFilter = "WHERE INSTR(LOWER(a.name), ?) > 0"
+			queryFilter = fmt.Sprintf("WHERE %s(LOWER(a.name), ?) > 0", substrPosFn)
 		}
 		folderIDFilter += queryFilter
 		folderIDArgs = append(folderIDArgs, strings.ToLower(opts.Query))
@@ -173,7 +178,11 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			paginationClause = " LIMIT ?"
 		}
 	} else if opts.Offset > 0 {
-		paginationClause = " LIMIT -1 OFFSET ?"
+		if IsPostgresDB(app.Sqlite) {
+			paginationClause = " OFFSET ?"
+		} else {
+			paginationClause = " LIMIT -1 OFFSET ?"
+		}
 	}
 
 	// Special handling for search queries - use simpler query with relevance ordering
@@ -216,20 +225,20 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 					t.next_run_type,
 					CASE
 						WHEN LOWER(a.name) = ? THEN 1
-						WHEN INSTR(LOWER(a.name), ?) = 1 THEN 2
+						WHEN %s(LOWER(a.name), ?) = 1 THEN 2
 						ELSE 3
 					END as relevance
 				FROM apps a
 				LEFT JOIN folder_path fp ON a.folder_id = fp.id
 				LEFT JOIN task_runs t ON t.task_id = a.id AND a.type = 'task'
-				WHERE INSTR(LOWER(a.name), ?) > 0%s
+				WHERE %s(LOWER(a.name), ?) > 0%s
 			)
 			SELECT
 				id, path, folder_id, name, content, created_at, updated_at,
 				created_by, updated_by, visibility, type,
 				last_run_at, last_run_success, last_run_duration, next_run_at, next_run_type
 			FROM ranked
-			ORDER BY relevance ASC, name ASC%s`, typeFilter, paginationClause)
+			ORDER BY relevance ASC, name ASC%s`, substrPosFn, substrPosFn, typeFilter, paginationClause)
 
 		// Args: apps exact, apps prefix, apps contains
 		searchArgs := []interface{}{
@@ -244,7 +253,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			searchArgs = append(searchArgs, opts.Offset)
 		}
 
-		err := app.Sqlite.SelectContext(ctx, &dbApps, querySearch, searchArgs...)
+		err := app.Sqlite.SelectContext(ctx, &dbApps, app.Sqlite.Rebind(querySearch), searchArgs...)
 		if err != nil {
 			return api.AppsResponse{}, fmt.Errorf("error listing apps: %w", err)
 		}
@@ -366,7 +375,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 			if path == "/" || path == "" {
 				return "IS NULL"
 			}
-			return "= (SELECT id FROM folder_path WHERE path = ?)"
+			return "= (SELECT id FROM folder_path WHERE path = ? LIMIT 1)"
 		}(), orderColumn, order, paginationClause)
 
 	queryAppsOnly := fmt.Sprintf(`
@@ -426,7 +435,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		FROM folders f
 		LEFT JOIN folder_path fp ON f.parent_folder_id = fp.id
 		WHERE %s
-		ORDER BY type, %s %s%s`, folderIDFilter, 
+		ORDER BY type, %s %s%s`, folderIDFilter,
 		func() string {
 			// Build folder filter for recursive mode
 			if path == "/" || path == "" {
@@ -462,7 +471,7 @@ func ListApps(app *App, ctx context.Context, opts ListAppsOptions) (api.AppsResp
 		query = queryWithFolders
 	}
 
-	err := app.Sqlite.SelectContext(ctx, &dbApps, query, args...)
+	err := app.Sqlite.SelectContext(ctx, &dbApps, app.Sqlite.Rebind(query), args...)
 	if err != nil {
 		err = fmt.Errorf("error listing apps: %w", err)
 	}

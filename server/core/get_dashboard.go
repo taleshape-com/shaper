@@ -2688,8 +2688,8 @@ func (app *App) getDashboardConn(ctx context.Context, variables map[string]any) 
 		return nil, false, nil, fmt.Errorf("Error getting conn: %w", wrapQueryTimeoutErr(setupCtx, ctx, err))
 	}
 
-	if app.InternalDBName != "" {
-		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
+	if internalDBName := app.GetInternalDBName(); internalDBName != "" {
+		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(internalDBName))
 		if _, err := conn.ExecContext(setupCtx, searchPath); err != nil {
 			conn.Close()
 			dbCleanup()

@@ -55,8 +55,8 @@ func GetInitTasks(app *App, ctx context.Context) ([]InitTask, error) {
 		WHERE a.type = 'task' AND t.next_run_type = 'init'
 		ORDER BY
 			CASE WHEN t.next_run_type = 'init' THEN 0 ELSE 1 END,
-			depth ASC,
-			fp.full_path ASC,
+			COALESCE(fp.depth, -1) ASC,
+			COALESCE(fp.full_path, '') ASC,
 			a.name ASC`
 
 	var tasks []InitTask
@@ -89,7 +89,7 @@ var scheduleSetupSQLStatements = [][]string{
 }
 
 func isScheduleSetupStatement(sqlString string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	upper := strings.ToUpper(strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString)))
 	for _, stmt := range scheduleSetupSQLStatements {
 		if matchesPrefix(upper, stmt) {
 			return true
@@ -141,15 +141,54 @@ func isScheduleQueryStart(sqlString string) bool {
 }
 
 func isScheduleQueryCandidate(sqlString string) bool {
-	trimmed := strings.TrimSpace(sqlString)
-	upper := strings.ToUpper(trimmed)
-	if !strings.Contains(upper, "SCHEDULE") {
+	trimmed := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString))
+	strippedUpper := strings.ToUpper(stripStringsAndComments(trimmed))
+	if !strings.Contains(strippedUpper, "SCHEDULE") {
 		return false
 	}
 	if isTransactionControlStatement(trimmed) {
 		return false
 	}
 	return isScheduleQueryStart(trimmed)
+}
+
+// isSafeScheduleProbe ensures getNextTaskRun never executes mutating SQL or side-effecting
+// functions while probing candidate SCHEDULE queries prior to backend validation.
+func isSafeScheduleProbe(app *App, sqlString string) bool {
+	norm := util.NormalizeSQLUnicodeSpaces(sqlString)
+	if _, isWrite := extractWriteTarget(norm); isWrite {
+		return false
+	}
+	lower := strings.ToLower(stripStringsAndComments(norm))
+	for _, fn := range disallowedDashboardFunctions {
+		if matchesFunctionCall(lower, fn) {
+			return false
+		}
+	}
+	for _, fn := range pgSessionVarsDisallowedFunctions {
+		if matchesFunctionCall(lower, fn) {
+			return false
+		}
+	}
+	if app != nil {
+		for _, fn := range app.BlockedDuckDBFunctions {
+			normalized := strings.ToLower(strings.TrimSpace(fn))
+			if normalized != "" && matchesFunctionCall(lower, normalized) {
+				return false
+			}
+		}
+	}
+	if app != nil && app.IsPostgres() {
+		for _, fn := range postgresDisallowedTaskFunctions {
+			if matchesFunctionCall(lower, fn) {
+				return false
+			}
+		}
+		if err := checkPostgresStateSchemaAccess(app, context.Background(), norm, nil); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func execTxStatement(ctx context.Context, tx *sqlx.Tx, sqlString string) error {
@@ -196,6 +235,11 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		return nil, "", fmt.Errorf("failed to get database connection: %w", err)
 	}
 	defer conn.Close()
+
+	probeTimeout := 5 * time.Second
+	if app.QueryTimeout > 0 && app.QueryTimeout < probeTimeout {
+		probeTimeout = app.QueryTimeout
+	}
 
 	varPrefix, _ := buildVarPrefix(app, nil, nil)
 
@@ -271,15 +315,22 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		if !isSetup && !isCandidate {
 			continue
 		}
-
 		if err := ValidateTaskStatement(app, sqlString); err != nil {
 			return nil, "", err
 		}
-
+		if err := checkPostgresStateSchemaAccess(app, ctx, sqlString, nil); err != nil {
+			return nil, "", err
+		}
+		if !isSafeScheduleProbe(app, sqlString) {
+			continue
+		}
 		if isSetup {
-			if err := execTxStatement(ctx, tx, sqlString); err != nil {
+			setupCtx, cancelSetup := context.WithTimeout(ctx, probeTimeout)
+			setupErr := execTxStatement(setupCtx, tx, sqlString)
+			cancelSetup()
+			if setupErr != nil {
 				if app.Logger != nil {
-					app.Logger.WithGroup("tasks").Debug("Setup statement failed during schedule detection", slog.Any("error", err))
+					app.Logger.WithGroup("tasks").Debug("Setup statement failed during schedule detection", slog.Any("error", setupErr))
 				}
 				if i < len(evalSQLs)-1 {
 					if recErr := recoverTx(); recErr != nil {
@@ -298,8 +349,10 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			continue
 		}
 
-		rows, err := tx.QueryxContext(ctx, sqlString)
+		probeCtx, cancelProbe := context.WithTimeout(ctx, probeTimeout)
+		rows, err := tx.QueryxContext(probeCtx, sqlString)
 		if err != nil {
+			cancelProbe()
 			lastCandidateErr = err
 			if i < len(evalSQLs)-1 {
 				if recErr := recoverTx(); recErr != nil {
@@ -312,6 +365,7 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
 			rows.Close()
+			cancelProbe()
 			lastCandidateErr = err
 			if i < len(evalSQLs)-1 {
 				if recErr := recoverTx(); recErr != nil {
@@ -328,6 +382,7 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		}
 		if col == nil || len(colTypes) != 1 {
 			rows.Close()
+			cancelProbe()
 			continue
 		}
 
@@ -341,12 +396,14 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 				break
 			}
 			result = append(result, row)
+			// getScheduleColumn only distinguishes 0, 1, or >1 rows; cap scanning at 2 rows.
 			if len(result) > 1 {
 				break
 			}
 		}
 		rowsErr := rows.Err()
 		rows.Close()
+		cancelProbe()
 		if scanErr != nil {
 			lastCandidateErr = scanErr
 			if i < len(evalSQLs)-1 {
@@ -375,7 +432,7 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			if reloadValue <= 0 {
 				return nil, scheduleType, nil
 			}
-			nextRunAt := time.UnixMilli(reloadValue)
+			nextRunAt := time.UnixMilli(reloadValue).UTC()
 			return &nextRunAt, scheduleType, nil
 		}
 	}
@@ -393,7 +450,7 @@ func resolveNextTaskRun(app *App, ctx context.Context, taskID string, content st
 			return nil, "init"
 		}
 		if runResult.NextRunAt > 0 {
-			t := time.UnixMilli(runResult.NextRunAt)
+			t := time.UnixMilli(runResult.NextRunAt).UTC()
 			return &t, runResult.ScheduleType
 		}
 		// Schedule query ran and returned NULL / no next run
@@ -429,69 +486,137 @@ func scheduleAndTrackNextTaskRun(app *App, ctx context.Context, taskID string, c
 	if scheduleType == "init" {
 		app.Logger.WithGroup("tasks").Debug("Running init task immediately", slog.String("task", taskID))
 		// set next_run_type = 'init' in DB so it runs on startup
-		_, err = app.Sqlite.ExecContext(
-			ctx,
-			`INSERT INTO task_runs
-			(task_id, next_run_type)
-			VALUES ($1, $2)
-			ON CONFLICT(task_id) DO UPDATE SET next_run_at = NULL, next_run_type = $2`,
-			taskID,
-			"init",
-		)
+		if !IsPostgresDB(app.Sqlite) {
+			rt := app.rt()
+			rt.sqliteWriteMu.Lock()
+			_, err = app.Sqlite.ExecContext(
+				ctx,
+				`INSERT INTO task_runs
+				(task_id, next_run_type, locked_until, locked_by)
+				VALUES ($1, $2, NULL, NULL)
+				ON CONFLICT(task_id) DO UPDATE SET next_run_at = NULL, next_run_type = $2, locked_until = NULL, locked_by = NULL`,
+				taskID,
+				"init",
+			)
+			rt.sqliteWriteMu.Unlock()
+		} else {
+			_, err = app.Sqlite.ExecContext(
+				ctx,
+				`INSERT INTO task_runs
+				(task_id, next_run_type, locked_until, locked_by)
+				VALUES ($1, $2, NULL, NULL)
+				ON CONFLICT(task_id) DO UPDATE SET next_run_at = NULL, next_run_type = $2, locked_until = NULL, locked_by = NULL`,
+				taskID,
+				"init",
+			)
+		}
 		if err != nil {
 			app.Logger.WithGroup("tasks").Error("Error inserting init task into DB", slog.Any("error", err), slog.String("task", taskID))
 		}
 
-		go func() {
-			runResult, err := RunTask(app, ctx, content)
-			if err != nil {
-				app.Logger.WithGroup("tasks").Error("Error running init task", slog.String("task", taskID), slog.Any("error", err))
-			}
-			var totalDuration time.Duration
-			for _, queryResult := range runResult.Queries {
-				totalDuration += time.Duration(queryResult.Duration) * time.Millisecond
-			}
-			trackTaskRun(app, ctx, TaskResultPayload{
-				TaskID:        taskID,
-				StartedAt:     time.UnixMilli(runResult.StartedAt),
-				Success:       runResult.Success,
-				TotalDuration: totalDuration,
-				NextRunAt:     nil,
-				NextRunType:   "init",
-			})
-		}()
+		runInitTaskAsync(app, ctx, taskID, content)
 		return
 	}
 
 	if nextRunAt == nil {
-		_, err = app.Sqlite.ExecContext(
-			ctx,
-			`UPDATE task_runs SET next_run_at = NULL, next_run_type = 'single' WHERE task_id = $1`,
-			taskID,
-		)
+		if !IsPostgresDB(app.Sqlite) {
+			rt := app.rt()
+			rt.sqliteWriteMu.Lock()
+			_, err = app.Sqlite.ExecContext(
+				ctx,
+				`INSERT INTO task_runs (task_id, next_run_at, next_run_type, locked_until, locked_by)
+				 VALUES ($1, NULL, 'single', NULL, NULL)
+				 ON CONFLICT(task_id) DO UPDATE SET next_run_at = NULL, next_run_type = 'single', locked_until = NULL, locked_by = NULL`,
+				taskID,
+			)
+			rt.sqliteWriteMu.Unlock()
+		} else {
+			_, err = app.Sqlite.ExecContext(
+				ctx,
+				`INSERT INTO task_runs (task_id, next_run_at, next_run_type, locked_until, locked_by)
+				 VALUES ($1, NULL, 'single', NULL, NULL)
+				 ON CONFLICT(task_id) DO UPDATE SET next_run_at = NULL, next_run_type = 'single', locked_until = NULL, locked_by = NULL`,
+				taskID,
+			)
+		}
 		if err != nil {
 			app.Logger.WithGroup("tasks").Error("Error clearing task schedule in DB", slog.Any("error", err), slog.String("task", taskID))
 		}
 		return
 	}
-	// schedule task
-	scheduleTask(app, ctx, taskID, *nextRunAt, scheduleType)
+	// In NATS mode, schedule local timer; in direct DB mode, the DB scheduler polls task_runs.
+	if app.IsNATSMode() {
+		scheduleTask(app, ctx, taskID, *nextRunAt, scheduleType)
+	}
 	// set next_run_at in DB
-	_, err = app.Sqlite.ExecContext(
-		ctx,
-		`INSERT INTO task_runs
-		(task_id, next_run_at, next_run_type)
-		VALUES ($1, $2, $3)
-		ON CONFLICT(task_id) DO UPDATE SET next_run_at = $2, next_run_type = $3`,
-		taskID,
-		nextRunAt,
-		scheduleType,
-	)
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		_, err = app.Sqlite.ExecContext(
+			ctx,
+			`INSERT INTO task_runs
+			(task_id, next_run_at, next_run_type, locked_until, locked_by)
+			VALUES ($1, $2, $3, NULL, NULL)
+			ON CONFLICT(task_id) DO UPDATE SET next_run_at = $2, next_run_type = $3, locked_until = NULL, locked_by = NULL`,
+			taskID,
+			nextRunAt.UTC(),
+			scheduleType,
+		)
+		rt.sqliteWriteMu.Unlock()
+	} else {
+		_, err = app.Sqlite.ExecContext(
+			ctx,
+			`INSERT INTO task_runs
+			(task_id, next_run_at, next_run_type, locked_until, locked_by)
+			VALUES ($1, $2, $3, NULL, NULL)
+			ON CONFLICT(task_id) DO UPDATE SET next_run_at = $2, next_run_type = $3, locked_until = NULL, locked_by = NULL`,
+			taskID,
+			nextRunAt.UTC(),
+			scheduleType,
+		)
+	}
 	if err != nil {
 		app.Logger.WithGroup("tasks").Error("Error inserting next run time into DB", slog.Any("error", err), slog.String("task", taskID))
 		return
 	}
 	app.Logger.WithGroup("tasks").Debug("Scheduled task", slog.String("task", taskID), slog.Time("next", *nextRunAt))
+}
+
+func runInitTaskAsync(app *App, ctx context.Context, taskID string, content string) {
+	rt := app.rt()
+	runCtx := ContextWithActor(app.backgroundContext(), ActorFromContext(ctx))
+	rt.bgWG.Add(1)
+	go func() {
+		defer rt.bgWG.Done()
+		runResult, err := RunTask(app, runCtx, content)
+		if err != nil {
+			app.Logger.WithGroup("tasks").Error("Error running init task", slog.String("task", taskID), slog.Any("error", err))
+		}
+		var totalDuration time.Duration
+		for _, queryResult := range runResult.Queries {
+			totalDuration += time.Duration(queryResult.Duration) * time.Millisecond
+		}
+		// Conditional UPDATE so a deleted task is not resurrected and a task switched away from init is not clobbered.
+		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if !IsPostgresDB(app.Sqlite) {
+			rt.sqliteWriteMu.Lock()
+			defer rt.sqliteWriteMu.Unlock()
+		}
+		_, execErr := app.Sqlite.ExecContext(
+			updateCtx,
+			`UPDATE task_runs
+			 SET last_run_at = $1, last_run_success = $2, last_run_duration = $3
+			 WHERE task_id = $4 AND next_run_type = 'init'`,
+			time.UnixMilli(runResult.StartedAt).UTC(),
+			runResult.Success,
+			totalDuration.Milliseconds(),
+			taskID,
+		)
+		if execErr != nil {
+			app.Logger.WithGroup("tasks").Error("Error saving init task run", slog.Any("error", execErr), slog.String("task", taskID))
+		}
+	}()
 }
 
 // Schedule a timer, then publish task to NATS.
@@ -519,14 +644,29 @@ func scheduleTask(app *App, ctx context.Context, taskID string, runAt time.Time,
 			}
 		}
 	})
+	rt := app.rt()
+	rt.taskTimersMu.Lock()
+	if app.TaskTimers == nil {
+		app.TaskTimers = make(map[string]*time.Timer)
+	}
+	if prev, ok := app.TaskTimers[taskID]; ok {
+		prev.Stop()
+	}
 	app.TaskTimers[taskID] = t
+	rt.taskTimersMu.Unlock()
 }
 
 func unscheduleTask(app *App, taskID string) {
+	if !app.IsNATSMode() {
+		return
+	}
+	rt := app.rt()
+	rt.taskTimersMu.Lock()
 	if existingTimer, hasTimer := app.TaskTimers[taskID]; hasTimer {
 		existingTimer.Stop()
 		delete(app.TaskTimers, taskID)
 	}
+	rt.taskTimersMu.Unlock()
 }
 
 func (app *App) HandleTask(msg jetstream.Msg) {
@@ -563,7 +703,7 @@ func (app *App) HandleTask(msg jetstream.Msg) {
 	}
 	err = publishTaskRunResult(app, ctx, msgID, TaskResultPayload{
 		TaskID:        taskID,
-		StartedAt:     startedAt,
+		StartedAt:     startedAt.UTC(),
 		Success:       runResult.Success,
 		TotalDuration: totalDuration,
 		NextRunAt:     nextRunAt,
@@ -599,7 +739,7 @@ func runAll(app *App, taskID string, runTime time.Time) {
 	}
 	err = publishTaskRunResult(app, ctx, msgID, TaskResultPayload{
 		TaskID:        taskID,
-		StartedAt:     startedAt,
+		StartedAt:     startedAt.UTC(),
 		Success:       runResult.Success,
 		TotalDuration: totalDuration,
 		NextRunAt:     nextRunAt,
@@ -638,22 +778,34 @@ func trackTaskRun(app *App, ctx context.Context, payload TaskResultPayload) {
 		nextRunSlogAttr,
 		nextRunTypeSlogAttr,
 	)
+	var nextRunAt *time.Time
+	if payload.NextRunAt != nil {
+		u := payload.NextRunAt.UTC()
+		nextRunAt = &u
+	}
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		defer rt.sqliteWriteMu.Unlock()
+	}
 	_, err := app.Sqlite.ExecContext(
 		ctx,
 		`INSERT INTO task_runs
-			(task_id, last_run_at, last_run_success, last_run_duration, next_run_at, next_run_type)
-			VALUES ($1, $2, $3, $4, $5, $6)
+			(task_id, last_run_at, last_run_success, last_run_duration, next_run_at, next_run_type, locked_until, locked_by)
+			VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL)
 			ON CONFLICT(task_id) DO UPDATE SET
 				last_run_at = $2,
 				last_run_success = $3,
 				last_run_duration = $4,
 				next_run_at = $5,
-				next_run_type = $6`,
+				next_run_type = $6,
+				locked_until = NULL,
+				locked_by = NULL`,
 		payload.TaskID,
-		payload.StartedAt,
+		payload.StartedAt.UTC(),
 		payload.Success,
 		payload.TotalDuration.Milliseconds(),
-		payload.NextRunAt,
+		nextRunAt,
 		payload.NextRunType,
 	)
 	if err != nil {
@@ -785,10 +937,15 @@ func ManualTaskRun(app *App, ctx context.Context, content string) (TaskResult, e
 		if app.Logger != nil {
 			app.Logger.WithGroup("tasks").Warn("Error getting next task run before manual execution", slog.Any("error", err))
 		}
-	} else if scheduleType == "all" || scheduleType == "init" {
+		scheduleType = "single"
+	}
+	if err := ValidateTaskContentForBackend(app, ctx, content, scheduleType); err != nil {
+		return TaskResult{}, err
+	}
+	if err == nil && app.IsNATSMode() && (scheduleType == "all" || scheduleType == "init") {
 		broadcastManualTask(app, content)
 	}
-	return RunTask(app, ctx, content)
+	return runTaskValidated(app, ctx, content, scheduleType)
 }
 
 func broadcastManualTask(app *App, content string) {

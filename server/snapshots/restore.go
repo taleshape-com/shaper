@@ -192,6 +192,9 @@ func restoreDuckDBSnapshot(ctx context.Context, duckdbPath string, config Config
 		if _, err := tempDB.Exec("SET autoinstall_known_extensions = false"); err != nil {
 			return fmt.Errorf("failed to disable DuckDB extension autoinstall: %w", err)
 		}
+		if _, err := tempDB.Exec("SET autoload_known_extensions = false"); err != nil {
+			return fmt.Errorf("failed to disable DuckDB extension autoload: %w", err)
+		}
 	}
 
 	if config.InitSQL != "" {

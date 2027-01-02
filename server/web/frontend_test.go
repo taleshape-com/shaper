@@ -653,7 +653,7 @@ func TestPrecompressedAssetsAndEmbedJS(t *testing.T) {
 	embedJS := "window.shaper = { version: 'test' };"
 
 	mockFS := fstest.MapFS{
-		"dist/index.html":            &fstest.MapFile{Data: []byte("<html><head></head><body></body></html>"), ModTime: modTime},
+		"dist/index.html":              &fstest.MapFile{Data: []byte("<html><head></head><body></body></html>"), ModTime: modTime},
 		"dist/assets/index-abc.js.gz":  &fstest.MapFile{Data: mustGzip(t, assetJS), ModTime: modTime},
 		"dist/assets/index-abc.css.gz": &fstest.MapFile{Data: mustGzip(t, assetCSS), ModTime: modTime},
 		"dist/embed/shaper.js.gz":      &fstest.MapFile{Data: mustGzip(t, embedJS), ModTime: modTime},

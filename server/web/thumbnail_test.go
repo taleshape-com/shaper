@@ -971,3 +971,60 @@ func TestThumbnailCache_CloseAndQueueTimeoutDoesNotPoisonBackoff(t *testing.T) {
 		assert.Equal(t, int32(1), calls.Load())
 	})
 }
+
+func TestThumbnailCache_DirectDBInvalidationAndCleanup(t *testing.T) {
+	cacheDir := t.TempDir()
+	app := newTestThumbnailApp(t, cacheDir)
+	app.StateBackend = core.StateBackendSQLite
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	pub := "public"
+	insertTestDashboard(t, app, "dash-vis", "Vis", &pub, nil, now)
+	insertTestDashboard(t, app, "dash-del", "Del", &pub, nil, now)
+
+	_, err := app.Sqlite.Exec(`INSERT INTO folders (id, name, created_at, updated_at) VALUES ('folder-1', 'Folder', $1, $1)`, now)
+	require.NoError(t, err)
+	folderID := "folder-1"
+	insertTestDashboard(t, app, "dash-folder", "InFolder", &pub, &folderID, now)
+
+	tc := newMockThumbnailCache(t, app, nil, true, func(ctx context.Context, id string) ([]byte, error) {
+		return fakePNG, nil
+	})
+	app.SetOnDashboardThumbnailCleanup(tc.cleanupOrphaned)
+
+	e := echo.New()
+	e.GET("/api/public/:id/thumbnail.png", tc.Handler())
+
+	for _, id := range []string{"dash-vis", "dash-del", "dash-folder"} {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/"+id+"/thumbnail.png", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+	}
+
+	ctx := core.ContextWithActor(context.Background(), &core.Actor{Type: core.ActorUser, ID: "user-1"})
+
+	// 1. Visibility change to private removes cached thumbnail.
+	require.NoError(t, core.SaveDashboardVisibility(app, ctx, "dash-vis", "private"))
+	matches, err := filepath.Glob(filepath.Join(cacheDir, thumbnailIDHash("dash-vis")+"-*.png"))
+	require.NoError(t, err)
+	assert.Empty(t, matches)
+
+	// 2. Direct DeleteDashboard removes cached thumbnail.
+	require.NoError(t, core.DeleteDashboard(app, ctx, "dash-del"))
+	matches, err = filepath.Glob(filepath.Join(cacheDir, thumbnailIDHash("dash-del")+"-*.png"))
+	require.NoError(t, err)
+	assert.Empty(t, matches)
+
+	// 3. Direct DeleteFolder removes cached thumbnails of dashboards inside the folder.
+	require.NoError(t, core.DeleteFolder(app, ctx, "folder-1"))
+	matches, err = filepath.Glob(filepath.Join(cacheDir, thumbnailIDHash("dash-folder")+"-*.png"))
+	require.NoError(t, err)
+	assert.Empty(t, matches)
+
+	// 4. Periodic CleanupDashboardThumbnails sweeps orphaned PNGs (multi-node Postgres fallback).
+	orphanFile := filepath.Join(cacheDir, thumbnailIDHash("dash-peer-deleted")+"-abcdef0123456789.png")
+	require.NoError(t, os.WriteFile(orphanFile, fakePNG, 0o644))
+	app.CleanupDashboardThumbnails()
+	_, err = os.Stat(orphanFile)
+	assert.True(t, errors.Is(err, fs.ErrNotExist))
+}

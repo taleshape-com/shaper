@@ -251,7 +251,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 					if t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
 						return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 					}
-					return app.JWTSecret, nil
+					return app.GetJWTSigningKey(c.Request().Context())
 				},
 				jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 				jwt.WithExpirationRequired(),
@@ -291,7 +291,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 
 					var cliPermissions []string
 					if loginRequest.LongLived {
-						if (actor.Type != core.ActorUser && (app.LoginRequired || actor.Type != core.ActorNoAuth)) || loginRequest.DashboardID != "" {
+						if (actor.Type != core.ActorUser && (app.SyncLoginRequired(c.Request().Context()) || actor.Type != core.ActorNoAuth)) || loginRequest.DashboardID != "" {
 							return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are only supported for user tokens without dashboardId"})
 						}
 						var permErr error
@@ -338,8 +338,12 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 					if loginRequest.LongLived || loginRequest.DashboardID != "" {
 						delete(newClaims, ssoVariablesEditableClaim)
 					}
+					signingKey, err := app.GetJWTSigningKey(c.Request().Context())
+					if err != nil {
+						return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to sign token"})
+					}
 					newToken := jwt.NewWithClaims(jwt.SigningMethodHS256, newClaims)
-					newTokenString, err := newToken.SignedString(app.JWTSecret)
+					newTokenString, err := newToken.SignedString(signingKey)
 					if err != nil {
 						return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to sign token"})
 					}
@@ -373,7 +377,7 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 
 		var cliPermissions []string
 		if loginRequest.LongLived {
-			if (!authInfo.IsUser && (app.LoginRequired || authInfo.APIKeyID != "" || authInfo.IsAPIToken)) || loginRequest.DashboardID != "" {
+			if (!authInfo.IsUser && (app.SyncLoginRequired(c.Request().Context()) || authInfo.APIKeyID != "" || authInfo.IsAPIToken)) || loginRequest.DashboardID != "" {
 				return c.JSON(http.StatusBadRequest, map[string]string{"error": "Long-lived tokens are only supported for user tokens without dashboardId"})
 			}
 			var permErr error
@@ -420,8 +424,13 @@ func TokenAuth(app *core.App) echo.HandlerFunc {
 			claims["variables"] = varsMap
 		}
 
+		signingKey, err := app.GetJWTSigningKey(c.Request().Context())
+		if err != nil {
+			c.Logger().Error("Failed to get signing key", slog.Any("error", err))
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to sign token"})
+		}
 		jwtToken := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-		signedToken, err := jwtToken.SignedString(app.JWTSecret)
+		signedToken, err := jwtToken.SignedString(signingKey)
 		if err != nil {
 			c.Logger().Error("Failed to sign token", slog.Any("error", err))
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to sign token"})
@@ -512,8 +521,13 @@ func PublicAuth(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.
 			"shareRev":    dashboard.ShareRevision,
 		}
 
+		signingKey, err := app.GetJWTSigningKey(c.Request().Context())
+		if err != nil {
+			c.Logger().Error("Failed to get signing key", slog.Any("error", err))
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to sign token"})
+		}
 		jwtToken := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-		tokenString, err := jwtToken.SignedString(app.JWTSecret)
+		tokenString, err := jwtToken.SignedString(signingKey)
 		if err != nil {
 			c.Logger().Error("Failed to sign token", slog.Any("error", err))
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "Failed to sign token"})
@@ -524,7 +538,7 @@ func PublicAuth(app *core.App, rateLimiter ...middleware.RateLimiterStore) echo.
 
 func Setup(app *core.App) echo.HandlerFunc {
 	return func(c *echo.Context) error {
-		if app.LoginRequired || app.AdminEmail != "" || app.APIToken != "" {
+		if app.SyncLoginRequired(c.Request().Context()) || app.AdminEmail != "" || app.APIToken != "" {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "User setup already completed"})
 		}
 

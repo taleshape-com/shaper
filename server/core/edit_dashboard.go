@@ -65,22 +65,22 @@ func GetDashboardInfo(app *App, ctx context.Context, id string) (Dashboard, erro
 		if app.NoCustomSQL {
 			return Dashboard{}, fmt.Errorf("custom SQL is disabled")
 		}
-		entry, err := app.TmpDashboardsKv.Get(ctx, id)
+		entry, err := app.KVGet(ctx, KVBucketTmpDashboards, id)
 		if err != nil {
-			if errors.Is(err, jetstream.ErrKeyNotFound) {
+			if errors.Is(err, ErrKVKeyNotFound) {
 				return Dashboard{}, ErrDashboardNotFound
 			}
 			return Dashboard{}, fmt.Errorf("failed to get dashboard: %w", err)
 		}
 		var d TmpDashboard
-		if err := json.Unmarshal(entry.Value(), &d); err != nil {
+		if err := json.Unmarshal(entry.Value, &d); err != nil {
 			return Dashboard{}, fmt.Errorf("failed to unmarshal temporary dashboard: %w", err)
 		}
 		visibility := "private"
 		dashboard := Dashboard{
 			ID:         id,
-			CreatedAt:  entry.Created(),
-			UpdatedAt:  entry.Created(),
+			CreatedAt:  entry.CreatedAt,
+			UpdatedAt:  entry.CreatedAt,
 			Visibility: &visibility,
 			Name:       d.Name,
 			Path:       d.Path,
@@ -307,8 +307,11 @@ func SaveDashboardQuery(app *App, ctx context.Context, id string, content string
 		if app.NoCustomSQL {
 			return fmt.Errorf("custom SQL is disabled")
 		}
-		if app.TmpDashboardsKv == nil {
+		if !app.KVHasBucket(KVBucketTmpDashboards) {
 			return ErrDashboardNotFound
+		}
+		if !app.IsNATSMode() {
+			return putTmpDashboardDirect(app, ctx, actor, id, "", "", content, true)
 		}
 		tracker := app.getTmpDashboardTracker()
 		tracker.mu.Lock()

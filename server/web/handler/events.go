@@ -41,10 +41,16 @@ func PostEvent(app *core.App) echo.HandlerFunc {
 			ids, err := core.PublishEvents(c.Request().Context(), app, c.Param("table_name"), arrayPayload)
 			if err != nil {
 				c.Logger().Error("Failed to ingest JSON array via HTTP", slog.Any("error", err))
-				return c.JSON(http.StatusPartialContent, MultiEventResponse{
+				status := http.StatusPartialContent
+				if len(ids) == 0 && !core.IsClientSafeError(err) {
+					status = http.StatusInternalServerError
+				} else if len(ids) == 0 {
+					status = http.StatusBadRequest
+				}
+				return c.JSON(status, MultiEventResponse{
 					Status:   "error",
 					Accepted: ids, // Contains successfully processed IDs before error
-					Error:    err.Error(),
+					Error:    core.ClientSafeErrorMessage(err, "Failed to ingest events"),
 				})
 			}
 			return c.JSON(http.StatusAccepted, MultiEventResponse{
@@ -66,9 +72,13 @@ func PostEvent(app *core.App) echo.HandlerFunc {
 		id, err := core.PublishEvent(c.Request().Context(), app, c.Param("table_name"), singlePayload)
 		if err != nil {
 			c.Logger().Error("Failed to ingest JSON via HTTP", slog.Any("error", err))
-			return c.JSON(http.StatusBadRequest, SingleEventResponse{
+			status := http.StatusInternalServerError
+			if core.IsClientSafeError(err) {
+				status = http.StatusBadRequest
+			}
+			return c.JSON(status, SingleEventResponse{
 				Status: "error",
-				Error:  err.Error(),
+				Error:  core.ClientSafeErrorMessage(err, "Failed to ingest event"),
 			})
 		}
 

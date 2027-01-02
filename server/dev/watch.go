@@ -635,6 +635,7 @@ func (d *Dev) notifyClients(dashboardID string) bool {
 	}
 	return true
 }
+
 // AppMetadata represents the metadata stored in comments at the top of an app file.
 type AppMetadata struct {
 	ID            string
@@ -721,7 +722,7 @@ func ensureShaperIDForFile(filePath string) ([]byte, bool, string, error) {
 
 	content := string(contentBytes)
 	meta := extractAppMetadata(content)
-	
+
 	if meta.ID != "" || strings.TrimSpace(content) == "" {
 		return contentBytes, false, meta.ID, nil
 	}

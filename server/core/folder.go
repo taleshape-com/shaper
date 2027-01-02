@@ -136,7 +136,7 @@ func ResolveFolderPath(app *App, ctx context.Context, path string) (*string, err
 	for _, folderName := range components {
 		var folderID string
 		err := app.Sqlite.GetContext(ctx, &folderID, `
-			SELECT id FROM folders WHERE parent_folder_id IS ? AND name = ?
+			SELECT id FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2
 		`, currentFolderID, folderName)
 		if err != nil {
 			return nil, fmt.Errorf("folder not found in path '%s': %w", path, err)
@@ -168,14 +168,13 @@ func ResolveFolderIDToPath(app *App, ctx context.Context, folderID *string) (str
 			return "", fmt.Errorf("folder nesting depth exceeded maximum (%d)", maxFolderDepth)
 		}
 		visited[*currentFolderID] = struct{}{}
-
 		var folderInfo struct {
 			Name           string  `db:"name"`
 			ParentFolderID *string `db:"parent_folder_id"`
 		}
 
 		err := app.Sqlite.GetContext(ctx, &folderInfo, `
-			SELECT name, parent_folder_id FROM folders WHERE id = ?
+			SELECT name, parent_folder_id FROM folders WHERE id = $1
 		`, *currentFolderID)
 
 		if err != nil {
@@ -229,7 +228,7 @@ func CreateFolder(app *App, ctx context.Context, req CreateFolderRequest) (Folde
 	// Check if a folder with the same parent folder and name already exists
 	var count int
 	err = app.Sqlite.GetContext(ctx, &count, `
-		SELECT COUNT(*) FROM folders WHERE parent_folder_id IS ? AND name = ?
+		SELECT COUNT(*) FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2
 	`, parentFolderID, req.Name)
 	if err != nil {
 		return FolderListItem{}, fmt.Errorf("error checking for duplicate folder: %w", err)
@@ -263,14 +262,14 @@ func CreateFolder(app *App, ctx context.Context, req CreateFolderRequest) (Folde
 	// Verify this folder was actually created and not rejected by the uniqueness constraint
 	// due to a concurrent creation race.
 	var created bool
-	err = app.Sqlite.GetContext(ctx, &created, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, id)
+	err = app.Sqlite.GetContext(ctx, &created, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, id)
 	if err != nil {
 		return FolderListItem{}, fmt.Errorf("error verifying folder creation: %w", err)
 	}
 	if !created {
 		if parentFolderID != nil {
 			var parentExists bool
-			if pErr := app.Sqlite.GetContext(ctx, &parentExists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, *parentFolderID); pErr == nil && !parentExists {
+			if pErr := app.Sqlite.GetContext(ctx, &parentExists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, *parentFolderID); pErr == nil && !parentExists {
 				return FolderListItem{}, fmt.Errorf("parent folder no longer exists")
 			}
 		}
@@ -301,7 +300,7 @@ func DeleteFolder(app *App, ctx context.Context, id string) error {
 
 	// Check if folder exists before submitting the event
 	var exists bool
-	err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, id)
+	err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, id)
 	if err != nil {
 		return fmt.Errorf("error checking folder existence: %w", err)
 	}
@@ -347,7 +346,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			continue
 		}
 		var exists bool
-		err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM apps WHERE id = ?)`, appID)
+		err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM apps WHERE id = $1)`, appID)
 		if err != nil {
 			return fmt.Errorf("error checking app existence: %w", err)
 		}
@@ -367,7 +366,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			continue
 		}
 		var exists bool
-		err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, folderID)
+		err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, folderID)
 		if err != nil {
 			return fmt.Errorf("error checking folder existence: %w", err)
 		}
@@ -397,7 +396,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 
 		// Check for duplicate folder names in destination and among the moved batch itself
 		var folderName string
-		err = app.Sqlite.GetContext(ctx, &folderName, `SELECT name FROM folders WHERE id = ?`, folderID)
+		err = app.Sqlite.GetContext(ctx, &folderName, `SELECT name FROM folders WHERE id = $1`, folderID)
 		if err != nil {
 			return fmt.Errorf("error getting folder name: %w", err)
 		}
@@ -413,7 +412,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 		var duplicateCount int
 		err = app.Sqlite.GetContext(ctx, &duplicateCount, `
 			SELECT COUNT(*) FROM folders
-			WHERE parent_folder_id IS ? AND name = ? AND id != ?
+			WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3
 		`, toFolderID, folderName, folderID)
 		if err != nil {
 			return fmt.Errorf("error checking for duplicate folder name: %w", err)
@@ -451,7 +450,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			Name           string  `db:"name"`
 			ParentFolderID *string `db:"parent_folder_id"`
 		}
-		if err := app.Sqlite.GetContext(ctx, &current, `SELECT name, parent_folder_id FROM folders WHERE id = ?`, folderID); err != nil {
+		if err := app.Sqlite.GetContext(ctx, &current, `SELECT name, parent_folder_id FROM folders WHERE id = $1`, folderID); err != nil {
 			continue
 		}
 		if !sameFolderPtr(current.ParentFolderID, toFolderID) {
@@ -462,7 +461,7 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			}
 			var dupExists bool
 			if err := app.Sqlite.GetContext(ctx, &dupExists, `
-				SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS ? AND name = ? AND id != ?)
+				SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3)
 			`, toFolderID, current.Name, folderID); err == nil && dupExists {
 				destinationDesc := "root"
 				if toFolderID != nil {
@@ -500,7 +499,7 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 
 	// Check if folder exists
 	var exists bool
-	err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, id)
+	err := app.Sqlite.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, id)
 	if err != nil {
 		return fmt.Errorf("error checking folder existence: %w", err)
 	}
@@ -510,7 +509,7 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 
 	// Get the folder's parent to check for duplicate names
 	var parentFolderID *string
-	err = app.Sqlite.GetContext(ctx, &parentFolderID, `SELECT parent_folder_id FROM folders WHERE id = ?`, id)
+	err = app.Sqlite.GetContext(ctx, &parentFolderID, `SELECT parent_folder_id FROM folders WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("error getting folder parent: %w", err)
 	}
@@ -518,7 +517,7 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 	// Check if a folder with the same parent folder and name already exists
 	var count int
 	err = app.Sqlite.GetContext(ctx, &count, `
-		SELECT COUNT(*) FROM folders WHERE parent_folder_id IS ? AND name = ? AND id != ?
+		SELECT COUNT(*) FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3
 	`, parentFolderID, req.Name, id)
 	if err != nil {
 		return fmt.Errorf("error checking for duplicate folder name: %w", err)
@@ -546,10 +545,10 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 
 	// Verify rename was not rejected by concurrent duplicate name check in HandleRenameFolder
 	var actualName string
-	if err := app.Sqlite.GetContext(ctx, &actualName, `SELECT name FROM folders WHERE id = ?`, id); err == nil && actualName != req.Name {
+	if err := app.Sqlite.GetContext(ctx, &actualName, `SELECT name FROM folders WHERE id = $1`, id); err == nil && actualName != req.Name {
 		var dupExists bool
 		if err := app.Sqlite.GetContext(ctx, &dupExists, `
-			SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS ? AND name = ? AND id != ?)
+			SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS NOT DISTINCT FROM $1 AND name = $2 AND id != $3)
 		`, parentFolderID, req.Name, id); err == nil && dupExists {
 			parentDesc := "root"
 			if parentFolderID != nil {
@@ -602,14 +601,49 @@ func HandleCreateFolder(app *App, data []byte) bool {
 		return false
 	}
 
-	_, err = app.Sqlite.Exec(
-		`INSERT OR IGNORE INTO folders (
+	ctx, cancel := context.WithTimeout(context.Background(), stateHandlerTimeout)
+	defer cancel()
+
+	tx, err := app.Sqlite.BeginTxx(ctx, nil)
+	if err != nil {
+		app.Logger.Error("failed to begin transaction for folder creation", slog.Any("error", err))
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if payload.ParentFolderID != nil {
+		var parentExists bool
+		if err := tx.GetContext(ctx, &parentExists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, *payload.ParentFolderID); err != nil {
+			app.Logger.Error("failed to check parent folder existence", slog.String("parentFolderId", *payload.ParentFolderID), slog.Any("error", err))
+			return false
+		}
+		if !parentExists {
+			app.Logger.Warn("ignoring create_folder event because parent folder no longer exists", slog.String("parentFolderId", *payload.ParentFolderID))
+			return true
+		}
+		parentDepth, err := getFolderDepth(tx, ctx, payload.ParentFolderID)
+		if err != nil {
+			app.Logger.Error("failed to check parent folder depth", slog.String("parentFolderId", *payload.ParentFolderID), slog.Any("error", err))
+			return false
+		}
+		if parentDepth >= maxFolderDepth {
+			app.Logger.Warn("ignoring create_folder event because folder depth limit exceeded", slog.String("parentFolderId", *payload.ParentFolderID))
+			return true
+		}
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO folders (
 			id, parent_folder_id, name, created_at, updated_at, created_by, updated_by
-		) VALUES ($1, $2, $3, $4, $4, $5, $5)`,
+		) VALUES ($1, $2, $3, $4, $4, $5, $5) ON CONFLICT DO NOTHING`,
 		payload.ID, payload.ParentFolderID, payload.Name, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {
 		app.Logger.Error("failed to insert folder into DB", slog.Any("error", err))
+		return false
+	}
+	if err := tx.Commit(); err != nil {
+		app.Logger.Error("failed to commit folder creation", slog.Any("error", err))
 		return false
 	}
 	return true
@@ -752,6 +786,12 @@ func HandleMoveItems(app *App, data []byte) bool {
 		}
 	}
 
+	destDepth, err := getFolderDepth(tx, ctx, payload.ToFolderID)
+	if err != nil {
+		app.Logger.Error("failed to check destination folder depth", slog.Any("error", err))
+		return false
+	}
+
 	// Move apps
 	for _, appID := range payload.Apps {
 		if appID == "" {
@@ -799,13 +839,23 @@ func HandleMoveItems(app *App, data []byte) bool {
 			}
 		}
 
+		subHeight, err := getFolderSubtreeHeight(tx, ctx, folderID)
+		if err != nil {
+			app.Logger.Error("failed to check moved folder subtree height", slog.String("folderId", folderID), slog.Any("error", err))
+			return false
+		}
+		if destDepth+1+subHeight > maxFolderDepth {
+			app.Logger.Warn("ignoring move_items event because folder depth limit exceeded", slog.String("folderId", folderID))
+			return true
+		}
+
 		// Enforce folder name uniqueness in the destination inside the state transaction
 		var dupExists bool
 		if err := tx.GetContext(ctx, &dupExists, `
 			SELECT EXISTS(
 				SELECT 1 FROM folders dest
 				JOIN folders src ON src.id = $2
-				WHERE dest.parent_folder_id IS $1 AND dest.name = src.name AND dest.id != $2
+				WHERE dest.parent_folder_id IS NOT DISTINCT FROM $1 AND dest.name = src.name AND dest.id != $2
 			)
 		`, payload.ToFolderID, folderID); err != nil {
 			app.Logger.Error("failed to check for duplicate folder name in destination", slog.String("folderId", folderID), slog.Any("error", err))
@@ -871,7 +921,7 @@ func HandleRenameFolder(app *App, data []byte) bool {
 		SELECT EXISTS(
 			SELECT 1 FROM folders sibling
 			JOIN folders target ON target.id = $2
-			WHERE sibling.parent_folder_id IS target.parent_folder_id
+			WHERE sibling.parent_folder_id IS NOT DISTINCT FROM target.parent_folder_id
 			  AND sibling.name = $1
 			  AND sibling.id != $2
 		)

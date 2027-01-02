@@ -56,6 +56,7 @@ import { useToast } from "../hooks/useToast";
 import { RelativeDate } from "../components/RelativeDate";
 import { cx } from "../lib/utils";
 import { getSystemConfig } from "../lib/system";
+import { NatsDeprecationBanner } from "../components/NatsDeprecationBanner";
 import {
   DropTargetInfo,
   getFolderTargetPath,
@@ -598,7 +599,9 @@ function Index () {
           )}
         </div>
 
-        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm grow md:mt-2 md:mx-3 md:p-3 h-[calc(100%-4rem)]">
+        <NatsDeprecationBanner dismissible className="mb-2 mx-1 md:mx-3" />
+
+        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm flex-1 min-h-0 md:mt-2 md:mx-3 md:p-3">
           {data.apps.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center">
               <RiLayoutFill

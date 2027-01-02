@@ -1293,4 +1293,3 @@ func TestStripAppMetadataAndAppsDifferCRLF(t *testing.T) {
 		t.Fatal("expected CRLF local content and LF remote content not to differ")
 	}
 }
-

@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"shaper/server/util"
 	"strings"
 	"testing"
@@ -248,7 +249,7 @@ func TestIsAllowedTaskStatement(t *testing.T) {
 		{"Attach", "ATTACH 'file.db' AS other", true},
 		{"Detach", "DETACH other", true},
 		{"Create Secret", "CREATE SECRET (TYPE S3)", true},
-		{"Set Config", "SET threads = 4", false},   // Now false everywhere
+		{"Set Config", "SET threads = 4", false}, // Now false everywhere
 		{"Reset Config", "RESET threads", false}, // Now false everywhere
 		{"Install", "INSTALL httpfs", true},      // Now true everywhere
 	}
@@ -284,8 +285,8 @@ func TestExtensionRestrictions(t *testing.T) {
 	assert.NoError(t, ValidateTaskStatement(appAllowed, "LOAD httpfs"))
 	assert.NoError(t, ValidateTaskStatement(appAllowed, "LOAD 'httpfs'"))
 	assert.NoError(t, ValidateTaskStatement(appAllowed, "FORCE INSTALL httpfs"))
-	assert.NoError(t, ValidateTaskStatement(appAllowed, "INSTALL json"))     // builtin
-	assert.NoError(t, ValidateTaskStatement(appAllowed, "LOAD parquet"))    // allowed + builtin
+	assert.NoError(t, ValidateTaskStatement(appAllowed, "INSTALL json")) // builtin
+	assert.NoError(t, ValidateTaskStatement(appAllowed, "LOAD parquet")) // allowed + builtin
 	assert.NoError(t, ValidateTaskStatement(appAllowed, "INSTALL '/custom/path/httpfs.duckdb_extension'"))
 
 	assert.Error(t, ValidateTaskStatement(appAllowed, "INSTALL spatial"))
@@ -311,31 +312,14 @@ func TestExtensionRestrictions(t *testing.T) {
 
 func TestIsAllowedStatementMemory(t *testing.T) {
 	appMemory := &App{DuckDBDSN: ":memory:"}
-	appMemoryNoPgVars := &App{DuckDBDSN: ":memory:", NoPgSessionVars: true}
 	appFile := &App{DuckDBDSN: "file.db"}
 
-	assert.True(t, IsAllowedStatement(appMemory, "ATTACH 'data.db' AS data"))
-	assert.True(t, IsAllowedStatement(appMemory, "ATTACH 'data.sqlite' AS s (TYPE SQLITE)"))
+	// ATTACH is disallowed in dashboards in all modes (including :memory:).
+	assert.False(t, IsAllowedStatement(appMemory, "ATTACH 'data.db' AS data"))
+	assert.False(t, IsAllowedStatement(appMemory, "ATTACH 'data.sqlite' AS s (TYPE SQLITE)"))
 	assert.False(t, IsAllowedStatement(appFile, "ATTACH 'data.db' AS data"))
 	assert.False(t, IsAllowedStatement(nil, "ATTACH 'data.db' AS data"))
-
-	// Dashboard-level PostgreSQL ATTACH is blocked in :memory: mode while PG session vars are enabled
-	pgAttaches := []string{
-		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES)",
-		"ATTACH 'dbname=mydb host=localhost' AS pgdb (TYPE POSTGRES, READ_ONLY)",
-		"ATTACH 'dbname=mydb' AS pgdb (TYPE 'postgres')",
-		"ATTACH 'dbname=mydb' AS pgdb (TYPE postgres_scanner)",
-		"ATTACH 'postgres://user:pass@localhost/mydb' AS pgdb",
-		"ATTACH 'postgresql://user:pass@localhost/mydb' AS pgdb",
-	}
-	for _, stmt := range pgAttaches {
-		err := ValidateDashboardStatement(appMemory, stmt)
-		assert.Error(t, err, "expected PG ATTACH to be blocked: %s", stmt)
-		if err != nil {
-			assert.Contains(t, err.Error(), "--no-pg-session-vars")
-		}
-		assert.NoError(t, ValidateDashboardStatement(appMemoryNoPgVars, stmt), "expected PG ATTACH to be allowed with --no-pg-session-vars: %s", stmt)
-	}
+	assert.False(t, IsAllowedStatement(appMemory, "ATTACH 'postgres://user:pass@localhost/mydb' AS pgdb"))
 }
 
 func TestValidateDashboardStatement_PgSessionVarsAndAllowlist(t *testing.T) {
@@ -549,4 +533,83 @@ func TestSQLValidatorUnicodeWhitespaceBypasses(t *testing.T) {
 	assert.Error(t, ValidateTaskStatement(restrictedExtApp, "EXPLAIN ANALYZE FORCE  INSTALL httpfs"))
 	assert.Error(t, ValidateTaskStatement(app, "EXPLAIN PRAGMA version"))
 	assert.Error(t, ValidateTaskStatement(app, "EXPLAIN ANALYZE SET threads = 1"))
+}
+
+func TestPostgresStateSchemaIsolationHardening(t *testing.T) {
+	pgMemApp := &App{
+		StateBackend:   StateBackendPostgres,
+		PostgresSchema: "shaper",
+		DuckDBDSN:      ":memory:",
+	}
+	pgRemoteApp := &App{
+		StateBackend:   StateBackendPostgres,
+		PostgresSchema: "shaper",
+		DuckDBDSN:      "md:analytics_db",
+	}
+	pgNoSessionVarsApp := &App{
+		StateBackend:    StateBackendPostgres,
+		PostgresSchema:  "shaper",
+		NoPgSessionVars: true,
+	}
+
+	// 1. Disallowed Postgres functions blocked in tasks across BOTH memory and remote DuckDB modes.
+	for _, fnSQL := range []string{
+		"SELECT * FROM postgres_query('pgdb', 'SELECT * FROM shaper.kv_store')",
+		"SELECT * FROM postgres_scan('dbname=x', 'shaper', 'kv_store')",
+		"SELECT * FROM postgres_scan_pushdown('dbname=x', 'shaper', 'kv_store')",
+		"CALL postgres_execute('pgdb', 'DELETE FROM shaper.users')",
+		"CALL postgres_attach('dbname=x')",
+		"CALL mysql_attach('dbname=x')",
+	} {
+		assert.Error(t, ValidateTaskStatement(pgMemApp, fnSQL), "expected memory Postgres task rejection for %q", fnSQL)
+		assert.Error(t, ValidateTaskStatement(pgRemoteApp, fnSQL), "expected remote-DuckDB Postgres task rejection for %q", fnSQL)
+	}
+
+	// 2. Dashboard validation blocks postgres_query/scan in Postgres mode even with --no-pg-session-vars.
+	for _, dashSQL := range []string{
+		"SELECT * FROM postgres_query('pgdb', 'SELECT * FROM shaper.kv_store')",
+		"SELECT * FROM postgres_scan('dbname=x', 'shaper', 'kv_store')",
+		"SELECT * FROM postgres_scan_pushdown('dbname=x', 'shaper', 'kv_store')",
+	} {
+		assert.Error(t, ValidateDashboardStatement(pgNoSessionVarsApp, dashSQL), "expected dashboard rejection for %q", dashSQL)
+	}
+
+	// 3. ATTACH hardening for Postgres: must specify AS alias and must not pin protected schema.
+	localCats := map[string]bool{"memory": true, "temp": true, "system": true}
+	_, _, err := validateTaskAttachForPostgres("ATTACH 'dbname=app' (TYPE postgres)", localCats, "shaper")
+	assert.Error(t, err, "Postgres ATTACH without AS alias must be rejected")
+
+	_, _, err = validateTaskAttachForPostgres("ATTACH 'dbname=app' AS pgdb (TYPE postgres, SCHEMA 'shaper')", localCats, "shaper")
+	assert.Error(t, err, "Postgres ATTACH with SCHEMA pointing to protected state schema must be rejected")
+
+	_, _, err = validateTaskAttachForPostgres("ATTACH 'dbname=app options=-c%20search_path=shaper' AS pgdb (TYPE postgres)", localCats, "shaper")
+	assert.Error(t, err, "Postgres ATTACH with search_path DSN pointing to protected state schema must be rejected")
+
+	alias, attachType, err := validateTaskAttachForPostgres("ATTACH 'dbname=app' AS pgdb (TYPE postgres, SCHEMA 'analytics')", localCats, "shaper")
+	assert.NoError(t, err)
+	assert.Equal(t, "pgdb", alias)
+	assert.Equal(t, "postgres", attachType)
+
+	// 4. checkPostgresStateSchemaAccess blocks query_table, COPY FROM DATABASE, 3-part and 2-part state schema access.
+	pgCats := map[string]bool{"pgdb": true}
+	for _, blocked := range []string{
+		"SELECT * FROM pgdb.shaper.kv_store",
+		`SELECT * FROM "pgdb"."SHAPER"."users"`,
+		"USE pgdb; SELECT * FROM shaper.kv_store",
+		`SELECT * FROM "shaper".api_keys`,
+		"SELECT * FROM query_table('pgdb.shaper.kv_store')",
+		"COPY FROM DATABASE pgdb TO temp",
+		"EXPLAIN COPY FROM DATABASE pgdb TO temp",
+	} {
+		assert.Error(t, checkPostgresStateSchemaAccess(pgMemApp, context.Background(), blocked, pgCats), "expected state schema protection for %q", blocked)
+	}
+
+	// Legitimate non-state-schema queries remain allowed.
+	for _, allowed := range []string{
+		"SELECT * FROM pgdb.analytics.orders",
+		"SELECT u.id FROM analytics.users u",
+		"SELECT 'shaper.kv_store' AS label",
+	} {
+		assert.NoError(t, checkPostgresStateSchemaAccess(pgMemApp, context.Background(), allowed, pgCats), "expected allowed query %q", allowed)
+	}
 }

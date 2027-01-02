@@ -3,6 +3,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -105,7 +106,7 @@ func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 func SetAPIKeyActor(app *core.App, contextKey string) func(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
-			if !app.LoginRequired {
+			if !app.SyncLoginRequired(c.Request().Context()) {
 				actor := &core.Actor{
 					Type: core.ActorNoAuth,
 				}
@@ -384,6 +385,19 @@ func ValidateRateLimiterWithConfig(r rate.Limit, burst int, expiresIn time.Durat
 	})
 }
 
+// limitTmpDashboardOnly applies limiter only when the :id route parameter targets a temporary dashboard (tmp_*).
+func limitTmpDashboardOnly(limiter echo.MiddlewareFunc) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		limited := limiter(next)
+		return func(c *echo.Context) error {
+			if strings.HasPrefix(c.Param("id"), core.TMP_DASHBOARD_PREFIX) {
+				return limited(c)
+			}
+			return next(c)
+		}
+	}
+}
+
 // skipRateLimitForDataReaders skips the wrapped rate limiter for actors that already
 // have direct data-reading permissions (unscoped users, no-auth, or API keys with
 // data:query / dashboard:read), since side-channel probing mitigation only applies
@@ -416,7 +430,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 			}
 			token, err := jwt.Parse(
 				tokenString,
-				GetJWTKeyfunc(app),
+				getJWTKeyfuncWithContext(app, c.Request().Context()),
 				jwt.WithValidMethods([]string{echojwt.AlgorithmHS256}),
 				jwt.WithExpirationRequired(),
 			)
@@ -436,8 +450,8 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	)
 
 	keyAuthConfig := middleware.KeyAuthConfig{
-		Skipper: func(*echo.Context) bool {
-			return !app.LoginRequired
+		Skipper: func(c *echo.Context) bool {
+			return !app.SyncLoginRequired(c.Request().Context())
 		},
 		KeyLookup: "header:" + echo.HeaderAuthorization + ":Bearer ",
 		Validator: func(c *echo.Context, key string, _ middleware.ExtractorSource) (bool, error) {
@@ -483,6 +497,7 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	thumbnailLimiter := ThumbnailRateLimiter()
 	publicStatusLimiter := PublicStatusRateLimiter()
 	dashboardCreateLimiter := DashboardCreateRateLimiter()
+	tmpDashboardMutateLimiter := limitTmpDashboardOnly(DashboardCreateRateLimiter())
 	validateLimiter := ValidateRateLimiter()
 	publicAuthLimiter := PublicAuthRateLimiterStore()
 	loginLimiter := LoginRateLimiter()
@@ -530,9 +545,9 @@ func routes(e *echo.Echo, app *core.App, frontendFS fs.FS, modTime time.Time, cu
 	e.POST("/api/dashboards", handler.CreateDashboard(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview, core.PermissionQueryData), dashboardCreateLimiter)
 
 	apiWithAuth.GET("/dashboards/:id", handler.GetDashboard(app))
-	e.DELETE("/api/dashboards/:id", handler.DeleteDashboard(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview, core.PermissionQueryData))
+	e.DELETE("/api/dashboards/:id", handler.DeleteDashboard(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview, core.PermissionQueryData), tmpDashboardMutateLimiter)
 	apiWithAuth.GET("/dashboards/:id/info", handler.GetDashboardInfo(app))
-	e.POST("/api/dashboards/:id/query", handler.SaveDashboardQuery(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview))
+	e.POST("/api/dashboards/:id/query", handler.SaveDashboardQuery(app), jwtOrAPIKeyMiddleware(app, jwtMiddleware, SetActor(app), middleware.KeyAuthWithConfig(keyAuthConfig), apiKeyActor), RequirePermission(app, core.PermissionDashboardPreview), tmpDashboardMutateLimiter)
 	apiWithAuth.POST("/dashboards/:id/name", handler.SaveDashboardName(app))
 	apiWithAuth.POST("/dashboards/:id/visibility", handler.SaveDashboardVisibility(app))
 	apiWithAuth.POST("/dashboards/:id/password", handler.SaveDashboardPassword(app))
@@ -615,7 +630,7 @@ func jwtOrAPIKeyMiddleware(app *core.App, jwtMiddleware echo.MiddlewareFunc, set
 				return echo.ErrUnauthorized
 			}
 			token := extractAuthorizationToken(c)
-			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || core.ValidateAPIToken(app, token) || (!app.LoginRequired && token == "") {
+			if (!app.NoAPIKeys && core.IsAPIKeyToken(token)) || core.ValidateAPIToken(app, token) || (!app.SyncLoginRequired(c.Request().Context()) && token == "") {
 				return apiKeyChain(c)
 			}
 			return jwtChain(c)
@@ -637,10 +652,18 @@ func extractAuthorizationToken(c *echo.Context) string {
 
 // We overide the Keyfunc handler to handle if our JWT secret changes
 func GetJWTKeyfunc(app *core.App) jwt.Keyfunc {
+	return getJWTKeyfuncWithContext(app, context.Background())
+}
+
+func getJWTKeyfuncWithContext(app *core.App, ctx context.Context) jwt.Keyfunc {
 	return func(token *jwt.Token) (any, error) {
 		if token.Method.Alg() != echojwt.AlgorithmHS256 {
 			return nil, &echojwt.TokenError{Token: token, Err: fmt.Errorf("unexpected jwt signing method=%v", token.Header["alg"])}
 		}
-		return app.JWTSecret, nil
+		key, err := app.GetJWTSigningKey(ctx)
+		if err != nil {
+			return nil, &echojwt.TokenError{Token: token, Err: err}
+		}
+		return key, nil
 	}
 }

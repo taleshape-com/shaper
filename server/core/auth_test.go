@@ -783,6 +783,13 @@ func TestLogin_AccountEnumerationProtection(t *testing.T) {
 	assert.LessOrEqual(t, minBadHash, minWrongPw*3,
 		"malformed-hash login (%v) was significantly slower than wrong-password login (%v)", minBadHash, minWrongPw)
 }
+func TestResetJWTSecretRejectsStaticSecret(t *testing.T) {
+	app := &App{JWTSecretStatic: true}
+	app.SetJWTSecret([]byte("static-secret"))
+	_, err := ResetJWTSecret(app, context.Background())
+	require.Error(t, err)
+	assert.Equal(t, []byte("static-secret"), app.GetJWTSecret())
+}
 
 func TestAPIKeysRevokedOnPasswordChangeAndUserDeletion(t *testing.T) {
 	sdb, err := sqlx.Open("sqlite", ":memory:")

@@ -34,7 +34,7 @@ var (
 const setupClaimStaleTimeout = 30 * time.Second
 
 func claimSetup(app *App, ctx context.Context) (bool, error) {
-	if app.ConfigKV == nil {
+	if !app.IsNATSMode() || app.ConfigKV == nil {
 		return false, nil
 	}
 
@@ -257,9 +257,9 @@ func HandleCreateUser(app *App, data []byte) bool {
 
 	email := strings.TrimSpace(strings.ToLower(payload.Email))
 	_, err = tx.Exec(
-		`INSERT OR IGNORE INTO users (
+		`INSERT INTO users (
 			id, email, name, password_hash, created_at, updated_at, created_by, updated_by
-		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6)`,
+		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6) ON CONFLICT DO NOTHING`,
 		payload.ID, email, payload.Name, payload.PasswordHash, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {
@@ -277,10 +277,9 @@ func HandleCreateUser(app *App, data []byte) bool {
 		return false
 	}
 
-	if !app.LoginRequired {
-		app.LoginRequired = true
-		err := LoadJWTSecret(app)
-		if err != nil {
+	if !app.IsLoginRequired() {
+		app.SetLoginRequired(true)
+		if err := loadJWTSecretForce(app); err != nil {
 			if app.Logger != nil {
 				app.Logger.Error("Failed to load JWT secret", slog.Any("error", err))
 			}
@@ -977,6 +976,25 @@ func HandleCreateInvite(app *App, data []byte) bool {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Reject if the inviting user was concurrently soft-deleted (users are only soft-deleted;
+	// SSO users may not have a local users row, so sql.ErrNoRows is allowed).
+	if creator := ActorFromString(payload.CreatedBy); creator != nil && creator.Type == ActorUser && creator.ID != "" {
+		var deletedAt sql.NullTime
+		err := tx.QueryRow(`SELECT deleted_at FROM users WHERE id = $1`, creator.ID).Scan(&deletedAt)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if app.Logger != nil {
+				app.Logger.Error("failed to verify invite creator in HandleCreateInvite", slog.Any("error", err))
+			}
+			return false
+		}
+		if err == nil && deletedAt.Valid {
+			if app.Logger != nil {
+				app.Logger.Warn("ignoring create_invite event from deleted user", slog.String("user_id", creator.ID))
+			}
+			return true
+		}
+	}
+
 	// Idempotent replay of the exact same invite
 	var sameCodeExists bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM invites WHERE code_hash = $1)`, codeHash).Scan(&sameCodeExists); err != nil {
@@ -1019,9 +1037,9 @@ func HandleCreateInvite(app *App, data []byte) bool {
 	}
 
 	_, err = tx.Exec(
-		`INSERT OR IGNORE INTO invites (
+		`INSERT INTO invites (
 			code_hash, email, created_at, created_by
-		) VALUES ($1, $2, $3, $4)`,
+		) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
 		codeHash, email, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {

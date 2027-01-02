@@ -786,7 +786,6 @@ func TestQueryDashboard(t *testing.T) {
 		assert.Nil(t, q.Render.Class)
 	})
 
-
 	t.Run("Struct column type", func(t *testing.T) {
 		dq := DashboardQuery{
 			Content: `SELECT {'name': 'Alice', 'age': 30, 'created': '2026-01-01'::DATE, 'active': true} AS user_info;`,

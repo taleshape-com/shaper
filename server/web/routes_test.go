@@ -1641,6 +1641,7 @@ func TestRoutes_StateAwareTokenRevocation(t *testing.T) {
 	})
 
 	t.Run("cross-dashboard PDF download from public share propagates shareDashboardId and is revoked on unpublish", func(t *testing.T) {
+		app.DuckDB = nil
 		app.DuckDBDSN = ":memory:"
 		now := time.Now().UTC()
 		_, err := sdb.Exec(`

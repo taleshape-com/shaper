@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,9 @@ const (
 	MaxTmpDashboardsPerActor = 1000
 	// MaxTmpDashboardsTotal caps total concurrent active temporary dashboards across all callers.
 	MaxTmpDashboardsTotal = 5000
+	// MaxTmpDashboardsTotalBytes caps total stored bytes of temporary dashboards across all callers
+	// (matching NATS KV MaxBytes = 256 MiB).
+	MaxTmpDashboardsTotalBytes = 256 * 1024 * 1024
 	// MaxTmpDashboardBytesPerActor caps total stored bytes of temporary dashboards per caller
 	// (oldest entries for that caller are evicted automatically when exceeded).
 	MaxTmpDashboardBytesPerActor = 50 * 1024 * 1024 // 50 MiB
@@ -79,10 +83,16 @@ func CreateDashboard(app *App, ctx context.Context, name string, content string,
 		if app.NoCustomSQL {
 			return "", fmt.Errorf("custom SQL is disabled")
 		}
-		if app.TmpDashboardsKv == nil {
+		if !app.KVHasBucket(KVBucketTmpDashboards) {
 			return "", fmt.Errorf("temporary dashboards storage is not configured")
 		}
 		key := TMP_DASHBOARD_PREFIX + id
+		if !app.IsNATSMode() {
+			if err := putTmpDashboardDirect(app, ctx, actor, key, name, path, content, false); err != nil {
+				return "", err
+			}
+			return key, nil
+		}
 		d := TmpDashboard{
 			Name:      name,
 			Path:      path,
@@ -170,9 +180,9 @@ func HandleCreateDashboard(app *App, data []byte) bool {
 	}
 
 	_, err = app.Sqlite.Exec(
-		`INSERT OR IGNORE INTO apps (
+		`INSERT INTO apps (
 			id, folder_id, name, content, created_at, updated_at, created_by, updated_by, type
-		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'dashboard')`,
+		) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, 'dashboard') ON CONFLICT DO NOTHING`,
 		payload.ID, folderID, payload.Name, payload.Content, payload.Timestamp, payload.CreatedBy,
 	)
 	if err != nil {
@@ -249,7 +259,13 @@ func (t *tmpDashboardTracker) deleteLocked(key string) {
 
 // PurgeTmpDashboard purges a temporary dashboard from KV and removes it from the in-memory quota tracker.
 func PurgeTmpDashboard(app *App, ctx context.Context, key string) error {
-	if app == nil || app.TmpDashboardsKv == nil {
+	if app == nil {
+		return nil
+	}
+	if !app.IsNATSMode() {
+		return app.KVDelete(ctx, KVBucketTmpDashboards, key)
+	}
+	if app.TmpDashboardsKv == nil {
 		return nil
 	}
 	tracker := app.getTmpDashboardTracker()
@@ -260,6 +276,218 @@ func PurgeTmpDashboard(app *App, ctx context.Context, key string) error {
 		tracker.deleteLocked(key)
 	}
 	return err
+}
+
+func putTmpDashboardDirect(app *App, ctx context.Context, actor *Actor, targetKey string, name string, path string, content string, isUpdate bool) error {
+	if app == nil || app.Sqlite == nil {
+		return fmt.Errorf("temporary dashboards storage is not configured")
+	}
+	if actor == nil {
+		return fmt.Errorf("no actor in context")
+	}
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		defer rt.sqliteWriteMu.Unlock()
+	}
+	tx, err := beginWriteTx(ctx, app.Sqlite, pgLockKeyForSchema(app.PostgresSchema, pgLockNameTmpDashboard))
+	if err != nil {
+		return fmt.Errorf("failed to begin temporary dashboard transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	var d TmpDashboard
+	ownerKey := actor.String()
+	if isUpdate {
+		var rawValue []byte
+		err := tx.GetContext(ctx, &rawValue,
+			`SELECT value FROM kv_store
+			 WHERE bucket = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > $3)`,
+			KVBucketTmpDashboards, targetKey, now,
+		)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrDashboardNotFound
+			}
+			return fmt.Errorf("failed to get dashboard: %w", err)
+		}
+		if err := json.Unmarshal(rawValue, &d); err != nil {
+			return fmt.Errorf("failed to unmarshal temporary dashboard: %w", err)
+		}
+		isRestrictedCaller := actor.Type == ActorAPIKey || actor.Type == ActorAPIToken || actor.IsScoped()
+		if isRestrictedCaller && d.CreatedBy != "" && d.CreatedBy != actor.String() {
+			return fmt.Errorf("%w: cannot modify temporary dashboard owned by another caller", ErrForbidden)
+		}
+		d.Content = content
+		if d.CreatedBy != "" {
+			ownerKey = d.CreatedBy
+		}
+	} else {
+		d = TmpDashboard{
+			Name:      name,
+			Path:      path,
+			Content:   content,
+			CreatedBy: ownerKey,
+		}
+	}
+
+	j, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	newSize := int64(len(j))
+	if newSize > MaxTmpDashboardValueSize {
+		return fmt.Errorf("%w (maximum %d bytes per temporary dashboard)", ErrTmpDashboardQuotaExceeded, MaxTmpDashboardValueSize)
+	}
+	if newSize > MaxTmpDashboardBytesPerActor {
+		return fmt.Errorf("%w (maximum %d bytes per caller)", ErrTmpDashboardQuotaExceeded, MaxTmpDashboardBytesPerActor)
+	}
+
+	// Prune expired temporary dashboards first so expired entries never count against quota.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM kv_store WHERE bucket = $1 AND expires_at IS NOT NULL AND expires_at <= $2`,
+		KVBucketTmpDashboards, now,
+	); err != nil {
+		return fmt.Errorf("failed to prune expired temporary dashboards: %w", err)
+	}
+
+	// Read only lightweight metadata columns (never value blobs) to enforce per-actor and global quotas.
+	type kvMetaRow struct {
+		Key       string    `db:"key"`
+		Owner     string    `db:"owner"`
+		ByteSize  int64     `db:"byte_size"`
+		CreatedAt time.Time `db:"created_at"`
+	}
+	var rows []kvMetaRow
+	if err := tx.SelectContext(ctx, &rows,
+		`SELECT key, COALESCE(owner, '') AS owner,
+		        CASE WHEN byte_size > 0 THEN byte_size ELSE LENGTH(value) END AS byte_size,
+		        created_at
+		 FROM kv_store
+		 WHERE bucket = $1
+		 ORDER BY created_at ASC, key ASC`,
+		KVBucketTmpDashboards,
+	); err != nil {
+		return fmt.Errorf("failed to check temporary dashboard quota: %w", err)
+	}
+
+	type actorEntry struct {
+		key  string
+		size int64
+	}
+	totalCount := 0
+	var totalBytes int64
+	var actorBytes int64
+	var maxCreatedAt time.Time
+	var actorEntries []actorEntry
+	for _, r := range rows {
+		if r.CreatedAt.After(maxCreatedAt) {
+			maxCreatedAt = r.CreatedAt
+		}
+		if r.Key == targetKey {
+			continue
+		}
+		totalCount++
+		totalBytes += r.ByteSize
+		if r.Owner == ownerKey {
+			actorBytes += r.ByteSize
+			actorEntries = append(actorEntries, actorEntry{key: r.Key, size: r.ByteSize})
+		}
+	}
+
+	for len(actorEntries) > 0 && ((!isUpdate && len(actorEntries) >= MaxTmpDashboardsPerActor) ||
+		(actorBytes+newSize > MaxTmpDashboardBytesPerActor) ||
+		(!isUpdate && totalCount >= MaxTmpDashboardsTotal) ||
+		(totalBytes+newSize > MaxTmpDashboardsTotalBytes)) {
+		victim := actorEntries[0]
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM kv_store WHERE bucket = $1 AND key = $2`,
+			KVBucketTmpDashboards, victim.key,
+		); err != nil {
+			return fmt.Errorf("failed to evict oldest temporary dashboard: %w", err)
+		}
+		actorEntries = actorEntries[1:]
+		actorBytes -= victim.size
+		totalBytes -= victim.size
+		totalCount--
+	}
+
+	if !isUpdate && totalCount >= MaxTmpDashboardsTotal {
+		return fmt.Errorf("%w (maximum %d total temporary dashboards)", ErrTmpDashboardQuotaExceeded, MaxTmpDashboardsTotal)
+	}
+	if totalBytes+newSize > MaxTmpDashboardsTotalBytes {
+		return fmt.Errorf("%w (maximum %d total temporary dashboard bytes)", ErrTmpDashboardQuotaExceeded, MaxTmpDashboardsTotalBytes)
+	}
+
+	// Ensure created_at is strictly monotonic (microsecond granularity for Postgres TIMESTAMPTZ)
+	// so oldest-first eviction never depends on random CUID2 key ordering.
+	if !maxCreatedAt.IsZero() && !now.After(maxCreatedAt) {
+		now = maxCreatedAt.Add(time.Microsecond)
+	}
+
+	var expiresAt *time.Time
+	if ttl := app.kvBucketTTL(KVBucketTmpDashboards); ttl > 0 {
+		t := now.Add(ttl)
+		expiresAt = &t
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO kv_store (bucket, key, value, created_at, expires_at, owner, byte_size)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		 ON CONFLICT(bucket, key) DO UPDATE SET value = $3, created_at = $4, expires_at = $5, owner = $6, byte_size = $7`,
+		KVBucketTmpDashboards, targetKey, j, now, expiresAt, ownerKey, newSize,
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func deleteTmpDashboardDirect(app *App, ctx context.Context, actor *Actor, targetKey string) error {
+	if app == nil || app.Sqlite == nil {
+		return ErrDashboardNotFound
+	}
+	if actor == nil {
+		return fmt.Errorf("no actor in context")
+	}
+	if !IsPostgresDB(app.Sqlite) {
+		rt := app.rt()
+		rt.sqliteWriteMu.Lock()
+		defer rt.sqliteWriteMu.Unlock()
+	}
+	tx, err := beginWriteTx(ctx, app.Sqlite, pgLockKeyForSchema(app.PostgresSchema, pgLockNameTmpDashboard))
+	if err != nil {
+		return fmt.Errorf("failed to begin temporary dashboard deletion transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var rawValue []byte
+	err = tx.GetContext(ctx, &rawValue,
+		`SELECT value FROM kv_store
+		 WHERE bucket = $1 AND key = $2 AND (expires_at IS NULL OR expires_at > $3)`,
+		KVBucketTmpDashboards, targetKey, time.Now().UTC(),
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDashboardNotFound
+		}
+		return fmt.Errorf("failed to get temporary dashboard: %w", err)
+	}
+	var d TmpDashboard
+	if err := json.Unmarshal(rawValue, &d); err != nil {
+		return fmt.Errorf("failed to unmarshal temporary dashboard: %w", err)
+	}
+	isRestrictedCaller := actor.Type == ActorAPIKey || actor.Type == ActorAPIToken || actor.IsScoped()
+	if isRestrictedCaller && d.CreatedBy != "" && d.CreatedBy != actor.String() {
+		return fmt.Errorf("%w: cannot delete temporary dashboard owned by another caller", ErrForbidden)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM kv_store WHERE bucket = $1 AND key = $2`,
+		KVBucketTmpDashboards, targetKey,
+	); err != nil {
+		return fmt.Errorf("failed to delete temporary dashboard: %w", err)
+	}
+	return tx.Commit()
 }
 
 func (t *tmpDashboardTracker) enforceQuotaAndEvictLocked(app *App, ctx context.Context, actorKey string, targetKey string, newSize int64, isUpdate bool) error {
@@ -303,10 +531,9 @@ func (t *tmpDashboardTracker) enforceQuotaAndEvictLocked(app *App, ctx context.C
 			}
 			return actorEntries[i].meta.seq < actorEntries[j].meta.seq
 		})
-		for len(actorEntries) > 0 && (
-			(!isUpdate && len(actorEntries) >= MaxTmpDashboardsPerActor) ||
-				(actorBytes+newSize > MaxTmpDashboardBytesPerActor) ||
-				(!isUpdate && totalCount >= MaxTmpDashboardsTotal)) {
+		for len(actorEntries) > 0 && ((!isUpdate && len(actorEntries) >= MaxTmpDashboardsPerActor) ||
+			(actorBytes+newSize > MaxTmpDashboardBytesPerActor) ||
+			(!isUpdate && totalCount >= MaxTmpDashboardsTotal)) {
 			victim := actorEntries[0]
 			if err := app.TmpDashboardsKv.Purge(ctx, victim.key); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 				return fmt.Errorf("failed to evict oldest temporary dashboard: %w", err)

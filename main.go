@@ -10,6 +10,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/mail"
 	"os"
@@ -31,7 +32,9 @@ import (
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
+	"github.com/jackc/pgx/v5"
 	"github.com/jmoiron/sqlx"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nrednav/cuid2"
 	"github.com/peterbourgon/ff/v4"
 	"github.com/peterbourgon/ff/v4/ffhelp"
@@ -124,6 +127,12 @@ type Config struct {
 	TaskResultsStreamMaxAge     time.Duration
 	TaskBroadcastSubject        string
 	SQLiteDB                    string
+	Postgres                    string
+	PostgresSchema              string
+	NoPostgresListen            bool
+	NoNATS                      bool
+	AuditLogRetention           time.Duration
+	AuditLogRetentionSet        bool
 	DuckDB                      string
 	DuckDBExtDir                string
 	DuckDBSecretDir             string
@@ -453,7 +462,12 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	natsJSKey := flags.StringLong("nats-js-key", "", "JetStream encryption key")
 	natsJSDir := flags.StringLong("nats-dir", "", "Override JetStream storage directory (default: [--dir]/nats)")
 	sqliteDB := flags.StringLong("sqlite", "", "Override sqlite DB file that is used for system state (default: [--dir]/shaper_internal.sqlite)")
-	duckdb := flags.StringLong("duckdb", "", "Override duckdb DSN (default: [--dir]/shaper.duckdb)")
+	postgres := flags.StringLong("postgres", "", "PostgreSQL connection URL for system state (enables multi-node mode without NATS)")
+	postgresSchema := flags.StringLong("postgres-schema", core.DefaultPostgresSchema, "PostgreSQL schema name for system state tables (default: shaper)")
+	noPostgresListen := flags.BoolLong("no-postgres-listen", "Disable PostgreSQL LISTEN/NOTIFY wakeups and use polling only (recommended for transaction-mode poolers like PgBouncer)")
+	noNATS := flags.BoolLong("no-nats", "Run single-node SQLite state backend without NATS")
+	auditLogRetention := flags.DurationLong("audit-log-retention", core.DefaultAuditLogRetention, "Retention duration for audit_log entries in non-NATS modes (default: 720h / 30 days)")
+	duckdb := flags.StringLong("duckdb", "", "Override duckdb DSN (default: [--dir]/shaper.duckdb, or :memory: when --postgres is set)")
 	duckdbExtDir := flags.StringLong("duckdb-ext-dir", "", "Override DuckDB extension directory, by default set to /data/duckdb_extensions in docker (default: ~/.duckdb/extensions/)")
 	duckdbSecretDir := flags.StringLong("duckdb-secret-dir", "", "Override DuckDB secret directory (default: ~/.duckdb/stored_secrets/)")
 	allowedDuckDBExtensions := flags.StringLong("allowed-duckdb-extensions", "", "Comma-separated list of allowed DuckDB extensions (e.g. 'httpfs,parquet,json')")
@@ -561,9 +575,33 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			}
 		}
 
-		if *duckdb == ":memory:" && *snapshotS3Bucket != "" {
+		if util.IsMemoryDuckDBDSN(*duckdb) && *snapshotS3Bucket != "" {
 			fmt.Println("Cannot enable backups/snapshots when DuckDB is set to :memory:.")
 			os.Exit(1)
+		}
+
+		hasSnapshotS3Flags := *snapshotS3Bucket != "" || *snapshotS3Endpoint != "" || *snapshotS3AccessKey != "" || *snapshotS3SecretKey != "" || *snapshotS3Region != ""
+		useNonNATS := *postgres != "" || *noNATS
+		if useNonNATS {
+			if *natsPort > 0 {
+				return fmt.Errorf("--nats-port is not supported when running without NATS (--postgres or --no-nats)")
+			}
+			if *auditLogRetention < 0 {
+				return fmt.Errorf("--audit-log-retention must not be negative")
+			}
+		}
+		if *postgres != "" {
+			if hasSnapshotS3Flags {
+				return fmt.Errorf("S3 snapshot flags (--snapshot-s3-*) are not supported when running with --postgres")
+			}
+			validSchema, err := core.ValidatePostgresSchema(*postgresSchema)
+			if err != nil {
+				return err
+			}
+			*postgresSchema = validSchema
+			if *duckdb != "" && !util.IsMemoryDuckDBDSN(*duckdb) && !core.IsRemoteDuckDBDSN(*duckdb) {
+				return fmt.Errorf("local DuckDB files are not supported in Postgres mode (--postgres); use --duckdb :memory: (default) or a remote DuckDB DSN (e.g. md:...)")
+			}
 		}
 
 		if *adminEmail != "" && *ssoLoginURL != "" {
@@ -650,6 +688,11 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			initSQLFilePath = *initSQLFile
 		}
 
+		auditLogRetentionSet := false
+		if f, ok := flags.GetFlag("audit-log-retention"); ok {
+			auditLogRetentionSet = f.IsSet()
+		}
+
 		config := Config{
 			DeprecatedSchema:            *deprecatedSchema,
 			LogLevel:                    *logLevel,
@@ -704,6 +747,12 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 			TaskResultsStreamMaxAge:     *taskResultsStreamMaxAge,
 			TaskBroadcastSubject:        *subjectPrefix + *taskBroadcastSubject,
 			SQLiteDB:                    *sqliteDB,
+			Postgres:                    *postgres,
+			PostgresSchema:              *postgresSchema,
+			NoPostgresListen:            *noPostgresListen,
+			NoNATS:                      *noNATS,
+			AuditLogRetention:           *auditLogRetention,
+			AuditLogRetentionSet:        auditLogRetentionSet,
 			DuckDB:                      *duckdb,
 			DuckDBExtDir:                *duckdbExtDir,
 			DuckDBSecretDir:             *duckdbSecretDir,
@@ -1118,7 +1167,14 @@ func Run(cfg Config) func(context.Context) {
 		logger.Info("Created data directory", slog.Any("path", cfg.DataDir))
 	}
 
-	// connect to SQLite
+	stateBackend := core.StateBackendNATS
+	if cfg.Postgres != "" {
+		stateBackend = core.StateBackendPostgres
+	} else if cfg.NoNATS {
+		stateBackend = core.StateBackendSQLite
+	}
+
+	// connect to state DB
 	sqliteDBxFile := cfg.SQLiteDB
 	if cfg.SQLiteDB == "" {
 		sqliteDBxFile = filepath.Join(cfg.DataDir, "shaper_internal.sqlite")
@@ -1126,10 +1182,17 @@ func Run(cfg Config) func(context.Context) {
 
 	duckDBFile := cfg.DuckDB
 	if cfg.DuckDB == "" {
-		duckDBFile = filepath.Join(cfg.DataDir, "shaper.duckdb")
+		if stateBackend == core.StateBackendPostgres {
+			duckDBFile = ":memory:"
+		} else {
+			duckDBFile = filepath.Join(cfg.DataDir, "shaper.duckdb")
+		}
 	}
 
-	// Attempt to restore snapshots if databases don't exist and snapshots are configured
+	hasSnapshotS3Flags := cfg.SnapshotS3Bucket != "" || cfg.SnapshotS3Endpoint != "" || cfg.SnapshotS3AccessKey != "" || cfg.SnapshotS3SecretKey != "" || cfg.SnapshotS3Region != ""
+
+	// Attempt to restore snapshots if databases don't exist and snapshots are configured.
+	// In --no-nats mode, this is only allowed as a one-time migration restore before data is migrated from NATS.
 	snapshotConfig := snapshots.Config{
 		Logger:                      logger,
 		DuckDBExtDir:                cfg.DuckDBExtDir,
@@ -1150,29 +1213,77 @@ func Run(cfg Config) func(context.Context) {
 		SubjectPrefix:               cfg.SnapshotSubjectPrefix,
 		ScheduledTime:               cfg.SnapshotTime,
 	}
-	if err := snapshots.RestoreLatestSnapshot(sqliteDBxFile, duckDBFile, snapshotConfig); err != nil {
-		logger.Error("Failed to restore snapshots", slog.Any("error", err))
-		os.Exit(1)
+	sqliteExistedBefore := fileExists(sqliteDBxFile)
+	duckdbExistedBefore := fileExists(duckDBFile)
+	if stateBackend == core.StateBackendNATS {
+		if err := snapshots.RestoreLatestSnapshot(sqliteDBxFile, duckDBFile, snapshotConfig); err != nil {
+			logger.Error("Failed to restore snapshots", slog.Any("error", err))
+			os.Exit(1)
+		}
+	} else if stateBackend == core.StateBackendSQLite && hasSnapshotS3Flags {
+		// In --no-nats mode, S3 snapshots are deprecated (scheduled snapshots do not run).
+		// If data has not been migrated from NATS yet, still allow one-time auto-restore when DBs are missing.
+		migratedBefore := sqliteExistedBefore && isSQLiteFileMigratedFromNATS(ctx, sqliteDBxFile)
+		if !migratedBefore {
+			if err := snapshots.RestoreLatestSnapshot(sqliteDBxFile, duckDBFile, snapshotConfig); err != nil {
+				logger.Error("Failed to restore snapshots", slog.Any("error", err))
+				os.Exit(1)
+			}
+		}
+		logger.Warn("DEPRECATED: S3 snapshot flags (--snapshot-s3-*) are deprecated in --no-nats mode (scheduled snapshots do not run and these flags will be removed after 1.0). Use external SQLite/DuckDB backups instead.")
+	}
+	restoredFromS3 := (!sqliteExistedBefore && fileExists(sqliteDBxFile)) || (!duckdbExistedBefore && fileExists(duckDBFile))
+
+	var stateDbx *sqlx.DB
+	var pgConnCfg *pgx.ConnConfig
+	var err error
+	if stateBackend == core.StateBackendPostgres {
+		stateDbx, pgConnCfg, err = core.OpenPostgres(ctx, cfg.Postgres, cfg.PostgresSchema)
+		if err != nil {
+			logger.Error("Failed to connect to Postgres", slog.Any("error", err))
+			os.Exit(1)
+		}
+		if err := core.InitStateDB(stateDbx); err != nil {
+			logger.Error("Failed to initialize Postgres state schema", slog.Any("error", err))
+			os.Exit(1)
+		}
+		logger.Info("Postgres state database connected", slog.String("schema", cfg.PostgresSchema))
+	} else {
+		stateDbx, err = sqlx.Connect("sqlite", core.SQLiteDSN(sqliteDBxFile))
+		if err != nil {
+			logger.Error("Failed to connect to SQLite", slog.String("file", sqliteDBxFile), slog.Any("error", err))
+			os.Exit(1)
+		}
+		logger.Info("SQLite opened", slog.Any("file", sqliteDBxFile))
 	}
 
-	sqliteDbx, err := sqlx.Connect("sqlite", core.SQLiteDSN(sqliteDBxFile))
-	if err != nil {
-		logger.Error("Failed to connect to SQLite", slog.String("file", sqliteDBxFile), slog.Any("error", err))
-		os.Exit(1)
+	nodeID := getOrGenerateNodeID(cfg.DataDir, cfg.NodeIDFile, "node-id.txt")
+	ingestConsumerName := getOrGenerateConsumerName(cfg.DataDir, cfg.IngestConsumerNameFile, "ingest-consumer-name.txt", "shaper-ingest-consumer-", nodeID)
+
+	// Load init-sql early so Postgres migration pre-flight checks can recognize remote catalogs attached in init.sql.
+	initSQL := loadInitSQL(cfg, logger)
+
+	// One-shot automatic migration to Postgres from existing SQLite/NATS data
+	var pendingPostgresMigration *pendingNATSToPostgresMigration
+	if stateBackend == core.StateBackendPostgres && !core.IsDBMigratedFromNATS(ctx, stateDbx) {
+		pendingPostgresMigration, err = runAutoMigrateToPostgres(ctx, cfg, stateDbx, sqliteDBxFile, duckDBFile, initSQL, nodeID, logger)
+		if err != nil {
+			logger.Error("Failed to migrate existing data to Postgres", slog.Any("error", err))
+			os.Exit(1)
+		}
 	}
-	logger.Info("SQLite opened", slog.Any("file", sqliteDBxFile))
 
 	// connect to duckdb
 	duckDBConnector, err := duckdb.NewConnector(duckDBFile, nil)
 	if err != nil {
-		logger.Error("Failed to create DuckDB connector", slog.String("file", duckDBFile), slog.Any("error", err))
+		logger.Error("Failed to create DuckDB connector", slog.String("file", util.RedactDSN(duckDBFile)), slog.Any("error", util.RedactDSNInError(err, duckDBFile)))
 		os.Exit(1)
 	}
 	duckDbSqlDb := sql.OpenDB(duckDBConnector)
 	// This is important to avoid leaking variables or temp tables/views. Must not reuse connections.
 	duckDbSqlDb.SetMaxIdleConns(0)
 	duckdbSqlxDb := sqlx.NewDb(duckDbSqlDb, "duckdb")
-	logger.Info("DuckDB opened", slog.Any("file", duckDBFile))
+	logger.Info("DuckDB opened", slog.Any("file", util.RedactDSN(duckDBFile)))
 	if cfg.DuckDBExtDir != "" {
 		_, err := duckdbSqlxDb.Exec("SET extension_directory = ?", cfg.DuckDBExtDir)
 		if err != nil {
@@ -1181,7 +1292,7 @@ func Run(cfg Config) func(context.Context) {
 		}
 		logger.Info("Set DuckDB extension directory", slog.Any("path", cfg.DuckDBExtDir))
 	}
-	if cfg.DuckDB == ":memory:" {
+	if util.IsMemoryDuckDBDSN(duckDBFile) || stateBackend == core.StateBackendPostgres {
 		_, err := duckdbSqlxDb.Exec("SET allow_persistent_secrets = false")
 		if err != nil {
 			logger.Error("Failed to disable persistent secrets", slog.Any("error", err))
@@ -1211,52 +1322,63 @@ func Run(cfg Config) func(context.Context) {
 			logger.Error("Failed to disable DuckDB extension autoinstall", slog.Any("error", err))
 			os.Exit(1)
 		}
-		logger.Info("DuckDB extension autoinstall disabled", slog.String("allowed", cfg.AllowedDuckDBExtensions))
+		_, err = duckdbSqlxDb.Exec("SET autoload_known_extensions = false")
+		if err != nil {
+			logger.Error("Failed to disable DuckDB extension autoload", slog.Any("error", err))
+			os.Exit(1)
+		}
+		logger.Info("DuckDB extension autoinstall and autoload disabled", slog.String("allowed", cfg.AllowedDuckDBExtensions))
 	}
 
-	initSQL := ""
-	if cfg.InitSQLFile != "" {
-		logger.Info("Loading init-sql-file", slog.Any("path", cfg.InitSQLFile))
-		data, err := os.ReadFile(cfg.InitSQLFile)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				logger.Info("init-sql-file does not exist, skipping", slog.Any("path", cfg.InitSQLFile))
-			} else {
-				logger.Error("Failed to read init-sql-file", slog.String("path", cfg.InitSQLFile), slog.Any("error", err))
+	// Stage 1 of one-shot automatic migration from NATS to direct SQLite (--no-nats):
+	// drain NATS state + JWT secret before core.New so LoginRequired reflects migrated users.
+	// Pending NATS ingest is drained in Stage 2 after core.New executes --init-sql (so attached
+	// remote DBs and extensions are loaded first).
+	var pendingSQLiteMigration *pendingNATSToSQLiteMigration
+	if stateBackend == core.StateBackendSQLite {
+		if err := core.InitStateDB(stateDbx); err != nil {
+			logger.Error("Failed to initialize SQLite state DB", slog.Any("error", err))
+			os.Exit(1)
+		}
+		alreadyMigrated := core.IsDBMigratedFromNATS(ctx, stateDbx)
+		hasNATS := core.HasLocalNATSData(cfg.NatsJSDir) || cfg.NatsServers != ""
+		if !alreadyMigrated && hasNATS {
+			pendingSQLiteMigration, err = startAutoMigrateNATSToSQLite(ctx, cfg, stateDbx, nodeID, logger)
+			if err != nil {
+				logger.Error("Failed to migrate NATS state to direct SQLite", slog.Any("error", err))
 				os.Exit(1)
 			}
-		} else {
-			trimmed := strings.TrimSpace(util.StripSQLComments(string(data)))
-			expanded := os.ExpandEnv(trimmed)
-			if expanded != trimmed {
-				logger.Warn("Using environment variables in init-sql-file via $VAR or ${VAR} is deprecated. Use the getenv() SQL function instead.")
+		} else if !alreadyMigrated {
+			hasExistingData, dataErr := core.SQLiteHasExistingData(ctx, stateDbx)
+			if dataErr != nil {
+				logger.Error("Failed to inspect SQLite state DB during --no-nats startup", slog.Any("error", dataErr))
+				os.Exit(1)
 			}
-			if len(expanded) == 0 {
-				logger.Info("init-sql-file is empty, skipping", slog.Any("path", cfg.InitSQLFile))
-			} else {
-				initSQL += expanded + ";\n"
+			if restoredFromS3 || hasExistingData {
+				if err := core.CheckTasksForDirectMigration(ctx, stateDbx, "direct SQLite (--no-nats)"); err != nil {
+					logger.Error("Failed to validate existing SQLite tasks for --no-nats", slog.Any("error", err))
+					os.Exit(1)
+				}
+				if err := core.NormalizeSQLiteTaskRunsTimestamps(ctx, stateDbx); err != nil {
+					logger.Error("Failed to normalize SQLite timestamps for --no-nats", slog.Any("error", err))
+					os.Exit(1)
+				}
+				if err := core.MarkDBMigratedFromNATS(ctx, stateDbx, core.StateBackendSQLite, nodeID); err != nil {
+					logger.Error("Failed to record SQLite migration marker", slog.Any("error", err))
+					os.Exit(1)
+				}
+				if restoredFromS3 {
+					logger.Info("Restored latest S3 snapshot during one-shot migration to --no-nats")
+				}
 			}
 		}
 	}
-	if cfg.InitSQL != "" {
-		trimmed := strings.TrimSpace(util.StripSQLComments(cfg.InitSQL))
-		expanded := os.ExpandEnv(trimmed)
-		if expanded != trimmed {
-			logger.Warn("Using environment variables in init-sql via $VAR or ${VAR} is deprecated. Use the getenv() SQL function instead.")
-		}
-		if expanded != "" {
-			initSQL += expanded + ";\n"
-		}
-	}
-
-	nodeID := getOrGenerateNodeID(cfg.DataDir, cfg.NodeIDFile, "node-id.txt")
-	ingestConsumerName := getOrGenerateConsumerName(cfg.DataDir, cfg.IngestConsumerNameFile, "ingest-consumer-name.txt", "shaper-ingest-consumer-", nodeID)
 
 	app, err := core.New(
 		APP_NAME,
 		nodeID,
 		Version,
-		sqliteDbx,
+		stateDbx,
 		duckdbSqlxDb,
 		duckDBFile,
 		cfg.DuckDBExtDir,
@@ -1305,9 +1427,28 @@ func Run(cfg Config) func(context.Context) {
 		cfg.BlockedDuckDBFunctions,
 	)
 	if err != nil {
-		logger.Error("Failed to create application core", slog.Any("error", err))
+		logger.Error("Failed to create application core", slog.String("error", util.RedactDSNInError(err, "")))
 		os.Exit(1)
 	}
+	if pendingSQLiteMigration != nil {
+		if err := finishAutoMigrateNATSToSQLite(ctx, cfg, stateDbx, duckDBConnector, duckdbSqlxDb, ingestConsumerName, nodeID, pendingSQLiteMigration, logger); err != nil {
+			logger.Error("Failed to finish NATS migration to direct SQLite", slog.Any("error", err))
+			os.Exit(1)
+		}
+	}
+	if pendingPostgresMigration != nil {
+		if err := finishAutoMigrateToPostgres(ctx, cfg, duckDBConnector, duckdbSqlxDb, duckDBFile, ingestConsumerName, nodeID, pendingPostgresMigration, logger); err != nil {
+			logger.Error("Failed to finish NATS migration to Postgres", slog.Any("error", err))
+			os.Exit(1)
+		}
+	}
+
+	app.StateBackend = stateBackend
+	app.SetPostgresConnConfig(pgConnCfg)
+	app.PostgresSchema = cfg.PostgresSchema
+	app.NoPostgresListen = cfg.NoPostgresListen
+	app.AuditLogRetention = cfg.AuditLogRetention
+	app.AuditLogRetentionSet = cfg.AuditLogRetentionSet
 	app.QueryTimeout = cfg.QueryTimeout
 	app.QueryMaxRows = cfg.QueryMaxRows
 	app.QueryMaxBytes = cfg.QueryMaxBytes
@@ -1317,48 +1458,89 @@ func Run(cfg Config) func(context.Context) {
 	app.ThumbnailCacheDir = filepath.Join(cfg.DataDir, "thumbnails")
 	app.ThumbnailTTL = cfg.ThumbnailTTL
 
-	// TODO: refactor - comms should be part of core
-	c, err := comms.New(comms.Config{
-		Logger:              logger.WithGroup("nats"),
-		Servers:             cfg.NatsServers,
-		Host:                cfg.NatsHost,
-		Port:                cfg.NatsPort,
-		Token:               cfg.NatsToken,
-		JSDir:               cfg.NatsJSDir,
-		JSKey:               cfg.NatsJSKey,
-		MaxStore:            cfg.NatsMaxStore,
-		Sqlite:              sqliteDbx,
-		IngestSubjectPrefix: cfg.IngestSubjectPrefix,
-		NoAPIKeys:           cfg.NoAPIKeys,
-		NoIngest:            cfg.NoIngest,
-	})
-	if err != nil {
-		logger.Error("Failed to create NATS communication layer", slog.Any("error", err))
-		os.Exit(1)
-	}
-
+	var c comms.Comms
 	var ingestConsumer ingest.Ingest
-	if !cfg.NoIngest {
-		ingestConsumer, err = ingest.Start(
-			cfg.IngestSubjectPrefix,
-			duckDBConnector,
-			duckdbSqlxDb,
-			logger.WithGroup("ingest"),
-			c.Conn,
-			cfg.IngestStreamName,
-			cfg.IngestStreamMaxAge,
-			ingestConsumerName,
-		)
+	var s *snapshots.Service
+
+	if stateBackend == core.StateBackendNATS {
+		// TODO: refactor - comms should be part of core
+		c, err = comms.New(comms.Config{
+			Logger:              logger.WithGroup("nats"),
+			Servers:             cfg.NatsServers,
+			Host:                cfg.NatsHost,
+			Port:                cfg.NatsPort,
+			Token:               cfg.NatsToken,
+			JSDir:               cfg.NatsJSDir,
+			JSKey:               cfg.NatsJSKey,
+			MaxStore:            cfg.NatsMaxStore,
+			Sqlite:              stateDbx,
+			IngestSubjectPrefix: cfg.IngestSubjectPrefix,
+			NoAPIKeys:           cfg.NoAPIKeys,
+			NoIngest:            cfg.NoIngest,
+		})
 		if err != nil {
-			logger.Error("Failed to start ingest consumer", slog.Any("error", err))
+			logger.Error("Failed to create NATS communication layer", slog.Any("error", err))
 			os.Exit(1)
 		}
-	}
 
-	err = app.Init(c.Conn)
-	if err != nil {
-		logger.Error("Failed to initialize application", slog.Any("error", err))
-		os.Exit(1)
+		if !cfg.NoIngest {
+			ingestConsumer, err = ingest.Start(
+				cfg.IngestSubjectPrefix,
+				duckDBConnector,
+				duckdbSqlxDb,
+				logger.WithGroup("ingest"),
+				c.Conn,
+				cfg.IngestStreamName,
+				cfg.IngestStreamMaxAge,
+				ingestConsumerName,
+			)
+			if err != nil {
+				logger.Error("Failed to start ingest consumer", slog.Any("error", err))
+				os.Exit(1)
+			}
+		}
+
+		if err := app.Init(c.Conn); err != nil {
+			logger.Error("Failed to initialize application", slog.Any("error", err))
+			os.Exit(1)
+		}
+
+		snapshotConfig.Sqlite = stateDbx
+		snapshotConfig.DuckDB = duckdbSqlxDb
+		snapshotConfig.Nats = c.Conn
+		s, err = snapshots.Start(snapshotConfig)
+		if err != nil {
+			logger.Error("Failed to start snapshot service", slog.Any("error", err))
+			os.Exit(1)
+		}
+	} else {
+		if !cfg.NoIngest {
+			directWriter := ingest.NewDirectWriter(
+				duckDBConnector,
+				duckdbSqlxDb,
+				logger.WithGroup("ingest"),
+				stateBackend == core.StateBackendPostgres,
+			)
+			if stateBackend == core.StateBackendPostgres {
+				directWriter.SetProtectedPostgresSchema(cfg.PostgresSchema)
+			}
+			app.DirectIngest = func(ctx context.Context, tableName string, records []core.DirectIngestRecord) error {
+				converted := make([]ingest.DirectRecord, len(records))
+				for i, r := range records {
+					converted[i] = ingest.DirectRecord{
+						ID:        r.ID,
+						Timestamp: r.Timestamp,
+						Data:      r.Data,
+					}
+				}
+				return directWriter.WriteBatch(ctx, tableName, converted)
+			}
+		}
+
+		if err := app.InitDirect(); err != nil {
+			logger.Error("Failed to initialize application", slog.Any("error", err))
+			os.Exit(1)
+		}
 	}
 
 	if cfg.Deploy != "" {
@@ -1367,15 +1549,6 @@ func Run(cfg Config) func(context.Context) {
 			logger.Error("Failed to deploy apps on startup", slog.String("dir", cfg.Deploy), slog.Any("error", err))
 			os.Exit(1)
 		}
-	}
-
-	snapshotConfig.Sqlite = sqliteDbx
-	snapshotConfig.DuckDB = duckdbSqlxDb
-	snapshotConfig.Nats = c.Conn
-	s, err := snapshots.Start(snapshotConfig)
-	if err != nil {
-		logger.Error("Failed to start snapshot service", slog.Any("error", err))
-		os.Exit(1)
 	}
 
 	stopWeb := web.Start(
@@ -1403,24 +1576,400 @@ func Run(cfg Config) func(context.Context) {
 	return func(ctx context.Context) {
 		logger.Info("Initiating shutdown...")
 		stopHUP()
-		s.Stop()
+		if s != nil {
+			s.Stop()
+		}
 		logger.Info("Stopping web server...")
 		if err := stopWeb(ctx); err != nil {
 			logger.ErrorContext(ctx, "Error stopping server", slog.Any("error", err))
 		}
-		logger.Info("Stopping NATS...")
-		if !cfg.NoIngest {
-			ingestConsumer.Close()
+		app.Close()
+		if stateBackend == core.StateBackendNATS {
+			logger.Info("Stopping NATS...")
+			if !cfg.NoIngest {
+				ingestConsumer.Close()
+			}
+			c.Close()
 		}
-		c.Close()
 		logger.Info("Closing DB connections...")
 		if err := duckdbSqlxDb.Close(); err != nil {
 			logger.ErrorContext(ctx, "Error closing DuckDB connection", slog.Any("error", err))
 		}
-		if err := sqliteDbx.Close(); err != nil {
-			logger.ErrorContext(ctx, "Error closing SQLite connection", slog.Any("error", err))
+		if err := stateDbx.Close(); err != nil {
+			logger.ErrorContext(ctx, "Error closing state DB connection", slog.Any("error", err))
 		}
 	}
+}
+
+type pendingNATSToSQLiteMigration struct {
+	comms    comms.Comms
+	configKV jetstream.KeyValue
+}
+
+func startAutoMigrateNATSToSQLite(
+	ctx context.Context,
+	cfg Config,
+	sqliteDbx *sqlx.DB,
+	nodeID string,
+	logger *slog.Logger,
+) (*pendingNATSToSQLiteMigration, error) {
+	logger.Info("Existing NATS data detected; running one-shot migration to direct SQLite (--no-nats)")
+	// Pre-flight: SCHEDULE_ALL is not supported without NATS. Fail before draining anything.
+	if err := core.CheckTasksForDirectMigration(ctx, sqliteDbx, "direct SQLite (--no-nats)"); err != nil {
+		return nil, err
+	}
+	c, err := comms.New(comms.Config{
+		Logger:              logger.WithGroup("nats"),
+		Servers:             cfg.NatsServers,
+		Host:                cfg.NatsHost,
+		Port:                0, // Never open a network port during migration
+		Token:               cfg.NatsToken,
+		JSDir:               cfg.NatsJSDir,
+		JSKey:               cfg.NatsJSKey,
+		MaxStore:            cfg.NatsMaxStore,
+		Sqlite:              sqliteDbx,
+		IngestSubjectPrefix: cfg.IngestSubjectPrefix,
+		NoAPIKeys:           cfg.NoAPIKeys,
+		NoIngest:            cfg.NoIngest,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to NATS for migration: %w", err)
+	}
+
+	configKV, err := core.DrainNATSToSQLite(ctx, c.Conn, sqliteDbx, core.NATSDrainConfig{
+		Logger:                   logger,
+		NodeID:                   nodeID,
+		TargetBackend:            core.StateBackendSQLite,
+		StateStreamName:          cfg.StateStreamName,
+		StateSubjectPrefix:       cfg.StateSubjectPrefix,
+		TaskResultsStreamName:    cfg.TaskResultsStreamName,
+		TaskResultsSubjectPrefix: cfg.TaskResultsSubjectPrefix,
+		ConfigKVBucketName:       cfg.ConfigKVBucketName,
+		AuditLogRetention:        cfg.AuditLogRetention,
+		AuditLogRetentionSet:     cfg.AuditLogRetentionSet,
+		SessionExp:               cfg.SessionExp,
+		JWTSecretStatic:          cfg.JWTSecret != "",
+	})
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	// Re-check after draining in case pending NATS state messages introduced SCHEDULE_ALL tasks.
+	// The migration marker has not been written yet, so the next start retries cleanly.
+	if err := core.CheckTasksForDirectMigration(ctx, sqliteDbx, "direct SQLite (--no-nats)"); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return &pendingNATSToSQLiteMigration{comms: c, configKV: configKV}, nil
+}
+
+func finishAutoMigrateNATSToSQLite(
+	ctx context.Context,
+	cfg Config,
+	sqliteDbx *sqlx.DB,
+	duckDBConnector *duckdb.Connector,
+	duckdbSqlxDb *sqlx.DB,
+	ingestConsumerName string,
+	nodeID string,
+	pending *pendingNATSToSQLiteMigration,
+	logger *slog.Logger,
+) error {
+	defer pending.comms.Close()
+
+	if !cfg.NoIngest {
+		if err := ingest.DrainPendingNATS(ctx, pending.comms.Conn, cfg.IngestSubjectPrefix, cfg.IngestStreamName, ingestConsumerName, duckDBConnector, duckdbSqlxDb, logger.WithGroup("ingest")); err != nil {
+			return fmt.Errorf("failed to drain pending NATS ingest messages: %w", err)
+		}
+	}
+
+	if err := core.MarkDBMigratedFromNATS(ctx, sqliteDbx, core.StateBackendSQLite, nodeID); err != nil {
+		return fmt.Errorf("failed to record SQLite migration marker: %w", err)
+	}
+	if err := core.WriteNATSMigratedMarker(ctx, pending.configKV, core.StateBackendSQLite, nodeID, logger); err != nil {
+		logger.Error("SQLite migration committed, but failed to write migrated-to marker in NATS ConfigKV; do not restart Shaper in NATS mode against this NATS store — delete the NATS data directory or streams to prevent split-brain", slog.String("nats_dir", cfg.NatsJSDir), slog.Any("error", err))
+	}
+
+	logger.Info("Migrated from NATS to direct SQLite mode. You can safely delete the NATS data directory once verified.", slog.String("nats_dir", cfg.NatsJSDir))
+	return nil
+}
+
+func fileExists(p string) bool {
+	if p == "" || util.IsMemoryDuckDBDSN(p) {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func loadInitSQL(cfg Config, logger *slog.Logger) string {
+	initSQL := ""
+	if cfg.InitSQLFile != "" {
+		logger.Info("Loading init-sql-file", slog.Any("path", cfg.InitSQLFile))
+		data, err := os.ReadFile(cfg.InitSQLFile)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				logger.Info("init-sql-file does not exist, skipping", slog.Any("path", cfg.InitSQLFile))
+			} else {
+				logger.Error("Failed to read init-sql-file", slog.String("path", cfg.InitSQLFile), slog.Any("error", err))
+				os.Exit(1)
+			}
+		} else {
+			trimmed := strings.TrimSpace(util.StripSQLComments(string(data)))
+			expanded := os.ExpandEnv(trimmed)
+			if expanded != trimmed {
+				logger.Warn("Using environment variables in init-sql-file via $VAR or ${VAR} is deprecated. Use the getenv() SQL function instead.")
+			}
+			if len(expanded) == 0 {
+				logger.Info("init-sql-file is empty, skipping", slog.Any("path", cfg.InitSQLFile))
+			} else {
+				initSQL += expanded + ";\n"
+			}
+		}
+	}
+	if cfg.InitSQL != "" {
+		trimmed := strings.TrimSpace(util.StripSQLComments(cfg.InitSQL))
+		expanded := os.ExpandEnv(trimmed)
+		if expanded != trimmed {
+			logger.Warn("Using environment variables in init-sql via $VAR or ${VAR} is deprecated. Use the getenv() SQL function instead.")
+		}
+		if expanded != "" {
+			initSQL += expanded + ";\n"
+		}
+	}
+	return initSQL
+}
+
+func isSQLiteFileMigratedFromNATS(ctx context.Context, sqlitePath string) bool {
+	dsn := sqlitePath
+	if strings.Contains(dsn, "?") {
+		dsn += "&_pragma=query_only(1)"
+	} else {
+		dsn += "?_pragma=query_only(1)"
+	}
+	db, err := sqlx.Open("sqlite", dsn)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	var exists int
+	err = db.GetContext(ctx, &exists,
+		`SELECT 1 FROM kv_store WHERE bucket = $1 AND key = $2 LIMIT 1`,
+		core.KVBucketConfig, core.CONFIG_KEY_MIGRATED_FROM_NATS,
+	)
+	return err == nil && exists == 1
+}
+
+func copySQLiteToTemp(srcPath string) (tmpFile string, cleanup func(), err error) {
+	tmpDir, err := os.MkdirTemp("", "shaper-sqlite-mig-*")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup = func() { _ = os.RemoveAll(tmpDir) }
+	base := filepath.Base(srcPath)
+	dst := filepath.Join(tmpDir, base)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		s := srcPath + suffix
+		if _, statErr := os.Stat(s); statErr != nil {
+			if suffix == "" {
+				cleanup()
+				return "", nil, statErr
+			}
+			continue
+		}
+		in, openErr := os.Open(s)
+		if openErr != nil {
+			cleanup()
+			return "", nil, openErr
+		}
+		out, createErr := os.OpenFile(dst+suffix, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if createErr != nil {
+			_ = in.Close()
+			cleanup()
+			return "", nil, createErr
+		}
+		_, copyErr := io.Copy(out, in)
+		_ = in.Close()
+		closeErr := out.Close()
+		if copyErr != nil {
+			cleanup()
+			return "", nil, copyErr
+		}
+		if closeErr != nil {
+			cleanup()
+			return "", nil, closeErr
+		}
+	}
+	return dst, cleanup, nil
+}
+
+type pendingNATSToPostgresMigration struct {
+	comms    comms.Comms
+	configKV jetstream.KeyValue
+}
+
+func runAutoMigrateToPostgres(
+	ctx context.Context,
+	cfg Config,
+	pgDbx *sqlx.DB,
+	sqliteFilePath string,
+	duckDBFile string,
+	initSQL string,
+	nodeID string,
+	logger *slog.Logger,
+) (*pendingNATSToPostgresMigration, error) {
+	// Check Postgres state FIRST before touching local SQLite, legacy DuckDB, or NATS.
+	pgReady, err := core.PostgresHasDataOrMigrated(ctx, pgDbx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check Postgres state before migration: %w", err)
+	}
+	if pgReady {
+		if cfg.NatsServers != "" {
+			logger.Warn("Postgres already contains data; skipping automatic migration. You can remove --nats-servers from your configuration.")
+		}
+		return nil, nil
+	}
+
+	_, sqliteStatErr := os.Stat(sqliteFilePath)
+	hasSQLite := sqliteStatErr == nil
+	hasNATS := core.HasLocalNATSData(cfg.NatsJSDir) || cfg.NatsServers != ""
+	if !hasSQLite && !hasNATS {
+		return nil, nil
+	}
+
+	// Pre-flight check: verify legacy local DuckDB does not contain persisted user tables
+	legacyDuckDBPath := filepath.Join(cfg.DataDir, "shaper.duckdb")
+	if err := core.CheckLegacyLocalDuckDBForPostgresMigration(ctx, legacyDuckDBPath, cfg.DeprecatedSchema); err != nil {
+		return nil, err
+	}
+
+	var srcSQLite *sqlx.DB
+	if hasSQLite {
+		// Copy local SQLite (and WAL/SHM) to a temp dir so the original file stays completely untouched as a backup.
+		tmpSQLitePath, cleanupTmp, err := copySQLiteToTemp(sqliteFilePath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to stage local SQLite %s for Postgres migration: %w", sqliteFilePath, err)
+		}
+		defer cleanupTmp()
+
+		srcSQLite, err = sqlx.Connect("sqlite", core.SQLiteDSN(tmpSQLitePath))
+		if err != nil {
+			return nil, fmt.Errorf("failed to open staged SQLite copy for Postgres migration: %w", err)
+		}
+		defer srcSQLite.Close()
+		if err := core.InitStateDB(srcSQLite); err != nil {
+			return nil, fmt.Errorf("failed to prepare staged SQLite for Postgres migration: %w", err)
+		}
+	} else {
+		// External NATS without a local SQLite file: materialize into a temporary in-memory SQLite first.
+		var err error
+		srcSQLite, err = sqlx.Connect("sqlite", ":memory:")
+		if err != nil {
+			return nil, fmt.Errorf("failed to open temp SQLite for NATS->Postgres migration: %w", err)
+		}
+		srcSQLite.SetMaxOpenConns(1)
+		defer srcSQLite.Close()
+		if err := core.InitStateDB(srcSQLite); err != nil {
+			return nil, fmt.Errorf("failed to init temp SQLite for NATS->Postgres migration: %w", err)
+		}
+	}
+
+	var natsComms *comms.Comms
+	var configKV jetstream.KeyValue
+	keepCommsOpen := false
+	defer func() {
+		if natsComms != nil && !keepCommsOpen {
+			natsComms.Close()
+		}
+	}()
+	if hasNATS && !core.IsDBMigratedFromNATS(ctx, srcSQLite) {
+		c, err := comms.New(comms.Config{
+			Logger:              logger.WithGroup("nats"),
+			Servers:             cfg.NatsServers,
+			Host:                cfg.NatsHost,
+			Port:                0,
+			Token:               cfg.NatsToken,
+			JSDir:               cfg.NatsJSDir,
+			JSKey:               cfg.NatsJSKey,
+			MaxStore:            cfg.NatsMaxStore,
+			Sqlite:              srcSQLite,
+			IngestSubjectPrefix: cfg.IngestSubjectPrefix,
+			NoAPIKeys:           cfg.NoAPIKeys,
+			NoIngest:            cfg.NoIngest,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to NATS for Postgres migration: %w", err)
+		}
+		natsComms = &c
+
+		configKV, err = core.DrainNATSToSQLite(ctx, c.Conn, srcSQLite, core.NATSDrainConfig{
+			Logger:                   logger,
+			NodeID:                   nodeID,
+			TargetBackend:            core.StateBackendPostgres,
+			StateStreamName:          cfg.StateStreamName,
+			StateSubjectPrefix:       cfg.StateSubjectPrefix,
+			TaskResultsStreamName:    cfg.TaskResultsStreamName,
+			TaskResultsSubjectPrefix: cfg.TaskResultsSubjectPrefix,
+			ConfigKVBucketName:       cfg.ConfigKVBucketName,
+			AuditLogRetention:        cfg.AuditLogRetention,
+			AuditLogRetentionSet:     cfg.AuditLogRetentionSet,
+			SessionExp:               cfg.SessionExp,
+			JWTSecretStatic:          cfg.JWTSecret != "",
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Pre-flight check: reject non-init tasks that write to local DuckDB before committing Postgres migration.
+	if err := core.CheckTasksForPostgresLocalWrites(ctx, srcSQLite, duckDBFile, initSQL); err != nil {
+		return nil, err
+	}
+
+	migrated, err := core.MigrateSQLiteToPostgres(ctx, pgDbx, srcSQLite, nodeID, logger)
+	if err != nil {
+		return nil, err
+	}
+	if migrated && natsComms != nil {
+		// Keep NATS open for Stage 2 after core.New runs init-sql so pending NATS ingest messages
+		// targeting remote DBs can be drained before writing the NATS migrated-to marker.
+		keepCommsOpen = true
+		return &pendingNATSToPostgresMigration{comms: *natsComms, configKV: configKV}, nil
+	}
+	if migrated && cfg.NatsServers != "" {
+		logger.Warn("Migration to Postgres is complete; you can now remove --nats-servers from your configuration.")
+	}
+	return nil, nil
+}
+
+func finishAutoMigrateToPostgres(
+	ctx context.Context,
+	cfg Config,
+	duckDBConnector *duckdb.Connector,
+	duckdbSqlxDb *sqlx.DB,
+	duckDBFile string,
+	ingestConsumerName string,
+	nodeID string,
+	pending *pendingNATSToPostgresMigration,
+	logger *slog.Logger,
+) error {
+	defer pending.comms.Close()
+
+	if !cfg.NoIngest {
+		rejectLocal := !util.IsRemoteDuckDBDSN(duckDBFile)
+		if err := ingest.DrainPendingNATSWithOptions(ctx, pending.comms.Conn, cfg.IngestSubjectPrefix, cfg.IngestStreamName, ingestConsumerName, duckDBConnector, duckdbSqlxDb, logger.WithGroup("ingest"), rejectLocal, cfg.PostgresSchema); err != nil {
+			return fmt.Errorf("failed to drain pending NATS ingest messages for Postgres migration: %w", err)
+		}
+	}
+
+	if pending.configKV != nil {
+		if err := core.WriteNATSMigratedMarker(ctx, pending.configKV, core.StateBackendPostgres, nodeID, logger); err != nil {
+			logger.Error("Postgres migration committed, but failed to write migrated-to marker in NATS ConfigKV; do not restart Shaper in NATS mode against this NATS store — remove NATS data or streams to prevent split-brain", slog.Any("error", err))
+		}
+	}
+	if cfg.NatsServers != "" {
+		logger.Warn("Migration to Postgres is complete; you can now remove --nats-servers from your configuration.")
+	}
+	return nil
 }
 
 func getExecutableModTime() (time.Time, error) {

@@ -79,10 +79,10 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 
 	// Compare and categorize
 	var toCreate, toUpdate []api.App
-	
+
 	// Track expected file paths for all remote apps to detect moves/renames
 	allRemotePaths := make(map[string]string)
-	
+
 	// Track file paths to detect duplicates
 	seenPaths := make(map[string]string) // path -> app name (for error reporting)
 
@@ -118,16 +118,16 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 		if err != nil {
 			return fmt.Errorf("failed to read local file %s: %w", localPath, err)
 		}
-		
+
 		content := string(contentBytes)
 		meta := extractAppMetadata(content)
-		
+
 		// Reconstruct what the local app looks like to check if it differs
 		relDir, err := filepath.Rel(watchDir, filepath.Dir(localPath))
 		if err != nil {
 			return fmt.Errorf("failed to determine relative path for %s: %w", localPath, err)
 		}
-		
+
 		name := strings.TrimSuffix(filepath.Base(localPath), DASHBOARD_SUFFIX)
 		if app.Type == "task" {
 			name = strings.TrimSuffix(filepath.Base(localPath), TASK_SUFFIX)
@@ -273,7 +273,7 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 	var deleteErrors []error
 	for appID, actualPath := range localIDs {
 		expectedPath, existsRemotely := allRemotePaths[appID]
-		
+
 		if !existsRemotely {
 			if !writeSyncTimestamp {
 				continue
@@ -394,7 +394,7 @@ func scanLocalAppIDs(dir string) (map[string]string, error) {
 		}
 		isDashboard := strings.HasSuffix(d.Name(), DASHBOARD_SUFFIX)
 		isTask := strings.HasSuffix(d.Name(), TASK_SUFFIX)
-		
+
 		if !isDashboard && !isTask {
 			if strings.HasSuffix(d.Name(), ".sql") {
 				fmt.Printf("WARNING: %s ends with .sql but not with %s or %s; ignoring\n", p, DASHBOARD_SUFFIX, TASK_SUFFIX)
@@ -600,7 +600,7 @@ func writeAppFile(baseDir string, app api.App, writeSyncTimestamp bool) error {
 	if meta.ID == "" {
 		meta.ID = app.ID
 	}
-	
+
 	var syncTime *time.Time
 	if writeSyncTimestamp {
 		// We want to format the time without nanoseconds so that when we read it back and compare,

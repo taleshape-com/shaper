@@ -12,7 +12,7 @@ import (
 func GetSystemConfig(app *core.App) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]any{
-			"loginRequired":                   app.LoginRequired,
+			"loginRequired":                   app.SyncLoginRequired(c.Request().Context()),
 			"tasksEnabled":                    !app.NoTasks,
 			"editEnabled":                     !app.NoEdit && !app.NoCustomSQL,
 			"customSqlEnabled":                !app.NoCustomSQL,
@@ -28,8 +28,9 @@ func GetSystemConfig(app *core.App) echo.HandlerFunc {
 
 func GetVersion(app *core.App) echo.HandlerFunc {
 	return func(c *echo.Context) error {
-		return c.JSON(http.StatusOK, map[string]string{
-			"version": app.Version,
+		return c.JSON(http.StatusOK, map[string]any{
+			"version":        app.Version,
+			"natsDeprecated": app.IsNATSMode(),
 		})
 	}
 }

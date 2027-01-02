@@ -405,11 +405,17 @@ func (app *App) hasBudgetUDF(ctx context.Context) bool {
 	if app == nil {
 		return false
 	}
-	if app.DuckDBDSN == ":memory:" {
-		// GetDuckDB calls initDuckDB, which registers the budget UDF on each ephemeral DB.
-		return true
+	if app.DuckDB != nil {
+		return ensureBudgetUDFForDB(ctx, app.DuckDB)
 	}
-	return ensureBudgetUDFForDB(ctx, app.DuckDB)
+	rt := app.rt()
+	rt.duckDBInitMu.Lock()
+	lazy := rt.lazyDuckDB
+	rt.duckDBInitMu.Unlock()
+	if lazy != nil {
+		return ensureBudgetUDFForDB(ctx, lazy)
+	}
+	return util.IsMemoryDuckDBDSN(app.DuckDBDSN)
 }
 
 // isBudgetExceededErr reports whether err was raised by the in-engine DuckDB

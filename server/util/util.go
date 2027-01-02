@@ -33,7 +33,6 @@ func IsValidVariableName(name string) bool {
 	return validVariableNameRegex.MatchString(name)
 }
 
-
 // Human-readable random string
 func GenerateRandomString(length int) string {
 	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"

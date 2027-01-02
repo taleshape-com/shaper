@@ -132,6 +132,7 @@ func NewThumbnailCache(app *core.App, cssStore *CustomCSSStore, internalUrl stri
 	if app != nil && dir != "" {
 		t.cleanupOrphaned()
 		app.SetOnDashboardThumbnailInvalidate(t.Delete)
+		app.SetOnDashboardThumbnailCleanup(t.cleanupOrphaned)
 	}
 
 	return t

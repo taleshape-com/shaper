@@ -73,9 +73,10 @@ func isEffectiveSideEffect(app *App, sqlString string) bool {
 // Shaper variable/control/download type. Fails closed (returns true) on any error.
 func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) bool {
 	primaryDB := ""
-	if app != nil && app.InternalDBName != "" {
-		primaryDB = app.InternalDBName
-	} else {
+	if app != nil {
+		primaryDB = app.GetInternalDBName()
+	}
+	if primaryDB == "" {
 		var dbs []string
 		if err := conn.SelectContext(ctx, &dbs, `SELECT database_name FROM duckdb_databases() WHERE NOT internal`); err == nil && len(dbs) == 1 {
 			primaryDB = dbs[0]
@@ -1316,8 +1317,8 @@ func createStyle(xlsx *excelize.File, style *excelize.Style) int {
 }
 
 func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []string, queryParams url.Values, variables map[string]any) (string, string, error) {
-	if app.InternalDBName != "" {
-		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
+	if internalDBName := app.GetInternalDBName(); internalDBName != "" {
+		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(internalDBName))
 		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
 			return "", "", fmt.Errorf("Error setting search path: %v", err)
 		}

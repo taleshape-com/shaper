@@ -42,6 +42,14 @@ func DeployOnStartup(ctx context.Context, app *core.App, deployDir string) error
 	actor := &core.Actor{Type: core.ActorNoAuth, ID: "system"}
 	ctx = core.ContextWithActor(ctx, actor)
 
+	// Serialize concurrent replica startups in Postgres mode so two replicas starting simultaneously
+	// with --deploy do not race on ListApps + CreateDashboard.
+	releaseLock, err := core.AcquirePostgresAdvisoryLock(ctx, app.Sqlite, app.PostgresSchema, "startup_deploy")
+	if err != nil {
+		return fmt.Errorf("failed to acquire startup deploy lock: %w", err)
+	}
+	defer releaseLock()
+
 	appsResp, err := core.ListApps(app, ctx, core.ListAppsOptions{
 		IncludeSubfolders: true,
 		IncludeContent:    true,

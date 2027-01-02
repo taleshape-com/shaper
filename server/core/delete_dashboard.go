@@ -30,8 +30,11 @@ func DeleteDashboard(app *App, ctx context.Context, id string) error {
 		if app.NoCustomSQL {
 			return fmt.Errorf("custom SQL is disabled")
 		}
-		if app.TmpDashboardsKv == nil {
+		if !app.KVHasBucket(KVBucketTmpDashboards) {
 			return ErrDashboardNotFound
+		}
+		if !app.IsNATSMode() {
+			return deleteTmpDashboardDirect(app, ctx, actor, id)
 		}
 		tracker := app.getTmpDashboardTracker()
 		tracker.mu.Lock()
