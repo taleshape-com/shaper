@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -34,14 +35,21 @@ type DashboardClient interface {
 }
 
 type WatchConfig struct {
-	WatchDirPath string
-	Client       DashboardClient
-	BaseURL      string
-	NoOpen       bool
+	WatchDirPath   string
+	Client         DashboardClient
+	BaseURL        string
+	NoOpen         bool
+	DebounceWindow time.Duration
+}
+
+type selfWriteRecord struct {
+	content string
+	modTime time.Time
 }
 
 type Dev struct {
 	c              chan notify.EventInfo
+	stopCh         chan struct{}
 	server         *http.Server
 	port           int
 	connections    map[string][]*websocketConn // dashboardID -> connections
@@ -51,8 +59,16 @@ type Dev struct {
 	client         DashboardClient
 	baseURL        string
 	noOpen         bool
-	throttleMutex  sync.Mutex
-	lastEventTime  time.Time
+
+	debounceWindow time.Duration
+	debounceMutex  sync.Mutex
+	debounceTimer  *time.Timer
+	debounceGen    uint64
+	pendingFiles   map[string]struct{}
+	stopped        bool
+
+	handleMutex sync.Mutex
+	selfWrites  map[string]selfWriteRecord
 }
 
 type websocketConn struct {
@@ -78,11 +94,15 @@ func Watch(cfg WatchConfig) (*Dev, error) {
 
 	// Create Dev instance with websocket support
 	dev := Dev{
+		stopCh:         make(chan struct{}),
 		connections:    make(map[string][]*websocketConn),
 		dashboardFiles: make(map[string]string),
 		client:         cfg.Client,
 		baseURL:        strings.TrimSuffix(cfg.BaseURL, "/"),
 		noOpen:         cfg.NoOpen,
+		debounceWindow: cfg.DebounceWindow,
+		pendingFiles:   make(map[string]struct{}),
+		selfWrites:     make(map[string]selfWriteRecord),
 	}
 
 	// Start websocket server on random port
@@ -97,18 +117,20 @@ func Watch(cfg WatchConfig) (*Dev, error) {
 
 	// Make the channel buffered to ensure no event is dropped. Notify will drop
 	// an event if the receiver is not able to keep up the sending pace.
-	c := make(chan notify.EventInfo, 1)
+	c := make(chan notify.EventInfo, 128)
 	dev.c = c
 
 	// Set up a watchpoint listening on events within current working directory.
 	// Dispatch each create and remove events separately to c.
 	absWatchDir, err := filepath.Abs(cfg.WatchDirPath)
 	if err != nil {
+		server.Close()
 		return nil, err
 	}
 
 	fileCount, err := ensureShaperIDsForDir(absWatchDir)
 	if err != nil {
+		server.Close()
 		return nil, fmt.Errorf("failed ensuring shaper IDs for dashboards in %s: %w", absWatchDir, err)
 	}
 
@@ -125,15 +147,21 @@ The filename before the .dashboard.sql extension is the dashboard name.
 Create sub-directories to organize dashboards into folders.`)
 
 	if err := notify.Watch(filepath.Join(absWatchDir, "..."), c, notify.Create, notify.Write); err != nil {
+		server.Close()
 		return nil, err
 	}
 
 	go func() {
-		for ei := range c {
-			p := ei.Path()
-			dev.throttleFileEvent(p, func() {
-				dev.handleAppFile(absWatchDir, p)
-			})
+		for {
+			select {
+			case ei, ok := <-c:
+				if !ok {
+					return
+				}
+				dev.enqueueFileEvent(absWatchDir, ei.Path())
+			case <-dev.stopCh:
+				return
+			}
 		}
 	}()
 
@@ -141,33 +169,189 @@ Create sub-directories to organize dashboards into folders.`)
 }
 
 func (d *Dev) Stop() {
-	notify.Stop(d.c)
+	d.debounceMutex.Lock()
+	if d.stopped {
+		d.debounceMutex.Unlock()
+		return
+	}
+	d.stopped = true
+	if d.debounceTimer != nil {
+		d.debounceTimer.Stop()
+		d.debounceTimer = nil
+	}
+	d.pendingFiles = nil
+	d.debounceMutex.Unlock()
+
+	if d.c != nil {
+		notify.Stop(d.c)
+	}
+	if d.stopCh != nil {
+		close(d.stopCh)
+	}
 	if d.server != nil {
 		d.server.Close()
 	}
 }
 
-const eventThrottleWindow = 500 * time.Millisecond
+const eventDebounceWindow = 150 * time.Millisecond
 
-// throttleFileEvent implements a simple global throttling: after an event is handled,
-// all events for any file are ignored for the next 500ms. This handles editor formatting
-// events and Git branch switches where many files change at once.
-func (d *Dev) throttleFileEvent(filePath string, handler func()) {
-	d.throttleMutex.Lock()
-	now := time.Now()
-	elapsed := now.Sub(d.lastEventTime)
+func (d *Dev) debounceDuration() time.Duration {
+	if d.debounceWindow > 0 {
+		return d.debounceWindow
+	}
+	return eventDebounceWindow
+}
 
-	// If we're within the throttle window, ignore this event
-	if !d.lastEventTime.IsZero() && elapsed < eventThrottleWindow {
-		d.throttleMutex.Unlock()
+func (d *Dev) isStopped() bool {
+	d.debounceMutex.Lock()
+	stopped := d.stopped
+	d.debounceMutex.Unlock()
+	return stopped
+}
+
+func isAppFile(filePath string) bool {
+	return strings.HasSuffix(filePath, DASHBOARD_SUFFIX) || strings.HasSuffix(filePath, TASK_SUFFIX)
+}
+
+// enqueueFileEvent debounces filesystem events on the trailing edge so editors that
+// save via truncate-then-write or multiple write calls finish writing before the file
+// is read. Non-.sql files (editor swap/temp files, .git, etc.) are ignored before
+// touching the debounce timer.
+func (d *Dev) enqueueFileEvent(absWatchDir, filePath string) {
+	if !isAppFile(filePath) && !strings.HasSuffix(filePath, ".sql") {
 		return
 	}
 
-	// Update last event time and unlock before handling
-	d.lastEventTime = now
-	d.throttleMutex.Unlock()
+	d.debounceMutex.Lock()
+	defer d.debounceMutex.Unlock()
 
-	handler()
+	if d.stopped {
+		return
+	}
+
+	if d.pendingFiles == nil {
+		d.pendingFiles = make(map[string]struct{})
+	}
+	d.pendingFiles[filePath] = struct{}{}
+	d.debounceGen++
+	gen := d.debounceGen
+
+	if d.debounceTimer != nil {
+		d.debounceTimer.Stop()
+	}
+	d.debounceTimer = time.AfterFunc(d.debounceDuration(), func() {
+		d.flushPendingEvents(absWatchDir, gen)
+	})
+}
+
+func (d *Dev) flushPendingEvents(absWatchDir string, gen uint64) {
+	d.debounceMutex.Lock()
+	if d.stopped || d.debounceGen != gen || len(d.pendingFiles) == 0 {
+		d.debounceMutex.Unlock()
+		return
+	}
+	paths := make([]string, 0, len(d.pendingFiles))
+	for p := range d.pendingFiles {
+		paths = append(paths, p)
+	}
+	d.pendingFiles = make(map[string]struct{})
+	d.debounceTimer = nil
+	d.debounceMutex.Unlock()
+
+	sort.Strings(paths)
+
+	d.handleMutex.Lock()
+	defer d.handleMutex.Unlock()
+
+	if d.isStopped() {
+		return
+	}
+	d.handlePendingFiles(absWatchDir, paths)
+}
+
+func (d *Dev) handlePendingFiles(absWatchDir string, paths []string) {
+	var dashboards []string
+	var tasks []string
+
+	for _, p := range paths {
+		if strings.HasSuffix(p, DASHBOARD_SUFFIX) {
+			dashboards = append(dashboards, p)
+		} else if strings.HasSuffix(p, TASK_SUFFIX) {
+			tasks = append(tasks, p)
+		} else if strings.HasSuffix(p, ".sql") {
+			fmt.Printf("WARNING: %s ends with .sql but not with %s or %s; ignoring\n", p, DASHBOARD_SUFFIX, TASK_SUFFIX)
+		}
+	}
+
+	if len(dashboards) == 1 {
+		d.handleAppFile(absWatchDir, dashboards[0])
+	} else if len(dashboards) > 1 {
+		// Multiple dashboard files changed within the same debounce window (e.g., git checkout).
+		// Only refresh dashboards that already have an active preview connection so we don't
+		// open a flood of browser tabs.
+		for _, p := range dashboards {
+			if d.hasActiveConnectionForFile(p) {
+				d.handleAppFile(absWatchDir, p)
+			}
+		}
+	}
+
+	if len(dashboards) <= 1 && len(tasks) == 1 {
+		d.handleAppFile(absWatchDir, tasks[0])
+	}
+}
+
+func (d *Dev) hasActiveConnectionForFile(filePath string) bool {
+	d.filesMutex.RLock()
+	existingDashboardID := ""
+	for dashID, fp := range d.dashboardFiles {
+		if fp == filePath {
+			existingDashboardID = dashID
+			break
+		}
+	}
+	d.filesMutex.RUnlock()
+
+	if existingDashboardID == "" {
+		return false
+	}
+
+	d.connMutex.RLock()
+	hasConn := len(d.connections[existingDashboardID]) > 0
+	d.connMutex.RUnlock()
+	return hasConn
+}
+
+func (d *Dev) recordSelfWrite(filePath, content string) {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return
+	}
+	if d.selfWrites == nil {
+		d.selfWrites = make(map[string]selfWriteRecord)
+	}
+	d.selfWrites[filePath] = selfWriteRecord{
+		content: content,
+		modTime: info.ModTime(),
+	}
+}
+
+func (d *Dev) consumeSelfWrite(filePath string) bool {
+	rec, ok := d.selfWrites[filePath]
+	if !ok {
+		return false
+	}
+	delete(d.selfWrites, filePath)
+
+	info, err := os.Stat(filePath)
+	if err != nil || !info.ModTime().Equal(rec.modTime) {
+		return false
+	}
+	contentBytes, err := os.ReadFile(filePath)
+	if err != nil {
+		return false
+	}
+	return string(contentBytes) == rec.content
 }
 
 func (d *Dev) handleAppFile(absWatchDir, p string) {
@@ -178,6 +362,10 @@ func (d *Dev) handleAppFile(absWatchDir, p string) {
 		if strings.HasSuffix(p, ".sql") {
 			fmt.Printf("WARNING: %s ends with .sql but not with %s or %s; ignoring\n", p, DASHBOARD_SUFFIX, TASK_SUFFIX)
 		}
+		return
+	}
+
+	if d.consumeSelfWrite(p) {
 		return
 	}
 
@@ -201,11 +389,15 @@ func (d *Dev) handleAppFile(absWatchDir, p string) {
 	ctx := context.Background()
 	contentBytes, updated, shaperID, err := ensureShaperIDForFile(p)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
 		fmt.Printf("ERROR: Failed ensuring ID comment in file '%s': %s\n", p, err)
 		return
 	}
 
 	if updated {
+		d.recordSelfWrite(p, string(contentBytes))
 		fmt.Printf("Set id '%s' for file '%s'\n", shaperID, p)
 	}
 
@@ -215,6 +407,9 @@ func (d *Dev) handleAppFile(absWatchDir, p string) {
 	}
 
 	content := string(contentBytes)
+	if strings.TrimSpace(content) == "" {
+		return
+	}
 
 	// Check if we have an existing dashboard for this file
 	d.filesMutex.RLock()
