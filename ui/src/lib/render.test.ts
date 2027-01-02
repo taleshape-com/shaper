@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, it, expect, afterEach } from "vitest";
-import { formatValue, scopeDashboardCSS, parseCssFormatValue, getComputedDateFormats } from "./render";
+import {
+  formatValue,
+  scopeDashboardCSS,
+  parseCssFormatValue,
+  getComputedDateFormats,
+  NULL_DISPLAY,
+  NULL_TOOLTIP_HTML,
+  isNullValue,
+  formatCategoryName,
+  formatTooltipValueHtml,
+} from "./render";
 import { formatDatePattern } from "./dateUtils";
 
 describe("formatValue with numbers", () => {
@@ -387,5 +397,38 @@ describe("formatDatePattern and custom CSS date/datetime formats", () => {
         datetimeFormat: undefined,
       });
     });
+  });
+});
+
+describe("NULL display helpers", () => {
+  it("formatValue continues returning empty string for null and undefined", () => {
+    expect(formatValue(null, "string")).toBe("");
+    expect(formatValue(undefined, "number", true)).toBe("");
+  });
+
+  it("isNullValue distinguishes null/undefined from falsy non-null values", () => {
+    expect(isNullValue(null)).toBe(true);
+    expect(isNullValue(undefined)).toBe(true);
+    expect(isNullValue("")).toBe(false);
+    expect(isNullValue(0)).toBe(false);
+    expect(isNullValue(false)).toBe(false);
+    expect(isNullValue(NaN)).toBe(false);
+  });
+
+  it("formatCategoryName renders em-dash for null/undefined and preserves other values", () => {
+    expect(formatCategoryName(null)).toBe(NULL_DISPLAY);
+    expect(formatCategoryName(undefined)).toBe(NULL_DISPLAY);
+    expect(formatCategoryName("")).toBe("");
+    expect(formatCategoryName(0)).toBe("0");
+    expect(formatCategoryName(false)).toBe("false");
+    expect(formatCategoryName("Line 1\nLine 2")).toBe("Line 1 Line 2");
+  });
+
+  it("formatTooltipValueHtml renders .shaper-null span for null/undefined and encodes values", () => {
+    expect(formatTooltipValueHtml(null, "string")).toBe(NULL_TOOLTIP_HTML);
+    expect(formatTooltipValueHtml(undefined, "number")).toBe(NULL_TOOLTIP_HTML);
+    expect(formatTooltipValueHtml(0, "number")).toBe("0");
+    expect(formatTooltipValueHtml(false, "boolean")).toBe("NO");
+    expect(formatTooltipValueHtml("<script>", "string")).toBe("&lt;script&gt;");
   });
 });

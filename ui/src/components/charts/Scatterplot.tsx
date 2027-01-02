@@ -32,7 +32,7 @@ import { useChartExport } from "../../contexts/ChartExportContext";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column, isDatableType, MarkLine } from "../../lib/types";
-import { formatValue, echartsEncode } from "../../lib/render";
+import { formatValue, echartsEncode, formatTooltipValueHtml, isNullValue } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { EChart } from "./EChart";
 import { useCategoryAxisLength } from "./useCategoryAxisLength";
@@ -430,7 +430,9 @@ const Scatterplot = (props: ScatterplotProps) => {
                   Object.entries(fieldsObj).forEach(([fieldName, valueData]) => {
                     if (Array.isArray(valueData) && valueData.length >= 2) {
                       const [value, columnType] = valueData;
-                      const formatted = formatValue(value, columnType, true, undefined, dateFormats).toString();
+                      const formatted = isNullValue(value)
+                        ? "\0null"
+                        : formatValue(value, columnType, true, undefined, dateFormats).toString();
                       if (!fieldValuesAcrossCategories[fieldName]) {
                         fieldValuesAcrossCategories[fieldName] = [];
                         fieldRawData[fieldName] = valueData as [any, Column["type"]];
@@ -466,11 +468,11 @@ const Scatterplot = (props: ScatterplotProps) => {
                 const valueData = fieldRawData[fieldName];
                 if (valueData) {
                   const [value, columnType] = valueData;
-                  if (value) {
+                  if (value !== "") {
                     hasGlobalExtra = true;
                     globalExtraContent += `<div class="flex justify-between space-x-2">
                       <span class="font-medium">${echartsEncode(fieldName)}</span>
-                      <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                      <span>${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                     </div>`;
                   }
                 }
@@ -479,11 +481,11 @@ const Scatterplot = (props: ScatterplotProps) => {
               Object.entries(extraData).forEach(([key, valueData]) => {
                 if (Array.isArray(valueData) && valueData.length >= 2) {
                   const [value, columnType] = valueData;
-                  if (value) {
+                  if (value !== "") {
                     hasGlobalExtra = true;
                     globalExtraContent += `<div class="flex justify-between space-x-2">
                       <span class="font-medium">${echartsEncode(key)}</span>
-                      <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                      <span>${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                     </div>`;
                   }
                 }
@@ -508,7 +510,7 @@ const Scatterplot = (props: ScatterplotProps) => {
               value = param.value as number;
             }
 
-            if (value === null || value === undefined || isNaN(value)) {
+            if (value === null || value === undefined || (value as unknown) === "" || isNaN(Number(value))) {
               return;
             }
 
@@ -529,12 +531,12 @@ const Scatterplot = (props: ScatterplotProps) => {
                 }
                 if (Array.isArray(valueData) && valueData.length >= 2) {
                   const [value, columnType] = valueData;
-                  if (!value) {
+                  if (value === "") {
                     return;
                   }
                   tooltipContent += `<div class="flex items-center justify-between space-x-2 pl-4 text-xs text-muted-foreground opacity-80 mt-0.5">
                     <span>${echartsEncode(key)}</span>
-                    <span class="font-medium">${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                    <span class="font-medium">${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                   </div>`;
                 }
               });

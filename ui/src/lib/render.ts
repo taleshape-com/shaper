@@ -2,7 +2,7 @@
 
 import { Column } from "./types";
 import * as echarts from "echarts/core";
-import { getComputedCssValue } from "./chartUtils";
+import { getComputedCssValue, toSingleLine } from "./chartUtils";
 import { formatDatePattern } from "./dateUtils";
 
 export type DateFormatOptions = {
@@ -214,8 +214,36 @@ export const isJSONType = (columnType: Column["type"]) => {
   return columnType === "array" || columnType === "object" || columnType === "struct" || columnType === "map";
 };
 
+export const NULL_DISPLAY = "—";
+export const NULL_VALUE_CLASS = "shaper-null text-ctext2 dark:text-dtext2 opacity-50 select-none";
+export const NULL_TOOLTIP_HTML = `<span class="${NULL_VALUE_CLASS}" role="img" aria-label="null">${NULL_DISPLAY}</span>`;
+
+export const isNullValue = (value: unknown): value is null | undefined => {
+  return value === null || value === undefined;
+};
+
+export const formatCategoryName = (
+  value: string | number | boolean | null | undefined | Record<string, any>,
+): string => {
+  if (value === null || value === undefined) {
+    return NULL_DISPLAY;
+  }
+  return toSingleLine(value.toString());
+};
+
 export const echartsEncode = (v: string | number) => {
   return echarts.format.encodeHTML(v.toString());
+};
+
+export const formatTooltipValueHtml = (
+  value: string | number | boolean | null | undefined | Record<string, any>,
+  columnType: Column["type"],
+  dateFormats?: DateFormatOptions,
+): string => {
+  if (value === null || value === undefined) {
+    return NULL_TOOLTIP_HTML;
+  }
+  return echartsEncode(formatValue(value, columnType, true, undefined, dateFormats));
 };
 
 export function toCssId (v: string | number) {

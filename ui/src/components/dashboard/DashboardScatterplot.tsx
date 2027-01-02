@@ -2,7 +2,7 @@
 
 import { Column, isTimeType, MarkLine } from "../../lib/types";
 import { Scatterplot } from "../charts/Scatterplot";
-import { formatValue, formatCellValue } from "../../lib/render";
+import { formatValue, formatCellValue, NULL_DISPLAY } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { getNameIfSet } from "../../lib/utils";
 import { toSingleLine } from "../../lib/chartUtils";
@@ -12,7 +12,7 @@ type ScatterProps = {
   label?: string;
   subtitle?: string;
   headers: Column[];
-  data: (string | number | boolean)[][];
+  data: (string | number | boolean | null | undefined)[][];
   minTimeValue: number;
   maxTimeValue: number;
   markLines?: MarkLine[];
@@ -49,11 +49,11 @@ const DashboardScatterplot = ({
   const dataByIndexAxis = new Map<string | number, Record<string, string | number>>();
   data.forEach((row) => {
     let key = typeof row[indexAxisIndex] === "boolean" ? row[indexAxisIndex] ? "1" : "0" : row[indexAxisIndex];
-    if (key === null) {
-      if (isTimeType(indexAxisHeader.type) || indexAxisHeader.type === "time" || indexAxisHeader.type === "duration" || indexAxisHeader.type === "number") {
+    if (key === null || key === undefined) {
+      if (isTimeType(indexAxisHeader.type) || indexAxisHeader.type === "time" || indexAxisHeader.type === "duration" || indexAxisHeader.type === "number" || indexAxisHeader.type === "percent") {
         return;
       }
-      key = "";
+      key = NULL_DISPLAY;
     }
     if (!dataByIndexAxis.get(key)) {
       dataByIndexAxis.set(key, {
@@ -105,7 +105,7 @@ const DashboardScatterplot = ({
         extraDataByIndexAxis[key][category] = {};
       }
       const header = headers[i];
-      extraDataByIndexAxis[key][category][header.name] = [c, header.type];
+      extraDataByIndexAxis[key][category][header.name] = [cell, header.type];
     });
     return dataByIndexAxis;
   });
@@ -130,6 +130,9 @@ const DashboardScatterplot = ({
         return formatValue(n, valueAxisHeader.type, true, shortFormat, dateFormats).toString();
       }}
       indexFormatter={(n: number | string, shortFormat?: boolean | number) => {
+        if (n === NULL_DISPLAY) {
+          return NULL_DISPLAY;
+        }
         return toSingleLine(formatValue(n, indexType, true, shortFormat, dateFormats).toString());
       }}
       xAxisLabel={toSingleLine(getNameIfSet(indexAxisHeader.name))}

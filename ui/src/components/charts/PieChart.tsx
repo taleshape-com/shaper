@@ -16,7 +16,7 @@ import { DarkModeContext } from "../../contexts/DarkModeContext";
 import { useChartExport } from "../../contexts/ChartExportContext";
 import { useDateFormats } from "../../contexts/DateFormatContext";
 import { Column } from "../../lib/types";
-import { formatValue, echartsEncode } from "../../lib/render";
+import { echartsEncode, formatTooltipValueHtml } from "../../lib/render";
 import { safeColor } from "../../lib/safeColor";
 import { translate } from "../../lib/translate";
 import { EChart } from "./EChart";
@@ -238,7 +238,7 @@ const PieChart = (props: PieChartProps) => {
                   const [value, columnType] = valueData;
                   tooltipContent += `<div class="flex justify-between space-x-2">
                     <span>${echartsEncode(key)}</span>
-                    <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                    <span>${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                   </div>`;
                 } else {
                   tooltipContent += `<div class="flex justify-between space-x-2">
@@ -259,7 +259,7 @@ const PieChart = (props: PieChartProps) => {
                   const [value, columnType] = valueData;
                   tooltipContent += `<div class="flex justify-between space-x-2">
                     <span class="font-medium">${echartsEncode(key)}</span>
-                    <span>${echartsEncode(formatValue(value, columnType, true, undefined, dateFormats))}</span>
+                    <span>${formatTooltipValueHtml(value, columnType, dateFormats)}</span>
                   </div>`;
                 } else {
                   tooltipContent += `<div class="flex justify-between space-x-2">
