@@ -39,7 +39,7 @@ func httpMetricsMiddleware() echo.MiddlewareFunc {
 			}
 
 			var errReason string
-			if status >= 400 || err != nil {
+			if status >= 400 || err != nil || webutil.ErrorReason(c) != "" {
 				errReason = classifyHTTPErrorReason(c, status, err)
 			}
 
@@ -63,7 +63,8 @@ func classifyHTTPErrorReason(c *echo.Context, status int, err error) string {
 	}
 
 	if err != nil {
-		if strings.Contains(err.Error(), "PANIC RECOVER") {
+		var panicErr *middleware.PanicStackError
+		if errors.As(err, &panicErr) {
 			return metrics.ReasonPanic
 		}
 		if errors.Is(err, core.ErrQueryTimeout) {
@@ -87,13 +88,23 @@ func classifyHTTPErrorReason(c *echo.Context, status int, err error) string {
 			return metrics.ReasonTimeout
 		}
 
-		var tokenErr *echojwt.TokenError
-		if errors.As(err, &tokenErr) {
-			return metrics.ReasonInvalidToken
+		if errors.Is(err, echojwt.ErrJWTMissing) {
+			return metrics.ReasonMissingToken
 		}
 		var extractErr *echojwt.TokenExtractionError
 		if errors.As(err, &extractErr) {
 			return metrics.ReasonMissingToken
+		}
+		if errors.Is(err, echojwt.ErrJWTInvalid) {
+			return metrics.ReasonInvalidToken
+		}
+		var tokenErr *echojwt.TokenError
+		if errors.As(err, &tokenErr) {
+			return metrics.ReasonInvalidToken
+		}
+		var parseErr *echojwt.TokenParsingError
+		if errors.As(err, &parseErr) {
+			return metrics.ReasonInvalidToken
 		}
 		var keyExtractErr *middleware.ValueExtractorError
 		if errors.As(err, &keyExtractErr) {

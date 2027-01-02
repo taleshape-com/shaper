@@ -4,6 +4,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -59,7 +60,6 @@ const (
 	ReasonBodyTooLarge       = "body_too_large"
 	ReasonResultTooLarge     = "result_too_large"
 	ReasonRateLimited        = "rate_limited"
-	ReasonQuotaExceeded      = "quota_exceeded"
 	ReasonQueryError         = "query_error"
 	ReasonDBError            = "db_error"
 	ReasonPDFError           = "pdf_error"
@@ -80,6 +80,10 @@ const (
 	TaskReasonUnknown         = "task_error"
 
 	tmpDashboardPrefix = "shaper-tmp."
+
+	maxMetricLabelLen      = 128
+	maxOTLPResponseBytes   = 64 * 1024
+	cpuSampleCacheDuration = time.Second
 )
 
 var (
@@ -123,6 +127,11 @@ type Metrics struct {
 	nodeID        string
 	osVersion     string
 
+	cpuMu          sync.Mutex
+	lastCPUSample  time.Time
+	lastCPUPercent float64
+	hasCPUSample   bool
+
 	httpRequests        metric.Int64Counter
 	httpRequestDuration metric.Float64Histogram
 	httpRequestErrors   metric.Int64Counter
@@ -148,11 +157,20 @@ var (
 
 // Init initializes the global Metrics provider and sets the global OTel MeterProvider.
 func Init(ctx context.Context, cfg Config) (*Metrics, error) {
-	m, err := New(ctx, cfg)
+	m, err := newMetrics(ctx, cfg, true)
 	if err != nil {
 		return nil, err
 	}
-	defaultMetrics.Store(m)
+	defaultInitMu.Lock()
+	prev := defaultMetrics.Swap(m)
+	defaultInitMu.Unlock()
+
+	if prev != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = prev.Shutdown(shutCtx)
+		cancel()
+	}
+
 	otel.SetMeterProvider(m.provider)
 	if cfg.Logger != nil {
 		metricsLogger := cfg.Logger.WithGroup("metrics")
@@ -174,10 +192,10 @@ func Default() *Metrics {
 	if m := defaultMetrics.Load(); m != nil {
 		return m
 	}
-	m, err := New(context.Background(), Config{
+	m, err := newMetrics(context.Background(), Config{
 		ServiceName: "shaper",
 		Version:     "dev",
-	})
+	}, false)
 	if err != nil {
 		return nil
 	}
@@ -188,6 +206,10 @@ func Default() *Metrics {
 // New creates an isolated Metrics instance backed by a dedicated Prometheus registry
 // (without default Go runtime or process collectors) and an optional OTLP push reader.
 func New(ctx context.Context, cfg Config) (*Metrics, error) {
+	return newMetrics(ctx, cfg, true)
+}
+
+func newMetrics(ctx context.Context, cfg Config, allowOTLP bool) (*Metrics, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -218,12 +240,18 @@ func New(ctx context.Context, cfg Config) (*Metrics, error) {
 	res, err := resource.New(
 		ctx,
 		resource.WithAttributes(resAttrs...),
-		resource.WithOS(),
+		resource.WithOSType(),
 		resource.WithHost(),
 		resource.WithFromEnv(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build OpenTelemetry resource: %w", err)
+		if res != nil && (errors.Is(err, resource.ErrPartialResource) || errors.Is(err, resource.ErrSchemaURLConflict)) {
+			if cfg.Logger != nil {
+				cfg.Logger.WithGroup("metrics").Warn("Partial OpenTelemetry resource detected", slog.Any("error", err))
+			}
+		} else {
+			return nil, fmt.Errorf("failed to build OpenTelemetry resource: %w", err)
+		}
 	}
 
 	// Dedicated Prometheus registry without default Go/process/promhttp collectors.
@@ -242,12 +270,20 @@ func New(ctx context.Context, cfg Config) (*Metrics, error) {
 		sdkmetric.WithReader(promExporter),
 	}
 
-	otlpReader, otlpEnabled, resolvedEndpoint, resolvedProtocol, err := buildOTLPReader(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	if otlpEnabled && otlpReader != nil {
-		providerOpts = append(providerOpts, sdkmetric.WithReader(otlpReader))
+	var (
+		otlpEnabled      bool
+		resolvedEndpoint string
+		resolvedProtocol string
+	)
+	if allowOTLP {
+		var otlpReader sdkmetric.Reader
+		otlpReader, otlpEnabled, resolvedEndpoint, resolvedProtocol, err = buildOTLPReader(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if otlpEnabled && otlpReader != nil {
+			providerOpts = append(providerOpts, sdkmetric.WithReader(otlpReader))
+		}
 	}
 
 	provider := sdkmetric.NewMeterProvider(providerOpts...)
@@ -275,7 +311,7 @@ func New(ctx context.Context, cfg Config) (*Metrics, error) {
 	if cfg.Logger != nil && otlpEnabled {
 		cfg.Logger.WithGroup("metrics").Info(
 			"OpenTelemetry OTLP metric push enabled",
-			slog.String("endpoint", resolvedEndpoint),
+			slog.String("endpoint", sanitizeEndpointForLog(resolvedEndpoint)),
 			slog.String("protocol", resolvedProtocol),
 		)
 	}
@@ -432,11 +468,11 @@ func (m *Metrics) registerInstruments(meter metric.Meter) error {
 	}
 
 	m.callbackReg, err = meter.RegisterCallback(
-		func(_ context.Context, o metric.Observer) error {
+		func(cbCtx context.Context, o metric.Observer) error {
 			o.ObserveFloat64(startTimeGauge, m.startTimeUnix)
 			o.ObserveInt64(buildInfoGauge, 1, metric.WithAttributes(buildInfoAttrs...))
 
-			if usage, err := disk.Usage(m.diskPath); err == nil {
+			if usage, err := disk.UsageWithContext(cbCtx, m.diskPath); err == nil {
 				o.ObserveFloat64(diskSpaceGauge, float64(usage.Total), metric.WithAttributes(
 					attribute.String("path", m.diskPath),
 					attribute.String("type", "total"),
@@ -447,14 +483,14 @@ func (m *Metrics) registerInstruments(meter metric.Meter) error {
 				))
 			}
 
-			if vmstat, err := mem.VirtualMemory(); err == nil {
+			if vmstat, err := mem.VirtualMemoryWithContext(cbCtx); err == nil {
 				o.ObserveFloat64(memoryGauge, float64(vmstat.Total), metric.WithAttributes(attribute.String("type", "total")))
 				o.ObserveFloat64(memoryGauge, float64(vmstat.Available), metric.WithAttributes(attribute.String("type", "available")))
 				o.ObserveFloat64(memoryGauge, float64(vmstat.Used), metric.WithAttributes(attribute.String("type", "used")))
 			}
 
-			if cpuPercentage, err := cpu.Percent(0, false); err == nil && len(cpuPercentage) > 0 {
-				o.ObserveFloat64(cpuUsageGauge, cpuPercentage[0])
+			if pct, ok := m.sampleCPUPercent(cbCtx); ok {
+				o.ObserveFloat64(cpuUsageGauge, pct)
 			}
 			return nil
 		},
@@ -467,19 +503,119 @@ func (m *Metrics) registerInstruments(meter metric.Meter) error {
 	return err
 }
 
+// sampleCPUPercent caches CPU percentage over a short window so concurrent
+// Prometheus scrapes and OTLP periodic pushes do not reset each other's
+// gopsutil delta baseline to near-zero intervals.
+func (m *Metrics) sampleCPUPercent(ctx context.Context) (float64, bool) {
+	m.cpuMu.Lock()
+	defer m.cpuMu.Unlock()
+
+	now := time.Now()
+	if m.hasCPUSample && now.Sub(m.lastCPUSample) < cpuSampleCacheDuration {
+		return m.lastCPUPercent, true
+	}
+	pcts, err := cpu.PercentWithContext(ctx, 0, false)
+	if err != nil || len(pcts) == 0 {
+		if m.hasCPUSample {
+			return m.lastCPUPercent, true
+		}
+		return 0, false
+	}
+	m.lastCPUPercent = pcts[0]
+	m.lastCPUSample = now
+	m.hasCPUSample = true
+	return m.lastCPUPercent, true
+}
+
+// ValidateOTLPEndpoint validates an explicit OTLP endpoint string and returns a
+// normalized URL ready for otlpmetrichttp.WithEndpointURL or otlpmetricgrpc.WithEndpointURL.
+func ValidateOTLPEndpoint(endpoint, protocol string, insecure bool) (string, error) {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" {
+		return "", nil
+	}
+	normProto := strings.ToLower(strings.TrimSpace(protocol))
+	if normProto == "" || normProto == "http" {
+		normProto = "http/protobuf"
+	}
+
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("invalid OTLP metrics endpoint URL %q", sanitizeEndpointForLog(trimmed))
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return "", fmt.Errorf("invalid OTLP metrics endpoint scheme %q: must be 'http' or 'https'", u.Scheme)
+		}
+		u.Scheme = scheme
+		if normProto == "http/protobuf" && (u.Path == "" || u.Path == "/") {
+			u.Path = "/v1/metrics"
+		}
+		return u.String(), nil
+	}
+
+	// Bare host[:port] without scheme.
+	if strings.ContainsAny(trimmed, "/?#\\ \t\r\n") {
+		return "", fmt.Errorf("invalid OTLP metrics endpoint %q: specify full URL with http:// or https:// when including a path", sanitizeEndpointForLog(trimmed))
+	}
+	scheme := "https"
+	if insecure {
+		scheme = "http"
+	}
+	candidate := scheme + "://" + trimmed
+	u, err := url.Parse(candidate)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("invalid OTLP metrics endpoint %q", sanitizeEndpointForLog(trimmed))
+	}
+	if normProto == "http/protobuf" {
+		u.Path = "/v1/metrics"
+	}
+	return u.String(), nil
+}
+
+func sanitizeEndpointForLog(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parseTarget := trimmed
+	hasScheme := strings.Contains(trimmed, "://")
+	if !hasScheme {
+		parseTarget = "https://" + trimmed
+	}
+	u, err := url.Parse(parseTarget)
+	if err != nil || u.Host == "" {
+		return "[invalid-endpoint]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	if !hasScheme {
+		return u.Host + u.Path
+	}
+	return u.String()
+}
+
 func buildOTLPReader(ctx context.Context, cfg Config) (sdkmetric.Reader, bool, string, string, error) {
-	endpoint := strings.TrimSpace(cfg.OTLPEndpoint)
+	explicitEndpoint := strings.TrimSpace(cfg.OTLPEndpoint)
+	endpoint := explicitEndpoint
+	useEnvDefault := false
+
 	if endpoint == "" {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("OTEL_METRICS_EXPORTER")), "none") {
+		exporterEnv := strings.ToLower(strings.TrimSpace(os.Getenv("OTEL_METRICS_EXPORTER")))
+		if exporterEnv == "none" {
 			return nil, false, "", "", nil
 		}
 		if envEndpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")); envEndpoint != "" {
 			endpoint = envEndpoint
 		} else if envEndpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")); envEndpoint != "" {
 			endpoint = envEndpoint
+		} else if exporterEnv == "otlp" {
+			useEnvDefault = true
 		}
 	}
-	if endpoint == "" {
+	if endpoint == "" && !useEnvDefault {
 		return nil, false, "", "", nil
 	}
 
@@ -494,6 +630,14 @@ func buildOTLPReader(ctx context.Context, cfg Config) (sdkmetric.Reader, bool, s
 		}
 	}
 	protocol = strings.ToLower(protocol)
+	switch protocol {
+	case "http/protobuf", "http":
+		protocol = "http/protobuf"
+	case "grpc":
+		// valid
+	default:
+		return nil, false, "", "", fmt.Errorf("invalid OTLP metrics protocol %q: must be 'http/protobuf' or 'grpc'", protocol)
+	}
 
 	var headers map[string]string
 	if strings.TrimSpace(cfg.OTLPHeaders) != "" {
@@ -504,32 +648,32 @@ func buildOTLPReader(ctx context.Context, cfg Config) (sdkmetric.Reader, bool, s
 		}
 	}
 
+	var normalizedExplicitURL string
+	if explicitEndpoint != "" {
+		var err error
+		normalizedExplicitURL, err = ValidateOTLPEndpoint(explicitEndpoint, protocol, cfg.OTLPInsecure)
+		if err != nil {
+			return nil, false, "", "", err
+		}
+	} else if endpoint != "" {
+		// Validate env-configured endpoint scheme as well to prevent silent plaintext downgrade.
+		if _, err := ValidateOTLPEndpoint(endpoint, protocol, cfg.OTLPInsecure); err != nil {
+			return nil, false, "", "", err
+		}
+	}
+
 	var exporter sdkmetric.Exporter
 	var err error
-	hasExplicitEndpoint := strings.TrimSpace(cfg.OTLPEndpoint) != ""
 
 	switch protocol {
-	case "http/protobuf", "http":
-		protocol = "http/protobuf"
-		var opts []otlpmetrichttp.Option
-		if hasExplicitEndpoint {
-			if strings.Contains(endpoint, "://") {
-				u, parseErr := url.Parse(endpoint)
-				if parseErr != nil || u.Host == "" {
-					return nil, false, "", "", fmt.Errorf("invalid OTLP metrics endpoint URL %q", endpoint)
-				}
-				if u.Path == "" || u.Path == "/" {
-					// Base URL without explicit path: keep default OTLP "/v1/metrics" path.
-					opts = append(opts, otlpmetrichttp.WithEndpoint(u.Host))
-					if strings.EqualFold(u.Scheme, "http") {
-						opts = append(opts, otlpmetrichttp.WithInsecure())
-					}
-				} else {
-					opts = append(opts, otlpmetrichttp.WithEndpointURL(endpoint))
-				}
-			} else {
-				opts = append(opts, otlpmetrichttp.WithEndpoint(endpoint))
-			}
+	case "http/protobuf":
+		opts := []otlpmetrichttp.Option{
+			otlpmetrichttp.WithMaxResponseSize(maxOTLPResponseBytes),
+		}
+		if normalizedExplicitURL != "" {
+			// Passing a fully normalized URL via WithEndpointURL atomically overrides
+			// Endpoint, URLPath, and Insecure against any OTEL_EXPORTER_OTLP_* env vars.
+			opts = append(opts, otlpmetrichttp.WithEndpointURL(normalizedExplicitURL))
 		}
 		if cfg.OTLPInsecure {
 			opts = append(opts, otlpmetrichttp.WithInsecure())
@@ -540,12 +684,8 @@ func buildOTLPReader(ctx context.Context, cfg Config) (sdkmetric.Reader, bool, s
 		exporter, err = otlpmetrichttp.New(ctx, opts...)
 	case "grpc":
 		var opts []otlpmetricgrpc.Option
-		if hasExplicitEndpoint {
-			if strings.Contains(endpoint, "://") {
-				opts = append(opts, otlpmetricgrpc.WithEndpointURL(endpoint))
-			} else {
-				opts = append(opts, otlpmetricgrpc.WithEndpoint(endpoint))
-			}
+		if normalizedExplicitURL != "" {
+			opts = append(opts, otlpmetricgrpc.WithEndpointURL(normalizedExplicitURL))
 		}
 		if cfg.OTLPInsecure {
 			opts = append(opts, otlpmetricgrpc.WithInsecure())
@@ -554,8 +694,6 @@ func buildOTLPReader(ctx context.Context, cfg Config) (sdkmetric.Reader, bool, s
 			opts = append(opts, otlpmetricgrpc.WithHeaders(headers))
 		}
 		exporter, err = otlpmetricgrpc.New(ctx, opts...)
-	default:
-		return nil, false, "", "", fmt.Errorf("invalid OTLP metrics protocol %q: must be 'http/protobuf' or 'grpc'", protocol)
 	}
 	if err != nil {
 		return nil, false, "", "", fmt.Errorf("failed to create OTLP metrics exporter (%s): %w", protocol, err)
@@ -565,30 +703,80 @@ func buildOTLPReader(ctx context.Context, cfg Config) (sdkmetric.Reader, bool, s
 	if cfg.OTLPInterval > 0 {
 		readerOpts = append(readerOpts, sdkmetric.WithInterval(cfg.OTLPInterval))
 	}
-	return sdkmetric.NewPeriodicReader(exporter, readerOpts...), true, endpoint, protocol, nil
+	loggedEndpoint := endpoint
+	if loggedEndpoint == "" {
+		if protocol == "grpc" {
+			loggedEndpoint = "localhost:4317"
+		} else {
+			loggedEndpoint = "http://localhost:4318/v1/metrics"
+		}
+	}
+	return sdkmetric.NewPeriodicReader(exporter, readerOpts...), true, loggedEndpoint, protocol, nil
+}
+
+func isValidHeaderKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		// RFC 7230 tchar
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 && c != '\t' || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseOTLPHeaders parses comma-separated key=value OTLP header pairs.
+// Error messages intentionally omit raw entry text to avoid leaking credentials.
 func ParseOTLPHeaders(raw string) (map[string]string, error) {
 	headers := make(map[string]string)
-	for _, entry := range strings.Split(raw, ",") {
+	for i, entry := range strings.Split(raw, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
 		}
 		parts := strings.SplitN(entry, "=", 2)
 		if len(parts) != 2 {
-			return nil, fmt.Errorf("malformed header entry %q (expected key=value)", entry)
+			return nil, fmt.Errorf("malformed header entry #%d (expected key=value)", i+1)
 		}
 		k := strings.TrimSpace(parts[0])
 		v := strings.TrimSpace(parts[1])
 		if k == "" {
-			return nil, fmt.Errorf("empty header key in %q", entry)
+			return nil, fmt.Errorf("empty header key in entry #%d", i+1)
 		}
-		if decoded, err := url.QueryUnescape(v); err == nil {
-			v = decoded
+		if !isValidHeaderKey(k) {
+			return nil, fmt.Errorf("invalid header key in entry #%d", i+1)
 		}
-		headers[k] = v
+		if hasControlChars(v) {
+			return nil, fmt.Errorf("invalid control characters in header value for entry #%d", i+1)
+		}
+		decoded, err := url.PathUnescape(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid percent-encoding in header value for entry #%d", i+1)
+		}
+		if hasControlChars(decoded) {
+			return nil, fmt.Errorf("invalid control characters in decoded header value for entry #%d", i+1)
+		}
+		headers[k] = decoded
 	}
 	return headers, nil
 }
@@ -625,6 +813,13 @@ func resolveDiskMetricsPath(dataDir string) string {
 	return `C:\`
 }
 
+func truncateLabel(v string) string {
+	if len(v) <= maxMetricLabelLen {
+		return v
+	}
+	return v[:maxMetricLabelLen]
+}
+
 // Handler returns the Prometheus /metrics HTTP handler for this Metrics instance.
 func (m *Metrics) Handler() http.Handler {
 	if m == nil || m.handler == nil {
@@ -648,6 +843,9 @@ func (m *Metrics) ForceFlush(ctx context.Context) error {
 	if m == nil || m.provider == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return m.provider.ForceFlush(ctx)
 }
 
@@ -656,6 +854,10 @@ func (m *Metrics) Shutdown(ctx context.Context) error {
 	if m == nil || m.provider == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	defaultMetrics.CompareAndSwap(m, nil)
 	err := m.provider.Shutdown(ctx)
 	if m.callbackReg != nil {
 		_ = m.callbackReg.Unregister()
@@ -679,13 +881,13 @@ func NormalizeHTTPMethod(method string) string {
 	}
 }
 
-// NormalizeDashboardID bounds dashboard_id label cardinality by collapsing ephemeral
-// temporary dashboards (shaper-tmp.*) into "temporary".
+// NormalizeDashboardID bounds dashboard_id label cardinality and length by collapsing
+// ephemeral temporary dashboards (shaper-tmp.*) into "temporary".
 func NormalizeDashboardID(dashboardID string) string {
 	if strings.HasPrefix(dashboardID, tmpDashboardPrefix) {
 		return "temporary"
 	}
-	return dashboardID
+	return truncateLabel(dashboardID)
 }
 
 // RecordHTTPRequest records HTTP request count, duration, and (on error) error reason.
@@ -792,9 +994,11 @@ func (m *Metrics) RecordTaskRun(ctx context.Context, taskID, taskName, runType s
 	if !success {
 		status = "error"
 	}
+	normID := truncateLabel(taskID)
+	normName := truncateLabel(taskName)
 	attrs := metric.WithAttributes(
-		attribute.String("task_id", taskID),
-		attribute.String("task_name", taskName),
+		attribute.String("task_id", normID),
+		attribute.String("task_name", normName),
 		attribute.String("run_type", runType),
 		attribute.String("status", status),
 	)
@@ -807,8 +1011,8 @@ func (m *Metrics) RecordTaskRun(ctx context.Context, taskID, taskName, runType s
 			reason = TaskReasonUnknown
 		}
 		m.taskErrors.Add(ctx, 1, metric.WithAttributes(
-			attribute.String("task_id", taskID),
-			attribute.String("task_name", taskName),
+			attribute.String("task_id", normID),
+			attribute.String("task_name", normName),
 			attribute.String("run_type", runType),
 			attribute.String("reason", reason),
 		))

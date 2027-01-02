@@ -170,18 +170,62 @@ func TestWebMiddlewareStack(t *testing.T) {
 	})
 
 	t.Run("httpMetrics middleware records HTTP metrics exposed at /metrics without default Go metrics", func(t *testing.T) {
-		// Ensure at least one request has been recorded
+		// Self-contained requests so this subtest passes even when run in isolation.
 		reqCfg := httptest.NewRequest(http.MethodGet, "/api/system/config", nil)
 		recCfg := httptest.NewRecorder()
 		e.ServeHTTP(recCfg, reqCfg)
 		require.Equal(t, http.StatusOK, recCfg.Code)
 
-		// Trigger an auth error so error reason metrics are exercised
+		// Trigger a panic -> 500 with reason="panic"
+		reqPanic := httptest.NewRequest(http.MethodGet, "/test/panic", nil)
+		recPanic := httptest.NewRecorder()
+		e.ServeHTTP(recPanic, reqPanic)
+		require.Equal(t, http.StatusInternalServerError, recPanic.Code)
+
+		// Trigger body limit -> 413 with reason="body_too_large"
+		largePayload := bytes.Repeat([]byte("a"), (2<<20)+1024)
+		reqTooBig := httptest.NewRequest(http.MethodPost, "/test/echo-size", bytes.NewReader(largePayload))
+		recTooBig := httptest.NewRecorder()
+		e.ServeHTTP(recTooBig, reqTooBig)
+		require.Equal(t, http.StatusRequestEntityTooLarge, recTooBig.Code)
+
+		// Trigger invalid API key -> 401 with reason="invalid_api_key"
 		reqBadKey := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 		reqBadKey.Header.Set("Authorization", "Bearer invalid-key-value")
 		recBadKey := httptest.NewRecorder()
 		e.ServeHTTP(recBadKey, reqBadKey)
 		require.Equal(t, http.StatusUnauthorized, recBadKey.Code)
+
+		// Trigger missing API key -> 401 with reason="missing_api_key"
+		reqNoKey := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		recNoKey := httptest.NewRecorder()
+		e.ServeHTTP(recNoKey, reqNoKey)
+		require.Equal(t, http.StatusUnauthorized, recNoKey.Code)
+
+		// Trigger invalid JWT -> 401 with reason="invalid_token"
+		reqBadJWT := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+		reqBadJWT.Header.Set("Authorization", "Bearer not.a.valid.jwt")
+		recBadJWT := httptest.NewRecorder()
+		e.ServeHTTP(recBadJWT, reqBadJWT)
+		require.Equal(t, http.StatusUnauthorized, recBadJWT.Code)
+
+		// Trigger missing JWT -> 401 with reason="missing_token"
+		reqNoJWT := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+		recNoJWT := httptest.NewRecorder()
+		e.ServeHTTP(recNoJWT, reqNoJWT)
+		require.Equal(t, http.StatusUnauthorized, recNoJWT.Code)
+
+		// Trigger unmatched POST -> 405 Method Not Allowed (because GET /* exists) without leaking raw path
+		req405 := httptest.NewRequest(http.MethodPost, "/random/unmatched/path/12345", nil)
+		rec405 := httptest.NewRecorder()
+		e.ServeHTTP(rec405, req405)
+		require.Equal(t, http.StatusMethodNotAllowed, rec405.Code)
+
+		// Trigger 404 on matched API route -> 404 with reason="not_found"
+		req404 := httptest.NewRequest(http.MethodGet, "/api/public/nonexistent-id/status", nil)
+		rec404 := httptest.NewRecorder()
+		e.ServeHTTP(rec404, req404)
+		require.Equal(t, http.StatusNotFound, rec404.Code)
 
 		reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 		reqMetrics.Header.Set("Authorization", "Bearer "+app.APIToken)
@@ -195,6 +239,13 @@ func TestWebMiddlewareStack(t *testing.T) {
 		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="GET",reason="panic",route="/test/panic",status="500"}`)
 		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="POST",reason="body_too_large",route="/test/echo-size",status="413"}`)
 		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="GET",reason="invalid_api_key",route="/metrics",status="401"}`)
+		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="GET",reason="missing_api_key",route="/metrics",status="401"}`)
+		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="GET",reason="invalid_token",route="/api/version",status="401"}`)
+		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="GET",reason="missing_token",route="/api/version",status="401"}`)
+		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="POST",reason="method_not_allowed",`)
+		assert.Contains(t, metricsBody, `shaper_http_request_errors_total{method="GET",reason="not_found",route="/api/public/:id/status",status="404"}`)
+		assert.NotContains(t, metricsBody, "/random/unmatched/path/12345")
+		assert.NotContains(t, metricsBody, "nonexistent-id")
 		assert.Contains(t, metricsBody, "shaper_build_info{")
 		assert.Contains(t, metricsBody, "shaper_start_time_seconds ")
 		assert.NotContains(t, metricsBody, "go_goroutines")

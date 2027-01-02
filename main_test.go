@@ -400,5 +400,13 @@ func TestOTelMetricsFlags(t *testing.T) {
 			t.Fatalf("expected negative interval error, got %v", err)
 		}
 	})
+
+	t.Run("rejects invalid otel-metrics-endpoint scheme", func(t *testing.T) {
+		rootCmd := buildRootCommand(ctx)
+		err := rootCmd.ParseAndRun(ctx, []string{"--otel-metrics-endpoint", "grpcs://collector.example.com:4317", "--otel-metrics-protocol", "grpc"})
+		if err == nil || !strings.Contains(err.Error(), "otel-metrics-endpoint") {
+			t.Fatalf("expected invalid endpoint error, got %v", err)
+		}
+	})
 }
 

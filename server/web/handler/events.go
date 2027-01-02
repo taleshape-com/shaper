@@ -4,6 +4,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"shaper/server/core"
@@ -12,6 +13,19 @@ import (
 
 	"github.com/labstack/echo/v5"
 )
+
+func classifyIngestErrorReason(err error) string {
+	switch {
+	case errors.Is(err, core.ErrIngestDisabled):
+		return metrics.ReasonFeatureDisabled
+	case errors.Is(err, core.ErrInvalidTableName):
+		return metrics.ReasonValidationError
+	case errors.Is(err, core.ErrInvalidEventPayload):
+		return metrics.ReasonInvalidRequest
+	default:
+		return metrics.ReasonNATSError
+	}
+}
 
 type SingleEventResponse struct {
 	Status string `json:"status"`
@@ -43,7 +57,7 @@ func PostEvent(app *core.App) echo.HandlerFunc {
 			// Handle array of events
 			ids, err := core.PublishEvents(c.Request().Context(), app, c.Param("table_name"), arrayPayload)
 			if err != nil {
-				webutil.SetErrorReason(c, metrics.ReasonNATSError)
+				webutil.SetErrorReason(c, classifyIngestErrorReason(err))
 				c.Logger().Error("Failed to ingest JSON array via HTTP", slog.Any("error", err))
 				return c.JSON(http.StatusPartialContent, MultiEventResponse{
 					Status:   "error",
@@ -70,7 +84,7 @@ func PostEvent(app *core.App) echo.HandlerFunc {
 		// Handle single event
 		id, err := core.PublishEvent(c.Request().Context(), app, c.Param("table_name"), singlePayload)
 		if err != nil {
-			webutil.SetErrorReason(c, metrics.ReasonNATSError)
+			webutil.SetErrorReason(c, classifyIngestErrorReason(err))
 			c.Logger().Error("Failed to ingest JSON via HTTP", slog.Any("error", err))
 			return c.JSON(http.StatusBadRequest, SingleEventResponse{
 				Status: "error",

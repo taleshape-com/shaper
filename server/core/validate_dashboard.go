@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"shaper/server/metrics"
 	"strings"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -175,11 +177,13 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			}
 
 			// Phase 2: Execute against live DuckDB/extensions/files to catch runtime errors.
+			qStart := time.Now()
 			rows, execErr := conn.QueryxContext(queryCtx, sqlString+";")
 			if execErr != nil {
 				execErr = wrapQueryTimeoutErr(queryCtx, ctx, execErr)
 			}
 			if cleanupErr := cleanupVars(); cleanupErr != nil {
+				metrics.RecordDBQuery(ctx, "validate", "", time.Since(qStart), cleanupErr)
 				if rows != nil {
 					_ = rows.Close()
 				}
@@ -191,6 +195,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 				}
 			}
 			if execErr != nil {
+				metrics.RecordDBQuery(ctx, "validate", "", time.Since(qStart), execErr)
 				if !opts.RedactDataErrors {
 					return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, execErr)
 				}
@@ -202,6 +207,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 			defer rows.Close()
 
 			queryRows, colTypes, scanErr := app.scanDashboardRows(queryCtx, rows, queryIndex, "validate")
+			metrics.RecordDBQuery(ctx, "validate", "", time.Since(qStart), scanErr)
 			if scanErr != nil {
 				scanErr = wrapQueryTimeoutErr(queryCtx, ctx, scanErr)
 				if !opts.RedactDataErrors {

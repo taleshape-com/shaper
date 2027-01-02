@@ -509,7 +509,7 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 	deployDir := flags.StringLong("deploy", "", "Directory path containing dashboards and tasks to deploy on startup")
 	otelMetricsEndpoint := flags.StringLong("otel-metrics-endpoint", "", "OpenTelemetry OTLP endpoint URL to push metrics to (e.g. http://localhost:4318). Also honors OTEL_EXPORTER_OTLP_METRICS_ENDPOINT and OTEL_EXPORTER_OTLP_ENDPOINT")
 	otelMetricsProtocol := flags.StringLong("otel-metrics-protocol", "", "OpenTelemetry OTLP protocol for metrics: 'http/protobuf' (default) or 'grpc'. Also honors OTEL_EXPORTER_OTLP_METRICS_PROTOCOL and OTEL_EXPORTER_OTLP_PROTOCOL")
-	otelMetricsHeaders := flags.StringLong("otel-metrics-headers", "", "Comma-separated key=value headers for OTLP metrics export (e.g. 'Authorization=Bearer token'). Also honors OTEL_EXPORTER_OTLP_METRICS_HEADERS and OTEL_EXPORTER_OTLP_HEADERS")
+	otelMetricsHeaders := flags.StringLong("otel-metrics-headers", "", "Comma-separated key=value headers for OTLP metrics export (prefer SHAPER_OTEL_METRICS_HEADERS, OTEL_EXPORTER_OTLP_METRICS_HEADERS, or --config-file for credentials)")
 	otelMetricsInterval := flags.DurationLong("otel-metrics-interval", 0, "Interval for pushing OTLP metrics (default: 60s, or OTEL_METRIC_EXPORT_INTERVAL)")
 	otelMetricsInsecure := flags.BoolLong("otel-metrics-insecure", "Allow insecure (plaintext) connection to OTLP metrics endpoint")
 	_ = flags.StringLong("config-file", "", "path to config file")
@@ -632,6 +632,11 @@ func buildRootCommand(ctx context.Context) *ff.Command {
 		if *otelMetricsHeaders != "" {
 			if _, err := metrics.ParseOTLPHeaders(*otelMetricsHeaders); err != nil {
 				return fmt.Errorf("invalid --otel-metrics-headers: %w", err)
+			}
+		}
+		if *otelMetricsEndpoint != "" {
+			if _, err := metrics.ValidateOTLPEndpoint(*otelMetricsEndpoint, *otelMetricsProtocol, *otelMetricsInsecure); err != nil {
+				return fmt.Errorf("invalid --otel-metrics-endpoint: %w", err)
 			}
 		}
 
@@ -1467,8 +1472,14 @@ func Run(cfg Config) func(context.Context) {
 			logger.ErrorContext(ctx, "Error closing SQLite connection", slog.Any("error", err))
 		}
 		logger.Info("Flushing metrics...")
-		if err := metricsProvider.Shutdown(ctx); err != nil {
-			logger.ErrorContext(ctx, "Error shutting down metrics", slog.Any("error", err))
+		metricsCtx := ctx
+		var metricsCancel context.CancelFunc
+		if metricsCtx.Err() != nil {
+			metricsCtx, metricsCancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer metricsCancel()
+		}
+		if err := metricsProvider.Shutdown(metricsCtx); err != nil {
+			logger.ErrorContext(metricsCtx, "Error shutting down metrics", slog.Any("error", err))
 		}
 	}
 }

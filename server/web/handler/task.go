@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"shaper/server/core"
+	"shaper/server/metrics"
+	"shaper/server/web/webutil"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v5"
@@ -21,11 +23,13 @@ func RunTask(app *core.App) echo.HandlerFunc {
 			}{Error: "Unauthorized"}, "  ")
 		}
 		if app.NoCustomSQL {
+			webutil.SetErrorReason(c, metrics.ReasonFeatureDisabled)
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Custom SQL is disabled"}, "  ")
 		}
 		if app.NoEdit {
+			webutil.SetErrorReason(c, metrics.ReasonFeatureDisabled)
 			return c.JSONPretty(http.StatusForbidden, struct {
 				Error string `json:"error"`
 			}{Error: "Editing is disabled"}, "  ")
@@ -35,6 +39,7 @@ func RunTask(app *core.App) echo.HandlerFunc {
 			Content string `json:"content"`
 		}
 		if err := c.Bind(&request); err != nil {
+			webutil.SetErrorReason(c, metrics.ReasonInvalidRequest)
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid request body"})
 		}
 

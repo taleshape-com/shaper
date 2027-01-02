@@ -54,18 +54,21 @@ func SetActor(app *core.App) func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
 			rawUser := c.Get("user")
 			if rawUser == nil {
+				webutil.SetErrorReason(c, metrics.ReasonMissingToken)
 				return c.JSONPretty(http.StatusUnauthorized, struct {
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
 			}
 			token, ok := rawUser.(*jwt.Token)
 			if !ok {
+				webutil.SetErrorReason(c, metrics.ReasonInvalidToken)
 				return c.JSONPretty(http.StatusUnauthorized, struct {
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
 			}
 			claims, ok := token.Claims.(jwt.MapClaims)
 			if !ok {
+				webutil.SetErrorReason(c, metrics.ReasonInvalidToken)
 				return c.JSONPretty(http.StatusUnauthorized, struct {
 					Error string `json:"error"`
 				}{Error: "Unauthorized"}, "  ")
@@ -603,6 +606,7 @@ func jwtOrAPIKeyMiddleware(app *core.App, jwtMiddleware echo.MiddlewareFunc, set
 		apiKeyChain := keyAuthMiddleware(apiKeyActorMid(next))
 		return func(c *echo.Context) error {
 			if len(c.Request().Header.Values(echo.HeaderAuthorization)) > 1 {
+				webutil.SetErrorReason(c, metrics.ReasonInvalidToken)
 				return echo.ErrUnauthorized
 			}
 			token := extractAuthorizationToken(c)

@@ -251,13 +251,112 @@ func TestOTLPEnvConfigurationAndValidation(t *testing.T) {
 		assert.True(t, strings.Contains(err.Error(), "invalid OTLP metrics protocol"))
 	})
 
-	t.Run("ParseOTLPHeaders handles base64 padding and invalid entries", func(t *testing.T) {
-		h, err := ParseOTLPHeaders("Authorization=Basic dXNlcjpwYXNz==, X-Api-Key=abc123")
+	t.Run("ParseOTLPHeaders preserves plus in base64, validates keys/values, and redacts secrets on error", func(t *testing.T) {
+		h, err := ParseOTLPHeaders("Authorization=Basic dXNlcjphK2I+cA==, X-Api-Key=tok%20with%20space")
 		require.NoError(t, err)
-		assert.Equal(t, "Basic dXNlcjpwYXNz==", h["Authorization"])
-		assert.Equal(t, "abc123", h["X-Api-Key"])
+		assert.Equal(t, "Basic dXNlcjphK2I+cA==", h["Authorization"])
+		assert.Equal(t, "tok with space", h["X-Api-Key"])
 
-		_, err = ParseOTLPHeaders("broken-without-equals")
+		// Malformed entry must NOT echo the secret in the error message.
+		_, err = ParseOTLPHeaders("Authorization: Bearer super-secret-token")
 		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "super-secret-token")
+
+		// Empty key must NOT echo the secret value.
+		_, err = ParseOTLPHeaders("=another-secret")
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "another-secret")
+
+		// Invalid header key characters and CRLF injection must be rejected.
+		_, err = ParseOTLPHeaders("Bad Header=val")
+		require.Error(t, err)
+		_, err = ParseOTLPHeaders("X-Test=val%0d%0aInjected:1")
+		require.Error(t, err)
+	})
+
+	t.Run("ValidateOTLPEndpoint enforces http/https schemes and normalizes base URLs", func(t *testing.T) {
+		u, err := ValidateOTLPEndpoint("https://collector.example.com:4318", "http/protobuf", false)
+		require.NoError(t, err)
+		assert.Equal(t, "https://collector.example.com:4318/v1/metrics", u)
+
+		u, err = ValidateOTLPEndpoint("https://collector.example.com/custom/v1/metrics", "http/protobuf", false)
+		require.NoError(t, err)
+		assert.Equal(t, "https://collector.example.com/custom/v1/metrics", u)
+
+		u, err = ValidateOTLPEndpoint("collector.example.com:4317", "grpc", false)
+		require.NoError(t, err)
+		assert.Equal(t, "https://collector.example.com:4317", u)
+
+		u, err = ValidateOTLPEndpoint("127.0.0.1:4317", "grpc", true)
+		require.NoError(t, err)
+		assert.Equal(t, "http://127.0.0.1:4317", u)
+
+		// Reject non-http(s) schemes (prevents silent TLS downgrade via grpcs:// or typos).
+		_, err = ValidateOTLPEndpoint("grpcs://collector.example.com:4317", "grpc", false)
+		require.Error(t, err)
+		_, err = ValidateOTLPEndpoint("htps://collector.example.com:4318", "http/protobuf", false)
+		require.Error(t, err)
+		_, err = ValidateOTLPEndpoint("http://", "grpc", false)
+		require.Error(t, err)
+		_, err = ValidateOTLPEndpoint("localhost:4318/v1/metrics", "http/protobuf", false)
+		require.Error(t, err)
+	})
+
+	t.Run("sanitizeEndpointForLog strips credentials and query parameters", func(t *testing.T) {
+		clean := sanitizeEndpointForLog("https://user:s3cr3t@collector.example.com:4318/v1/metrics?api_key=tok123#frag")
+		assert.Equal(t, "https://collector.example.com:4318/v1/metrics", clean)
+		assert.NotContains(t, clean, "s3cr3t")
+		assert.NotContains(t, clean, "tok123")
+	})
+
+	t.Run("OTEL_METRICS_EXPORTER=otlp enables default OTLP exporter", func(t *testing.T) {
+		t.Setenv("OTEL_METRICS_EXPORTER", "otlp")
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+		m, err := New(context.Background(), Config{Version: "dev"})
+		require.NoError(t, err)
+		assert.True(t, m.OTLPEnabled())
+		shutCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_ = m.Shutdown(shutCtx)
+	})
+
+	t.Run("explicit OTLP endpoint overrides stale env path and insecure settings", func(t *testing.T) {
+		var receivedPath string
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			receivedPath = r.URL.Path
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://127.0.0.1:1/leaked-path")
+		m, err := New(context.Background(), Config{
+			Version:      "dev",
+			OTLPEndpoint: srv.URL,
+			OTLPProtocol: "http/protobuf",
+		})
+		require.NoError(t, err)
+		require.NoError(t, m.Shutdown(context.Background()))
+
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, "/v1/metrics", receivedPath)
+	})
+
+	t.Run("long labels are capped and nil ctx Shutdown does not panic", func(t *testing.T) {
+		m, err := New(context.Background(), Config{Version: "dev"})
+		require.NoError(t, err)
+		longID := strings.Repeat("a", 500)
+		m.RecordDBQuery(context.Background(), "dashboard", longID, time.Millisecond, nil)
+		m.RecordTaskRun(context.Background(), longID, strings.Repeat("b", 500), "single", time.Millisecond, true, "")
+		body := scrapeMetrics(t, m)
+		assert.NotContains(t, body, strings.Repeat("a", 200))
+		assert.NotContains(t, body, strings.Repeat("b", 200))
+		assert.Contains(t, body, `dashboard_id="`+strings.Repeat("a", maxMetricLabelLen)+`"`)
+		//nolint:staticcheck // intentionally testing nil context safety
+		require.NotPanics(t, func() { _ = m.Shutdown(nil) })
 	})
 }

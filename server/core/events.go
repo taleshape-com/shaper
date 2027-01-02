@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -14,6 +15,12 @@ import (
 )
 
 const ID_COLUMN = "_id"
+
+var (
+	ErrIngestDisabled      = errors.New("data ingestion is disabled")
+	ErrInvalidTableName    = errors.New("invalid table name. Each part must be alphanumeric with underscores (max 128 characters) and separated by dots (up to 3 parts)")
+	ErrInvalidEventPayload = errors.New("invalid JSON structure")
+)
 
 var partRegex = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,127}$`)
 
@@ -32,16 +39,16 @@ func validateTableName(tableName string) bool {
 
 func PublishEvent(ctx context.Context, app *App, tableName string, payload any) (string, error) {
 	if app.NoIngest {
-		return "", fmt.Errorf("data ingestion is disabled")
+		return "", ErrIngestDisabled
 	}
 	if !validateTableName(tableName) {
-		return "", fmt.Errorf("invalid table name. Each part must be alphanumeric with underscores (max 128 characters) and separated by dots (up to 3 parts)")
+		return "", ErrInvalidTableName
 	}
 
 	// Verify it can be marshaled to JSON
 	jsonBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("invalid JSON structure: %w", err)
+		return "", fmt.Errorf("%w: %w", ErrInvalidEventPayload, err)
 	}
 
 	id := cuid2.Generate()
@@ -59,10 +66,10 @@ func PublishEvent(ctx context.Context, app *App, tableName string, payload any) 
 
 func PublishEvents(ctx context.Context, app *App, tableName string, payloads []map[string]any) ([]string, error) {
 	if app.NoIngest {
-		return nil, fmt.Errorf("data ingestion is disabled")
+		return nil, ErrIngestDisabled
 	}
 	if !validateTableName(tableName) {
-		return nil, fmt.Errorf("invalid table name. Each part must be alphanumeric with underscores (max 128 characters) and separated by dots (up to 3 parts)")
+		return nil, ErrInvalidTableName
 	}
 
 	ids := make([]string, 0, len(payloads))
@@ -71,7 +78,7 @@ func PublishEvents(ctx context.Context, app *App, tableName string, payloads []m
 		// Verify it can be marshaled to JSON
 		jsonBytes, err := json.Marshal(payload)
 		if err != nil {
-			return ids, fmt.Errorf("invalid JSON structure: %w", err)
+			return ids, fmt.Errorf("%w: %w", ErrInvalidEventPayload, err)
 		}
 
 		id := ""

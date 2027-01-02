@@ -66,6 +66,8 @@ func needsNoTransaction(sql string) bool {
 	return false
 }
 
+var errTaskSQLSplit = errors.New("failed to split task SQL")
+
 func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string) (TaskResult, error) {
 	result := TaskResult{
 		StartedAt: time.Now().UnixMilli(),
@@ -75,13 +77,13 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 	cleanContent := util.StripSQLComments(content)
 	sqls, err := util.SplitSQLQueries(cleanContent)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("%w: %w", errTaskSQLSplit, err)
 	}
 	result.TotalQueries = len(sqls)
 
 	conn, err := db.Connx(ctx)
 	if err != nil {
-		return result, fmt.Errorf("Error getting conn: %v", err)
+		return result, fmt.Errorf("Error getting conn: %w", err)
 	}
 	defer conn.Close()
 
@@ -101,7 +103,7 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 	if useTx {
 		tx, err = conn.BeginTxx(ctx, nil)
 		if err != nil {
-			return result, fmt.Errorf("Error starting transaction: %v", err)
+			return result, fmt.Errorf("Error starting transaction: %w", err)
 		}
 	}
 
@@ -239,14 +241,14 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 	if success {
 		if useTx {
 			if err := tx.Commit(); err != nil {
-				return result, fmt.Errorf("Error committing transaction: %v", err)
+				return result, fmt.Errorf("Error committing transaction: %w", err)
 			}
 		}
 		result.Success = true
 	} else {
 		if useTx {
 			if err := tx.Rollback(); err != nil {
-				return result, fmt.Errorf("Error rolling back transaction: %v", err)
+				return result, fmt.Errorf("Error rolling back transaction: %w", err)
 			}
 		}
 		result.Success = false
@@ -264,14 +266,14 @@ func RunTask(app *App, ctx context.Context, content string) (TaskResult, error) 
 	ctx = context.WithValue(ctx, skipInitTasksKey, true)
 	db, cleanup, err := app.GetDuckDB(ctx)
 	if err != nil {
-		return TaskResult{}, fmt.Errorf("Error getting DB: %v", err)
+		return TaskResult{}, fmt.Errorf("Error getting DB: %w", err)
 	}
 	defer cleanup()
 
 	return executeTaskOnDB(app, ctx, db, content)
 }
 
-func classifyTaskErrorReason(res TaskResult, err error) string {
+func classifyTaskErrorReason(ctx context.Context, res TaskResult, err error) string {
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return metrics.TaskReasonTimeout
@@ -279,12 +281,29 @@ func classifyTaskErrorReason(res TaskResult, err error) string {
 		if errors.Is(err, context.Canceled) {
 			return metrics.TaskReasonCanceled
 		}
+		if errors.Is(err, errTaskSQLSplit) {
+			return metrics.TaskReasonSQLError
+		}
 		return metrics.TaskReasonDBError
+	}
+	if ctx != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return metrics.TaskReasonTimeout
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return metrics.TaskReasonCanceled
+		}
 	}
 	for i := len(res.Queries) - 1; i >= 0; i-- {
 		if res.Queries[i].Error != nil {
 			msg := *res.Queries[i].Error
 			lower := strings.ToLower(msg)
+			if strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timeout") {
+				return metrics.TaskReasonTimeout
+			}
+			if strings.Contains(lower, "context canceled") || strings.Contains(lower, "interrupt") {
+				return metrics.TaskReasonCanceled
+			}
 			if strings.Contains(lower, "multiple schedule queries") {
 				return metrics.TaskReasonScheduleError
 			}
@@ -301,7 +320,7 @@ func recordTaskExecutionMetrics(ctx context.Context, taskID, taskName, runType s
 	success := err == nil && res.Success
 	var reason string
 	if !success {
-		reason = classifyTaskErrorReason(res, err)
+		reason = classifyTaskErrorReason(ctx, res, err)
 	}
 	metrics.RecordTaskRun(ctx, taskID, taskName, runType, time.Since(start), success, reason)
 }

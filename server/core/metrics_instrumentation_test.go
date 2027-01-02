@@ -80,6 +80,14 @@ func TestDBQueryAndTaskMetricsInstrumentation(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, resFail.Success)
 
+	// 4. Canceled task context classifies as "canceled".
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _ = ManualTaskRun(app, canceledCtx, "SELECT 1;")
+
+	// 5. Redacted ValidateDashboard records DB query duration under source="validate".
+	require.NoError(t, ValidateDashboard(app, ctx, "SELECT 1 AS ok;", ValidateOptions{RedactDataErrors: true}))
+
 	body := scrapeDefaultMetrics(t)
 
 	assert.Contains(t, body, `shaper_db_query_duration_seconds_count{dashboard_id="dash_revenue_42",source="dashboard",status="ok"} 1`)
@@ -88,9 +96,11 @@ func TestDBQueryAndTaskMetricsInstrumentation(t *testing.T) {
 
 	assert.Contains(t, body, `shaper_db_query_duration_seconds_count{dashboard_id="",source="task",status="ok"} 1`)
 	assert.Contains(t, body, `shaper_db_query_duration_seconds_count{dashboard_id="",source="task",status="error"} 1`)
+	assert.Contains(t, body, `shaper_db_query_duration_seconds_count{dashboard_id="",source="validate",status="ok"} 1`)
 
 	assert.Contains(t, body, `shaper_task_runs_total{run_type="manual",status="success",task_id="manual",task_name="manual"} 1`)
-	assert.Contains(t, body, `shaper_task_runs_total{run_type="manual",status="error",task_id="manual",task_name="manual"} 1`)
+	assert.Contains(t, body, `shaper_task_runs_total{run_type="manual",status="error",task_id="manual",task_name="manual"} 2`)
 	assert.Contains(t, body, `shaper_task_errors_total{reason="sql_error",run_type="manual",task_id="manual",task_name="manual"} 1`)
+	assert.Contains(t, body, `shaper_task_errors_total{reason="canceled",run_type="manual",task_id="manual",task_name="manual"} 1`)
 	assert.Contains(t, body, `shaper_task_duration_seconds_count{run_type="manual",status="success",task_id="manual",task_name="manual"} 1`)
 }
