@@ -29,6 +29,356 @@ const EXCEL_INTERVAL_FORMAT = "[h]:mm:ss"
 
 var excludedTypesRegex = regexp.MustCompile(`\b(LABEL|SUBTITLE|TOOLTIP|CLASS|LINK|LINK_NEWTAB|SECTION|TAB|TAB_END|XLINE|YLINE|DROPDOWN|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|PLACEHOLDER|INPUT|RELOAD|HEADER_IMAGE|FOOTER_LINK|CSS)\b`)
 
+const controlUnionTagSQLRegex = `(dropdown_varchar|dropdown_multi_varchar|datepicker_(?:from_|to_)?(?:date|timestamp|timestamptz)|input_varchar|tab_varchar|tab_end_varchar|section_varchar|download_(?:csv|xlsx|json|pdf)_varchar)`
+
+var shaperBuiltinTypeNames = func() map[string]bool {
+	m := make(map[string]bool, len(dbTypes))
+	for _, t := range dbTypes {
+		m[strings.ToUpper(t.Name)] = true
+	}
+	return m
+}()
+
+// isEffectiveSideEffect reports whether sqlString is a side-effect statement,
+// including EXPLAIN [ANALYZE] / EXPLAIN (...) wrappers around side-effect
+// DDL/session statements (DuckDB executes the wrapped statement under
+// EXPLAIN ANALYZE / EXPLAIN (ANALYZE)).
+func isEffectiveSideEffect(app *App, sqlString string) bool {
+	s := strings.TrimSpace(sqlString)
+	if s == "" {
+		return false
+	}
+	if isSideEffect(app, s) {
+		return true
+	}
+	upper := strings.ToUpper(s)
+	if matchesPrefix(upper, []string{"EXPLAIN"}) {
+		rest := strings.TrimSpace(s[len("EXPLAIN"):])
+		if strings.HasPrefix(rest, "(") {
+			if _, afterParens, err := splitParenthesized(rest); err == nil {
+				rest = strings.TrimSpace(afterParens)
+			}
+		} else if matchesPrefix(strings.ToUpper(rest), []string{"ANALYZE"}) {
+			rest = strings.TrimSpace(rest[len("ANALYZE"):])
+		}
+		return isEffectiveSideEffect(app, rest)
+	}
+	return false
+}
+
+// hasCatalogControlObjects inspects the connection's DuckDB catalog for any
+// persistent or temporary table/view column, session variable, user-defined
+// compound/UNION type alias, or user macro that could produce or reference a
+// Shaper variable/control/download type. Fails closed (returns true) on any error.
+func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) bool {
+	primaryDB := ""
+	if app != nil && app.InternalDBName != "" {
+		primaryDB = app.InternalDBName
+	} else {
+		var dbs []string
+		if err := conn.SelectContext(ctx, &dbs, `SELECT database_name FROM duckdb_databases() WHERE NOT internal`); err == nil && len(dbs) == 1 {
+			primaryDB = dbs[0]
+		}
+	}
+
+	var hasColOrVar bool
+	err := conn.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM duckdb_columns()
+			WHERE NOT internal
+			  AND database_name IN (SELECT database_name FROM duckdb_databases() WHERE type IS NULL OR type NOT IN ('postgres', 'mysql', 'sqlite'))
+			  AND (data_type IS NULL OR regexp_matches(lower(data_type), $1))
+		) OR EXISTS (
+			SELECT 1 FROM duckdb_variables()
+			WHERE type IS NULL OR regexp_matches(lower(type), $1)
+		)
+	`, controlUnionTagSQLRegex).Scan(&hasColOrVar)
+	if err != nil || hasColOrVar {
+		return true
+	}
+
+	typeRows, err := conn.QueryContext(ctx, `
+		SELECT database_name, schema_name, upper(type_name), logical_type
+		FROM duckdb_types()
+		WHERE NOT internal
+		  AND database_name IN (SELECT database_name FROM duckdb_databases() WHERE type IS NULL OR type NOT IN ('postgres', 'mysql', 'sqlite'))
+		  AND logical_type IN ('UNION', 'STRUCT', 'LIST', 'ARRAY', 'MAP')
+	`)
+	if err != nil {
+		return true
+	}
+	defer typeRows.Close()
+	for typeRows.Next() {
+		var dbName, schemaName, typeName, logicalType sql.NullString
+		if err := typeRows.Scan(&dbName, &schemaName, &typeName, &logicalType); err != nil {
+			return true
+		}
+		isShaperBuiltin := primaryDB != "" &&
+			dbName.Valid && dbName.String == primaryDB &&
+			schemaName.Valid && schemaName.String == "main" &&
+			logicalType.Valid && logicalType.String == "UNION" &&
+			typeName.Valid && shaperBuiltinTypeNames[typeName.String]
+		if !isShaperBuiltin {
+			return true
+		}
+	}
+	if err := typeRows.Err(); err != nil {
+		return true
+	}
+
+	// Because duckdb_functions() does not expose macro default parameter
+	// expressions, fail closed whenever any non-internal user macro exists
+	// other than Shaper's own persistent BOXPLOT macro.
+	var hasUserMacro bool
+	err = conn.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM duckdb_functions()
+			WHERE NOT internal
+			  AND database_name IN (SELECT database_name FROM duckdb_databases() WHERE type IS NULL OR type NOT IN ('postgres', 'mysql', 'sqlite'))
+			  AND function_type IN ('macro', 'table_macro')
+			  AND NOT (
+			      $1 <> ''
+			      AND database_name = $1
+			      AND schema_name = 'main'
+			      AND upper(function_name) = 'BOXPLOT'
+			  )
+		)
+	`, primaryDB).Scan(&hasUserMacro)
+	if err != nil || hasUserMacro {
+		return true
+	}
+
+	return false
+}
+
+func hasMatchingDownloadDef(sqls []string, downloadType string) bool {
+	for _, s := range sqls {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		info := classifySQLCustomTypes(trimmed)
+		if info.parsedOK && info.hasDownloadType(downloadType) {
+			return true
+		}
+	}
+	return false
+}
+
+func nextNonEmptySQLIndex(sqls []string, start int) int {
+	for i := start; i < len(sqls); i++ {
+		if strings.TrimSpace(sqls[i]) != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// newDownloadSkipHook returns a sqlExecHooks.shouldSkipQuery predicate that
+// restricts execution to statements that can affect session state (via
+// isEffectiveSideEffect), define variables, or control active execution flow
+// (tabs/hidden sections). Non-variable render queries (charts, tables, labels,
+// CSS, etc.) and unnecessary DOWNLOAD_* definitions are skipped.
+// When includeDataDownloads is true (used by query_id=-1 discovery), active
+// DOWNLOAD_CSV/XLSX/JSON definitions are executed so their following data
+// queries are recorded as activeDownloadTargets.
+func newDownloadSkipHook(
+	app *App,
+	ctx context.Context,
+	conn *sqlx.Conn,
+	sqls []string,
+	targetQueryID int,
+	includeDataDownloads bool,
+) (func(int, string, bool) bool, func() bool) {
+	catalogChecked := false
+	disableSkipping := false
+	skippedAny := false
+
+	canSkipByCatalog := func() bool {
+		if !catalogChecked {
+			disableSkipping = hasCatalogControlObjects(app, ctx, conn)
+			catalogChecked = true
+		}
+		return !disableSkipping
+	}
+
+	hook := func(queryIndex int, sqlString string, hideNextContentSection bool) bool {
+		if isEffectiveSideEffect(app, sqlString) {
+			catalogChecked = false
+			return false
+		}
+		info := classifySQLCustomTypes(sqlString)
+		if !info.parsedOK {
+			// Fail closed for non-SELECT statements (e.g. PIVOT, EXPLAIN) and
+			// invalidate catalog check in case the statement mutated session state.
+			catalogChecked = false
+			return false
+		}
+		if info.hasVarOrControl {
+			return false
+		}
+		if info.hasDataDownload {
+			if includeDataDownloads || hideNextContentSection {
+				return false
+			}
+			nextIdx := nextNonEmptySQLIndex(sqls, queryIndex+1)
+			if nextIdx >= 0 && (targetQueryID < 0 || nextIdx < targetQueryID) {
+				nextSQL := strings.TrimSpace(sqls[nextIdx])
+				if isEffectiveSideEffect(app, nextSQL) {
+					return false
+				}
+				nextInfo := classifySQLCustomTypes(nextSQL)
+				if !nextInfo.parsedOK || nextInfo.hasVarOrControl || nextInfo.hasDataDownload || nextInfo.hasPDFDownload {
+					return false
+				}
+			}
+			if !canSkipByCatalog() {
+				return false
+			}
+			skippedAny = true
+			return true
+		}
+		if info.hasPDFDownload {
+			if hideNextContentSection {
+				return false
+			}
+			if !canSkipByCatalog() {
+				return false
+			}
+			skippedAny = true
+			return true
+		}
+		if !canSkipByCatalog() {
+			return false
+		}
+		skippedAny = true
+		return true
+	}
+
+	return hook, func() bool { return skippedAny }
+}
+
+func discoverDownloadQueryID(
+	app *App,
+	ctx context.Context,
+	dashboardID string,
+	sqls []string,
+	downloadType string,
+	params url.Values,
+	variables map[string]any,
+	skipNonPrep bool,
+) ([]int, []int, bool, error) {
+	discConn, discInPgTx, discCleanup, err := app.getDashboardConn(ctx, variables)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer discCleanup()
+
+	var activeDownloadTargets []int
+	var activeContentQueries []int
+	pendingDownloadType := ""
+	var discExec *sqlExecRunner
+	discHooks := sqlExecHooks{
+		runQuery: func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
+			varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
+			if varPrefix != "" {
+				if _, err := discConn.ExecContext(ctx, varPrefix); err != nil {
+					if varCleanup != "" {
+						cCtx, cCancel := cleanupContext(ctx)
+						_, _ = discConn.ExecContext(cCtx, varCleanup)
+						cCancel()
+					}
+					return nil, nil, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
+				}
+			}
+			rows, err := discConn.QueryxContext(ctx, sqlString+";")
+			if varCleanup != "" {
+				cCtx, cCancel := cleanupContext(ctx)
+				_, cleanupErr := discConn.ExecContext(cCtx, varCleanup)
+				cCancel()
+				if cleanupErr != nil {
+					if rows != nil {
+						_ = rows.Close()
+					}
+					if err != nil {
+						return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
+					}
+					return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %w", queryIndex, cleanupErr)
+				}
+			}
+			if err != nil {
+				return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
+			}
+			defer rows.Close()
+
+			colTypes, err := rows.ColumnTypes()
+			if err != nil {
+				return nil, nil, err
+			}
+			// Control queries (TAB, DROPDOWN, DROPDOWN_MULTI) need their full option rows;
+			// content queries only need column types (and at most 1 row for metadata checks)
+			// during discovery so large downloadable queries are not rejected by render limits.
+			needsAllRows := isTab(colTypes)
+			if !needsAllRows {
+				for _, ct := range colTypes {
+					if isTag(ct, "DROPDOWN") || isTag(ct, "DROPDOWN_MULTI") {
+						needsAllRows = true
+						break
+					}
+				}
+			}
+			if needsAllRows {
+				return app.scanDashboardRows(ctx, rows, queryIndex, dashboardID)
+			}
+			// For non-control queries, inspect at most 1 row (for LABEL/SECTION/DOWNLOAD_* metadata)
+			// without buffering the entire result set.
+			if rows.Next() {
+				row, err := rows.SliceScan()
+				if err != nil {
+					return nil, nil, err
+				}
+				if _, exceeded := estimateRowBytesBounded(row, app.downloadMaxBytes()); exceeded {
+					return nil, nil, fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, app.downloadMaxBytes())
+				}
+				return Rows{row}, colTypes, nil
+			}
+			if err := rows.Err(); err != nil {
+				return nil, nil, err
+			}
+			return Rows{}, colTypes, nil
+		},
+		onDownloadDataQuery: func(queryIndex int, _ string) {
+			if pendingDownloadType == downloadType {
+				activeDownloadTargets = append(activeDownloadTargets, queryIndex)
+			}
+			pendingDownloadType = ""
+		},
+		onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+			if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
+				pendingDownloadType = rInfo.Download
+			} else if !isHeaderRenderType(rInfo.Type) {
+				activeContentQueries = append(activeContentQueries, queryIndex)
+			}
+			_, err := discExec.collectVarsForQuery(colTypes, queryRows, rInfo)
+			return false, err
+		},
+	}
+
+	didSkip := func() bool { return false }
+	if skipNonPrep {
+		discHooks.shouldSkipQuery, didSkip = newDownloadSkipHook(app, ctx, discConn, sqls, -1, true)
+	}
+
+	discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks, discInPgTx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if err := discExec.runRange(0, len(sqls), 0); err != nil {
+		return nil, nil, false, err
+	}
+	return activeDownloadTargets, activeContentQueries, didSkip(), nil
+}
+
 func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, error) {
 	upperType := "DOWNLOAD_" + strings.ToUpper(downloadType)
 	foundIndex := -1
@@ -99,110 +449,24 @@ func prepareDownloadQuery(
 	}
 
 	if queryID == -1 {
-		discConn, discInPgTx, discCleanup, err := app.getDashboardConn(ctx, variables)
-		if err != nil {
-			return nil, nil, "", "", "", err
-		}
 		var activeDownloadTargets []int
 		var activeContentQueries []int
-		pendingDownloadType := ""
-		var discExec *sqlExecRunner
-		discHooks := sqlExecHooks{
-			runQuery: func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
-				varPrefix, varCleanup := buildVarPrefixNoSearchPath(app, singleVars, multiVars)
-				if varPrefix != "" {
-					if _, err := discConn.ExecContext(ctx, varPrefix); err != nil {
-						if varCleanup != "" {
-							cCtx, cCancel := cleanupContext(ctx)
-							_, _ = discConn.ExecContext(cCtx, varCleanup)
-							cCancel()
-						}
-						return nil, nil, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
-					}
-				}
-				rows, err := discConn.QueryxContext(ctx, sqlString+";")
-				if varCleanup != "" {
-					cCtx, cCancel := cleanupContext(ctx)
-					_, cleanupErr := discConn.ExecContext(cCtx, varCleanup)
-					cCancel()
-					if cleanupErr != nil {
-						if rows != nil {
-							_ = rows.Close()
-						}
-						if err != nil {
-							return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
-						}
-						return nil, nil, fmt.Errorf("Error cleaning up vars in query %d: %w", queryIndex, cleanupErr)
-					}
-				}
-				if err != nil {
-					return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
-				}
-				defer rows.Close()
-
-				colTypes, err := rows.ColumnTypes()
-				if err != nil {
-					return nil, nil, err
-				}
-				// Control queries (TAB, DROPDOWN, DROPDOWN_MULTI) need their full option rows;
-				// content queries only need column types (and at most 1 row for metadata checks)
-				// during discovery so large downloadable queries are not rejected by render limits.
-				needsAllRows := isTab(colTypes)
-				if !needsAllRows {
-					for _, ct := range colTypes {
-						dt := ct.DatabaseTypeName()
-						if dt == "DROPDOWN" || dt == "DROPDOWN_MULTI" {
-							needsAllRows = true
-							break
-						}
-					}
-				}
-				if needsAllRows {
-					return app.scanDashboardRows(ctx, rows, queryIndex, dashboardID)
-				}
-				// For non-control queries, inspect at most 1 row (for LABEL/SECTION/DOWNLOAD_* metadata)
-				// without buffering the entire result set.
-				if rows.Next() {
-					row, err := rows.SliceScan()
-					if err != nil {
-						return nil, nil, err
-					}
-					if _, exceeded := estimateRowBytesBounded(row, app.downloadMaxBytes()); exceeded {
-						return nil, nil, fmt.Errorf("%w (%d bytes)", ErrDownloadTooLarge, app.downloadMaxBytes())
-					}
-					return Rows{row}, colTypes, nil
-				}
-				if err := rows.Err(); err != nil {
-					return nil, nil, err
-				}
-				return Rows{}, colTypes, nil
-			},
-			onDownloadDataQuery: func(queryIndex int, _ string) {
-				if pendingDownloadType == downloadType {
-					activeDownloadTargets = append(activeDownloadTargets, queryIndex)
-				}
-				pendingDownloadType = ""
-			},
-			onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
-				if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
-					pendingDownloadType = rInfo.Download
-				} else if !isHeaderRenderType(rInfo.Type) {
-					activeContentQueries = append(activeContentQueries, queryIndex)
-				}
-				_, err := discExec.collectVarsForQuery(colTypes, queryRows, rInfo)
-				return false, err
-			},
+		var skippedAny bool
+		var err error
+		if hasMatchingDownloadDef(sqls, downloadType) {
+			activeDownloadTargets, activeContentQueries, skippedAny, err = discoverDownloadQueryID(app, ctx, dashboardID, sqls, downloadType, params, variables, true)
+			if err != nil {
+				return nil, nil, "", "", "", err
+			}
+		} else {
+			skippedAny = true
 		}
-		discExec, err = newSQLExecRunner(app, ctx, discConn, dashboardID, sqls, params, variables, discHooks, discInPgTx)
-		if err != nil {
-			discCleanup()
-			return nil, nil, "", "", "", err
+		if len(activeDownloadTargets) == 0 && skippedAny {
+			activeDownloadTargets, activeContentQueries, _, err = discoverDownloadQueryID(app, ctx, dashboardID, sqls, downloadType, params, variables, false)
+			if err != nil {
+				return nil, nil, "", "", "", err
+			}
 		}
-		if err := discExec.runRange(0, len(sqls), 0); err != nil {
-			discCleanup()
-			return nil, nil, "", "", "", err
-		}
-		discCleanup()
 
 		if len(activeDownloadTargets) == 1 {
 			queryID = activeDownloadTargets[0]
@@ -235,6 +499,7 @@ func prepareDownloadQuery(
 	}
 
 	targetReached := false
+	skipHook, _ := newDownloadSkipHook(app, ctx, conn, sqls, queryID, false)
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
 		onBeforeQuery: func(queryIndex int, _ string) (bool, error) {
@@ -244,6 +509,7 @@ func prepareDownloadQuery(
 			}
 			return false, nil
 		},
+		shouldSkipQuery: skipHook,
 		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
 			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
 			return false, err
@@ -1037,8 +1303,10 @@ func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []s
 		}
 	}
 
+	skipHook, _ := newDownloadSkipHook(app, ctx, conn, sqlQueries, len(sqlQueries), false)
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
+		shouldSkipQuery: skipHook,
 		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
 			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
 			return false, err
