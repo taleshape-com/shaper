@@ -463,7 +463,7 @@ function DashboardEditor () {
 
   return (
     <MenuProvider currentPath={dashboard.path}>
-      <title>{`${systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - ${dashboard.name}`}</title>
+      <title>{`${systemConfig.editEnabled ? "Edit Dashboard" : "View SQL"} - ${dashboard.name}`}</title>
 
       <div className="h-dvh flex flex-col">
         <ResizableEditorPane>

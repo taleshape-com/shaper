@@ -24,6 +24,7 @@ import {
   RiLayoutFill,
   RiGlobalLine,
   RiCodeSSlashFill,
+  RiFileCodeLine,
   RiBarChart2Line,
   RiUserSharedLine,
   RiFolderFill,
@@ -984,8 +985,8 @@ function Index () {
                                   "hover:underline transition-colors duration-200",
                                 )}
                               >
-                                <Tooltip showArrow={false} content="Test SQL">
-                                  <RiCodeSSlashFill className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
+                                <Tooltip showArrow={false} content="View SQL">
+                                  <RiFileCodeLine className="size-5 fill-ctext2 dark:fill-dtext2 inline -mt-1 hover:fill-cprimary dark:hover:fill-dprimary transition-colors duration-200" />
                                 </Tooltip>
                               </Link>
                             )}
