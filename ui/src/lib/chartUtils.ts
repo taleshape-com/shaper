@@ -832,6 +832,27 @@ export const extractMarkLineNumber = (
   return undefined;
 };
 
+// y-axis floor for LINECHART_CLIP:
+//   yAxisMin = dataMin - 0.1*(dataMax-dataMin)
+//   if yAxisMin < 0 && dataMin >= 0, yAxisMin = 0
+// Returns undefined when the data extent is missing or not finite, so the
+// axis keeps its default. Equal min and max stay at that value (margin is 0),
+// including all zeros.
+export const getClippedYAxisMin = (
+  dataMin: number,
+  dataMax: number,
+): number | undefined => {
+  if (!isFinite(dataMin) || !isFinite(dataMax) || isNaN(dataMin) || isNaN(dataMax)) {
+    return undefined;
+  }
+  const span = Math.abs(dataMax - dataMin);
+  let yAxisMin = Math.min(dataMin, dataMax) - 0.1 * span;
+  if (yAxisMin < 0 && dataMin >= 0 && dataMax >= 0) {
+    yAxisMin = 0;
+  }
+  return yAxisMin;
+};
+
 export interface MarkLineAxisOptions {
   scale?: boolean;
   isTime?: boolean;

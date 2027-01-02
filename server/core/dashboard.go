@@ -121,6 +121,9 @@ type Render struct {
 	DefaultValue    any             `json:"defaultValue,omitempty"`
 	GaugeCategories []GaugeCategory `json:"gaugeCategories,omitempty"`
 	MarkLines       []MarkLine      `json:"markLines,omitempty"`
+	// ClipYAxis is set for LINECHART_CLIP. The UI then starts the y-axis at
+	// dataMin - 0.1*(dataMax-dataMin), clamped to 0 when dataMin >= 0.
+	ClipYAxis bool `json:"clipYAxis,omitempty"`
 }
 
 type GaugeCategory struct {
@@ -159,6 +162,7 @@ type renderInfo struct {
 	TrendIndex      []int
 	GaugeCategories []GaugeCategory
 	MarkLines       []MarkLine
+	ClipYAxis       bool
 }
 
 type Column struct {

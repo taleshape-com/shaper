@@ -25,6 +25,7 @@ import {
   getThemeColors,
   getNiceNumber,
   getNiceAxisRange,
+  getClippedYAxisMin,
   extractMarkLineNumber,
   getMarkLineAxisBounds,
   getMarkLineLabelAlignment,
@@ -247,6 +248,36 @@ describe("getNiceNumber and getNiceAxisRange", () => {
     expect(getNiceAxisRange(50, 50)).toEqual({ niceMin: 0, niceMax: 60 });
     expect(getNiceAxisRange(-50, -50)).toEqual({ niceMin: -60, niceMax: 0 });
     expect(getNiceAxisRange(0.02, 0.08)).toEqual({ niceMin: 0.02, niceMax: 0.08 });
+  });
+});
+
+describe("getClippedYAxisMin", () => {
+  it("clips a positive series to dataMin minus 10% of the span", () => {
+    // Issue #270 area series: 14763..18001
+    expect(getClippedYAxisMin(14763, 18001)).toBeCloseTo(14763 - 0.1 * (18001 - 14763), 8);
+    expect(getClippedYAxisMin(10, 20)).toBeCloseTo(9, 8);
+  });
+
+  it("clamps to 0 when the margin would cross below 0 but data stays non-negative", () => {
+    expect(getClippedYAxisMin(1, 20)).toBe(0);
+    expect(getClippedYAxisMin(0, 10)).toBe(0);
+  });
+
+  it("keeps a negative floor when the series itself goes below 0", () => {
+    expect(getClippedYAxisMin(-10, 10)).toBeCloseTo(-12, 8);
+    expect(getClippedYAxisMin(-30, -10)).toBeCloseTo(-32, 8);
+  });
+
+  it("uses the value itself when min equals max, including all zeros", () => {
+    expect(getClippedYAxisMin(5, 5)).toBe(5);
+    expect(getClippedYAxisMin(0, 0)).toBe(0);
+    expect(getClippedYAxisMin(-4, -4)).toBe(-4);
+  });
+
+  it("returns undefined for empty or non-finite extents", () => {
+    expect(getClippedYAxisMin(NaN, NaN)).toBeUndefined();
+    expect(getClippedYAxisMin(1, NaN)).toBeUndefined();
+    expect(getClippedYAxisMin(Infinity, 2)).toBeUndefined();
   });
 });
 

@@ -159,6 +159,9 @@ export type ContentSection =
         link?: string;
         linkNewTab?: boolean;
         markLines: MarkLine[];
+        // Set for LINECHART_CLIP. The y-axis then starts near the data minimum
+        // instead of zero. See getClippedYAxisMin.
+        clipYAxis?: boolean;
       }
       | {
         type: "gauge";

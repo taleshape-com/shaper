@@ -1049,6 +1049,7 @@ const renderContent = (
         minTimeValue={minTimeValue}
         maxTimeValue={maxTimeValue}
         markLines={query.render.markLines}
+        clipYAxis={query.render.clipYAxis}
       />
     );
   }

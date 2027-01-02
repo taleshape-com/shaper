@@ -17,6 +17,7 @@ type LineProps = {
   minTimeValue: number;
   maxTimeValue: number;
   markLines?: MarkLine[];
+  clipYAxis?: boolean;
 };
 
 const DashboardLineChart = ({
@@ -26,6 +27,7 @@ const DashboardLineChart = ({
   headers,
   data,
   markLines,
+  clipYAxis,
 }: LineProps) => {
   const dateFormats = useDateFormats();
   const valueAxisIndex = headers.findIndex((c) => c.tag === "value");
@@ -152,6 +154,7 @@ const DashboardLineChart = ({
       yAxisLabel={toSingleLine(getNameIfSet(valueAxisName))}
       showLegend={categoryIndex !== -1}
       markLines={markLines}
+      clipYAxis={clipYAxis}
       bandLowerName={bandLowerHeader?.name}
       bandUpperName={bandUpperHeader?.name}
     />
