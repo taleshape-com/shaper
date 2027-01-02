@@ -44,6 +44,10 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 	if err != nil {
 		return err
 	}
+	writeSyncTimestamp := !systemCfg.NoEdit() && !systemCfg.NoCustomSQL()
+	if !writeSyncTimestamp {
+		fmt.Println("Remote editing is disabled; skipping sync timestamps.")
+	}
 
 	client, err := newCLIClient(ctx, cfg.URL, store, systemCfg.LoginRequired)
 	if err != nil {
@@ -137,29 +141,33 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 			SyncTimestamp: meta.SyncTimestamp,
 		}
 
-		// We MUST update the local file if it lacks a SyncTimestamp, OR if it's stale, OR if it differs.
-		// Without a SyncTimestamp, `deploy` cannot safely protect against overwriting manual Prod changes.
-		isStale := meta.SyncTimestamp == nil || app.UpdatedAt.Truncate(time.Second).After(*meta.SyncTimestamp)
+		// When remote editing is enabled, we MUST update the local file if it lacks a SyncTimestamp
+		// or is stale so `deploy` can safely protect against overwriting manual Prod changes.
+		// When editing is disabled on the server, sync timestamps are not needed.
+		isStale := writeSyncTimestamp && (meta.SyncTimestamp == nil || app.UpdatedAt.Truncate(time.Second).After(*meta.SyncTimestamp))
 		if isStale || appsDiffer(localApp, app) {
 			toUpdate = append(toUpdate, app)
 		}
 	}
 
-	// Identify apps that were deleted remotely
+	// Identify apps that were deleted remotely (only when remote editing is enabled,
+	// since sync timestamps are not written or tracked against --no-edit servers).
 	var toDelete []string
-	for id, path := range localIDs {
-		if _, existsRemotely := allRemotePaths[id]; existsRemotely {
-			continue
-		}
-		
-		contentBytes, err := os.ReadFile(path)
-		if err != nil {
-			// If we can't read it, we'll assume it's not a synced app
-			continue
-		}
-		meta := extractAppMetadata(string(contentBytes))
-		if meta.SyncTimestamp != nil {
-			toDelete = append(toDelete, path)
+	if writeSyncTimestamp {
+		for id, path := range localIDs {
+			if _, existsRemotely := allRemotePaths[id]; existsRemotely {
+				continue
+			}
+
+			contentBytes, err := os.ReadFile(path)
+			if err != nil {
+				// If we can't read it, we'll assume it's not a synced app
+				continue
+			}
+			meta := extractAppMetadata(string(contentBytes))
+			if meta.SyncTimestamp != nil {
+				toDelete = append(toDelete, path)
+			}
 		}
 	}
 
@@ -245,7 +253,7 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 	// Write apps to files
 	var writeErrors []error
 	for _, app := range append(toCreate, toUpdate...) {
-		if err := writeAppFile(watchDir, app); err != nil {
+		if err := writeAppFile(watchDir, app, writeSyncTimestamp); err != nil {
 			fmt.Printf("ERROR: Failed to write app '%s': %s\n", app.Name, err)
 			writeErrors = append(writeErrors, err)
 			continue
@@ -267,6 +275,9 @@ func RunPullCommand(ctx context.Context, configPath, urlOverride, credentialsFil
 		expectedPath, existsRemotely := allRemotePaths[appID]
 		
 		if !existsRemotely {
+			if !writeSyncTimestamp {
+				continue
+			}
 			// App was deleted remotely.
 			// We only delete the local file if it was previously synced (has a shapersync header).
 			contentBytes, err := os.ReadFile(actualPath)
@@ -555,7 +566,7 @@ func getExpectedFilePath(baseDir string, app api.App) (string, error) {
 	return absPath, nil
 }
 
-func writeAppFile(baseDir string, app api.App) error {
+func writeAppFile(baseDir string, app api.App, writeSyncTimestamp bool) error {
 	// Construct path
 	dashPath := app.Path
 	if dashPath == "" {
@@ -590,10 +601,14 @@ func writeAppFile(baseDir string, app api.App) error {
 		meta.ID = app.ID
 	}
 	
-	// We want to format the time without nanoseconds so that when we read it back and compare, 
-	// it isn't automatically considered "stale" due to nanosecond precision loss during formatting.
-	truncatedTime := app.UpdatedAt.Truncate(time.Second)
-	content := prependAppMetadata(meta.ID, &truncatedTime, stripAppMetadata(app.Content))
+	var syncTime *time.Time
+	if writeSyncTimestamp {
+		// We want to format the time without nanoseconds so that when we read it back and compare,
+		// it isn't automatically considered "stale" due to nanosecond precision loss during formatting.
+		truncatedTime := app.UpdatedAt.Truncate(time.Second)
+		syncTime = &truncatedTime
+	}
+	content := prependAppMetadata(meta.ID, syncTime, stripAppMetadata(app.Content))
 
 	if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("failed to write file %s: %w", filePath, err)
