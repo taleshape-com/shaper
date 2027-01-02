@@ -25,25 +25,43 @@ type TaskQueryResult struct {
 }
 
 type TaskResult struct {
-	StartedAt    int64             `json:"startedAt"`
-	NextRunAt    int64             `json:"nextRunAt,omitempty"`
-	Success      bool              `json:"success"`
-	TotalQueries int               `json:"totalQueries"`
-	ScheduleType string            `json:"scheduleType,omitempty"`
-	Queries      []TaskQueryResult `json:"queries"`
+	StartedAt        int64             `json:"startedAt"`
+	NextRunAt        int64             `json:"nextRunAt,omitempty"`
+	Success          bool              `json:"success"`
+	TotalQueries     int               `json:"totalQueries"`
+	ScheduleType     string            `json:"scheduleType,omitempty"`
+	UsesLegacySyntax bool              `json:"usesLegacySyntax,omitempty"`
+	Queries          []TaskQueryResult `json:"queries"`
 }
 
-func getScheduleColumn(columns []*sql.ColumnType, rows Rows) (string, bool) {
+func validateScheduleColumn(parsedCols []parsedColumn, rows Rows) ([]parsedColumn, string, bool, error) {
 	scheduleType := "single"
-	col, _ := findColumnByTag(columns, "SCHEDULE")
+	col, _ := findParsedColumnByTag(parsedCols, "SCHEDULE")
 	if col == nil {
-		col, _ = findColumnByTag(columns, "SCHEDULE_ALL")
+		col, _ = findParsedColumnByTag(parsedCols, "SCHEDULE_ALL")
 		if col == nil {
-			return "", false
+			return parsedCols, "", false, nil
 		}
 		scheduleType = "all"
 	}
-	return scheduleType, (len(rows) == 0 || (len(rows) == 1 && len(rows[0]) == 1))
+	if len(parsedCols) != 1 || len(rows) > 1 {
+		if col.FromColName {
+			return nil, "", false, fmt.Errorf("invalid #schedule query: must return a single column and at most one row")
+		}
+		return parsedCols, scheduleType, false, nil
+	}
+	if _, err := validateParsedColumns(parsedCols, rows); err != nil {
+		return nil, "", false, err
+	}
+	return parsedCols, scheduleType, true, nil
+}
+
+func getScheduleColumn(app *App, columns []*sql.ColumnType, rows Rows) ([]parsedColumn, string, bool, error) {
+	parsedCols, err := parseTaskColumns(columns, app.allowTypeTagSyntax())
+	if err != nil {
+		return nil, "", false, err
+	}
+	return validateScheduleColumn(parsedCols, rows)
 }
 
 func needsNoTransaction(sql string) bool {
@@ -68,6 +86,10 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 	result := TaskResult{
 		StartedAt: time.Now().UnixMilli(),
 		Queries:   []TaskQueryResult{},
+	}
+
+	if app.allowTypeTagSyntax() && ContainsLegacyTypeTagSyntax(content) {
+		result.UsesLegacySyntax = true
 	}
 
 	cleanContent := util.StripSQLComments(content)
@@ -197,20 +219,38 @@ func executeTaskOnDB(app *App, ctx context.Context, db *sqlx.DB, content string)
 			}
 		}
 
-		if scheduleType, isSchedule := getScheduleColumn(colTypes, queryResult.ResultRows); isSchedule {
+		schedCols, scheduleType, isSchedule, schedErr := getScheduleColumn(app, colTypes, queryResult.ResultRows)
+		if hasLegacyTypeTagColumns(schedCols) {
+			result.UsesLegacySyntax = true
+		}
+		if schedErr != nil {
+			errMsg := schedErr.Error()
+			queryResult.Error = &errMsg
+			success = false
+			result.Queries = append(result.Queries, queryResult)
+		} else if isSchedule {
 			if result.ScheduleType != "" {
 				errMsg := "Multiple SCHEDULE queries in task"
 				queryResult.Error = &errMsg
 				success = false
 				result.Queries = append(result.Queries, queryResult)
 			} else {
-				timeVal := getScheduleTime(queryResult.ResultRows)
-				if timeVal == -1 {
-					scheduleType = "all"
+				timeVal, isInit, timeErr := getScheduleTimeWithErr(schedCols, queryResult.ResultRows)
+				if timeErr != nil {
+					errMsg := timeErr.Error()
+					queryResult.Error = &errMsg
+					success = false
+					result.Queries = append(result.Queries, queryResult)
+				} else {
+					if isInit {
+						scheduleType = "all"
+						result.NextRunAt = -1
+					} else if timeVal > 0 {
+						result.NextRunAt = timeVal
+					}
+					result.ScheduleType = scheduleType
+					result.TotalQueries = len(sqls) - 1
 				}
-				result.NextRunAt = timeVal
-				result.ScheduleType = scheduleType
-				result.TotalQueries = len(sqls) - 1
 			}
 		} else {
 			result.Queries = append(result.Queries, queryResult)

@@ -13,9 +13,10 @@ import { Button } from "../tremor/Button";
 import { Label } from "../tremor/Label";
 import { useState } from "react";
 import { isRedirect } from "@tanstack/react-router";
-import { cx } from "../../lib/utils";
+import { cx, getNameIfSet } from "../../lib/utils";
 import { fetchDownloadWithJwtRetry } from "../../lib/dashboardFetch";
 import { toCssId } from "../../lib/render";
+import { translate } from "../../lib/translate";
 import { useToast } from "../../hooks/useToast";
 
 type ButtonProps = {
@@ -53,7 +54,14 @@ function DashboardButton ({
   const [isLoading, setIsLoading] = useState(false);
   const { toast } = useToast();
 
-  const relativeUrl = data[0][0] as string;
+  const downloadIndex = headers.findIndex((h) => h.tag === "download");
+  const effectiveIndex = downloadIndex !== -1 ? downloadIndex : 0;
+  const buttonText = getNameIfSet(headers[effectiveIndex]?.name ?? "") || translate("Download");
+
+  const relativeUrl = (data[0]?.[effectiveIndex] as string | undefined) ?? "";
+  if (!relativeUrl) {
+    return null;
+  }
   const urlPath = relativeUrl.split("?")[0];
   const defaultFilename = urlPath.split("/").pop() || "download";
   const extension = defaultFilename.split(".").pop()?.toLowerCase();
@@ -175,10 +183,10 @@ function DashboardButton ({
         className={cx("my-1 select-none", {
           "ml-2": !label,
         })}
-        id={toCssId(`${idPrefix}${label ? `${label}-` : ""}${headers[0].name}`)}
+        id={toCssId(`${idPrefix}${label ? `${label}-` : ""}${buttonText}`)}
       >
         <span className="flex items-center justify-between">
-          {headers[0].name}
+          {buttonText}
           {isLoading ? (
             <RiLoader3Fill className="ml-1.5 size-4 text-ctext2 dark:text-dtext2 animate-spin" />
           ) : extension === "csv" ? (

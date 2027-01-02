@@ -52,6 +52,8 @@ import { PreviewError } from "../components/PreviewError";
 import "../lib/editorInit";
 import { getSystemConfig } from "../lib/system";
 import { DashboardWrapper } from "../components/DashboardWrapper";
+import { EditorLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
+import { containsLegacyTypeTagSyntax } from "../lib/legacySyntax";
 import { redirect } from "@tanstack/react-router";
 import { useRecentApps } from "../hooks/useRecentApps";
 
@@ -103,6 +105,7 @@ function DashboardEditor () {
   });
   const [runningQuery, setRunningQuery] = useState(editorQuery);
   const [prevParamsId, setPrevParamsId] = useState(params.id);
+  const [previewLegacyQuery, setPreviewLegacyQuery] = useState<string | null>(null);
 
   // Sync state with editorStorage when route ID changes in render phase
   if (params.id !== prevParamsId) {
@@ -111,6 +114,7 @@ function DashboardEditor () {
     const initialContent = (savedContent && savedContent !== dashboard.content) ? savedContent : dashboard.content;
     setEditorQuery(initialContent);
     setRunningQuery(initialContent);
+    setPreviewLegacyQuery(null);
   }
   const [saving, setSaving] = useState(false);
   const [editingName, setEditingName] = useState(false);
@@ -158,6 +162,7 @@ function DashboardEditor () {
     previewAbortRef.current = abortController;
 
     setPreviewError(null);
+    setPreviewLegacyQuery(null);
     setIsPreviewLoading(true);
     setLoadStartTime(Date.now());
     setLoadEndTime(null);
@@ -425,12 +430,14 @@ function DashboardEditor () {
     editorStorage.clearChanges(params.id);
     setEditorQuery(dashboard.content);
     setRunningQuery(dashboard.content);
+    setPreviewLegacyQuery((prev) => (prev === dashboard.content ? prev : null));
     setShowDiscardDialog(false);
   };
 
   const handleError = useCallback((err: Error) => {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
+    setPreviewLegacyQuery(null);
     if (isRedirect(err)) {
       navigate(err.options);
     }
@@ -440,7 +447,16 @@ function DashboardEditor () {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
     setUnsetVariables(data.unsetVariables || []);
-  }, [setIsPreviewLoading, setLoadEndTime]);
+    setPreviewLegacyQuery(data.usesLegacySyntax ? runningQuery : null);
+  }, [runningQuery, setIsPreviewLoading, setLoadEndTime]);
+
+  const showLegacySyntaxWarning = useMemo(
+    () =>
+      systemConfig.typeTagSyntaxEnabled &&
+      (containsLegacyTypeTagSyntax(editorQuery) ||
+        (previewLegacyQuery !== null && editorQuery === previewLegacyQuery)),
+    [systemConfig.typeTagSyntaxEnabled, editorQuery, previewLegacyQuery],
+  );
 
   const loadDuration = useMemo(() => {
     if (!loadStartTime || !loadEndTime) {
@@ -660,6 +676,10 @@ function DashboardEditor () {
               </Tooltip>
             </div>
           </div>
+
+          {showLegacySyntaxWarning && (
+            <EditorLegacySyntaxBanner type="dashboard" />
+          )}
 
           <div className="grow min-h-0">
             <SqlEditor

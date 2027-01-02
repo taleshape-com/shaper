@@ -236,6 +236,22 @@ func estimateStackBytes(stack []any, total int64, budget int64) (int64, bool) {
 					total += 16
 					stack = append(stack, k, item)
 				}
+			case duckdb.OrderedMap:
+				keys := val.Keys()
+				vals := val.Values()
+				total += 16 + int64(len(keys))*16
+				stack = append(stack, keys...)
+				stack = append(stack, vals...)
+			case *duckdb.OrderedMap:
+				if val == nil {
+					total += 8
+				} else {
+					keys := val.Keys()
+					vals := val.Values()
+					total += 16 + int64(len(keys))*16
+					stack = append(stack, keys...)
+					stack = append(stack, vals...)
+				}
 			default:
 				total += int64(len(fmt.Sprint(val))) + 16
 			}
@@ -444,9 +460,22 @@ func prepareBoundedSelectQuery(useBudgetUDF bool, sqlString string, maxRows int,
 		matchesPrefix(normUpper, []string{"SUMMARIZE"}) {
 		return sqlString, neverExceeded, noop
 	}
-	isSelect, _, err := inspectSQLAST(trimmed)
+	isSelect, _, dupAliases, err := inspectSelectAST(trimmed)
 	if err != nil || !isSelect {
 		return sqlString, neverExceeded, noop
+	}
+
+	outerSelect := "*"
+	if len(dupAliases) > 0 {
+		parts := make([]string, len(dupAliases))
+		for i, alias := range dupAliases {
+			if alias != "" {
+				parts[i] = fmt.Sprintf(`#%d AS "%s"`, i+1, util.EscapeSQLIdentifier(alias))
+			} else {
+				parts[i] = fmt.Sprintf("#%d", i+1)
+			}
+		}
+		outerSelect = strings.Join(parts, ", ")
 	}
 
 	token := randomBudgetToken()
@@ -459,10 +488,13 @@ func prepareBoundedSelectQuery(useBudgetUDF bool, sqlString string, maxRows int,
 		state.rem.Store(inEngineMaxBytes)
 		activeQueryBudgets.Store(token, state)
 		wrapped := fmt.Sprintf(
-			"SELECT * FROM (%s) AS _shaper_lim_%d WHERE system.main.%s(%d, CAST(_shaper_lim_%d AS VARCHAR))",
-			inner, token, shaperBudgetUDFName, token, token,
+			"SELECT %s FROM (%s) AS _shaper_lim_%d WHERE system.main.%s(%d, CAST(_shaper_lim_%d AS VARCHAR))",
+			outerSelect, inner, token, shaperBudgetUDFName, token, token,
 		)
 		return wrapped, state.exceeded.Load, func() { activeQueryBudgets.Delete(token) }
+	}
+	if outerSelect != "*" {
+		return fmt.Sprintf("SELECT %s FROM (%s) AS _shaper_lim_%d", outerSelect, inner, token), neverExceeded, noop
 	}
 	return inner, neverExceeded, noop
 }

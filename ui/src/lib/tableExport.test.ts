@@ -231,17 +231,26 @@ describe("tableExport", () => {
       ]);
     });
 
-    it("disambiguates duplicate column names and handles __proto__ safely", () => {
+    it("disambiguates duplicate column names, unnamed #percent/#trend headers, and handles __proto__ safely", () => {
       const headers: Column[] = [
         col("id", "number"),
         col("id", "number"),
         col("__proto__", "string"),
+        { name: "", type: "percent", nullable: false, tag: "" },
+        { name: "", type: "number", nullable: false, tag: "trend" },
+        col("", "string"),
       ];
-      const json = generateTableJSON(headers, [[1, 2, "safe"]]);
+      const json = generateTableJSON(headers, [[1, 2, "safe", 0.5, 1.2, "x"]]);
       expect(json).toContain("\"__proto__\": \"safe\"");
       const parsed = JSON.parse(json);
       expect(parsed[0].id).toBe(1);
       expect(parsed[0].id_2).toBe(2);
+      expect(parsed[0].percent).toBe(0.5);
+      expect(parsed[0].trend).toBe(1.2);
+      expect(parsed[0].column_6).toBe("x");
+
+      const csv = generateTableCSV(headers, [[1, 2, "safe", 0.5, 1.2, "x"]]);
+      expect(csv.split("\n")[0]).toBe("id,id_2,__proto__,percent,trend,column_6");
     });
 
     it("returns an empty array for empty data", () => {

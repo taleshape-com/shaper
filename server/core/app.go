@@ -44,17 +44,18 @@ type App struct {
 	AllowedDuckDBExtensions     []string
 	NoDuckDBCommunityExtensions bool
 	// BlockedDuckDBFunctions are additional functions dashboards may not call.
-	BlockedDuckDBFunctions []string
-	InitSQL                string
-	Logger                 *slog.Logger
-	LoginRequired          bool
-	BasePath               string
-	SSOLoginURL            string
-	AdminEmail             string
-	AdminPassword          string
-	JWTSecret              []byte
-	JWTSecretStatic        bool
-	APIToken               string
+	BlockedDuckDBFunctions  []string
+	InitSQL                 string
+	InitSQLUsesLegacySyntax bool
+	Logger                  *slog.Logger
+	LoginRequired           bool
+	BasePath                string
+	SSOLoginURL             string
+	AdminEmail              string
+	AdminPassword           string
+	JWTSecret               []byte
+	JWTSecretStatic         bool
+	APIToken                string
 
 	JWTExp                     time.Duration
 	SessionExp                 time.Duration
@@ -95,6 +96,7 @@ type App struct {
 	TaskBroadcastSubscription  *nats.Subscription
 	TaskTimers                 map[string]*time.Timer
 	InternalDBName             string
+	NoTypeTagSyntax            bool
 	NoPgSessionVars            bool
 	PgSessionVarsPrefix        string
 	AllowedSQLFunctions        []string
@@ -199,6 +201,7 @@ func New(
 	pgSessionVarsPrefix string,
 	allowedSQLFunctions string,
 	blockedDuckDBFunctions string,
+	noTypeTagSyntax bool,
 ) (*App, error) {
 	if adminEmail != "" && ssoLoginURL != "" {
 		return nil, fmt.Errorf("cannot set admin-email and sso-login-url at the same time")
@@ -234,13 +237,23 @@ func New(
 		return nil, err
 	}
 
+	initSQLUsesLegacySyntax := false
+	if initSQL != "" && !noTypeTagSyntax && ContainsLegacyTypeTagSyntax(initSQL) {
+		initSQLUsesLegacySyntax = true
+		logger.Warn("Deprecated SQL type-tag syntax (::TYPE / BOXPLOT) detected in init-sql; migrate to #tag column-name syntax before v1.0")
+	}
+
 	internalDBName := ""
 	if duckDBDSN != ":memory:" {
-		logger.Info("Setting up DuckDB")
-		var err error
-		internalDBName, err = initDuckDB(duckDbx)
-		if err != nil {
-			return nil, err
+		if !noTypeTagSyntax {
+			logger.Info("Setting up DuckDB")
+			var err error
+			internalDBName, err = initDuckDB(duckDbx)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			ensureBudgetUDFForDB(context.Background(), duckDbx)
 		}
 
 		// TODO: Remove this once data is migrated for all active users
@@ -280,7 +293,11 @@ func New(
 		if _, err := duckDbx.Exec("SET lock_configuration = true"); err != nil {
 			return nil, fmt.Errorf("failed to lock DuckDB configuration: %w", err)
 		}
-	} else if duckDbx != nil {
+	} else if !noTypeTagSyntax {
+		internalDBName = "memory"
+	}
+
+	if duckDBDSN == ":memory:" && duckDbx != nil {
 		if _, err := duckDbx.Exec("SET lock_configuration = true"); err != nil {
 			return nil, fmt.Errorf("failed to lock DuckDB configuration: %w", err)
 		}
@@ -330,6 +347,9 @@ func New(
 	if noPgSessionVars {
 		logger.Info("Automatic PostgreSQL session variable propagation disabled.")
 	}
+	if noTypeTagSyntax {
+		logger.Info("Custom SQL type-tag syntax (::TYPE / BOXPLOT) disabled.")
+	}
 	var allowedExts []string
 	if allowedDuckDBExtensions != "" {
 		for _, ext := range strings.Split(allowedDuckDBExtensions, ",") {
@@ -373,6 +393,7 @@ func New(
 		NoDuckDBCommunityExtensions: noDuckDBCommunityExtensions,
 		BlockedDuckDBFunctions:      blockedSQLFuncs,
 		InitSQL:                     initSQL,
+		InitSQLUsesLegacySyntax:     initSQLUsesLegacySyntax,
 		Logger:                      logger,
 		LoginRequired:               loginRequired,
 		BasePath:                    baseURL,
@@ -411,6 +432,7 @@ func New(
 		TaskBroadcastSubject:        taskBroadcastSubject,
 		TaskTimers:                  make(map[string]*time.Timer),
 		InternalDBName:              internalDBName,
+		NoTypeTagSyntax:             noTypeTagSyntax,
 		NoPgSessionVars:             noPgSessionVars,
 		PgSessionVarsPrefix:         validPgPrefix,
 		AllowedSQLFunctions:         allowedSQLFuncs,
@@ -471,15 +493,20 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 		}
 	}
 
-	dbName, err := initDuckDB(dbx)
-	if err != nil {
-		cleanup()
-		return nil, nil, fmt.Errorf("failed to initialize DuckDB: %w", err)
+	dbName := ""
+	if !app.NoTypeTagSyntax {
+		var err error
+		dbName, err = initDuckDB(dbx)
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("failed to initialize DuckDB: %w", err)
+		}
+	} else {
+		ensureBudgetUDFForDB(ctx, dbx)
 	}
-	app.InternalDBName = dbName
 
 	if app.InitSQL != "" {
-		varPrefix, _ := buildVarPrefix(app, nil, nil)
+		varPrefix, _ := buildVarPrefixWithDBName(dbName, nil, nil)
 
 		conn, err := dbx.Conn(ctx)
 		if err != nil {
@@ -822,6 +849,10 @@ func isLoginRequired(sdb *sqlx.DB) (bool, error) {
 	return count > 0, err
 }
 
+func (app *App) allowTypeTagSyntax() bool {
+	return app == nil || !app.NoTypeTagSyntax
+}
+
 // TODO: This init costs us 27ms on startup. No need to recreate types and func ever time
 func initDuckDB(duckDbx *sqlx.DB) (string, error) {
 	var name string
@@ -841,13 +872,22 @@ func initDuckDB(duckDbx *sqlx.DB) (string, error) {
 	return name, nil
 }
 
+func (app *App) internalDBName() string {
+	if app == nil {
+		return ""
+	}
+	if app.InternalDBName != "" {
+		return app.InternalDBName
+	}
+	if app.DuckDBDSN == ":memory:" && !app.NoTypeTagSyntax {
+		return "memory"
+	}
+	return ""
+}
+
 // buildVarPrefix prepends session state like search_path and variables to SQL queries.
 func buildVarPrefix(app *App, singleVars map[string]string, multiVars map[string][]string) (string, string) {
-	dbName := ""
-	if app != nil {
-		dbName = app.InternalDBName
-	}
-	return buildVarPrefixWithDBName(dbName, singleVars, multiVars)
+	return buildVarPrefixWithDBName(app.internalDBName(), singleVars, multiVars)
 }
 
 func buildVarPrefixWithDBName(dbName string, singleVars map[string]string, multiVars map[string][]string) (string, string) {

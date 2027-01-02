@@ -116,34 +116,34 @@ func extractSetVariableName(sqlString string) (string, bool) {
 }
 
 func isScheduleQueryStart(sqlString string) bool {
-	trimmed := strings.TrimSpace(sqlString)
-	upper := strings.ToUpper(trimmed)
-	if matchesPrefix(upper, []string{"SELECT"}) ||
-		matchesPrefix(upper, []string{"FROM"}) ||
-		matchesPrefix(upper, []string{"VALUES"}) {
-		return true
-	}
-	if matchesPrefix(upper, []string{"WITH"}) {
-		remaining, _, err := splitWithStatement(trimmed)
-		if err != nil {
+	cur := strings.TrimSpace(sqlString)
+	for cur != "" {
+		unwrapped, ok := unwrapLeadingParens(cur, false)
+		if !ok {
 			return false
 		}
-		return isScheduleQueryStart(remaining)
-	}
-	if strings.HasPrefix(trimmed, "(") {
-		inner, _, err := splitParenthesized(trimmed)
-		if err != nil {
-			return false
+		cur = strings.TrimSpace(unwrapped)
+		if matchesPrefix(cur, []string{"SELECT"}) ||
+			matchesPrefix(cur, []string{"FROM"}) ||
+			matchesPrefix(cur, []string{"VALUES"}) {
+			return true
 		}
-		return isScheduleQueryStart(inner)
+		if matchesPrefix(cur, []string{"WITH"}) {
+			remaining, _, err := splitWithStatement(cur)
+			if err != nil {
+				return false
+			}
+			cur = strings.TrimSpace(remaining)
+			continue
+		}
+		return false
 	}
 	return false
 }
 
 func isScheduleQueryCandidate(sqlString string) bool {
 	trimmed := strings.TrimSpace(sqlString)
-	upper := strings.ToUpper(trimmed)
-	if !strings.Contains(upper, "SCHEDULE") {
+	if !strings.Contains(strings.ToUpper(trimmed), "SCHEDULE") {
 		return false
 	}
 	if isTransactionControlStatement(trimmed) {
@@ -159,7 +159,7 @@ func execTxStatement(ctx context.Context, tx *sqlx.Tx, sqlString string) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 	}
 	return rows.Err()
@@ -228,7 +228,11 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			return err
 		}
 		for _, setupSQL := range appliedSetups {
-			if err := execTxStatement(ctx, tx, setupSQL); err != nil {
+			setupCtx, setupCancel := withQueryTimeout(ctx, app.queryTimeout())
+			err := execTxStatement(setupCtx, tx, setupSQL)
+			err = wrapQueryTimeoutErr(setupCtx, ctx, err)
+			setupCancel()
+			if err != nil {
 				return fmt.Errorf("failed to replay setup statement during schedule detection: %w", err)
 			}
 		}
@@ -277,7 +281,11 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 		}
 
 		if isSetup {
-			if err := execTxStatement(ctx, tx, sqlString); err != nil {
+			setupCtx, setupCancel := withQueryTimeout(ctx, app.queryTimeout())
+			err := execTxStatement(setupCtx, tx, sqlString)
+			err = wrapQueryTimeoutErr(setupCtx, ctx, err)
+			setupCancel()
+			if err != nil {
 				if app.Logger != nil {
 					app.Logger.WithGroup("tasks").Debug("Setup statement failed during schedule detection", slog.Any("error", err))
 				}
@@ -291,16 +299,18 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 				if varName, ok := extractSetVariableName(sqlString); ok {
 					definedVars[varName] = true
 				}
-				if matchesPrefix(strings.ToUpper(sqlString), []string{"USE"}) {
+				if matchesPrefix(sqlString, []string{"USE"}) {
 					usedSchemaSwitch = true
 				}
 			}
 			continue
 		}
 
-		rows, err := tx.QueryxContext(ctx, sqlString)
+		queryCtx, cancel := withQueryTimeout(ctx, app.queryTimeout())
+		rows, err := tx.QueryxContext(queryCtx, sqlString)
 		if err != nil {
-			lastCandidateErr = err
+			lastCandidateErr = wrapQueryTimeoutErr(queryCtx, ctx, err)
+			cancel()
 			if i < len(evalSQLs)-1 {
 				if recErr := recoverTx(); recErr != nil {
 					return nil, "", recErr
@@ -311,8 +321,9 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
-			rows.Close()
-			lastCandidateErr = err
+			_ = rows.Close()
+			lastCandidateErr = wrapQueryTimeoutErr(queryCtx, ctx, err)
+			cancel()
 			if i < len(evalSQLs)-1 {
 				if recErr := recoverTx(); recErr != nil {
 					return nil, "", recErr
@@ -321,34 +332,47 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			continue
 		}
 
-		// Skip scanning rows unless the query actually returns a single SCHEDULE/SCHEDULE_ALL column.
-		col, _ := findColumnByTag(colTypes, "SCHEDULE")
-		if col == nil {
-			col, _ = findColumnByTag(colTypes, "SCHEDULE_ALL")
+		// Skip scanning rows unless the query actually returns a single schedule column.
+		parsedCols, parseErr := parseTaskColumns(colTypes, app.allowTypeTagSyntax())
+		if parseErr != nil {
+			_ = rows.Close()
+			cancel()
+			return nil, "", parseErr
 		}
-		if col == nil || len(colTypes) != 1 {
-			rows.Close()
+		schedCol, _ := findParsedColumnByTag(parsedCols, "SCHEDULE")
+		if schedCol == nil {
+			schedCol, _ = findParsedColumnByTag(parsedCols, "SCHEDULE_ALL")
+		}
+		if schedCol == nil {
+			_ = rows.Close()
+			cancel()
+			continue
+		}
+		if len(parsedCols) != 1 {
+			_ = rows.Close()
+			cancel()
+			if schedCol.FromColName {
+				return nil, "", fmt.Errorf("invalid #schedule query: must return a single column and at most one row")
+			}
 			continue
 		}
 
 		// Only at most 1 row is valid for a SCHEDULE query; cap scanning at 2 rows.
 		result := [][]any{}
 		var scanErr error
-		for rows.Next() {
+		for len(result) < 2 && rows.Next() {
 			row, err := rows.SliceScan()
 			if err != nil {
 				scanErr = err
 				break
 			}
 			result = append(result, row)
-			if len(result) > 1 {
-				break
-			}
 		}
 		rowsErr := rows.Err()
-		rows.Close()
+		_ = rows.Close()
 		if scanErr != nil {
-			lastCandidateErr = scanErr
+			lastCandidateErr = wrapQueryTimeoutErr(queryCtx, ctx, scanErr)
+			cancel()
 			if i < len(evalSQLs)-1 {
 				if recErr := recoverTx(); recErr != nil {
 					return nil, "", recErr
@@ -357,7 +381,8 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			continue
 		}
 		if rowsErr != nil {
-			lastCandidateErr = rowsErr
+			lastCandidateErr = wrapQueryTimeoutErr(queryCtx, ctx, rowsErr)
+			cancel()
 			if i < len(evalSQLs)-1 {
 				if recErr := recoverTx(); recErr != nil {
 					return nil, "", recErr
@@ -365,11 +390,18 @@ func getNextTaskRun(app *App, ctx context.Context, content string) (*time.Time, 
 			}
 			continue
 		}
+		cancel()
 
-		scheduleType, isSchedule := getScheduleColumn(colTypes, result)
+		schedCols, scheduleType, isSchedule, schedErr := validateScheduleColumn(parsedCols, result)
+		if schedErr != nil {
+			return nil, "", schedErr
+		}
 		if isSchedule {
-			reloadValue := getScheduleTime(result)
-			if reloadValue == -1 {
+			reloadValue, isInit, timeErr := getScheduleTimeWithErr(schedCols, result)
+			if timeErr != nil {
+				return nil, "", timeErr
+			}
+			if isInit {
 				return nil, "init", nil
 			}
 			if reloadValue <= 0 {

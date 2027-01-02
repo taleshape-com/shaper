@@ -59,6 +59,7 @@ describe("system config", () => {
       ingestEnabled: true,
       publicSharingEnabled: true,
       passwordProtectedSharingEnabled: true,
+      typeTagSyntaxEnabled: true,
     };
 
     const fetchMock = vi.fn().mockResolvedValue({
@@ -71,6 +72,47 @@ describe("system config", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(getSystemConfig().customSqlEnabled).toBe(true);
+    expect(getSystemConfig().typeTagSyntaxEnabled).toBe(true);
+    expect(window.location.reload).not.toHaveBeenCalled();
+  });
+
+  it("fetches fresh config without reload when cached config is missing typeTagSyntaxEnabled", async () => {
+    storage.set(
+      localStorageSystemConfigKey,
+      JSON.stringify({
+        loginRequired: false,
+        tasksEnabled: true,
+        editEnabled: true,
+        customSqlEnabled: true,
+        apiKeysEnabled: true,
+        ingestEnabled: true,
+        publicSharingEnabled: true,
+        passwordProtectedSharingEnabled: true,
+      }),
+    );
+
+    const freshConfig = {
+      loginRequired: false,
+      tasksEnabled: true,
+      editEnabled: true,
+      customSqlEnabled: true,
+      apiKeysEnabled: true,
+      ingestEnabled: true,
+      publicSharingEnabled: true,
+      passwordProtectedSharingEnabled: true,
+      typeTagSyntaxEnabled: false,
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => freshConfig,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await loadSystemConfig();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getSystemConfig().typeTagSyntaxEnabled).toBe(false);
     expect(window.location.reload).not.toHaveBeenCalled();
   });
 });

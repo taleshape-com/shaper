@@ -16,6 +16,7 @@ const baseConfig: ISystemConfig = {
   ingestEnabled: true,
   publicSharingEnabled: true,
   passwordProtectedSharingEnabled: true,
+  typeTagSyntaxEnabled: true,
 };
 
 let mockConfig: ISystemConfig = { ...baseConfig };

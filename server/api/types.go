@@ -35,25 +35,34 @@ type TaskInfo struct {
 
 // App represents an app (dashboard or task) from the API.
 type App struct {
-	ID         string    `json:"id"`
-	Path       string    `json:"path"`
-	FolderID   *string   `json:"folderId,omitempty"`
-	Name       string    `json:"name"`
-	Content    string    `json:"content,omitempty"`
-	CreatedAt  time.Time `json:"createdAt"`
-	UpdatedAt  time.Time `json:"updatedAt"`
-	CreatedBy  *string   `json:"createdBy,omitempty"`
-	UpdatedBy  *string   `json:"updatedBy,omitempty"`
-	Visibility *string   `json:"visibility,omitempty"`
-	TaskInfo   *TaskInfo `json:"taskInfo,omitempty"`
-	Type       string    `json:"type"`
+	ID           string    `json:"id"`
+	Path         string    `json:"path"`
+	FolderID     *string   `json:"folderId,omitempty"`
+	Name         string    `json:"name"`
+	Content      string    `json:"content,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+	CreatedBy    *string   `json:"createdBy,omitempty"`
+	UpdatedBy    *string   `json:"updatedBy,omitempty"`
+	Visibility   *string   `json:"visibility,omitempty"`
+	TaskInfo     *TaskInfo `json:"taskInfo,omitempty"`
+	Type         string    `json:"type"`
+	LegacySyntax bool      `json:"legacySyntax,omitempty"`
+}
+
+// DeprecatedSyntaxSummary summarizes deprecated SQL type-tag syntax usage across the instance.
+type DeprecatedSyntaxSummary struct {
+	Dashboards int  `json:"dashboards"`
+	Tasks      int  `json:"tasks"`
+	InitSQL    bool `json:"initSql"`
 }
 
 // AppsResponse represents a paginated response containing apps.
 type AppsResponse struct {
-	Apps     []App `json:"apps"`
-	Page     int   `json:"page"`
-	PageSize int   `json:"pageSize"`
+	Apps             []App                    `json:"apps"`
+	Page             int                      `json:"page"`
+	PageSize         int                      `json:"pageSize"`
+	DeprecatedSyntax *DeprecatedSyntaxSummary `json:"deprecatedSyntax,omitempty"`
 }
 
 // SchemaResponse represents the database schema.
@@ -115,4 +124,3 @@ type Enum struct {
 	Name   string   `json:"name"`
 	Values []string `json:"values"`
 }
-

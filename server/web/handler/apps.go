@@ -84,15 +84,30 @@ func ListApps(app *core.App) echo.HandlerFunc {
 			includeContent = parsed
 		}
 
+		includeDeprecatedSummary := false
+		if summaryParam := c.QueryParam("include_deprecated_summary"); summaryParam != "" {
+			parsed, err := strconv.ParseBool(summaryParam)
+			if err != nil {
+				return c.JSONPretty(http.StatusBadRequest, struct {
+					Error string `json:"error"`
+				}{Error: "invalid include_deprecated_summary value"}, "  ")
+			}
+			actor := core.ActorFromContext(c.Request().Context())
+			if parsed && actor != nil && actor.Type != core.ActorAPIKey && actor.Type != core.ActorAPIToken && !actor.IsScoped() {
+				includeDeprecatedSummary = true
+			}
+		}
+
 		result, err := core.ListApps(app, c.Request().Context(), core.ListAppsOptions{
-			Sort:              sort,
-			Order:             order,
-			Path:              path,
-			Query:             query,
-			IncludeSubfolders: includeSubfolders,
-			IncludeContent:    includeContent,
-			Limit:             limit,
-			Offset:            offset,
+			Sort:                     sort,
+			Order:                    order,
+			Path:                     path,
+			Query:                    query,
+			IncludeSubfolders:        includeSubfolders,
+			IncludeContent:           includeContent,
+			IncludeDeprecatedSummary: includeDeprecatedSummary,
+			Limit:                    limit,
+			Offset:                   offset,
 		})
 		if err != nil {
 			c.Logger().Error("error listing apps:", slog.Any("error", err))

@@ -9,7 +9,7 @@ import {
 } from "@tanstack/react-router";
 import { ErrorComponent } from "../components/ErrorComponent";
 import type { ErrorComponentProps } from "@tanstack/react-router";
-import { IApp } from "../lib/types";
+import { DeprecatedSyntaxSummary, IApp } from "../lib/types";
 import {
   Table,
   TableBody,
@@ -34,6 +34,7 @@ import {
   RiArrowDownSLine,
   RiArrowUpSLine,
   RiFolderAddLine,
+  RiAlertLine,
   RiDraggable,
 } from "@remixicon/react";
 
@@ -43,7 +44,7 @@ import { MenuTrigger } from "../components/MenuTrigger";
 import { Button } from "../components/tremor/Button";
 import { Tooltip } from "../components/tremor/Tooltip";
 import { Input } from "../components/tremor/Input";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -56,6 +57,8 @@ import { useToast } from "../hooks/useToast";
 import { RelativeDate } from "../components/RelativeDate";
 import { cx } from "../lib/utils";
 import { getSystemConfig } from "../lib/system";
+import { AppsLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
+import { clearLegacySyntaxBannerDismissal } from "../lib/legacySyntax";
 import {
   DropTargetInfo,
   getFolderTargetPath,
@@ -66,6 +69,7 @@ import { useFolderTouchDrag } from "../hooks/useFolderTouchDrag";
 
 type DashboardListResponse = {
   apps: IApp[];
+  deprecatedSyntax?: DeprecatedSyntaxSummary;
 };
 
 export const Route = createFileRoute("/")({
@@ -87,6 +91,7 @@ export const Route = createFileRoute("/")({
     if (sort) params.set("sort", sort);
     if (order) params.set("order", order);
     if (path) params.set("path", path);
+    params.set("include_deprecated_summary", "true");
 
     return queryApi(`apps?${params.toString()}`).then(
       (fetchedData: DashboardListResponse) => {
@@ -118,6 +123,12 @@ function Index () {
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
   const tableRootRef = useRef<HTMLDivElement | null>(null);
   const editEnabled = getSystemConfig().editEnabled;
+
+  useEffect(() => {
+    if (data && !data.deprecatedSyntax) {
+      clearLegacySyntaxBannerDismissal();
+    }
+  }, [data]);
 
   const handleSort = (field: "name" | "created" | "updated") => {
     const newOrder =
@@ -538,7 +549,7 @@ function Index () {
       />
 
       <div className="pb-3 h-dvh flex flex-col">
-        <div className="flex pl-1 pr-1 md:px-2">
+        <div className="flex pl-1 pr-1 md:px-2 shrink-0">
           <MenuTrigger className="pr-1.5 py-3 ml-1" />
           <div className="grow flex pb-3 pt-2.5 gap-2 overflow-x-auto">
             <nav className="flex items-center gap-1 font-semibold font-display">
@@ -598,7 +609,11 @@ function Index () {
           )}
         </div>
 
-        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm grow md:mt-2 md:mx-3 md:p-3 h-[calc(100%-4rem)]">
+        {data.deprecatedSyntax && (
+          <AppsLegacySyntaxBanner summary={data.deprecatedSyntax} />
+        )}
+
+        <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm grow min-h-0 md:mt-2 md:mx-3 md:p-3">
           {data.apps.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center">
               <RiLayoutFill
@@ -856,6 +871,17 @@ function Index () {
                                     <RiUserSharedLine className="size-4 inline-block ml-2 -mt-0.5 fill-ctext dark:fill-dtext" />
                                   </Tooltip>
                                 )
+                              )}
+                              {app.legacySyntax && (
+                                <Tooltip
+                                  showArrow={false}
+                                  content="Uses deprecated ::TYPE / ::SCHEDULE / BOXPLOT() syntax. Migrate to #tag syntax before v1.0."
+                                >
+                                  <RiAlertLine
+                                    className="size-4 inline-block ml-2 -mt-0.5 text-yellow-600 dark:text-yellow-500"
+                                    aria-label="Uses deprecated SQL syntax"
+                                  />
+                                </Tooltip>
                               )}
                             </Link>
                           )}

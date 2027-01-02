@@ -24,7 +24,7 @@ var ErrDynamicDownloadPDFID = errors.New("custom dashboard ID for DOWNLOAD_PDF m
 //
 // It returns the unescaped static dashboard ID literal or ErrDynamicDownloadPDFID.
 func extractStaticDownloadPDFID(sqlString string, idColIndex int, expectedColCount int) (string, error) {
-	cleaned := strings.TrimSpace(util.StripSQLComments(sqlString))
+	cleaned := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(util.StripSQLComments(sqlString)))
 	for strings.HasSuffix(cleaned, ";") {
 		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, ";"))
 	}
@@ -32,19 +32,19 @@ func extractStaticDownloadPDFID(sqlString string, idColIndex int, expectedColCou
 		return "", ErrDynamicDownloadPDFID
 	}
 
-	// Unwrap optional WITH CTE prefix and matching outer parentheses.
+	// Unwrap optional WITH CTE prefix and matching outer parentheses in linear time.
 	// Anything trailing a closing ')' (such as UNION / INTERSECT / EXCEPT) is rejected.
-	for {
+	for iter := 0; iter < 64; iter++ {
 		cleaned = strings.TrimSpace(cleaned)
 		if strings.HasPrefix(cleaned, "(") {
-			endParen, err := findClosingParen(cleaned, 0)
-			if err != nil || endParen != len(cleaned)-1 {
+			unwrapped, ok := unwrapLeadingParens(cleaned, true)
+			if !ok || unwrapped == "" {
 				return "", ErrDynamicDownloadPDFID
 			}
-			cleaned = strings.TrimSpace(cleaned[1:endParen])
+			cleaned = unwrapped
 			continue
 		}
-		if matchesPrefix(strings.ToUpper(cleaned), []string{"WITH"}) {
+		if matchesPrefix(cleaned, []string{"WITH"}) {
 			remaining, _, err := splitWithStatement(cleaned)
 			if err != nil {
 				return "", ErrDynamicDownloadPDFID
@@ -54,8 +54,11 @@ func extractStaticDownloadPDFID(sqlString string, idColIndex int, expectedColCou
 		}
 		break
 	}
+	if strings.HasPrefix(cleaned, "(") || matchesPrefix(cleaned, []string{"WITH"}) {
+		return "", ErrDynamicDownloadPDFID
+	}
 
-	if !matchesPrefix(strings.ToUpper(cleaned), []string{"SELECT"}) {
+	if !matchesPrefix(cleaned, []string{"SELECT"}) {
 		return "", ErrDynamicDownloadPDFID
 	}
 
@@ -173,6 +176,9 @@ func splitSelectProjections(sql string, start int) ([]string, string, error) {
 	itemStart := start
 	prevWordWasAS := false
 	prevWasDot := false
+	// Tracks `IS [NOT] DISTINCT` (0 = none, 1 = after IS / IS NOT, 2 = after DISTINCT)
+	// so `FROM` in `expr IS [NOT] DISTINCT FROM expr` does not terminate the SELECT list.
+	distinctSeq := 0
 	var items []string
 
 	for i := start; i < len(sql); i++ {
@@ -182,6 +188,7 @@ func splitSelectProjections(sql string, start int) ([]string, string, error) {
 			}
 			prevWordWasAS = false
 			prevWasDot = false
+			distinctSeq = 0
 			i = end - 1
 			continue
 		}
@@ -198,6 +205,7 @@ func splitSelectProjections(sql string, start int) ([]string, string, error) {
 			depth++
 			prevWordWasAS = false
 			prevWasDot = false
+			distinctSeq = 0
 			continue
 		}
 		if c == ')' || c == ']' || c == '}' {
@@ -207,6 +215,7 @@ func splitSelectProjections(sql string, start int) ([]string, string, error) {
 			}
 			prevWordWasAS = false
 			prevWasDot = false
+			distinctSeq = 0
 			continue
 		}
 		if depth != 0 {
@@ -217,24 +226,37 @@ func splitSelectProjections(sql string, start int) ([]string, string, error) {
 			itemStart = i + 1
 			prevWordWasAS = false
 			prevWasDot = false
+			distinctSeq = 0
 			continue
 		}
 		if c >= '0' && c <= '9' {
 			end := skipSQLNumber(sql, i)
 			prevWordWasAS = false
 			prevWasDot = false
+			distinctSeq = 0
 			i = end - 1
 			continue
 		}
 		if isSQLWordStart(c) {
 			word, end := readSQLWordAt(sql, i)
 			upperWord := strings.ToUpper(word)
-			if !prevWordWasAS && !prevWasDot && isSelectListTerminator(upperWord) {
+			isDistinctFrom := upperWord == "FROM" && distinctSeq == 2
+			if !prevWordWasAS && !prevWasDot && !isDistinctFrom && isSelectListTerminator(upperWord) {
 				last := strings.TrimSpace(sql[itemStart:i])
 				if last != "" {
 					items = append(items, last)
 				}
 				return items, sql[i:], nil
+			}
+			switch {
+			case upperWord == "IS":
+				distinctSeq = 1
+			case distinctSeq == 1 && upperWord == "NOT":
+				distinctSeq = 1
+			case distinctSeq == 1 && upperWord == "DISTINCT":
+				distinctSeq = 2
+			default:
+				distinctSeq = 0
 			}
 			prevWordWasAS = (upperWord == "AS")
 			prevWasDot = false
@@ -244,6 +266,7 @@ func splitSelectProjections(sql string, start int) ([]string, string, error) {
 		if !isSpace(c) {
 			prevWordWasAS = false
 			prevWasDot = (c == '.')
+			distinctSeq = 0
 		}
 	}
 
@@ -416,6 +439,7 @@ const (
 	idTokDoubleColon
 	idTokLParen
 	idTokRParen
+	idTokColon
 )
 
 type idExprToken struct {
@@ -447,7 +471,11 @@ func tokenizeStaticIDExpr(s string) ([]idExprToken, bool) {
 				i += 2
 				continue
 			}
-			return nil, false
+			// Single colon: only valid as a DuckDB prefix alias (`"#id": 'abc'`),
+			// which parseStaticIDProjection checks positionally.
+			tokens = append(tokens, idExprToken{kind: idTokColon, val: ":"})
+			i++
+			continue
 		}
 		if c == '\'' {
 			// Reject DuckDB E'...' escape strings to avoid escape-sequence ambiguity.
@@ -553,15 +581,52 @@ func parseStaticIDProjection(expr string) (string, bool) {
 		return "", false
 	}
 
+	var alias string
+	hasAlias := false
+
+	// Strip optional DuckDB prefix alias (`<ident>: <expr>`).
+	if len(tokens) >= 3 && isIdentToken(tokens[0]) && tokens[1].kind == idTokColon {
+		alias = tokens[0].val
+		hasAlias = true
+		tokens = tokens[2:]
+	}
+	// A single colon anywhere else is not part of a static ID expression.
+	for _, tok := range tokens {
+		if tok.kind == idTokColon {
+			return "", false
+		}
+	}
+
 	// Strip optional trailing column alias (`... AS <ident|'alias'>` or `... <ident>`).
-	if len(tokens) >= 2 && (isIdentToken(tokens[len(tokens)-1]) || tokens[len(tokens)-1].kind == idTokString) &&
-		tokens[len(tokens)-2].kind == idTokWord && strings.EqualFold(tokens[len(tokens)-2].val, "AS") {
-		tokens = tokens[:len(tokens)-2]
-	} else if len(tokens) >= 2 && isIdentToken(tokens[len(tokens)-1]) {
-		if tokens[len(tokens)-2].kind == idTokRParen {
-			tokens = tokens[:len(tokens)-1]
-		} else if len(tokens) >= 3 && isIDTypeToken(tokens[len(tokens)-2]) && tokens[len(tokens)-3].kind == idTokDoubleColon {
-			tokens = tokens[:len(tokens)-1]
+	// Prefix and trailing aliases cannot be combined.
+	if !hasAlias {
+		if len(tokens) >= 2 && (isIdentToken(tokens[len(tokens)-1]) || tokens[len(tokens)-1].kind == idTokString) &&
+			tokens[len(tokens)-2].kind == idTokWord && strings.EqualFold(tokens[len(tokens)-2].val, "AS") {
+			alias = tokens[len(tokens)-1].val
+			hasAlias = true
+			tokens = tokens[:len(tokens)-2]
+		} else if len(tokens) >= 2 && isIdentToken(tokens[len(tokens)-1]) {
+			if tokens[len(tokens)-2].kind == idTokRParen || tokens[len(tokens)-2].kind == idTokString {
+				alias = tokens[len(tokens)-1].val
+				hasAlias = true
+				tokens = tokens[:len(tokens)-1]
+			} else if len(tokens) >= 3 && isIDTypeToken(tokens[len(tokens)-2]) && tokens[len(tokens)-3].kind == idTokDoubleColon {
+				alias = tokens[len(tokens)-1].val
+				hasAlias = true
+				tokens = tokens[:len(tokens)-1]
+			}
+		}
+	}
+
+	if hasAlias {
+		canon, _, _, _, isTag, err := parseColumnTagName(alias)
+		if err == nil && isTag && canon == "ID" {
+			// Column-name tag syntax: `'abc' AS "#id"` (optionally parenthesized).
+			inner := unwrapTokenParens(tokens)
+			if len(inner) == 1 && inner[0].kind == idTokString {
+				return inner[0].val, true
+			}
+			return "", false
 		}
 	}
 

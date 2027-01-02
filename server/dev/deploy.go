@@ -63,6 +63,10 @@ func DeployOnStartup(ctx context.Context, app *core.App, deployDir string) error
 		return fmt.Errorf("failed to load local apps from %s: %w", deployDir, err)
 	}
 
+	if !app.NoTypeTagSyntax {
+		warnLegacySyntaxWithLogger(logger, localApps, !app.NoTasks)
+	}
+
 	actorStr := actor.String()
 	ops := buildStartupDeployOperations(localApps, remoteApps, actorStr, app.NoEdit || app.NoCustomSQL, logger)
 	if len(ops) == 0 {
@@ -148,6 +152,9 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, credentialsF
 		return err
 	}
 	fmt.Printf("Found %d local apps.\n", len(localApps))
+	if systemCfg.TypeTagSyntaxAllowed() {
+		warnLegacySyntaxCLI(localApps, systemCfg.TasksAllowed())
+	}
 
 	remoteAppsByID := make(map[string]api.App, len(remoteApps))
 	for _, app := range remoteApps {
@@ -194,6 +201,61 @@ func RunDeployCommand(ctx context.Context, configPath, urlOverride, credentialsF
 
 	fmt.Printf("\nDeploy completed.\n")
 	return nil
+}
+
+func findLegacySyntaxApps(local map[string]LocalApp, includeTasks bool) []LocalApp {
+	var legacy []LocalApp
+	for _, a := range local {
+		if a.Type == "task" && !includeTasks {
+			continue
+		}
+		if core.ContainsLegacyTypeTagSyntax(stripAppMetadata(a.Content)) {
+			legacy = append(legacy, a)
+		}
+	}
+	sort.Slice(legacy, func(i, j int) bool {
+		if legacy[i].Path == legacy[j].Path {
+			return legacy[i].Name < legacy[j].Name
+		}
+		return legacy[i].Path < legacy[j].Path
+	})
+	return legacy
+}
+
+func formatLocalAppPath(a LocalApp) string {
+	suffix := DASHBOARD_SUFFIX
+	if a.Type == "task" {
+		suffix = TASK_SUFFIX
+	}
+	return a.Path + a.Name + suffix
+}
+
+func warnLegacySyntaxCLI(local map[string]LocalApp, includeTasks bool) {
+	legacy := findLegacySyntaxApps(local, includeTasks)
+	if len(legacy) == 0 {
+		return
+	}
+	fmt.Printf("\nWARNING: %d app(s) use deprecated SQL type-tag syntax (::TYPE / BOXPLOT / ::SCHEDULE).\n", len(legacy))
+	fmt.Println("Migrate to #tag column-name syntax before v1.0 (https://taleshape.com/shaper/docs/dashboard-sql-reference/).")
+	for _, a := range legacy {
+		fmt.Printf("  - %s\n", sanitizeTerminalOutput(formatLocalAppPath(a)))
+	}
+}
+
+func warnLegacySyntaxWithLogger(logger *slog.Logger, local map[string]LocalApp, includeTasks bool) {
+	legacy := findLegacySyntaxApps(local, includeTasks)
+	if len(legacy) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(legacy))
+	for _, a := range legacy {
+		paths = append(paths, formatLocalAppPath(a))
+	}
+	logger.Warn(
+		"Startup deploy found apps using deprecated SQL type-tag syntax (::TYPE / BOXPLOT / ::SCHEDULE); migrate to #tag column-name syntax before v1.0",
+		slog.Int("count", len(legacy)),
+		slog.Any("apps", paths),
+	)
 }
 
 func loadLocalApps(baseDir string, logger *slog.Logger) (map[string]LocalApp, error) {

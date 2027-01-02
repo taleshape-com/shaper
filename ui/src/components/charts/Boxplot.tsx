@@ -383,7 +383,7 @@ const Boxplot = (props: BoxplotProps) => {
                 <span class="inline-block size-3 rounded-full" style="background-color: ${safeColor(color)}"></span>
                 <span class="text-sm font-medium">${echartsEncode(formattedValue)}</span>
               </div>`;
-            const extraData = Object.entries(values[2]);
+            const extraData = Object.entries(values[2] ?? {});
             if (extraData.length) {
               tooltipContent += "<div class=\"mt-2\">";
               extraData.forEach(([key, value]) => {

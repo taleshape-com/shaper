@@ -763,3 +763,37 @@ func TestRemoveTaskSchedule(t *testing.T) {
 		assert.Equal(t, 0, exists)
 	})
 }
+
+func TestGetNextTaskRunWithColumnNameScheduleAndSetupReplay(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SET VARIABLE and CREATE TEMP TABLE replay across failing earlier candidate with NoTypeTagSyntax", func(t *testing.T) {
+		app, cleanup := setupTestApp(t)
+		defer cleanup()
+		app.NoTypeTagSyntax = true
+
+		content := `
+			SET VARIABLE sched_interval = INTERVAL '10 minutes';
+			CREATE TEMP TABLE sched_cfg AS SELECT getvariable('sched_interval') AS iv;
+			SELECT * FROM nonexistent_schedule_probe;
+			SELECT iv AS "#schedule" FROM sched_cfg;
+		`
+		nextRun, schedType, err := getNextTaskRun(app, ctx, content)
+		assert.NoError(t, err)
+		assert.Equal(t, "single", schedType)
+		if assert.NotNil(t, nextRun) {
+			delta := time.Until(*nextRun)
+			assert.Greater(t, delta, 9*time.Minute)
+			assert.Less(t, delta, 11*time.Minute)
+		}
+	})
+
+	t.Run("Multi-row #schedule query is rejected cleanly", func(t *testing.T) {
+		app, cleanup := setupTestApp(t)
+		defer cleanup()
+
+		content := `SELECT INTERVAL '5 minutes' AS "#schedule" FROM range(2);`
+		_, _, err := getNextTaskRun(app, ctx, content)
+		assert.ErrorContains(t, err, "invalid #schedule query")
+	})
+}

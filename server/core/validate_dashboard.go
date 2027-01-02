@@ -49,6 +49,21 @@ var (
 	quotedCatalogObjRegex   = regexp.MustCompile(`(?is)(\b(?:Catalog|Schema|Table|Column|View|Function|Macro|Type|Sequence)\s+")(.+)("\s+(?:does not exist|already exists|not found|is not|cannot be))`)
 	configParamRegex        = regexp.MustCompile(`(?is)(\bunrecognized configuration parameter\s+")(.+)("(?:\s|$))`)
 	structTypeRegex         = regexp.MustCompile(`(?i)\b(?:STRUCT|ENUM)\s*\(`)
+	unionTypeStartRegex     = regexp.MustCompile(`(?i)\bUNION\s*\(`)
+	columnTagInErrorRegex   = regexp.MustCompile(`#[a-z][a-z0-9.-]*`)
+	safeBuiltinUnionMembers = func() map[string]bool {
+		m := make(map[string]bool)
+		for _, t := range dbTypes {
+			for _, match := range doubleQuotedIdentRegex.FindAllStringSubmatch(t.Definition, -1) {
+				if len(match) > 1 {
+					m[strings.ToLower(match[1])] = true
+				}
+			}
+		}
+		return m
+	}()
+	pragmaFuncCallRegex     = regexp.MustCompile(`(?i)\bpragma_[a-z0-9_]+\s*\(`)
+	externalTableFuncRegex  = regexp.MustCompile(`(?i)\b(?:read_csv(?:_auto)?|read_json(?:_auto|_objects)?|read_ndjson(?:_auto|_objects)?|read_parquet|parquet_scan|read_xlsx|st_read|iceberg_scan|delta_scan|sqlite_scan|mysql_scan|mysql_query|postgres_scan(?:_pushdown)?|postgres_query)\s*\(`)
 	decimalTypeRegex        = regexp.MustCompile(`^(?:DECIMAL|NUMERIC)\(\d{1,2}(?:,\s*\d{1,2})?\)$`)
 	safeBaseDuckDBTypes     = map[string]bool{
 		"BOOLEAN": true, "BOOL": true,
@@ -84,15 +99,109 @@ var dynamicCatalogLookupFunctions = []string{
 	"pragma_table_info",
 	"pragma_storage_info",
 	"pragma_metadata_info",
+	"pragma_show",
+	"duckdb_table_sample",
 	"struct_extract",
+	"from_json",
+	"from_json_strict",
+	"json_transform",
+	"json_transform_strict",
 }
 
 func hasStructTypeName(s string) bool {
-	return structTypeRegex.MatchString(s)
+	if structTypeRegex.MatchString(s) {
+		return true
+	}
+	// Allow only Shaper's own built-in UNION definitions (e.g. RELOAD, DATEPICKER)
+	// in compile-time cast errors; any custom/dynamic UNION(...) can embed secret
+	// data in member names and must be redacted fail-closed.
+	search := s
+	for {
+		loc := unionTypeStartRegex.FindStringIndex(search)
+		if loc == nil {
+			return false
+		}
+		openIdx := loc[1] - 1
+		depth := 0
+		endIdx := -1
+		for i := openIdx; i < len(search); i++ {
+			if search[i] == '"' || search[i] == '\'' {
+				quote := search[i]
+				i++
+				for i < len(search) {
+					if search[i] == quote {
+						if i+1 < len(search) && search[i+1] == quote {
+							i += 2
+							continue
+						}
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if search[i] == '(' {
+				depth++
+			} else if search[i] == ')' {
+				depth--
+				if depth == 0 {
+					endIdx = i + 1
+					break
+				}
+			}
+		}
+		if endIdx < 0 {
+			return true
+		}
+		inner := strings.TrimSpace(search[openIdx+1 : endIdx-1])
+		if !isSafeBuiltinUnionMembers(inner) {
+			return true
+		}
+		search = search[endIdx:]
+	}
+}
+
+func isSafeBuiltinUnionMembers(inner string) bool {
+	if inner == "" {
+		return false
+	}
+	for _, part := range strings.Split(inner, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return false
+		}
+		var name, typ string
+		if strings.HasPrefix(part, `"`) {
+			closeQ := strings.IndexByte(part[1:], '"')
+			if closeQ < 0 {
+				return false
+			}
+			name = part[1 : 1+closeQ]
+			typ = strings.TrimSpace(part[2+closeQ:])
+		} else {
+			sp := strings.IndexAny(part, " \t")
+			if sp <= 0 {
+				return false
+			}
+			name = part[:sp]
+			typ = strings.TrimSpace(part[sp+1:])
+		}
+		if !safeBuiltinUnionMembers[strings.ToLower(name)] {
+			return false
+		}
+		upperTyp := strings.ToUpper(strings.TrimSuffix(typ, "[]"))
+		if !safeBaseDuckDBTypes[upperTyp] && !decimalTypeRegex.MatchString(upperTyp) {
+			return false
+		}
+	}
+	return true
 }
 
 func usesDynamicCatalogLookup(sqlString string) bool {
 	lower := strings.ToLower(stripStringsAndComments(util.NormalizeSQLUnicodeSpaces(sqlString)))
+	if pragmaFuncCallRegex.MatchString(lower) || externalTableFuncRegex.MatchString(lower) {
+		return true
+	}
 	for _, fn := range dynamicCatalogLookupFunctions {
 		if matchesFunctionCall(lower, fn) {
 			return true
@@ -109,15 +218,23 @@ func usesDynamicCatalogLookup(sqlString string) bool {
 //     data-dependent errors, passing any failure through a fail-closed sanitizer
 //     so actual cell values can never appear in the returned error message.
 func ValidateDashboard(app *App, ctx context.Context, content string, opts ValidateOptions) error {
+	_, err := ValidateDashboardWithResult(app, ctx, content, opts)
+	return err
+}
+
+// ValidateDashboardWithResult validates a Shaper dashboard SQL document and also
+// reports whether runtime execution detected legacy SQL type-tag syntax (e.g. via
+// DuckDB views or macros).
+func ValidateDashboardWithResult(app *App, ctx context.Context, content string, opts ValidateOptions) (bool, error) {
 	if app.NoCustomSQL {
-		return fmt.Errorf("custom SQL is disabled")
+		return false, fmt.Errorf("custom SQL is disabled")
 	}
 	if !opts.RedactDataErrors && !opts.StaticOnly {
-		_, err := QueryDashboard(app, ctx, DashboardQuery{
+		res, err := QueryDashboard(app, ctx, DashboardQuery{
 			Content: content,
 			ID:      "validate",
 		}, nil, nil)
-		return err
+		return res.UsesLegacySyntax, err
 	}
 
 	taintedByPivot := false
@@ -131,7 +248,7 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 		return func(queryIndex int, sqlString string, singleVars map[string]string, multiVars map[string][]string) (Rows, []*sql.ColumnType, error) {
 			queryNum := queryIndex + 1
 			usesPivot := containsPivotKeyword(sqlString)
-			if usesPivot && isCreateTempRelation(sqlString) {
+			if usesPivot {
 				taintedByPivot = true
 			}
 			pivotSensitive := usesPivot || taintedByPivot
@@ -196,6 +313,9 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 						msg: fmt.Sprintf("Error in query %d: failed cleaning up query variables", queryNum),
 					}
 				}
+				if staticErr := validateStaticOnlyProjections(queryNum, sqlString); staticErr != nil {
+					return nil, nil, staticErr
+				}
 				return Rows{}, nil, nil
 			}
 
@@ -251,22 +371,65 @@ func ValidateDashboard(app *App, ctx context.Context, content string, opts Valid
 		}
 	}
 
-	_, err := queryDashboardWithOptions(app, ctx, DashboardQuery{
+	res, err := queryDashboardWithOptions(app, ctx, DashboardQuery{
 		Content: content,
 		ID:      "validate",
 	}, nil, nil, makeRunner)
 	if err == nil {
-		return nil
+		return res.UsesLegacySyntax, nil
 	}
 
 	var safeErr *safeValidationError
 	if errors.As(err, &safeErr) {
-		return errors.New(safeErr.msg)
+		return res.UsesLegacySyntax, errors.New(safeErr.msg)
 	}
 	if !opts.RedactDataErrors {
-		return err
+		return res.UsesLegacySyntax, err
 	}
-	return sanitizePostQueryError(err)
+	return res.UsesLegacySyntax, sanitizePostQueryError(err, content, taintedByPivot || taintedByDynamicLookup)
+}
+
+func validateStaticOnlyProjections(queryNum int, sqlString string) error {
+	projs := extractTopLevelSelectProjections(sqlString)
+	if len(projs) == 0 {
+		return nil
+	}
+	hasDownloadPDF := false
+	var idIndices []int
+	for idx, p := range projs {
+		if !p.has || !strings.HasPrefix(p.alias, "#") {
+			continue
+		}
+		canon, _, _, displayName, isTag, err := parseColumnTagName(p.alias)
+		if err != nil {
+			return fmt.Errorf("Error in query %d: %w", queryNum, err)
+		}
+		if !isTag {
+			continue
+		}
+		switch canon {
+		case "DROPDOWN", "DROPDOWN_MULTI", "DATEPICKER", "DATEPICKER_FROM", "DATEPICKER_TO", "INPUT":
+			if !util.IsValidVariableName(displayName) {
+				return fmt.Errorf("Error in query %d: invalid variable name %q: must match [a-zA-Z_][a-zA-Z0-9_]* (max 64 chars)", queryNum, displayName)
+			}
+		case "TAB":
+			if displayName != "" && !util.IsValidVariableName(displayName) {
+				return fmt.Errorf("Error in query %d: invalid variable name %q: must match [a-zA-Z_][a-zA-Z0-9_]* (max 64 chars)", queryNum, displayName)
+			}
+		case "DOWNLOAD_PDF":
+			hasDownloadPDF = true
+		case "ID":
+			idIndices = append(idIndices, idx)
+		}
+	}
+	if hasDownloadPDF && len(idIndices) > 0 {
+		for _, idIdx := range idIndices {
+			if _, err := extractStaticDownloadPDFID(sqlString, idIdx, len(projs)); err != nil {
+				return fmt.Errorf("Error in query %d: %w", queryNum, err)
+			}
+		}
+	}
+	return nil
 }
 
 func containsPivotKeyword(sqlString string) bool {
@@ -376,8 +539,11 @@ func formatPhase1Error(queryNum int, err error, sqlString string, pivotSensitive
 		if pivotSensitive {
 			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (details redacted for PIVOT query)", queryNum)
 		}
+		if dynamicLookup {
+			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (details redacted)", queryNum)
+		}
 		if hasStructTypeName(msg) {
-			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (STRUCT type details redacted)", queryNum)
+			return fmt.Sprintf("Error in query %d: Conversion Error: incompatible type for cast (STRUCT/UNION type details redacted)", queryNum)
 		}
 		return fmt.Sprintf("Error in query %d: %s", queryNum, msg)
 	}
@@ -599,38 +765,113 @@ func sanitizeRuntimeError(queryNum int, err error) string {
 // query execution (e.g. SQL splitting, allow-list checks, tab/dropdown/axis
 // processing), ensuring cell values embedded in Shaper's Go error messages are
 // never returned verbatim.
-func sanitizePostQueryError(err error) error {
+func sanitizePostQueryError(err error, sqlContent string, tainted bool) error {
 	if errors.Is(err, ErrDynamicDownloadPDFID) {
 		return err
 	}
 
 	msg := strings.TrimSpace(err.Error())
 
+	// Unwrap optional "Error in query N: " prefix so structural Shaper tag/type
+	// validation errors pass through cleanly while still redacting dynamic PIVOT names.
+	queryPrefix := ""
+	inner := msg
+	if strings.HasPrefix(msg, "Error in query ") {
+		if idx := strings.Index(msg, ": "); idx > 0 {
+			queryPrefix = msg[:idx+2]
+			inner = msg[idx+2:]
+		}
+	}
+
 	// Pre-execution / purely structural Shaper errors (never contain row values).
 	safePrefixes := []string{
 		"Disallowed SQL statement in query ",
 		"Multiple RELOAD queries",
 		"maximum tab nesting depth",
+		"#tab queries must declare",
+		"#tab.end must be written",
+		"#tab.end follows a query that may produce",
+		"side-effect statements cannot open or close tabs",
+		"query in inactive tab did not produce a valid #tab or #tab.end result",
 		"missing TAB column",
 		"missing value column",
 		"missing datepicker column",
 		"missing DATEPICKER_FROM column",
 		"missing DATEPICKER_TO column",
 		"missing hint column",
-		"invalid variable name ",
 		"unclosed ",
 		"unterminated ",
 		ErrQueryTimeout.Error(),
 		ErrQueryResultTooLarge.Error(),
 	}
 	for _, p := range safePrefixes {
-		if strings.HasPrefix(msg, p) {
+		if strings.HasPrefix(msg, p) || strings.HasPrefix(inner, p) {
 			return err
 		}
 	}
 
+	// Collapse runtime #boxplot cell validation details so cell shapes/fields never leak.
+	if strings.HasPrefix(inner, "invalid #boxplot") {
+		return fmt.Errorf("%sinvalid #boxplot value (details redacted)", queryPrefix)
+	}
+
+	// Collapse runtime column-tag value errors; only keep #tag name if untainted & literal.
+	if strings.HasPrefix(inner, "incompatible value for column tag ") {
+		if !tainted {
+			if tag := columnTagInErrorRegex.FindString(inner); tag != "" && sqlHasLiteralColumnTag(sqlContent, tag) {
+				return fmt.Errorf("%sincompatible value for column tag %s (details redacted)", queryPrefix, tag)
+			}
+		}
+		return fmt.Errorf("%sincompatible value for column tag (details redacted)", queryPrefix)
+	}
+
+	// Structural column-tag errors: only pass through when untainted and the #tag
+	// appears as a literal top-level SELECT projection alias in sqlContent.
+	if strings.HasPrefix(inner, "invalid column tag") ||
+		strings.HasPrefix(inner, "column tag #") ||
+		strings.HasPrefix(inner, "incompatible type for column tag ") ||
+		strings.HasPrefix(inner, "invalid modifier combination on column tag ") {
+		if !tainted {
+			if strings.HasPrefix(inner, "invalid column tag syntax:") {
+				return err
+			}
+			if tag := columnTagInErrorRegex.FindString(inner); tag != "" && sqlHasLiteralColumnTag(sqlContent, tag) {
+				return err
+			}
+		}
+		return fmt.Errorf("%sinvalid or incompatible column tag (details redacted)", queryPrefix)
+	}
+
+	// Mixed-syntax conflict error: strip column index N so table column counts or
+	// PIVOT column positions are never disclosed under RedactDataErrors.
+	if strings.HasPrefix(inner, "column ") && strings.Contains(inner, "cannot combine type-tag syntax") {
+		return fmt.Errorf("%scolumn cannot combine type-tag syntax with column-name tag syntax", queryPrefix)
+	}
+
+	// Duplicate modifier errors: only pass through when untainted and the #tag
+	// appears as a literal top-level SELECT projection alias in sqlContent.
+	if strings.HasPrefix(inner, "duplicate modifier ") {
+		if !tainted {
+			if tag := columnTagInErrorRegex.FindString(inner); tag != "" && sqlHasLiteralColumnTag(sqlContent, tag) {
+				return err
+			}
+		}
+		return fmt.Errorf("%sduplicate modifier on column tag (details redacted)", queryPrefix)
+	}
+
+	// Invalid variable name errors: redact whenever tainted by PIVOT/dynamic lookup
+	// or when the reported name is not a literal top-level SELECT alias in the SQL.
+	if strings.HasPrefix(msg, "invalid variable name ") || strings.HasPrefix(inner, "invalid variable name ") {
+		if !tainted {
+			if m := doubleQuotedIdentRegex.FindStringSubmatch(inner); len(m) > 1 && sqlHasLiteralVarName(sqlContent, m[1]) {
+				return err
+			}
+		}
+		return fmt.Errorf("%sinvalid variable name (name redacted)", queryPrefix)
+	}
+
 	if strings.HasPrefix(msg, "unsupported type: ") {
-		if hasStructTypeName(msg) {
+		if tainted || hasStructTypeName(msg) {
 			return errors.New("unsupported column type (details redacted)")
 		}
 		return err
@@ -645,6 +886,8 @@ func sanitizePostQueryError(err error) error {
 		"invalid string value for dropdown value",
 		"invalid union value for dropdown-multi value",
 		"invalid string value for dropdown-multi value",
+		"invalid union value for default dropdown value",
+		"invalid string value for default dropdown value",
 		"invalid union value as first value for default dropdown value",
 		"invalid string value as first value for default dropdown value",
 		"invalid union value for default dropdown-multi value",

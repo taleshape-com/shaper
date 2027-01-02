@@ -29,17 +29,18 @@ type Dashboard struct {
 }
 
 type GetResult struct {
-	Name           string    `json:"name"`
-	Visibility     *string   `json:"visibility,omitempty"`
-	Sections       []Section `json:"sections"`
-	MinTimeValue   int64     `json:"minTimeValue"`
-	MaxTimeValue   int64     `json:"maxTimeValue"`
-	ReloadAt       int64     `json:"reloadAt"`
-	HeaderImage    *string   `json:"headerImage,omitempty"`
-	FooterLink     *string   `json:"footerLink,omitempty"`
-	FooterLinkText *string   `json:"footerLinkText,omitempty"`
-	UnsetVariables []string  `json:"unsetVariables,omitempty"`
-	CSS            *string   `json:"css,omitempty"`
+	Name             string    `json:"name"`
+	Visibility       *string   `json:"visibility,omitempty"`
+	Sections         []Section `json:"sections"`
+	MinTimeValue     int64     `json:"minTimeValue"`
+	MaxTimeValue     int64     `json:"maxTimeValue"`
+	ReloadAt         int64     `json:"reloadAt"`
+	HeaderImage      *string   `json:"headerImage,omitempty"`
+	FooterLink       *string   `json:"footerLink,omitempty"`
+	FooterLinkText   *string   `json:"footerLinkText,omitempty"`
+	UnsetVariables   []string  `json:"unsetVariables,omitempty"`
+	CSS              *string   `json:"css,omitempty"`
+	UsesLegacySyntax bool      `json:"usesLegacySyntax,omitempty"`
 }
 
 type TabOption struct {

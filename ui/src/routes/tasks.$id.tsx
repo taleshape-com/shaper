@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { createFileRoute, isRedirect, redirect, useNavigate, useRouter } from "@tanstack/react-router";
-import { useCallback, useState, useEffect } from "react";
+import { useCallback, useMemo, useState, useEffect } from "react";
 import { RiPencilLine, RiCloseLine } from "@remixicon/react";
 import {
   cx,
@@ -27,6 +27,8 @@ import { SqlEditor } from "../components/SqlEditor";
 import { ResizableEditorPane } from "../components/ResizableEditorPane";
 import { PreviewError } from "../components/PreviewError";
 import { TaskResults, TaskResult } from "../components/TaskResults";
+import { EditorLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
+import { containsLegacyTypeTagSyntax } from "../lib/legacySyntax";
 import { RelativeDate } from "../components/RelativeDate";
 import { getSystemConfig } from "../lib/system";
 import { useRecentApps } from "../hooks/useRecentApps";
@@ -74,11 +76,21 @@ function TaskEdit () {
   });
   const [prevId, setPrevId] = useState(id);
   const [prevTaskContent, setPrevTaskContent] = useState(task.content);
+  const [saving, setSaving] = useState(false);
+  const [taskData, setTaskData] = useState<TaskResult | undefined>(undefined);
+  const [lastRunQuery, setLastRunQuery] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   // Sync state with editorStorage when id or task content changes in render phase
   if (id !== prevId || task.content !== prevTaskContent) {
+    const idChanged = id !== prevId;
     setPrevId(id);
     setPrevTaskContent(task.content);
+    if (idChanged) {
+      setTaskData(undefined);
+      setLastRunQuery(null);
+      setPreviewError(null);
+    }
     if (!systemConfig.editEnabled) {
       setEditorQuery(task.content);
     } else {
@@ -87,9 +99,6 @@ function TaskEdit () {
       setEditorQuery(initialContent);
     }
   }
-  const [saving, setSaving] = useState(false);
-  const [taskData, setTaskData] = useState<TaskResult | undefined>(undefined);
-  const [previewError, setPreviewError] = useState<string | null>(null);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
@@ -108,6 +117,7 @@ function TaskEdit () {
       return;
     }
     setPreviewError(null);
+    setLastRunQuery(null);
     setIsPreviewLoading(true);
     try {
       const data = await queryApi("run/task", {
@@ -116,6 +126,7 @@ function TaskEdit () {
           content: editorQuery,
         },
       });
+      setLastRunQuery(editorQuery);
       setTaskData(data);
     } catch (err) {
       if (isRedirect(err)) {
@@ -229,8 +240,19 @@ function TaskEdit () {
   const handleDiscardChanges = () => {
     editorStorage.clearChanges(id, "task");
     setEditorQuery(task.content);
+    setLastRunQuery((prev) => (prev === task.content ? prev : null));
     setShowDiscardDialog(false);
   };
+
+  const showLegacySyntaxWarning = useMemo(
+    () =>
+      systemConfig.typeTagSyntaxEnabled &&
+      (containsLegacyTypeTagSyntax(editorQuery) ||
+        (lastRunQuery !== null &&
+          editorQuery === lastRunQuery &&
+          Boolean(taskData?.usesLegacySyntax))),
+    [systemConfig.typeTagSyntaxEnabled, editorQuery, lastRunQuery, taskData?.usesLegacySyntax],
+  );
 
   return (
     <MenuProvider currentPath={task.path}>
@@ -401,6 +423,10 @@ function TaskEdit () {
               )}
             </div>
           </div>
+
+          {showLegacySyntaxWarning && (
+            <EditorLegacySyntaxBanner type="task" />
+          )}
 
           <div className="grow min-h-0">
             <SqlEditor

@@ -30,7 +30,28 @@ const EXCEL_INTERVAL_FORMAT = "[h]:mm:ss"
 
 var excludedTypesRegex = regexp.MustCompile(`\b(LABEL|SUBTITLE|TOOLTIP|CLASS|LINK|LINK_NEWTAB|SECTION|TAB|TAB_END|XLINE|YLINE|DROPDOWN|DOWNLOAD_CSV|DOWNLOAD_XLSX|DOWNLOAD_JSON|DOWNLOAD_PDF|DATEPICKER|DATEPICKER_FROM|DATEPICKER_TO|PLACEHOLDER|INPUT|RELOAD|HEADER_IMAGE|FOOTER_LINK|CSS)\b`)
 
+var excludedQuotedTags = []string{
+	"LABEL", "SUBTITLE", "TOOLTIP", "CLASS", "LINK", "LINK_NEWTAB",
+	"SECTION", "TAB", "TAB_END", "XLINE", "YLINE",
+	"DROPDOWN", "DROPDOWN_MULTI",
+	"DOWNLOAD_CSV", "DOWNLOAD_XLSX", "DOWNLOAD_JSON", "DOWNLOAD_PDF",
+	"DATEPICKER", "DATEPICKER_FROM", "DATEPICKER_TO",
+	"PLACEHOLDER", "INPUT", "RELOAD", "HEADER_IMAGE", "FOOTER_LINK", "CSS",
+}
+
+func isExcludedDownloadSQL(sqlString string, allowTypeTags bool) bool {
+	if hasQuotedTag(sqlString, excludedQuotedTags...) {
+		return true
+	}
+	if !allowTypeTags {
+		return false
+	}
+	return excludedTypesRegex.MatchString(strings.ToUpper(sqlString))
+}
+
 const controlUnionTagSQLRegex = `(dropdown_varchar|dropdown_multi_varchar|datepicker_(?:from_|to_)?(?:date|timestamp|timestamptz)|input_varchar|tab_varchar|tab_end_varchar|section_varchar|download_(?:csv|xlsx|json|pdf)_varchar)`
+const controlColumnTagSQLRegex = `^#(dropdown|datepicker|input|tab|section|download)([.:]|$)`
+const controlStructFieldTagSQLRegex = `(?:"|')#(dropdown|datepicker|input|tab|section|download)([.:=()]|"|'|$)`
 
 var shaperBuiltinTypeNames = func() map[string]bool {
 	m := make(map[string]bool, len(dbTypes))
@@ -68,18 +89,29 @@ func isEffectiveSideEffect(app *App, sqlString string) bool {
 }
 
 // hasCatalogControlObjects inspects the connection's DuckDB catalog for any
-// persistent or temporary table/view column, session variable, user-defined
-// compound/UNION type alias, or user macro that could produce or reference a
-// Shaper variable/control/download type. Fails closed (returns true) on any error.
-func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) bool {
-	primaryDB := ""
-	if app != nil && app.InternalDBName != "" {
-		primaryDB = app.InternalDBName
-	} else {
+// persistent or temporary table/view column (either legacy UNION type, `#tag`
+// column name, or STRUCT containing a `#tag` field), session variable,
+// user-defined compound/UNION type alias, or user macro that could produce or
+// reference a Shaper variable/control/download tag. It also reports whether any
+// external SQL database (postgres/mysql/sqlite) is attached so callers can fail
+// closed on wildcard (`SELECT *`) queries without issuing remote catalog scans.
+// Fails closed (returns true, true) on any error.
+func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) (hasControl bool, hasExternalSQLDB bool) {
+	primaryDB := app.internalDBName()
+	if primaryDB == "" {
 		var dbs []string
 		if err := conn.SelectContext(ctx, &dbs, `SELECT database_name FROM duckdb_databases() WHERE NOT internal`); err == nil && len(dbs) == 1 {
 			primaryDB = dbs[0]
 		}
+	}
+
+	if err := conn.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM duckdb_databases()
+			WHERE NOT internal AND type IN ('postgres', 'mysql', 'sqlite')
+		)
+	`).Scan(&hasExternalSQLDB); err != nil {
+		return true, true
 	}
 
 	var hasColOrVar bool
@@ -88,14 +120,21 @@ func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) bo
 			SELECT 1 FROM duckdb_columns()
 			WHERE NOT internal
 			  AND database_name IN (SELECT database_name FROM duckdb_databases() WHERE type IS NULL OR type NOT IN ('postgres', 'mysql', 'sqlite'))
-			  AND (data_type IS NULL OR regexp_matches(lower(data_type), $1))
+			  AND (
+				data_type IS NULL
+				OR regexp_matches(lower(data_type), $1)
+				OR (column_name IS NOT NULL AND regexp_matches(column_name, $2))
+				OR regexp_matches(data_type, $3)
+			  )
 		) OR EXISTS (
 			SELECT 1 FROM duckdb_variables()
-			WHERE type IS NULL OR regexp_matches(lower(type), $1)
+			WHERE type IS NULL
+			   OR regexp_matches(lower(type), $1)
+			   OR regexp_matches(type, $3)
 		)
-	`, controlUnionTagSQLRegex).Scan(&hasColOrVar)
+	`, controlUnionTagSQLRegex, controlColumnTagSQLRegex, controlStructFieldTagSQLRegex).Scan(&hasColOrVar)
 	if err != nil || hasColOrVar {
-		return true
+		return true, hasExternalSQLDB
 	}
 
 	typeRows, err := conn.QueryContext(ctx, `
@@ -106,13 +145,13 @@ func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) bo
 		  AND logical_type IN ('UNION', 'STRUCT', 'LIST', 'ARRAY', 'MAP')
 	`)
 	if err != nil {
-		return true
+		return true, hasExternalSQLDB
 	}
-	defer typeRows.Close()
+	defer func() { _ = typeRows.Close() }()
 	for typeRows.Next() {
 		var dbName, schemaName, typeName, logicalType sql.NullString
 		if err := typeRows.Scan(&dbName, &schemaName, &typeName, &logicalType); err != nil {
-			return true
+			return true, hasExternalSQLDB
 		}
 		isShaperBuiltin := primaryDB != "" &&
 			dbName.Valid && dbName.String == primaryDB &&
@@ -120,11 +159,11 @@ func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) bo
 			logicalType.Valid && logicalType.String == "UNION" &&
 			typeName.Valid && shaperBuiltinTypeNames[typeName.String]
 		if !isShaperBuiltin {
-			return true
+			return true, hasExternalSQLDB
 		}
 	}
 	if err := typeRows.Err(); err != nil {
-		return true
+		return true, hasExternalSQLDB
 	}
 
 	// Because duckdb_functions() does not expose macro default parameter
@@ -146,19 +185,20 @@ func hasCatalogControlObjects(app *App, ctx context.Context, conn *sqlx.Conn) bo
 		)
 	`, primaryDB).Scan(&hasUserMacro)
 	if err != nil || hasUserMacro {
-		return true
+		return true, hasExternalSQLDB
 	}
 
-	return false
+	return false, hasExternalSQLDB
 }
 
-func hasMatchingDownloadDef(sqls []string, downloadType string) bool {
+func hasMatchingDownloadDef(app *App, sqls []string, downloadType string) bool {
+	allowTypeTags := app.allowTypeTagSyntax()
 	for _, s := range sqls {
 		trimmed := strings.TrimSpace(s)
 		if trimmed == "" {
 			continue
 		}
-		info := classifySQLCustomTypes(trimmed)
+		info := classifySQLCustomTypesWithOptions(trimmed, allowTypeTags)
 		if info.parsedOK && info.hasDownloadType(downloadType) {
 			return true
 		}
@@ -179,10 +219,10 @@ func nextNonEmptySQLIndex(sqls []string, start int) int {
 // restricts execution to statements that can affect session state (via
 // isEffectiveSideEffect), define variables, or control active execution flow
 // (tabs/hidden sections). Non-variable render queries (charts, tables, labels,
-// CSS, etc.) and unnecessary DOWNLOAD_* definitions are skipped.
+// CSS, etc.) and unnecessary DOWNLOAD_* / #download.* definitions are skipped.
 // When includeDataDownloads is true (used by query_id=-1 discovery), active
-// DOWNLOAD_CSV/XLSX/JSON definitions are executed so their following data
-// queries are recorded as activeDownloadTargets.
+// DOWNLOAD_CSV/XLSX/JSON (#download.csv/xlsx/json) definitions are executed so
+// their following data queries are recorded as activeDownloadTargets.
 func newDownloadSkipHook(
 	app *App,
 	ctx context.Context,
@@ -191,16 +231,27 @@ func newDownloadSkipHook(
 	targetQueryID int,
 	includeDataDownloads bool,
 ) (func(int, string, bool) bool, func() bool) {
+	allowTypeTags := app.allowTypeTagSyntax()
 	catalogChecked := false
 	disableSkipping := false
+	hasExternalSQLDB := false
 	skippedAny := false
 
-	canSkipByCatalog := func() bool {
+	canSkipByCatalog := func(hasStar bool) bool {
 		if !catalogChecked {
-			disableSkipping = hasCatalogControlObjects(app, ctx, conn)
+			disableSkipping, hasExternalSQLDB = hasCatalogControlObjects(app, ctx, conn)
 			catalogChecked = true
 		}
-		return !disableSkipping
+		if disableSkipping {
+			return false
+		}
+		// Attached postgres/mysql/sqlite catalogs are excluded from duckdb_columns()
+		// for latency, so fail closed on wildcard queries that could pull `#tag`
+		// columns from remote tables or views.
+		if hasStar && hasExternalSQLDB {
+			return false
+		}
+		return true
 	}
 
 	hook := func(queryIndex int, sqlString string, hideNextContentSection bool) bool {
@@ -208,7 +259,7 @@ func newDownloadSkipHook(
 			catalogChecked = false
 			return false
 		}
-		info := classifySQLCustomTypes(sqlString)
+		info := classifySQLCustomTypesWithOptions(sqlString, allowTypeTags)
 		if !info.parsedOK {
 			// Fail closed for non-SELECT statements (e.g. PIVOT, EXPLAIN) and
 			// invalidate catalog check in case the statement mutated session state.
@@ -228,12 +279,12 @@ func newDownloadSkipHook(
 				if isEffectiveSideEffect(app, nextSQL) {
 					return false
 				}
-				nextInfo := classifySQLCustomTypes(nextSQL)
+				nextInfo := classifySQLCustomTypesWithOptions(nextSQL, allowTypeTags)
 				if !nextInfo.parsedOK || nextInfo.hasVarOrControl || nextInfo.hasDataDownload || nextInfo.hasPDFDownload {
 					return false
 				}
 			}
-			if !canSkipByCatalog() {
+			if !canSkipByCatalog(info.hasStar) {
 				return false
 			}
 			skippedAny = true
@@ -243,13 +294,13 @@ func newDownloadSkipHook(
 			if hideNextContentSection {
 				return false
 			}
-			if !canSkipByCatalog() {
+			if !canSkipByCatalog(info.hasStar) {
 				return false
 			}
 			skippedAny = true
 			return true
 		}
-		if !canSkipByCatalog() {
+		if !canSkipByCatalog(info.hasStar) {
 			return false
 		}
 		skippedAny = true
@@ -320,7 +371,7 @@ func discoverDownloadQueryID(
 			if err != nil {
 				return nil, nil, fmt.Errorf("Error querying DB in query %d: %w", queryIndex, err)
 			}
-			defer rows.Close()
+			defer func() { _ = rows.Close() }()
 
 			colTypes, err := rows.ColumnTypes()
 			if err != nil {
@@ -329,12 +380,15 @@ func discoverDownloadQueryID(
 			// Control queries (TAB, DROPDOWN, DROPDOWN_MULTI) need their full option rows;
 			// content queries only need column types (and at most 1 row for metadata checks)
 			// during discovery so large downloadable queries are not rejected by render limits.
-			needsAllRows := isTab(colTypes)
-			if !needsAllRows {
-				for _, ct := range colTypes {
-					if isTag(ct, "DROPDOWN") || isTag(ct, "DROPDOWN_MULTI") {
-						needsAllRows = true
-						break
+			needsAllRows := false
+			if parsedCols, parseErr := parseColumns(colTypes, app.allowTypeTagSyntax()); parseErr == nil {
+				needsAllRows = isTab(parsedCols)
+				if !needsAllRows {
+					for _, pc := range parsedCols {
+						if pc.Canonical == "DROPDOWN" || pc.Canonical == "DROPDOWN_MULTI" {
+							needsAllRows = true
+							break
+						}
 					}
 				}
 			}
@@ -371,13 +425,13 @@ func discoverDownloadQueryID(
 			}
 			pendingDownloadType = ""
 		},
-		onRenderQuery: func(queryIndex int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
+		onRenderQuery: func(queryIndex int, _ string, cols []parsedColumn, queryRows Rows, rInfo renderInfo) (bool, error) {
 			if rInfo.Download == "csv" || rInfo.Download == "xlsx" || rInfo.Download == "json" {
 				pendingDownloadType = rInfo.Download
-			} else if !isHeaderRenderType(rInfo.Type) {
+			} else if !isHeaderRenderType(rInfo.Type) && rInfo.Type != "placeholder" {
 				activeContentQueries = append(activeContentQueries, queryIndex)
 			}
-			_, err := discExec.collectVarsForQuery(colTypes, queryRows, rInfo)
+			_, err := discExec.collectVarsForQuery(cols, queryRows, rInfo)
 			return false, err
 		},
 	}
@@ -396,13 +450,13 @@ func discoverDownloadQueryID(
 	}
 	return activeDownloadTargets, activeContentQueries, didSkip(), nil
 }
-
 func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, error) {
+	allowTypeTags := app.allowTypeTagSyntax()
 	upperType := "DOWNLOAD_" + strings.ToUpper(downloadType)
 	foundIndex := -1
 	count := 0
 	for i, s := range sqls {
-		if strings.Contains(strings.ToUpper(s), upperType) {
+		if hasQuotedTag(s, upperType) || (allowTypeTags && strings.Contains(strings.ToUpper(s), upperType)) {
 			foundIndex = i
 			count++
 		}
@@ -417,8 +471,7 @@ func resolveDownloadQueryID(app *App, sqls []string, downloadType string) (int, 
 		if isSideEffect(app, s) {
 			continue
 		}
-		upper := strings.ToUpper(s)
-		if !excludedTypesRegex.MatchString(upper) {
+		if !isExcludedDownloadSQL(s, allowTypeTags) {
 			foundIndex = i
 			count++
 		}
@@ -460,7 +513,7 @@ func prepareDownloadQuery(
 		}
 		if nonEmptyCount == 1 {
 			onlySQL := strings.TrimSpace(sqls[singleIdx])
-			if !isSideEffect(app, onlySQL) && !excludedTypesRegex.MatchString(strings.ToUpper(onlySQL)) {
+			if !isSideEffect(app, onlySQL) && !isExcludedDownloadSQL(onlySQL, app.allowTypeTagSyntax()) {
 				queryID = singleIdx
 			}
 		}
@@ -471,7 +524,7 @@ func prepareDownloadQuery(
 		var activeContentQueries []int
 		var skippedAny bool
 		var err error
-		if hasMatchingDownloadDef(sqls, downloadType) {
+		if hasMatchingDownloadDef(app, sqls, downloadType) {
 			activeDownloadTargets, activeContentQueries, skippedAny, err = discoverDownloadQueryID(app, ctx, dashboardID, sqls, downloadType, params, variables, true)
 			if err != nil {
 				return nil, nil, "", "", "", err
@@ -528,8 +581,8 @@ func prepareDownloadQuery(
 			return false, nil
 		},
 		shouldSkipQuery: skipHook,
-		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
-			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
+		onRenderQuery: func(_ int, _ string, cols []parsedColumn, queryRows Rows, rInfo renderInfo) (bool, error) {
+			_, err := exec.collectVarsForQuery(cols, queryRows, rInfo)
 			return false, err
 		},
 	}
@@ -741,11 +794,15 @@ func streamSQLToJSONWithConn(
 	}
 	defer rows.Close()
 
-	// Get column names
+	// Get column names (stripping any Shaper #tag...: prefixes and deduplicating keys)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
 	}
+	for i, col := range columns {
+		columns[i] = stripColumnTagDisplayName(col)
+	}
+	columns = deduplicateColumnNames(columns)
 
 	lw := &limitedWriter{w: writer, max: maxBytes}
 
@@ -839,12 +896,56 @@ func jsonValue(value any) any {
 		return string(v)
 	case duckdb.Interval:
 		return intervalToString(v)
+	case duckdb.Decimal:
+		return v.Float64()
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil
+		}
+		return normalizeUnionFloat64(f)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil
+		}
+		return v
 	case duckdb.Union:
 		return jsonValue(v.Value)
 	case []any:
 		res := make([]any, len(v))
 		for i, item := range v {
 			res[i] = jsonValue(item)
+		}
+		return res
+	case map[string]any:
+		res := make(map[string]any, len(v))
+		for k, item := range v {
+			res[k] = jsonValue(item)
+		}
+		return res
+	case duckdb.Map:
+		res := make(map[string]any, len(v))
+		for k, item := range v {
+			res[fmt.Sprint(k)] = jsonValue(item)
+		}
+		return res
+	case duckdb.OrderedMap:
+		keys := v.Keys()
+		vals := v.Values()
+		res := make(map[string]any, len(keys))
+		for i := range keys {
+			res[fmt.Sprint(keys[i])] = jsonValue(vals[i])
+		}
+		return res
+	case *duckdb.OrderedMap:
+		if v == nil {
+			return nil
+		}
+		keys := v.Keys()
+		vals := v.Values()
+		res := make(map[string]any, len(keys))
+		for i := range keys {
+			res[fmt.Sprint(keys[i])] = jsonValue(vals[i])
 		}
 		return res
 	default:
@@ -902,11 +1003,15 @@ func StreamSQLToCSVWithConn(
 	}
 	defer rows.Close()
 
-	// Get column names
+	// Get column names (stripping any Shaper #tag...: prefixes and deduplicating keys)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
 	}
+	for i, col := range columns {
+		columns[i] = stripColumnTagDisplayName(col)
+	}
+	columns = deduplicateColumnNames(columns)
 
 	lw := &limitedWriter{w: writer, max: maxBytes}
 	csvWriter := csv.NewWriter(lw)
@@ -1083,11 +1188,15 @@ func StreamQueryXLSX(
 	}
 	defer rows.Close()
 
-	// Get column names
+	// Get column names (stripping any Shaper #tag...: prefixes and deduplicating keys)
 	columns, err := rows.Columns()
 	if err != nil {
 		return fmt.Errorf("error getting columns: %w", err)
 	}
+	for i, col := range columns {
+		columns[i] = stripColumnTagDisplayName(col)
+	}
+	columns = deduplicateColumnNames(columns)
 
 	sw, err := xlsx.NewStreamWriter(sheetName)
 	if err != nil {
@@ -1316,8 +1425,8 @@ func createStyle(xlsx *excelize.File, style *excelize.Style) int {
 }
 
 func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []string, queryParams url.Values, variables map[string]any) (string, string, error) {
-	if app.InternalDBName != "" {
-		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(app.InternalDBName))
+	if dbName := app.internalDBName(); dbName != "" {
+		searchPath := fmt.Sprintf("SET search_path = 'main,\"%s\".main,system';", util.EscapeSQLIdentifier(dbName))
 		if _, err := conn.ExecContext(ctx, searchPath); err != nil {
 			return "", "", fmt.Errorf("Error setting search path: %v", err)
 		}
@@ -1327,8 +1436,8 @@ func getVarPrefix(app *App, conn *sqlx.Conn, ctx context.Context, sqlQueries []s
 	var exec *sqlExecRunner
 	hooks := sqlExecHooks{
 		shouldSkipQuery: skipHook,
-		onRenderQuery: func(_ int, _ string, colTypes []*sql.ColumnType, queryRows Rows, rInfo renderInfo) (bool, error) {
-			_, err := exec.collectVarsForQuery(colTypes, queryRows, rInfo)
+		onRenderQuery: func(_ int, _ string, cols []parsedColumn, queryRows Rows, rInfo renderInfo) (bool, error) {
+			_, err := exec.collectVarsForQuery(cols, queryRows, rInfo)
 			return false, err
 		},
 	}

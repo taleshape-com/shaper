@@ -81,68 +81,88 @@ var (
 // when Shaper manages an active transaction (e.g. for PostgreSQL SET LOCAL
 // session variable isolation).
 func isTransactionControlStatement(sqlString string) bool {
-	trimmed := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString))
-	if trimmed == "" {
-		return false
-	}
-	upper := strings.ToUpper(trimmed)
+	return isTransactionControlStatementDepth(sqlString, 0)
+}
 
-	// Unwrap EXPLAIN [ANALYZE] <stmt>: DuckDB actually executes COMMIT/ROLLBACK
-	// inside EXPLAIN ANALYZE.
-	if matchesPrefix(upper, []string{"EXPLAIN"}) {
-		rest := strings.TrimSpace(trimmed[len("EXPLAIN"):])
-		if matchesPrefix(strings.ToUpper(rest), []string{"ANALYZE"}) {
-			rest = strings.TrimSpace(rest[len("ANALYZE"):])
-		}
-		return isTransactionControlStatement(rest)
+func isTransactionControlStatementDepth(sqlString string, depth int) bool {
+	if depth > 64 {
+		// Fail closed on pathologically nested statements.
+		return true
 	}
+	cur := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString))
+	for cur != "" {
+		// Unwrap EXPLAIN [ANALYZE] <stmt>: DuckDB actually executes COMMIT/ROLLBACK
+		// inside EXPLAIN ANALYZE.
+		if matchesPrefix(cur, []string{"EXPLAIN"}) {
+			cur = strings.TrimSpace(cur[len("EXPLAIN"):])
+			if strings.HasPrefix(cur, "(") {
+				if _, afterParens, err := splitParenthesized(cur); err == nil {
+					cur = strings.TrimSpace(afterParens)
+				}
+			} else if matchesPrefix(cur, []string{"ANALYZE"}) {
+				cur = strings.TrimSpace(cur[len("ANALYZE"):])
+			}
+			continue
+		}
 
-	// Unwrap parenthesized statements like (COMMIT) or (SELECT 1) UNION (COMMIT)
-	if strings.HasPrefix(trimmed, "(") {
-		inner, remaining, err := splitParenthesized(trimmed)
-		if err != nil {
-			return false
-		}
-		if isTransactionControlStatement(inner) {
-			return true
-		}
-		remaining = strings.TrimSpace(remaining)
-		if remaining != "" {
-			remUpper := strings.ToUpper(remaining)
+		// Unwrap parenthesized statements like (COMMIT) or (SELECT 1) UNION (COMMIT)
+		if strings.HasPrefix(cur, "(") {
+			if unwrapped, ok := unwrapLeadingParens(cur, true); ok {
+				cur = strings.TrimSpace(unwrapped)
+				continue
+			}
+			inner, remaining, err := splitParenthesized(cur)
+			if err != nil {
+				return false
+			}
+			if isTransactionControlStatementDepth(inner, depth+1) {
+				return true
+			}
+			remaining = strings.TrimSpace(remaining)
+			if remaining == "" {
+				return false
+			}
+			matchedOp := false
 			for _, op := range []string{"UNION", "INTERSECT", "EXCEPT"} {
-				if matchesPrefix(remUpper, []string{op}) {
+				if matchesPrefix(remaining, []string{op}) {
 					rest := strings.TrimSpace(remaining[len(op):])
-					restUpper := strings.ToUpper(rest)
-					if matchesPrefix(restUpper, []string{"ALL"}) {
+					if matchesPrefix(rest, []string{"ALL"}) {
 						rest = strings.TrimSpace(rest[len("ALL"):])
-					} else if matchesPrefix(restUpper, []string{"DISTINCT"}) {
+					} else if matchesPrefix(rest, []string{"DISTINCT"}) {
 						rest = strings.TrimSpace(rest[len("DISTINCT"):])
 					}
-					return isTransactionControlStatement(rest)
+					cur = rest
+					matchedOp = true
+					break
 				}
 			}
-		}
-		return false
-	}
-
-	// Unwrap WITH ... <main>
-	if matchesPrefix(upper, []string{"WITH"}) {
-		remaining, ctes, err := splitWithStatement(trimmed)
-		if err != nil {
+			if matchedOp {
+				continue
+			}
 			return false
 		}
-		for _, cte := range ctes {
-			if isTransactionControlStatement(cte) {
+
+		// Unwrap WITH ... <main>
+		if matchesPrefix(cur, []string{"WITH"}) {
+			remaining, ctes, err := splitWithStatement(cur)
+			if err != nil {
+				return false
+			}
+			for _, cte := range ctes {
+				if isTransactionControlStatementDepth(cte, depth+1) {
+					return true
+				}
+			}
+			cur = strings.TrimSpace(remaining)
+			continue
+		}
+
+		for _, stmt := range transactionControlStatements {
+			if matchesPrefix(cur, stmt) {
 				return true
 			}
 		}
-		return isTransactionControlStatement(remaining)
-	}
-
-	for _, stmt := range transactionControlStatements {
-		if matchesPrefix(upper, stmt) {
-			return true
-		}
+		return false
 	}
 	return false
 }
@@ -173,10 +193,14 @@ func isSideEffect(app *App, sqlString string) bool {
 	return false
 }
 
-func matchesPrefix(upperSql string, prefix []string) bool {
-	sub := upperSql
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func matchesPrefix(sql string, prefix []string) bool {
+	sub := sql
 	for _, s := range prefix {
-		if !strings.HasPrefix(sub, s) {
+		if !hasPrefixFold(sub, s) {
 			return false
 		}
 		// Check that it's a whole word
@@ -559,92 +583,103 @@ func isAllowedNonSelectDashboardStatement(app *App, normSQL string) bool {
 }
 
 func validateAllowedStatementStructure(app *App, sql string) error {
-	sql = strings.TrimSpace(sql)
-	if sql == "" {
-		return nil
-	}
-	upper := strings.ToUpper(sql)
-
-	// Handle WITH
-	if strings.HasPrefix(upper, "WITH") {
-		remaining, ctes, err := splitWithStatement(sql)
-		if err != nil {
-			return fmt.Errorf("statement is not allowed in dashboards")
+	cur := strings.TrimSpace(sql)
+	for {
+		if cur == "" {
+			return nil
 		}
-		for _, cte := range ctes {
-			if err := validateAllowedStatementStructure(app, cte); err != nil {
+
+		// Handle WITH
+		if matchesPrefix(cur, []string{"WITH"}) {
+			remaining, ctes, err := splitWithStatement(cur)
+			if err != nil {
+				return fmt.Errorf("statement is not allowed in dashboards")
+			}
+			for _, cte := range ctes {
+				if err := validateAllowedStatementStructure(app, cte); err != nil {
+					return err
+				}
+			}
+			cur = strings.TrimSpace(remaining)
+			continue
+		}
+
+		// Handle parenthesized queries like (SELECT 1) or (SELECT 1) UNION ALL (SELECT 2)
+		if strings.HasPrefix(cur, "(") {
+			inner, remaining, err := splitParenthesized(cur)
+			if err != nil {
+				return fmt.Errorf("statement is not allowed in dashboards")
+			}
+			if err := validateAllowedStatementStructure(app, inner); err != nil {
 				return err
 			}
-		}
-		return validateAllowedStatementStructure(app, remaining)
-	}
-
-	// Handle parenthesized queries like (SELECT 1)
-	if strings.HasPrefix(upper, "(") {
-		inner, remaining, err := splitParenthesized(sql)
-		if err != nil {
+			remaining = strings.TrimSpace(remaining)
+			if remaining == "" {
+				return nil
+			}
+			matchedOp := false
+			for _, op := range []string{"UNION", "INTERSECT", "EXCEPT"} {
+				if matchesPrefix(remaining, []string{op}) {
+					rest := strings.TrimSpace(remaining[len(op):])
+					if matchesPrefix(rest, []string{"ALL"}) {
+						rest = strings.TrimSpace(rest[len("ALL"):])
+					} else if matchesPrefix(rest, []string{"DISTINCT"}) {
+						rest = strings.TrimSpace(rest[len("DISTINCT"):])
+					}
+					cur = rest
+					matchedOp = true
+					break
+				}
+			}
+			if matchedOp {
+				continue
+			}
+			// Also handle ORDER BY, LIMIT etc which can follow a parenthesized query
+			if matchesPrefix(remaining, []string{"ORDER"}) ||
+				matchesPrefix(remaining, []string{"LIMIT"}) ||
+				matchesPrefix(remaining, []string{"OFFSET"}) ||
+				matchesPrefix(remaining, []string{"FETCH"}) {
+				return nil // These are reading-only modifiers
+			}
 			return fmt.Errorf("statement is not allowed in dashboards")
 		}
-		if err := validateAllowedStatementStructure(app, inner); err != nil {
-			return err
-		}
-		remaining = strings.TrimSpace(remaining)
-		if remaining == "" {
+
+		// Check against side effects
+		if isSideEffect(app, cur) {
+			if (app == nil || !app.NoPgSessionVars) && isPostgresAttachStatement(cur) {
+				return fmt.Errorf("attaching PostgreSQL databases inside dashboards is not allowed while PostgreSQL session variables are enabled (attach PostgreSQL in init-sql or an init task, or pass --no-pg-session-vars)")
+			}
 			return nil
 		}
-		remUpper := strings.ToUpper(remaining)
-		operators := []string{"UNION", "INTERSECT", "EXCEPT"}
-		for _, op := range operators {
-			if strings.HasPrefix(remUpper, op) {
-				pos := len(op)
-				rest := strings.TrimSpace(remaining[pos:])
-				restUpper := strings.ToUpper(rest)
-				if strings.HasPrefix(restUpper, "ALL") {
-					rest = strings.TrimSpace(rest[len("ALL"):])
-				} else if strings.HasPrefix(restUpper, "DISTINCT") {
-					rest = strings.TrimSpace(rest[len("DISTINCT"):])
+
+		// Check against allowed reading statements
+		matchedExplain := false
+		for _, stmt := range allowedDataReadingStatements {
+			if matchesPrefix(cur, stmt) {
+				if stmt[0] == "EXPLAIN" {
+					rest := strings.TrimSpace(cur[len("EXPLAIN"):])
+					if rest == "" {
+						return nil
+					}
+					if matchesPrefix(rest, []string{"ANALYZE"}) {
+						rest = strings.TrimSpace(rest[len("ANALYZE"):])
+					}
+					if rest == "" {
+						return nil
+					}
+					cur = rest
+					matchedExplain = true
+					break
 				}
-				return validateAllowedStatementStructure(app, rest)
+				return nil
 			}
 		}
-		// Also handle ORDER BY, LIMIT etc which can follow a parenthesized query
-		if strings.HasPrefix(remUpper, "ORDER") || strings.HasPrefix(remUpper, "LIMIT") || strings.HasPrefix(remUpper, "OFFSET") || strings.HasPrefix(remUpper, "FETCH") {
-			return nil // These are reading-only modifiers
+		if matchedExplain {
+			continue
 		}
+
 		return fmt.Errorf("statement is not allowed in dashboards")
 	}
-
-	// Check against side effects
-	if isSideEffect(app, sql) {
-		if (app == nil || !app.NoPgSessionVars) && isPostgresAttachStatement(sql) {
-			return fmt.Errorf("attaching PostgreSQL databases inside dashboards is not allowed while PostgreSQL session variables are enabled (attach PostgreSQL in init-sql or an init task, or pass --no-pg-session-vars)")
-		}
-		return nil
-	}
-
-	// Check against allowed reading statements
-	for _, stmt := range allowedDataReadingStatements {
-		if matchesPrefix(upper, stmt) {
-			// If it's EXPLAIN, check what follows
-			if stmt[0] == "EXPLAIN" {
-				rest := strings.TrimSpace(sql[len("EXPLAIN"):])
-				if rest == "" {
-					return nil
-				}
-				// Handle EXPLAIN ANALYZE
-				if strings.HasPrefix(strings.ToUpper(rest), "ANALYZE") {
-					rest = strings.TrimSpace(rest[len("ANALYZE"):])
-				}
-				if rest == "" {
-					return nil
-				}
-				return validateAllowedStatementStructure(app, rest)
-			}
-			return nil
-		}
-	}
-
-	return fmt.Errorf("statement is not allowed in dashboards")
 }
 
 type extensionStatementInfo struct {
@@ -896,8 +931,7 @@ func IsAllowedTaskStatement(app *App, sql string) bool {
 }
 
 func splitWithStatement(sql string) (string, []string, error) {
-	upper := strings.ToUpper(sql)
-	if !strings.HasPrefix(upper, "WITH") {
+	if !matchesPrefix(sql, []string{"WITH"}) {
 		return "", nil, fmt.Errorf("not a WITH statement")
 	}
 
@@ -944,10 +978,11 @@ func splitWithStatement(sql string) (string, []string, error) {
 		for pos < len(sql) && isSpace(sql[pos]) {
 			pos++
 		}
-		if !strings.HasPrefix(strings.ToUpper(sql[pos:]), "AS") {
+		asWord, afterAs := readSQLWordAt(sql, pos)
+		if !strings.EqualFold(asWord, "AS") {
 			return "", nil, fmt.Errorf("missing AS in WITH clause")
 		}
-		pos += 2
+		pos = afterAs
 
 		pos = skipSpaces(sql, pos)
 		if kw, next := readSQLWordAt(sql, pos); strings.EqualFold(kw, "NOT") {
@@ -1000,6 +1035,81 @@ func splitParenthesized(sql string) (inner string, remaining string, err error) 
 		return "", "", err
 	}
 	return sql[1:endParen], sql[endParen+1:], nil
+}
+
+// unwrapLeadingParens unwraps consecutive leading `(` groups in a single O(n) pass.
+// When requireFullWrap is true, every leading `(` must close at the very end of sql
+// (rejecting trailing set operations like `(SELECT ...) UNION (SELECT ...)`).
+func unwrapLeadingParens(sql string, requireFullWrap bool) (string, bool) {
+	var openPos []int
+	pos := 0
+	for pos < len(sql) {
+		pos = skipSpaces(sql, pos)
+		if pos < len(sql) && sql[pos] == '(' {
+			openPos = append(openPos, pos)
+			pos++
+		} else {
+			break
+		}
+	}
+	k := len(openPos)
+	if k == 0 {
+		return sql, true
+	}
+
+	closePos := make([]int, k)
+	for idx := range closePos {
+		closePos[idx] = -1
+	}
+
+	depth := k
+	for i := openPos[k-1] + 1; i < len(sql); i++ {
+		if kind, end, _ := util.SQLQuotedSpan(sql, i); kind != util.SQLQuoteNone {
+			i = end - 1
+			continue
+		}
+		if end := util.SQLBlockCommentEnd(sql, i); end != i {
+			i = end - 1
+			continue
+		}
+		if end := util.SQLLineCommentEnd(sql, i); end != i {
+			i = end - 1
+			continue
+		}
+		switch sql[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return "", false
+			}
+			if depth < k && closePos[depth] == -1 {
+				closePos[depth] = i
+				if depth == 0 && !requireFullWrap {
+					return strings.TrimSpace(sql[openPos[k-1]+1 : closePos[k-1]]), true
+				}
+			}
+		}
+	}
+	if depth != 0 {
+		return "", false
+	}
+	for idx := 0; idx < k; idx++ {
+		if closePos[idx] < 0 {
+			return "", false
+		}
+		if requireFullWrap {
+			limit := len(sql)
+			if idx > 0 {
+				limit = closePos[idx-1]
+			}
+			if skipSpaces(sql, closePos[idx]+1) != limit {
+				return "", false
+			}
+		}
+	}
+	return strings.TrimSpace(sql[openPos[k-1]+1 : closePos[k-1]]), true
 }
 
 func findClosingParen(sql string, startPos int) (int, error) {

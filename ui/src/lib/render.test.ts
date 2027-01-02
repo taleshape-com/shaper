@@ -388,4 +388,17 @@ describe("formatDatePattern and custom CSS date/datetime formats", () => {
       });
     });
   });
+
+  describe("scopeDashboardCSS security", () => {
+    it("prevents </style> reconstruction across @import stripping and balances unmatched braces", () => {
+      const malicious = "}} body { display: none; } </@import url('x');style><img src=x onerror=alert(1)>";
+      const scoped = scopeDashboardCSS(malicious, "shaper-instance-1");
+      expect(scoped).not.toMatch(/<\s*\/\s*style/i);
+      expect(scoped).toContain(":scope { display: none; }");
+      const beforeBody = scoped.slice(0, scoped.indexOf(":scope { display: none; }"));
+      const opens = (beforeBody.match(/\{/g) || []).length;
+      const closes = (beforeBody.match(/\}/g) || []).length;
+      expect(opens - closes).toBe(2);
+    });
+  });
 });

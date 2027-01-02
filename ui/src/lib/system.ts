@@ -13,6 +13,7 @@ export interface ISystemConfig {
   passwordProtectedSharingEnabled: boolean;
   ssoLoginUrl?: string;
   jwtSecretStatic?: boolean;
+  typeTagSyntaxEnabled: boolean;
 }
 
 export const localStorageSystemConfigKey = "shaper-system-config";
@@ -32,7 +33,8 @@ const isValidSystemConfig = (data: unknown): data is ISystemConfig => {
     typeof c.apiKeysEnabled === "boolean" &&
     typeof c.ingestEnabled === "boolean" &&
     typeof c.publicSharingEnabled === "boolean" &&
-    typeof c.passwordProtectedSharingEnabled === "boolean"
+    typeof c.passwordProtectedSharingEnabled === "boolean" &&
+    typeof c.typeTagSyntaxEnabled === "boolean"
   );
 };
 
@@ -59,8 +61,8 @@ export const fetchSystemConfig = async () => {
   if (!response.ok) {
     throw new Error("Failed to fetch system config");
   }
-  const data = await response.json() as ISystemConfig;
-  if (typeof data !== "object" || data === null) {
+  const data: unknown = await response.json();
+  if (!isValidSystemConfig(data)) {
     throw new Error("Invalid system config format");
   }
   systemConfig = data;
@@ -81,7 +83,8 @@ const configChanged = (existingSystemConfig: ISystemConfig) => {
     existingSystemConfig.publicSharingEnabled !== refreshedSystemConfig.publicSharingEnabled ||
     existingSystemConfig.passwordProtectedSharingEnabled !== refreshedSystemConfig.passwordProtectedSharingEnabled ||
     existingSystemConfig.ssoLoginUrl !== refreshedSystemConfig.ssoLoginUrl ||
-    existingSystemConfig.jwtSecretStatic !== refreshedSystemConfig.jwtSecretStatic;
+    existingSystemConfig.jwtSecretStatic !== refreshedSystemConfig.jwtSecretStatic ||
+    existingSystemConfig.typeTagSyntaxEnabled !== refreshedSystemConfig.typeTagSyntaxEnabled;
 };
 
 export const reloadSystemConfig = async () => {

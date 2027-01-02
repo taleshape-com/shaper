@@ -41,16 +41,27 @@ const DashboardBarChart = ({
   const valueAxisName = valueAxisHeader.name;
   const categoryIndex = headers.findIndex((c) => c.tag === "category");
   const categories = new Set<string>();
-  const colorsByCategory = {} as Record<string, string>;
+  const colorsByCategory: Record<string, string> = Object.create(null);
   const nonCategoryColors = new Set<string>();
-  const defaultCategory = toSingleLine(valueAxisName);
+  const rawDefaultCategory = toSingleLine(valueAxisName);
+  const defaultCategory = rawDefaultCategory && rawDefaultCategory !== "_color" ? rawDefaultCategory : "__shaper_value";
   if (categoryIndex === -1) {
     categories.add(defaultCategory);
   }
   const indexAxisIndex = headers.findIndex((c) => c.tag === "index");
   const indexAxisHeader = headers[indexAxisIndex];
+  const reservedKeys = new Set<string>(["_color", defaultCategory]);
+  if (categoryIndex !== -1) {
+    for (const row of data) {
+      reservedKeys.add(toSingleLine((row[categoryIndex] ?? "").toString()));
+    }
+  }
+  let indexKey = "__shaper_index";
+  while (reservedKeys.has(indexKey)) {
+    indexKey += "_";
+  }
   // TODO: With ECharts there should be a nicer way to show extra columns in the tooltip without aggregating them before.
-  const extraDataByIndexAxis: Record<string, Record<string, Record<string, [any, Column["type"]]>>> = {};
+  const extraDataByIndexAxis: Record<string, Record<string, Record<string, [any, Column["type"]]>>> = Object.create(null);
   const dataByIndexAxis = new Map<string | number, Record<string, string | number>>();
   data.forEach((row) => {
     let key = typeof row[indexAxisIndex] === "boolean" ? row[indexAxisIndex] ? "1" : "0" : row[indexAxisIndex];
@@ -61,11 +72,9 @@ const DashboardBarChart = ({
       key = "";
     }
     if (!dataByIndexAxis.get(key)) {
-      dataByIndexAxis.set(key, {
-        [indexAxisHeader.name]:
-          isTimeType(indexAxisHeader.type) ?
-            (new Date(key)).getTime() : key,
-      });
+      const entry: Record<string, string | number> = Object.create(null);
+      entry[indexKey] = isTimeType(indexAxisHeader.type) ? (new Date(key)).getTime() : key;
+      dataByIndexAxis.set(key, entry);
     }
     const v = dataByIndexAxis.get(key);
     if (v == null) {
@@ -104,10 +113,10 @@ const DashboardBarChart = ({
       }
       const category = categoryIndex === -1 ? "" : toSingleLine((row[categoryIndex] ?? "").toString());
       if (!extraDataByIndexAxis[key]) {
-        extraDataByIndexAxis[key] = {};
+        extraDataByIndexAxis[key] = Object.create(null);
       }
       if (!extraDataByIndexAxis[key][category]) {
-        extraDataByIndexAxis[key][category] = {};
+        extraDataByIndexAxis[key][category] = Object.create(null);
       }
       const header = headers[i];
       extraDataByIndexAxis[key][category][header.name] = [c, header.type];
@@ -128,7 +137,7 @@ const DashboardBarChart = ({
       layout={vertical ? "vertical" : "horizontal"}
       data={Array.from(dataByIndexAxis.values())}
       extraDataByIndexAxis={extraDataByIndexAxis}
-      index={indexAxisHeader.name}
+      index={indexKey}
       indexType={indexType}
       valueType={valueAxisHeader.type}
       categories={Array.from(categories)}

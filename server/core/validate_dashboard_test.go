@@ -226,11 +226,13 @@ func TestValidateDashboard_LeakPrevention(t *testing.T) {
 	})
 
 	t.Run("Shaper post-query value-bearing errors are sanitized fail-closed", func(t *testing.T) {
-		sanitized := sanitizePostQueryError(assert.AnError)
+		sanitized := sanitizePostQueryError(assert.AnError, "", false)
 		assert.Contains(t, sanitized.Error(), "details redacted")
 
 		leakingErr := sanitizePostQueryError(
 			&testSimpleErr{"invalid union value for dropdown value, got: " + secretVal + " (type string, row, 0, column 0)"},
+			"",
+			false,
 		)
 		assert.NotContains(t, leakingErr.Error(), secretVal)
 		assert.Contains(t, leakingErr.Error(), "invalid union value for dropdown value (value redacted)")

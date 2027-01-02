@@ -161,23 +161,152 @@ func checkSingleStatementWithPivotInfo(sql string) (expandedDynamicPivot bool, e
 // When DuckDB parses a non-SELECT statement (e.g. INSERT, UPDATE, DELETE,
 // CREATE, PIVOT, EXPLAIN), isSelect is false and funcNames is nil.
 func inspectSQLAST(sqlStr string) (isSelect bool, funcNames []string, err error) {
+	isSelect, funcNames, _, err = inspectSelectAST(sqlStr)
+	return isSelect, funcNames, err
+}
+
+// inspectSelectAST parses sqlStr using DuckDB's isolated SQL parser and returns
+// whether it is a SELECT statement, all function call identifiers in the AST,
+// and—when the outermost SELECT has no STAR/COLUMNS expansion and defines
+// duplicate explicit column aliases (e.g. multiple unnamed `#barchart` columns)—
+// the ordered list of top-level aliases so query wrappers can preserve exact
+// duplicate column names without DuckDB renaming them to `name_1`.
+func inspectSelectAST(sqlStr string) (isSelect bool, funcNames []string, dupAliases []string, err error) {
 	if initErr := initSQLParser(); initErr != nil {
-		return false, nil, initErr
+		return false, nil, nil, initErr
 	}
 	raw, err := serializeSQLAST(sqlStr)
 	if err != nil {
-		return false, nil, err
+		return false, nil, nil, err
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return false, nil, err
+		return false, nil, nil, err
 	}
 	if hasErr, _ := parsed["error"].(bool); hasErr {
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
 	var funcs []string
 	collectASTFunctions(parsed, &funcs)
-	return true, funcs, nil
+	dupAliases = extractDuplicateTopLevelAliases(parsed)
+	return true, funcs, dupAliases, nil
+}
+
+func extractDuplicateTopLevelAliases(parsed map[string]any) []string {
+	stmts, ok := parsed["statements"].([]any)
+	if !ok || len(stmts) != 1 {
+		return nil
+	}
+	stmt, ok := stmts[0].(map[string]any)
+	if !ok {
+		return nil
+	}
+	node, ok := stmt["node"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	// For UNION/INTERSECT/EXCEPT, DuckDB derives output column names from the
+	// leftmost SELECT_NODE (except UNION BY NAME which can merge extra columns).
+	for depth := 0; depth < 64 && node != nil; depth++ {
+		nodeType, _ := node["type"].(string)
+		if nodeType == "SELECT_NODE" {
+			break
+		}
+		if nodeType == "SET_OPERATION_NODE" {
+			if setopType, _ := node["setop_type"].(string); setopType == "UNION_BY_NAME" {
+				return nil
+			}
+			left, _ := node["left"].(map[string]any)
+			if left == nil {
+				if children, ok := node["children"].([]any); ok && len(children) > 0 {
+					left, _ = children[0].(map[string]any)
+				}
+			}
+			node = left
+			continue
+		}
+		return nil
+	}
+	if node == nil {
+		return nil
+	}
+	selectList, ok := node["select_list"].([]any)
+	if !ok || len(selectList) < 2 {
+		return nil
+	}
+	aliases := make([]string, len(selectList))
+	seen := make(map[string]bool, len(selectList))
+	hasDup := false
+	for i, item := range selectList {
+		expr, ok := item.(map[string]any)
+		if !ok {
+			return nil
+		}
+		// Any STAR / COLUMNS(...) or UNNEST(...) expression (even nested inside
+		// a function/operator, outside subqueries) can expand 1 select_list item
+		// into 0 or multiple output columns, so positional projection counts
+		// would not match.
+		if exprMayExpandColumns(expr) {
+			return nil
+		}
+		alias, _ := expr["alias"].(string)
+		aliases[i] = alias
+		effectiveName := alias
+		if effectiveName == "" {
+			if cls, _ := expr["class"].(string); cls == "COLUMN_REF" {
+				if colNames, ok := expr["column_names"].([]any); ok && len(colNames) > 0 {
+					if last, _ := colNames[len(colNames)-1].(string); last != "" {
+						effectiveName = last
+					}
+				}
+			}
+		}
+		if effectiveName != "" {
+			key := strings.ToLower(effectiveName)
+			if seen[key] {
+				hasDup = true
+			}
+			seen[key] = true
+		}
+	}
+	if !hasDup {
+		return nil
+	}
+	return aliases
+}
+
+// exprMayExpandColumns reports whether a top-level SELECT projection expression
+// can expand into zero or multiple output columns (via STAR / COLUMNS(...) or
+// UNNEST(...)). It does not descend into nested SUBQUERY nodes because scalar
+// subqueries like `(SELECT COUNT(*))` always produce a single column.
+func exprMayExpandColumns(node any) bool {
+	switch v := node.(type) {
+	case map[string]any:
+		cls, _ := v["class"].(string)
+		if cls == "SUBQUERY" {
+			return false
+		}
+		if cls == "STAR" {
+			return true
+		}
+		if cls == "FUNCTION" {
+			if fnName, _ := v["function_name"].(string); strings.EqualFold(fnName, "unnest") {
+				return true
+			}
+		}
+		for _, child := range v {
+			if exprMayExpandColumns(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range v {
+			if exprMayExpandColumns(elem) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func collectASTFunctions(node any, out *[]string) {
@@ -203,6 +332,7 @@ type sqlCustomTypeInfo struct {
 	hasVarOrControl bool
 	hasDataDownload bool
 	hasPDFDownload  bool
+	hasStar         bool
 	downloadTypes   map[string]bool
 }
 
@@ -257,15 +387,22 @@ var (
 		"json_transform":        true,
 		"json_transform_strict": true,
 	}
-	// Named arguments on file-reader table functions that can assign arbitrary
-	// DuckDB types (including Shaper UNION types) to output columns.
-	fileReaderSchemaArgs = map[string]bool{
-		"columns":      true,
-		"types":        true,
-		"dtypes":       true,
-		"column_types": true,
-		"hive_types":   true,
-		"schema":       true,
+	// External file-reader and remote table functions whose output schema comes
+	// from outside DuckDB's local catalog (e.g. CSV/Parquet headers or remote
+	// tables that could define `#section` or `#dropdown` column names).
+	externalSchemaTableFunctions = map[string]bool{
+		"parquet_scan":            true,
+		"read_xlsx":               true,
+		"st_read":                 true,
+		"iceberg_scan":            true,
+		"delta_scan":              true,
+		"sqlite_scan":             true,
+		"mysql_scan":              true,
+		"mysql_query":             true,
+		"postgres_scan":           true,
+		"postgres_scan_pushdown":  true,
+		"postgres_query":          true,
+		"query_table":             true,
 	}
 )
 
@@ -273,17 +410,24 @@ func isFileReaderTableFunction(lowerFnName string) bool {
 	return strings.HasPrefix(lowerFnName, "read_csv") ||
 		strings.HasPrefix(lowerFnName, "read_json") ||
 		strings.HasPrefix(lowerFnName, "read_ndjson") ||
-		strings.HasPrefix(lowerFnName, "read_parquet")
+		strings.HasPrefix(lowerFnName, "read_parquet") ||
+		externalSchemaTableFunctions[lowerFnName]
 }
 
 // classifySQLCustomTypes parses sqlStr using DuckDB's own isolated SQL parser
-// (json_serialize_sql) and inspects every CAST type (including typed literals
+// (json_serialize_sql) and inspects both column-name `#tag` aliases/references
+// and (when allowTypeTags is true) legacy CAST types (including typed literals
 // such as `SECTION 'Hidden'`, quoted/schema-qualified casts, compound array/
-// struct/list/map/UNION casts) and `union_value(...)` call in the AST.
+// struct/list/map/UNION casts) and `union_value(...)` calls in the AST.
 // Non-SELECT statements (e.g. CREATE, PIVOT, EXPLAIN), dynamic type-parsing
 // functions (e.g. from_json, json_transform, file readers with schema args),
-// or parse errors return parsedOK=false so callers fail closed.
+// malformed `#tag` column aliases, or parse errors return parsedOK=false so
+// callers fail closed.
 func classifySQLCustomTypes(sqlStr string) sqlCustomTypeInfo {
+	return classifySQLCustomTypesWithOptions(sqlStr, true)
+}
+
+func classifySQLCustomTypesWithOptions(sqlStr string, allowTypeTags bool) sqlCustomTypeInfo {
 	var info sqlCustomTypeInfo
 	if err := initSQLParser(); err != nil {
 		return info
@@ -300,7 +444,7 @@ func classifySQLCustomTypes(sqlStr string) sqlCustomTypeInfo {
 		return info
 	}
 	info.parsedOK = true
-	walkASTForCustomTypes(parsed, &info)
+	walkASTForCustomTypes(parsed, &info, allowTypeTags)
 	return info
 }
 
@@ -360,39 +504,118 @@ func (info *sqlCustomTypeInfo) recordUnionTag(rawTag string) {
 	}
 }
 
-func walkASTForCustomTypes(node any, info *sqlCustomTypeInfo) {
+func (info *sqlCustomTypeInfo) recordColumnNameTag(rawName string) {
+	canonical, _, _, _, isTag, err := parseColumnTagName(rawName)
+	if !isTag {
+		return
+	}
+	if err != nil {
+		// Fail closed on malformed #tag aliases so they execute and surface
+		// their validation error rather than being silently skipped.
+		info.parsedOK = false
+		return
+	}
+	info.recordTypeName(canonical)
+}
+
+func walkASTForCustomTypes(node any, info *sqlCustomTypeInfo, allowTypeTags bool) {
+	if !info.parsedOK {
+		return
+	}
 	switch v := node.(type) {
 	case map[string]any:
+		// Fail closed on inline/top-level PIVOT and UNPIVOT nodes because their
+		// output column names are synthesized dynamically from data/values.
+		if nodeType, _ := v["type"].(string); nodeType == "PIVOT" {
+			info.parsedOK = false
+			return
+		} else if nodeType == "BASE_TABLE" {
+			// File replacement scans (e.g. SELECT * FROM 'file.csv') serialize as
+			// BASE_TABLE with a path/filename as table_name; fail closed because
+			// external file headers can define `#section`/`#dropdown` column names.
+			if tblName, _ := v["table_name"].(string); strings.ContainsAny(tblName, "./\\*:") {
+				info.parsedOK = false
+				return
+			}
+		}
+
+		// Inspect column-name #tag aliases across SELECT items, CTE/VALUES column
+		// alias lists, STAR RENAME mappings, and direct column references.
+		if alias, _ := v["alias"].(string); alias != "" {
+			info.recordColumnNameTag(alias)
+			if !info.parsedOK {
+				return
+			}
+		}
+		for _, aliasListKey := range []string{"column_name_alias", "aliases"} {
+			if aliases, ok := v[aliasListKey].([]any); ok {
+				for _, a := range aliases {
+					if name, _ := a.(string); name != "" {
+						info.recordColumnNameTag(name)
+						if !info.parsedOK {
+							return
+						}
+					}
+				}
+			}
+		}
+		if renameList, ok := v["rename_list"].([]any); ok {
+			for _, entry := range renameList {
+				if entryMap, ok := entry.(map[string]any); ok {
+					if name, _ := entryMap["value"].(string); name != "" {
+						info.recordColumnNameTag(name)
+						if !info.parsedOK {
+							return
+						}
+					}
+				}
+			}
+		}
+
 		cls, _ := v["class"].(string)
 		switch cls {
+		case "STAR":
+			info.hasStar = true
+			// COLUMNS('regex') AS '#\1' can synthesize `#tag` aliases dynamically
+			// at bind time; fail closed when a COLUMNS expression has an alias.
+			if isColumns, _ := v["columns"].(bool); isColumns {
+				if alias, _ := v["alias"].(string); alias != "" {
+					info.parsedOK = false
+					return
+				}
+			}
+		case "COLUMN_REF":
+			if colNames, ok := v["column_names"].([]any); ok {
+				for _, cn := range colNames {
+					if name, _ := cn.(string); name != "" {
+						info.recordColumnNameTag(name)
+						if !info.parsedOK {
+							return
+						}
+					}
+				}
+			}
 		case "CAST":
 			if castType, ok := v["cast_type"]; ok {
-				walkASTTypeNode(castType, info)
+				walkASTTypeNode(castType, info, allowTypeTags)
 			}
 		case "FUNCTION":
 			if fnName, _ := v["function_name"].(string); fnName != "" {
 				lowerFn := strings.ToLower(fnName)
-				if dynamicTypeFunctions[lowerFn] {
+				// Fail closed on dynamic type-parsing functions (e.g. from_json),
+				// UNNEST (which can expand STRUCT("#section" VARCHAR) fields into
+				// top-level columns), and external file/remote table functions
+				// (whose headers/schemas come from outside the local catalog).
+				if dynamicTypeFunctions[lowerFn] || lowerFn == "unnest" || isFileReaderTableFunction(lowerFn) {
 					info.parsedOK = false
 					return
 				}
-				if lowerFn == "union_value" {
+				if allowTypeTags && lowerFn == "union_value" {
 					if children, ok := v["children"].([]any); ok {
 						for _, child := range children {
 							if childMap, ok := child.(map[string]any); ok {
 								if argName := extractNamedArgName(childMap); argName != "" {
 									info.recordUnionTag(argName)
-								}
-							}
-						}
-					}
-				} else if isFileReaderTableFunction(lowerFn) {
-					if children, ok := v["children"].([]any); ok {
-						for _, child := range children {
-							if childMap, ok := child.(map[string]any); ok {
-								if argName := extractNamedArgName(childMap); fileReaderSchemaArgs[strings.ToLower(argName)] {
-									info.parsedOK = false
-									return
 								}
 							}
 						}
@@ -404,11 +627,11 @@ func walkASTForCustomTypes(node any, info *sqlCustomTypeInfo) {
 			if cls == "CAST" && k == "cast_type" {
 				continue
 			}
-			walkASTForCustomTypes(child, info)
+			walkASTForCustomTypes(child, info, allowTypeTags)
 		}
 	case []any:
 		for _, elem := range v {
-			walkASTForCustomTypes(elem, info)
+			walkASTForCustomTypes(elem, info, allowTypeTags)
 		}
 	}
 }
@@ -436,7 +659,10 @@ func extractNamedArgName(childMap map[string]any) string {
 	return ""
 }
 
-func walkASTTypeNode(node any, info *sqlCustomTypeInfo) {
+func walkASTTypeNode(node any, info *sqlCustomTypeInfo, allowTypeTags bool) {
+	if !info.parsedOK {
+		return
+	}
 	typeMap, ok := node.(map[string]any)
 	if !ok {
 		return
@@ -446,34 +672,44 @@ func walkASTTypeNode(node any, info *sqlCustomTypeInfo) {
 	if typeInfo == nil {
 		return
 	}
-	if name, _ := typeInfo["name"].(string); name != "" {
-		info.recordTypeName(name)
-	}
-	if name, _ := typeInfo["user_type_name"].(string); name != "" {
-		info.recordTypeName(name)
-	}
-	if alias, _ := typeInfo["alias"].(string); alias != "" {
-		info.recordTypeName(alias)
+	if allowTypeTags {
+		if name, _ := typeInfo["name"].(string); name != "" {
+			info.recordTypeName(name)
+		}
+		if name, _ := typeInfo["user_type_name"].(string); name != "" {
+			info.recordTypeName(name)
+		}
+		if alias, _ := typeInfo["alias"].(string); alias != "" {
+			info.recordTypeName(alias)
+		}
 	}
 	if childType, ok := typeInfo["child_type"]; ok {
-		walkASTTypeNode(childType, info)
+		walkASTTypeNode(childType, info, allowTypeTags)
 	}
 	if childTypes, ok := typeInfo["child_types"].([]any); ok {
 		isUnion := strings.EqualFold(id, "UNION")
+		isStruct := strings.EqualFold(id, "STRUCT")
 		for _, elem := range childTypes {
 			elemMap, ok := elem.(map[string]any)
 			if !ok {
 				continue
 			}
-			if isUnion {
+			if isUnion && allowTypeTags {
 				if tag, _ := elemMap["first"].(string); tag != "" {
 					info.recordUnionTag(tag)
 				}
+			} else if isStruct {
+				if fieldName, _ := elemMap["first"].(string); fieldName != "" {
+					info.recordColumnNameTag(fieldName)
+					if !info.parsedOK {
+						return
+					}
+				}
 			}
 			if second, ok := elemMap["second"]; ok {
-				walkASTTypeNode(second, info)
+				walkASTTypeNode(second, info, allowTypeTags)
 			} else {
-				walkASTTypeNode(elemMap, info)
+				walkASTTypeNode(elemMap, info, allowTypeTags)
 			}
 		}
 	}

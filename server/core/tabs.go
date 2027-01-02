@@ -3,7 +3,7 @@
 package core
 
 import (
-	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -17,9 +17,9 @@ const (
 )
 
 var (
-	isTabRegex         = regexp.MustCompile(`(?is)(::\s*TAB\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB\s*\))`)
-	isTabEndRegex      = regexp.MustCompile(`(?is)(::\s*TAB_END\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB_END\s*\))`)
-	tabAliasInSQLRegex = regexp.MustCompile(`(?is)(?:::\s*TAB\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB\s*\))(?:\s+AS)?\s+(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))`)
+	isTabRegex         = regexp.MustCompile(`(?is)(::\s*TAB\b|\b(?:TRY_)?CAST\s*\([^)]*\bAS\s+TAB\s*\)|\bTAB\s*'')`)
+	isTabEndRegex      = regexp.MustCompile(`(?is)(::\s*TAB_END\b|\b(?:TRY_)?CAST\s*\([^)]*\bAS\s+TAB_END\s*\)|\bTAB_END\s*'')`)
+	tabAliasInSQLRegex = regexp.MustCompile(`(?is)(?:::\s*TAB\b|\b(?:TRY_)?CAST\s*\([^)]*\bAS\s+TAB\s*\)|\bTAB\s*'')(?:\s+AS)?\s+(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))`)
 	sqlClauseKeywords  = map[string]bool{
 		"from": true, "where": true, "group": true, "order": true, "having": true,
 		"limit": true, "offset": true, "union": true, "except": true, "intersect": true,
@@ -36,106 +36,67 @@ var (
 // dollar-quoted string literals, and optionally double-quoted identifiers so
 // SQL keyword/cast regexes never false-positive on literal text.
 func stripSQLQuotes(s string, keepDoubleQuotes bool) string {
+	s = util.NormalizeSQLUnicodeSpaces(s)
 	var b strings.Builder
 	b.Grow(len(s))
 	n := len(s)
 	for i := 0; i < n; i++ {
-		c := s[i]
-		// Single-quoted string (including E'...' escape strings)
-		if c == '\'' {
-			isEscape := i > 0 && (s[i-1] == 'E' || s[i-1] == 'e') &&
-				(i == 1 || !(isIdentChar(s[i-2])))
+		kind, end, _ := util.SQLQuotedSpan(s, i)
+		switch kind {
+		case util.SQLQuoteSingle, util.SQLQuoteDollar:
 			b.WriteString("''")
-			i++
-			for i < n {
-				if isEscape && s[i] == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if s[i] == '\'' {
-					if i+1 < n && s[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					break
-				}
-				i++
-			}
-			continue
-		}
-		// Double-quoted identifier
-		if c == '"' {
+			i = end - 1
+		case util.SQLQuoteDouble:
 			if keepDoubleQuotes {
-				b.WriteByte('"')
-				i++
-				for i < n {
-					b.WriteByte(s[i])
-					if s[i] == '"' {
-						if i+1 < n && s[i+1] == '"' {
-							i++
-							b.WriteByte(s[i])
-							i++
-							continue
-						}
-						break
-					}
-					i++
-				}
+				b.WriteString(s[i:end])
 			} else {
 				b.WriteString(`""`)
-				i++
-				for i < n {
-					if s[i] == '"' {
-						if i+1 < n && s[i+1] == '"' {
-							i += 2
-							continue
-						}
-						break
-					}
-					i++
-				}
 			}
-			continue
+			i = end - 1
+		default:
+			b.WriteByte(s[i])
 		}
-		// Dollar-quoted string ($tag$...$tag$)
-		if c == '$' {
-			tagEnd := i + 1
-			for tagEnd < n && isIdentChar(s[tagEnd]) {
-				tagEnd++
-			}
-			if tagEnd < n && s[tagEnd] == '$' {
-				tag := s[i : tagEnd+1]
-				b.WriteString("''")
-				closeIdx := strings.Index(s[tagEnd+1:], tag)
-				if closeIdx == -1 {
-					break
-				}
-				i = tagEnd + 1 + closeIdx + len(tag) - 1
-				continue
-			}
-		}
-		b.WriteByte(c)
 	}
 	return b.String()
 }
 
-func isIdentChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-}
-
-func isTabQuery(sqlString string) bool {
+func isTabQuery(sqlString string, allowTypeTags bool) bool {
+	if isSideEffect(nil, sqlString) {
+		return false
+	}
+	if isTopLevelTabTagQuery(sqlString) {
+		return true
+	}
+	if !allowTypeTags {
+		return false
+	}
 	return isTabRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
-func isTabEndQuery(sqlString string) bool {
+func isTabEndQuery(sqlString string, allowTypeTags bool) bool {
+	if isSideEffect(nil, sqlString) {
+		return false
+	}
+	if isTopLevelTabEndTagQuery(sqlString) {
+		return true
+	}
+	if !allowTypeTags {
+		return false
+	}
 	return isTabEndRegex.MatchString(stripSQLQuotes(sqlString, false))
 }
 
-// extractTabVarNameFromSQL inspects a ::TAB SQL statement before execution to
+// extractTabVarNameFromSQL inspects a TAB SQL statement before execution to
 // determine its lowercased variable name (defaulting to DefaultTabVarName).
-// This is used while skipping an inactive outer tab so nested ::TAB queries
+// This is used while skipping an inactive outer tab so nested TAB queries
 // (which may reference skipped temp tables) are not executed.
-func extractTabVarNameFromSQL(sqlString string) string {
+func extractTabVarNameFromSQL(sqlString string, allowTypeTags bool) string {
+	if varName, ok := extractQuotedTabVarName(sqlString); ok {
+		return varName
+	}
+	if !allowTypeTags {
+		return DefaultTabVarName
+	}
 	stripped := stripSQLQuotes(sqlString, true)
 	m := tabAliasInSQLRegex.FindStringSubmatch(stripped)
 	if len(m) >= 3 {
@@ -152,7 +113,40 @@ func extractTabVarNameFromSQL(sqlString string) string {
 	return DefaultTabVarName
 }
 
-func isTab(columns []*sql.ColumnType) bool {
+// checkTabScannerParity fails closed when a query produces a `TAB` or `TAB_END`
+// result at runtime (via `#tag` or legacy `::TYPE`) that the pre-execution scanner
+// (isTabQuery / isTabEndQuery / extractTabVarNameFromSQL) would not recognize.
+// Skipping inside inactive (e.g. JWT-protected) tabs relies on the scanner, so a
+// tab that only becomes visible at runtime (such as `SELECT "#tab:x" FROM t`,
+// `SELECT * FROM view_with_tab`, or `PIVOT`) would make a later `#tab.end` close
+// the wrong tab group and expose protected content.
+func checkTabScannerParity(cols []parsedColumn, sqlString string, allowTypeTags bool) error {
+	hasTabTag := false
+	for _, c := range cols {
+		if c.Canonical == "TAB" || c.Canonical == "TAB_END" {
+			hasTabTag = true
+			break
+		}
+	}
+	if !hasTabTag {
+		return nil
+	}
+	if isTabEnd(cols) && !isTabEndQuery(sqlString, allowTypeTags) {
+		return errors.New(`#tab.end must be written as a top-level alias, e.g. SELECT '' AS "#tab.end"`)
+	}
+	if isTab(cols) {
+		if !isTabQuery(sqlString, allowTypeTags) {
+			return errors.New(`#tab queries must declare every column as an explicit top-level alias, e.g. SELECT 'A' AS "#tab:var"`)
+		}
+		varName, _, err := parseTabQuery(cols, nil)
+		if err == nil && !strings.EqualFold(varName, extractTabVarNameFromSQL(sqlString, allowTypeTags)) {
+			return errors.New(`#tab queries must declare every column as an explicit top-level alias, e.g. SELECT 'A' AS "#tab:var"`)
+		}
+	}
+	return nil
+}
+
+func isTab(columns []parsedColumn) bool {
 	if len(columns) == 0 {
 		return false
 	}
@@ -162,27 +156,27 @@ func isTab(columns []*sql.ColumnType) bool {
 	hasTooltip := false
 	hasClass := false
 	for _, c := range columns {
-		if isTag(c, "TAB") {
+		if isParsedTag(c, "TAB") {
 			if hasTab {
 				return false
 			}
 			hasTab = true
-		} else if isTag(c, "LABEL") {
+		} else if isParsedTag(c, "LABEL") {
 			if hasLabel {
 				return false
 			}
 			hasLabel = true
-		} else if isTag(c, "HINT") {
+		} else if isParsedTag(c, "HINT") {
 			if hasHint {
 				return false
 			}
 			hasHint = true
-		} else if isTag(c, "TOOLTIP") {
+		} else if isParsedTag(c, "TOOLTIP") {
 			if hasTooltip {
 				return false
 			}
 			hasTooltip = true
-		} else if isTag(c, "CLASS") {
+		} else if isParsedTag(c, "CLASS") {
 			if hasClass {
 				return false
 			}
@@ -194,19 +188,22 @@ func isTab(columns []*sql.ColumnType) bool {
 	return hasTab
 }
 
-func isTabEnd(columns []*sql.ColumnType) bool {
+func isTabEnd(columns []parsedColumn) bool {
 	if len(columns) != 1 {
 		return false
 	}
-	return isTag(columns[0], "TAB_END")
+	return isParsedTag(columns[0], "TAB_END")
 }
 
-func parseTabQuery(columns []*sql.ColumnType, rows Rows) (string, []TabOption, error) {
-	tabCol, tabIndex := findColumnByTag(columns, "TAB")
+func parseTabQuery(columns []parsedColumn, rows Rows) (string, []TabOption, error) {
+	tabCol, tabIndex := findParsedColumnByTag(columns, "TAB")
 	if tabCol == nil {
 		return "", nil, fmt.Errorf("missing TAB column")
 	}
-	varName := getNameIfSet(tabCol.Name())
+	varName := tabCol.DisplayName
+	if !tabCol.FromColName {
+		varName = getNameIfSet(varName)
+	}
 	if varName == "" {
 		varName = DefaultTabVarName
 	}
@@ -214,20 +211,20 @@ func parseTabQuery(columns []*sql.ColumnType, rows Rows) (string, []TabOption, e
 		return "", nil, fmt.Errorf("invalid variable name %q for TAB", varName)
 	}
 
-	_, labelIndex := findColumnByTag(columns, "LABEL")
-	_, hintIndex := findColumnByTag(columns, "HINT")
-	_, tooltipIndex := findColumnByTag(columns, "TOOLTIP")
-	_, classIndex := findColumnByTag(columns, "CLASS")
+	_, labelIndex := findParsedColumnByTag(columns, "LABEL")
+	_, hintIndex := findParsedColumnByTag(columns, "HINT")
+	_, tooltipIndex := findParsedColumnByTag(columns, "TOOLTIP")
+	_, classIndex := findParsedColumnByTag(columns, "CLASS")
 
 	options := make([]TabOption, 0, len(rows))
 	for _, row := range rows {
 		if tabIndex >= len(row) {
 			continue
 		}
-		val := getUnionOrString(row[tabIndex])
+		val := cellToString(row[tabIndex], columns[tabIndex].Raw.DatabaseTypeName())
 		label := val
 		if labelIndex >= 0 && labelIndex < len(row) {
-			if l := getUnionOrString(row[labelIndex]); l != "" {
+			if l := cellToString(row[labelIndex], columns[labelIndex].Raw.DatabaseTypeName()); l != "" {
 				label = l
 			}
 		}
@@ -236,17 +233,17 @@ func parseTabQuery(columns []*sql.ColumnType, rows Rows) (string, []TabOption, e
 			Label: label,
 		}
 		if hintIndex >= 0 && hintIndex < len(row) {
-			if h := getUnionOrString(row[hintIndex]); h != "" {
+			if h := cellToString(row[hintIndex], columns[hintIndex].Raw.DatabaseTypeName()); h != "" {
 				opt.Hint = &h
 			}
 		}
 		if tooltipIndex >= 0 && tooltipIndex < len(row) {
-			if tt := getUnionOrString(row[tooltipIndex]); tt != "" {
+			if tt := cellToString(row[tooltipIndex], columns[tooltipIndex].Raw.DatabaseTypeName()); tt != "" {
 				opt.Tooltip = &tt
 			}
 		}
 		if classIndex >= 0 && classIndex < len(row) {
-			if cls := formatClasses(getUnionOrString(row[classIndex])); cls != "" {
+			if cls := formatClasses(cellToString(row[classIndex], columns[classIndex].Raw.DatabaseTypeName())); cls != "" {
 				opt.Class = &cls
 			}
 		}
@@ -288,6 +285,11 @@ type tabGroupState struct {
 	firstTabEndIdx        int
 	skippedNestedDepth    int
 	skippedNestedVarLower string
+	// skippedPossibleTab is set when a query skipped inside this inactive group
+	// mentions `#tab` without being recognized as a tab query by the scanner, so
+	// it might have opened a nested tab group at runtime. A following `#tab.end`
+	// is then ambiguous and fails closed.
+	skippedPossibleTab bool
 }
 
 func newTabGroupState(varName string, queryParams url.Values, protectedVariables map[string]any, sqlDefaultVars map[string]any) *tabGroupState {
@@ -317,7 +319,7 @@ func newTabGroupState(varName string, queryParams url.Values, protectedVariables
 		tg.requestedVal = queryParams.Get(varName)
 		tg.hasRequestedVal = true
 	} else if rawDefault, ok := sqlDefaultVars[varNameLower]; ok {
-		tg.requestedVal = extractSQLDefaultString(rawDefault)
+		tg.requestedVal = extractSQLDefaultString(rawDefault, "")
 		tg.hasRequestedVal = true
 	}
 	return tg
@@ -325,7 +327,7 @@ func newTabGroupState(varName string, queryParams url.Values, protectedVariables
 
 // shouldSkipInTabStack decides whether sqlString should be skipped without
 // executing when inside an inactive tab. Returns (skip, err).
-func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, error) {
+func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowTypeTags bool) (bool, error) {
 	if len(tabStack) == 0 {
 		return false, nil
 	}
@@ -335,19 +337,23 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, er
 	}
 
 	if top.skippedNestedDepth > 0 {
-		if isTabEndQuery(sqlString) {
+		if isTabEndQuery(sqlString, allowTypeTags) {
+			if top.skippedPossibleTab {
+				return false, errAmbiguousSkippedTab
+			}
 			top.skippedNestedDepth--
 			if top.skippedNestedDepth == 0 {
 				top.skippedNestedVarLower = ""
 			}
 			return true, nil
 		}
-		if isTabQuery(sqlString) {
-			varLower := extractTabVarNameFromSQL(sqlString)
+		if isTabQuery(sqlString, allowTypeTags) {
+			varLower := extractTabVarNameFromSQL(sqlString, allowTypeTags)
 			if varLower == top.varNameLower {
 				// Outer sibling tab implicitly closes skipped nested tab group
 				top.skippedNestedDepth = 0
 				top.skippedNestedVarLower = ""
+				top.skippedPossibleTab = false
 				return false, nil
 			}
 			if varLower == top.skippedNestedVarLower {
@@ -356,16 +362,21 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, er
 			}
 			return false, fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
 		}
+		markPossibleTab(top, sqlString, allowTypeTags)
 		return true, nil
 	}
 
 	// top is inactive and we are directly at top's depth
-	if isTabEndQuery(sqlString) {
+	if isTabEndQuery(sqlString, allowTypeTags) {
+		if top.skippedPossibleTab {
+			return false, errAmbiguousSkippedTab
+		}
 		return false, nil
 	}
-	if isTabQuery(sqlString) {
-		varLower := extractTabVarNameFromSQL(sqlString)
+	if isTabQuery(sqlString, allowTypeTags) {
+		varLower := extractTabVarNameFromSQL(sqlString, allowTypeTags)
 		if varLower == top.varNameLower {
+			top.skippedPossibleTab = false
 			return false, nil
 		}
 		// Sibling of an enclosing outer tab implicitly closes top
@@ -380,7 +391,51 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string) (bool, er
 		top.skippedNestedVarLower = varLower
 		return true, nil
 	}
+	markPossibleTab(top, sqlString, allowTypeTags)
 	return true, nil
+}
+
+var errAmbiguousSkippedTab = errors.New(`#tab.end follows a query that may produce a #tab column but is not written as a top-level alias; nested #tab queries must declare every column as an explicit alias, e.g. SELECT 'A' AS "#tab:var"`)
+
+var (
+	possibleTabTagRegex       = regexp.MustCompile(`#tab(?:[:."'\s]|$)`)
+	possibleLegacyTabTagRegex = regexp.MustCompile(`(?i)(?:\bTAB\b|tab_varchar|tab_end_varchar)`)
+)
+
+// markPossibleTab flags top when a skipped (not executed) query could open a
+// nested tab group at runtime (e.g. `SELECT "#tab:x" FROM t`,
+// `SELECT * FROM (SELECT 'A' AS "#tab:x")`, legacy `::"TAB"`, `union_value(tab_varchar := ...)`,
+// or `PIVOT`), while avoiding false positives on `#table` CSS selectors, `#tabs`
+// URL fragments, or `#tables` columns.
+func markPossibleTab(top *tabGroupState, sqlString string, allowTypeTags bool) {
+	if isSideEffect(nil, sqlString) {
+		return
+	}
+	clean := util.NormalizeSQLUnicodeSpaces(util.StripSQLComments(sqlString))
+	if allowTypeTags && possibleLegacyTabTagRegex.MatchString(stripSQLQuotes(clean, true)) {
+		top.skippedPossibleTab = true
+		return
+	}
+	if projs := extractTopLevelSelectProjections(sqlString); len(projs) > 0 {
+		allExplicitNonTab := true
+		for _, p := range projs {
+			if p.multi || !p.has {
+				allExplicitNonTab = false
+				break
+			}
+			canon, _, _, _, isTag, err := parseColumnTagName(p.alias)
+			if err != nil || (isTag && canon == "TAB") {
+				allExplicitNonTab = false
+				break
+			}
+		}
+		if allExplicitNonTab {
+			return
+		}
+	}
+	if possibleTabTagRegex.MatchString(clean) || containsPivotKeyword(clean) {
+		top.skippedPossibleTab = true
+	}
 }
 
 // applyTabOptions updates a tabGroupState with options from a ::TAB query at queryIndex.

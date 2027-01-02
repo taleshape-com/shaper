@@ -35,7 +35,7 @@ const DashboardBoxplot = ({
   const indexAxisHeader = indexAxisIndex !== -1 ? headers[indexAxisIndex] : undefined;
   const colorIndex = headers.findIndex((c) => c.tag === "color");
   // TODO: With ECharts there should be a nicer way to show extra columns in the tooltip without aggregating them before.
-  const extraDataByIndexAxis: Record<string, Record<string, [any, Column["type"]]>> = {};
+  const extraDataByIndexAxis: Record<string, Record<string, [any, Column["type"]]>> = Object.create(null);
   const boxplotData: [number, number, number, number, number][] = [];
   const outliers: [number, number, Record<string, string> | null | undefined][] = [];
   const xData: string[] = [];
@@ -85,7 +85,9 @@ const DashboardBoxplot = ({
       if (extraData != null) {
         extraData[header.name] = [c, header.type];
       } else {
-        extraDataByIndexAxis[key] = { [header.name]: [c, header.type] };
+        const entry: Record<string, [any, Column["type"]]> = Object.create(null);
+        entry[header.name] = [c, header.type];
+        extraDataByIndexAxis[key] = entry;
       }
     });
   });

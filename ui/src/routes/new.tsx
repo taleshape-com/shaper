@@ -45,15 +45,17 @@ import {
 import "../lib/editorInit";
 import { getSystemConfig } from "../lib/system";
 import { DashboardWrapper } from "../components/DashboardWrapper";
+import { EditorLegacySyntaxBanner } from "../components/LegacySyntaxBanner";
+import { containsLegacyTypeTagSyntax } from "../lib/legacySyntax";
 
-const defaultDashboardQuery = `SELECT 'Dashboard Title'::SECTION;
+const defaultDashboardQuery = `SELECT 'Dashboard Title' AS "#section";
 
-SELECT 'Label'::LABEL;
+SELECT 'Label' AS "#label";
 SELECT 'Hello World';
 
 SELECT
-  col0::XAXIS,
-  col1::BARCHART,
+  col0 AS "#xaxis",
+  col1 AS "#barchart",
 FROM (
   VALUES
   (1, 10),
@@ -61,20 +63,20 @@ FROM (
   (3, 30),
 );`;
 
-const defaultTaskQuery = `-- To schedule task, start with a SCHEDULE statement that defines when the task runs.
+const defaultTaskQuery = `-- To schedule a task, start with a #schedule statement that defines when the task runs.
 -- Examples:
 
 -- Every hour:
--- SELECT (INTERVAL '1h')::SCHEDULE;
+-- SELECT INTERVAL '1h' AS "#schedule";
 
 -- Every day at 1am:
--- SELECT (date_trunc('day', now()) + INTERVAL '25h')::SCHEDULE;
+-- SELECT date_trunc('day', now()) + INTERVAL '25h' AS "#schedule";
 
 -- Every Monday at 1am:
--- SELECT (date_trunc('week', now()) + INTERVAL '7days 1hour')::SCHEDULE;
+-- SELECT date_trunc('week', now()) + INTERVAL '7days 1hour' AS "#schedule";
 
 -- Run once on startup:
--- SELECT 'init'::SCHEDULE;
+-- SELECT 'init' AS "#schedule";
 `;
 
 // LocalStorage key for storing the app type preference
@@ -165,6 +167,8 @@ function NewDashboard () {
   const [loadStartTime, setLoadStartTime] = useState<number | null>(null);
   const [loadEndTime, setLoadEndTime] = useState<number | null>(null);
   const [unsetVariables, setUnsetVariables] = useState<string[]>([]);
+  const [previewLegacyQuery, setPreviewLegacyQuery] = useState<string | null>(null);
+  const [lastRunTaskQuery, setLastRunTaskQuery] = useState<string | null>(null);
   const { toast } = useToast();
 
   const previewDashboard = useCallback(async () => {
@@ -172,6 +176,7 @@ function NewDashboard () {
       return;
     }
     setPreviewError(null);
+    setPreviewLegacyQuery(null);
     setIsPreviewLoading(true);
     setLoadStartTime(Date.now());
     setLoadEndTime(null);
@@ -196,6 +201,7 @@ function NewDashboard () {
 
   const runTask = useCallback(async () => {
     setPreviewError(null);
+    setLastRunTaskQuery(null);
     setIsPreviewLoading(true);
     try {
       const data = await queryApi("run/task", {
@@ -204,6 +210,7 @@ function NewDashboard () {
           content: editorQuery,
         },
       });
+      setLastRunTaskQuery(editorQuery);
       setTaskData(data);
     } catch (err) {
       if (isRedirect(err)) {
@@ -255,13 +262,10 @@ function NewDashboard () {
       setTaskData(undefined);
       setPreviewError(null);
       setUnsetVariables([]);
-
-      // Auto-run dashboard when switching to it
-      if (type === "dashboard") {
-        setTimeout(() => previewDashboard(), 0);
-      }
+      setPreviewLegacyQuery(null);
+      setLastRunTaskQuery(null);
     },
-    [previewDashboard],
+    [],
   );
 
   const handleQueryChange = (value: string | undefined) => {
@@ -365,6 +369,8 @@ function NewDashboard () {
     setTaskData(undefined);
     setPreviewError(null);
     setUnsetVariables([]);
+    setPreviewLegacyQuery(null);
+    setLastRunTaskQuery(null);
   }, [appType, setEditorQuery, setRunningQuery, setShowDiscardDialog, setPreviewId, setTaskData, setPreviewError, setUnsetVariables]);
 
   // Helper to check if content has been modified
@@ -377,6 +383,7 @@ function NewDashboard () {
   const handleError = useCallback((err: Error) => {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
+    setPreviewLegacyQuery(null);
     if (isRedirect(err)) {
       navigate(err.options);
     }
@@ -386,7 +393,32 @@ function NewDashboard () {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
     setUnsetVariables(data.unsetVariables || []);
-  }, [setIsPreviewLoading, setLoadEndTime]);
+    setPreviewLegacyQuery(data.usesLegacySyntax ? runningQuery : null);
+  }, [runningQuery, setIsPreviewLoading, setLoadEndTime]);
+
+  const showLegacySyntaxWarning = useMemo(() => {
+    if (!systemConfig.typeTagSyntaxEnabled) {
+      return false;
+    }
+    if (containsLegacyTypeTagSyntax(editorQuery)) {
+      return true;
+    }
+    if (appType === "dashboard") {
+      return previewLegacyQuery !== null && editorQuery === previewLegacyQuery;
+    }
+    return (
+      lastRunTaskQuery !== null &&
+      editorQuery === lastRunTaskQuery &&
+      Boolean(taskData?.usesLegacySyntax)
+    );
+  }, [
+    systemConfig.typeTagSyntaxEnabled,
+    editorQuery,
+    appType,
+    previewLegacyQuery,
+    lastRunTaskQuery,
+    taskData?.usesLegacySyntax,
+  ]);
 
   const loadDuration = useMemo(() => {
     if (!loadStartTime || !loadEndTime) {
@@ -560,6 +592,10 @@ function NewDashboard () {
               </Button>
             </Tooltip>
           </div>
+
+          {showLegacySyntaxWarning && (
+            <EditorLegacySyntaxBanner type={appType} />
+          )}
 
           <div className="grow min-h-0">
             <SqlEditor

@@ -509,8 +509,8 @@ const LineChart = (props: LineChartProps) => {
           };
 
           const globalFields = new Set<string>();
-          const fieldValuesAcrossCategories: Record<string, string[]> = {};
-          const fieldRawData: Record<string, [any, Column["type"]]> = {};
+          const fieldValuesAcrossCategories: Record<string, string[]> = Object.create(null);
+          const fieldRawData: Record<string, [any, Column["type"]]> = Object.create(null);
 
           if (extraData) {
             const firstVal = Object.values(extraData)[0];

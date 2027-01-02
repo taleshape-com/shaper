@@ -1081,4 +1081,271 @@ func TestDownloadSkipsNonVariableQueriesAndDownloadDef(t *testing.T) {
 			t.Errorf("got %q, want %q", got, "v,tab\nfb_val,Tab 1")
 		}
 	})
+
+	t.Run("Column-name #tag syntax: skips non-variable charts and preserves controls/downloads/views (with NoTypeTagSyntax)", func(t *testing.T) {
+		t.Run("skips unrelated #barchart and #download.pdf while collecting #dropdown/#datepicker/#input/#tab", func(t *testing.T) {
+			app, _, insertDash := newTestApp(t)
+			app.NoTypeTagSyntax = true
+			insertDash("tag-skip-basic", `
+				SELECT 'Tab A' AS "#tab:view";
+				SELECT 'Electronics' AS "#dropdown:cat";
+				SELECT '2025-05-01'::DATE AS "#datepicker:d";
+				SELECT 'search_init' AS "#input:q";
+				SELECT x AS "#xaxis", y AS "#barchart" FROM nonexistent_chart_table;
+				SELECT 'pdf-report' AS "#download.pdf:PDF";
+				SELECT 'export' AS "#download.csv:CSV";
+				SELECT getvariable('view') AS view, getvariable('cat') AS cat, getvariable('d')::VARCHAR AS d, getvariable('q') AS q;
+				SELECT 'Tab B' AS "#tab:view";
+				SELECT * FROM nonexistent_tab_b_table;
+			`)
+
+			// Explicit query_id skips #barchart, #download.pdf, and #download.csv def
+			params := url.Values{"q": []string{"search_val"}}
+			buf := &bytes.Buffer{}
+			if err := StreamQueryCSV(app, ctx, "tag-skip-basic", params, 7, nil, buf); err != nil {
+				t.Fatalf("StreamQueryCSV explicit query_id failed: %v", err)
+			}
+			want := "view,cat,d,q\nTab A,Electronics,2025-05-01,search_val"
+			if got := strings.TrimSpace(buf.String()); got != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+
+			// query_id=-1 discovers #download.csv target while skipping #barchart
+			bufAuto := &bytes.Buffer{}
+			if err := StreamQueryCSV(app, ctx, "tag-skip-basic", params, -1, nil, bufAuto); err != nil {
+				t.Fatalf("StreamQueryCSV query_id=-1 failed: %v", err)
+			}
+			if got := strings.TrimSpace(bufAuto.String()); got != want {
+				t.Errorf("query_id=-1 got %q, want %q", got, want)
+			}
+		})
+
+		t.Run("hidden #section and views with #section/#dropdown column names are not skipped", func(t *testing.T) {
+			app, db, insertDash := newTestApp(t)
+			app.NoTypeTagSyntax = true
+
+			// Direct hidden #section
+			insertDash("tag-hidden-sec", `
+				SELECT 'Hidden' AS "#section" WHERE FALSE;
+				SELECT 'SECRET' AS d;
+			`)
+			buf := &bytes.Buffer{}
+			if err := StreamQueryCSV(app, ctx, "tag-hidden-sec", url.Values{}, 1, nil, buf); err == nil || !strings.Contains(err.Error(), "is not active") {
+				t.Fatalf("expected 'is not active' error for hidden #section, got err=%v output=%q", err, buf.String())
+			}
+
+			// #download.csv clears hidden #section
+			insertDash("tag-hidden-sec-cleared-by-dl", `
+				SELECT 'Hidden' AS "#section" WHERE FALSE;
+				SELECT 'export' AS "#download.csv:CSV";
+				SELECT 'visible' AS v;
+			`)
+			bufClear := &bytes.Buffer{}
+			if err := StreamQueryCSV(app, ctx, "tag-hidden-sec-cleared-by-dl", url.Values{}, 2, nil, bufClear); err != nil {
+				t.Fatalf("expected #download.csv to clear hidden #section, got: %v", err)
+			}
+			if got := strings.TrimSpace(bufClear.String()); got != "v\nvisible" {
+				t.Errorf("got %q, want %q", got, "v\nvisible")
+			}
+
+			// Persistent view returning #section column name is caught by hasCatalogControlObjects
+			if _, err := db.Exec(`CREATE VIEW v_tag_hidden_sec AS SELECT 'Hidden' AS "#section" WHERE FALSE;`); err != nil {
+				t.Fatalf("create view failed: %v", err)
+			}
+			insertDash("tag-view-hidden-sec", "SELECT * FROM v_tag_hidden_sec;\nSELECT 'SECRET' AS d;")
+			bufViewSec := &bytes.Buffer{}
+			if err := StreamQueryCSV(app, ctx, "tag-view-hidden-sec", url.Values{}, 1, nil, bufViewSec); err == nil || !strings.Contains(err.Error(), "is not active") {
+				t.Fatalf("expected 'is not active' error for view hidden #section, got err=%v output=%q", err, bufViewSec.String())
+			}
+
+			// Temp view returning #dropdown:v column name is not skipped
+			insertDash("tag-temp-view-dd", `
+				CREATE TEMP VIEW v_tag_dd AS SELECT 'from_tag_view' AS "#dropdown:tv";
+				SELECT * FROM v_tag_dd;
+				SELECT getvariable('tv') AS res;
+			`)
+			bufViewDD := &bytes.Buffer{}
+			if err := StreamQueryCSV(app, ctx, "tag-temp-view-dd", url.Values{}, 2, nil, bufViewDD); err != nil {
+				t.Fatalf("temp view #dropdown failed: %v", err)
+			}
+			if got := strings.TrimSpace(bufViewDD.String()); got != "res\nfrom_tag_view" {
+				t.Errorf("got %q, want %q", got, "res\nfrom_tag_view")
+			}
+		})
+
+		t.Run("CTE column aliases, VALUES aliases, and STAR RENAME with #tag are not skipped", func(t *testing.T) {
+			app, _, insertDash := newTestApp(t)
+			app.NoTypeTagSyntax = true
+
+			insertDash("tag-cte-rename-dd", `
+				WITH cte("#dropdown:cvar") AS (SELECT 'from_cte') SELECT * FROM cte;
+				SELECT * RENAME (x AS "#dropdown:rvar") FROM (SELECT 'from_rename' AS x);
+				SELECT * FROM (VALUES ('from_values')) AS t("#dropdown:vvar");
+				SELECT getvariable('cvar') AS c, getvariable('rvar') AS r, getvariable('vvar') AS v;
+			`)
+			buf := &bytes.Buffer{}
+			if err := StreamQueryCSV(app, ctx, "tag-cte-rename-dd", url.Values{}, 3, nil, buf); err != nil {
+				t.Fatalf("StreamQueryCSV failed: %v", err)
+			}
+			if got := strings.TrimSpace(buf.String()); got != "c,r,v\nfrom_cte,from_rename,from_values" {
+				t.Errorf("got %q, want %q", got, "c,r,v\nfrom_cte,from_rename,from_values")
+			}
+		})
+
+		t.Run("duplicate unnamed #tag aliases are preserved by bounded query wrapper", func(t *testing.T) {
+			app, _, _ := newTestApp(t)
+			app.NoTypeTagSyntax = true
+
+			res, err := QueryDashboard(app, ctx, DashboardQuery{
+				ID:      "dup-percent-bounded",
+				Content: `SELECT 0.15 AS "#percent", 0.25 AS "#percent";`,
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("QueryDashboard failed: %v", err)
+			}
+			if len(res.Sections) != 1 || len(res.Sections[0].Queries) != 1 {
+				t.Fatalf("expected 1 section and 1 query, got %+v", res.Sections)
+			}
+			q := res.Sections[0].Queries[0]
+			if len(q.Columns) != 2 || q.Columns[0].Type != "percent" || q.Columns[1].Type != "percent" || q.Columns[0].Name != "" || q.Columns[1].Name != "" {
+				t.Fatalf("expected both #percent columns to preserve tag without _1 renaming, got %+v", q.Columns)
+			}
+
+			// Unaliased COLUMN_REF colliding with explicit #tag alias preserves both
+			resColRef, err := QueryDashboard(app, ctx, DashboardQuery{
+				ID:      "dup-colref-bounded",
+				Content: `SELECT "#percent", 0.5 AS "#percent" FROM (SELECT 0.1 AS "#percent");`,
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("QueryDashboard colref dup failed: %v", err)
+			}
+			qColRef := resColRef.Sections[0].Queries[0]
+			if len(qColRef.Columns) != 2 || qColRef.Columns[0].Type != "percent" || qColRef.Columns[1].Type != "percent" {
+				t.Fatalf("expected both colref and aliased #percent columns to have percent type, got %+v", qColRef.Columns)
+			}
+
+			// UNNEST(struct) and nested COLUMNS(*) do not drop columns or mis-align aliases
+			resUnnest, err := QueryDashboard(app, ctx, DashboardQuery{
+				ID:      "dup-unnest-bounded",
+				Content: `SELECT UNNEST({'a': 1, 'b': 2}), 0.1 AS "#percent:P1", 0.2 AS "#percent:P1";`,
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("QueryDashboard unnest failed: %v", err)
+			}
+			if gotCols := len(resUnnest.Sections[0].Queries[0].Columns); gotCols != 4 {
+				t.Fatalf("expected 4 columns from UNNEST(struct) + 2 cols, got %d", gotCols)
+			}
+
+			resCols, err := QueryDashboard(app, ctx, DashboardQuery{
+				ID:      "dup-columns-expr-bounded",
+				Content: `SELECT SUM(COLUMNS(*)), 0.1 AS "#percent:P1", 0.2 AS "#percent:P1" FROM (SELECT 1 AS a, 2 AS b);`,
+			}, nil, nil)
+			if err != nil {
+				t.Fatalf("QueryDashboard nested COLUMNS(*) failed: %v", err)
+			}
+			if gotCols := len(resCols.Sections[0].Queries[0].Columns); gotCols != 4 {
+				t.Fatalf("expected 4 columns from SUM(COLUMNS(*)) + 2 cols, got %d", gotCols)
+			}
+		})
+
+		t.Run("security: PIVOT/UNPIVOT, UNNEST(STRUCT), from_json, and COLUMNS regex aliases cannot bypass hidden #section", func(t *testing.T) {
+			app, _, insertDash := newTestApp(t)
+			app.NoTypeTagSyntax = true
+
+			bypassCases := []struct {
+				id      string
+				content string
+				queryID int
+			}{
+				{
+					id:      "tag-bypass-inline-pivot",
+					content: "SELECT * FROM (SELECT '#section' AS k, 'Hidden' AS v) PIVOT (FIRST(v) FOR k IN ('#section')) WHERE FALSE;\nSELECT 'SECRET' AS d;",
+					queryID: 1,
+				},
+				{
+					id:      "tag-bypass-unpivot",
+					content: "UNPIVOT (SELECT 'Hidden' AS a WHERE FALSE) ON a INTO NAME \"#section\" VALUE \"#subtitle\";\nSELECT 'SECRET' AS d;",
+					queryID: 1,
+				},
+				{
+					id:      "tag-bypass-unnest-cast-struct",
+					content: "SELECT UNNEST(CAST(ROW('Hidden') AS STRUCT(\"#section\" VARCHAR))) WHERE FALSE;\nSELECT 'SECRET' AS d;",
+					queryID: 1,
+				},
+				{
+					id:      "tag-bypass-unnest-from-json",
+					content: `SELECT UNNEST(from_json('{"#section":"Hidden"}', '{"#section":"VARCHAR"}')) WHERE FALSE;` + "\nSELECT 'SECRET' AS d;",
+					queryID: 1,
+				},
+				{
+					id:      "tag-bypass-unnest-var-struct",
+					content: "SET VARIABLE s = {'#section': 'Hidden'};\nSELECT UNNEST(getvariable('s')) WHERE FALSE;\nSELECT 'SECRET' AS d;",
+					queryID: 2,
+				},
+				{
+					id:      "tag-bypass-columns-regex-alias",
+					content: "SELECT COLUMNS('(.*)') AS '#\\1' FROM (SELECT 'Hidden' AS section) WHERE FALSE;\nSELECT 'SECRET' AS d;",
+					queryID: 1,
+				},
+			}
+			for _, tc := range bypassCases {
+				t.Run(tc.id, func(t *testing.T) {
+					insertDash(tc.id, tc.content)
+					buf := &bytes.Buffer{}
+					err := StreamQueryCSV(app, ctx, tc.id, url.Values{}, tc.queryID, nil, buf)
+					if err == nil || !strings.Contains(err.Error(), "is not active") {
+						t.Fatalf("%s: expected 'is not active' error, got err=%v output=%q", tc.id, err, buf.String())
+					}
+					if strings.Contains(buf.String(), "SECRET") {
+						t.Fatalf("%s: leaked SECRET", tc.id)
+					}
+				})
+			}
+		})
+
+		t.Run("security: ValidateDashboard redacted mode blocks UNION type exfiltration and from_json oracle", func(t *testing.T) {
+			app, db, _ := newTestApp(t)
+			const secret = "top_secret_union_leak_42"
+			if _, err := db.Exec(`CREATE TABLE sec_union (secret VARCHAR); INSERT INTO sec_union VALUES (?);`, secret); err != nil {
+				t.Fatalf("seed secrets failed: %v", err)
+			}
+
+			// Phase 1 + StaticOnly: dynamic UNION cast conversion error must not leak secret
+			phase1SQL := `
+				SET VARIABLE s = (SELECT secret FROM sec_union LIMIT 1);
+				SELECT CAST(from_json('{}', to_json('UNION("' || replace(getvariable('s'), '"', '""') || '" INT)')) AS UNION(a VARCHAR));
+			`
+			for _, opts := range []ValidateOptions{{RedactDataErrors: true}, {RedactDataErrors: true, StaticOnly: true}} {
+				err := ValidateDashboard(app, ctx, phase1SQL, opts)
+				if err == nil {
+					t.Fatalf("expected validation error for opts=%+v", opts)
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("leaked secret in Phase 1 validation error (opts=%+v): %v", opts, err)
+				}
+			}
+
+			// Post-query unsupported type error must not leak secret
+			postQuerySQL := `
+				SET VARIABLE s = (SELECT secret FROM sec_union LIMIT 1);
+				SELECT from_json('{}', to_json('UNION("' || replace(getvariable('s'), '"', '""') || '" INT)')) AS x;
+			`
+			if err := ValidateDashboard(app, ctx, postQuerySQL, ValidateOptions{RedactDataErrors: true}); err == nil {
+				t.Fatalf("expected post-query unsupported type error")
+			} else if strings.Contains(err.Error(), secret) {
+				t.Fatalf("leaked secret in post-query unsupported type error: %v", err)
+			}
+
+			// No-space typed literal TAB'Admin' and Unicode-space PDF ID bypass hardening
+			if !isTabQuery(`SELECT TAB'Admin' AS view;`, true) {
+				t.Errorf("expected isTabQuery to match no-space typed literal TAB'Admin'")
+			}
+			if isTabQuery(`SELECT CAST(1 AS INT), (SELECT 1 FROM t AS tab);`, true) {
+				t.Errorf("expected isTabQuery NOT to false-positive across closing ')' of CAST")
+			}
+			if _, err := extractStaticDownloadPDFID("SELECT 'safe' AS \"#id\", 'PDF' AS \"#download.pdf\" FROM (SELECT 1) t WHERE FALSE\u00A0UNION\u00A0ALL SELECT getvariable('x'), 'PDF'", 0, 2); err == nil {
+				t.Errorf("expected extractStaticDownloadPDFID to reject Unicode-space UNION ALL")
+			}
+		})
+	})
 }
