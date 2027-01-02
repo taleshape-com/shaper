@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 module shaper
 
-go 1.27.0
+go 1.27.5
 
 require (
 	github.com/chromedp/cdproto v0.162.7
