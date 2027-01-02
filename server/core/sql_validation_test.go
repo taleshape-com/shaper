@@ -3,6 +3,7 @@
 package core
 
 import (
+	"shaper/server/util"
 	"strings"
 	"testing"
 
@@ -472,4 +473,80 @@ func TestSplitWithStatement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSQLValidatorUnicodeWhitespaceBypasses(t *testing.T) {
+	// All 18 code points rewritten to ASCII space by DuckDB's Parser::StripUnicodeSpaces.
+	duckDBUnicodeSpaces := []rune{
+		0x00A0,
+		0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x200B,
+		0x202F, 0x205F, 0x2060, 0x3000, 0xFEFF,
+	}
+
+	app := &App{
+		BlockedDuckDBFunctions: []string{"custom_blocked_fn"},
+	}
+
+	for _, r := range duckDBUnicodeSpaces {
+		us := string(r)
+
+		// Issue 2: Unicode space between denied function name and '(' (unquoted and quoted)
+		for _, sql := range []string{
+			"SELECT * FROM query" + us + "('SELECT 42 AS x')",
+			`SELECT * FROM "query"` + us + `('SELECT 42 AS x')`,
+			"SELECT error" + us + "('boom')",
+			"SELECT * FROM postgres_query" + us + "('pgdb', 'SELECT 1')",
+			"SELECT * FROM enable_logging" + us + "(storage := 'file', storage_path := '/proc/nope/q.log')",
+			"SELECT custom_blocked_fn" + us + "(1)",
+		} {
+			err := ValidateDashboardStatement(app, sql)
+			assert.Error(t, err, "expected disallowed function error for U+%04X in %q", r, sql)
+		}
+
+		// Issue 4: Unicode space before E'...' escape string or $tag$ dollar-quoted string
+		for _, sql := range []string{
+			"SELECT " + us + `E'a\' ' , error('QA_MARKER') -- '`,
+			"SELECT " + us + `$q$ x $q$ , m FROM query('SELECT 42 AS m') -- $q$`,
+			"WITH c AS (SELECT " + us + `E'a\' ) SELECT 1 ' ) INSERT INTO qa_x SELECT 42 RETURNING a -- '`,
+			"WITH c AS (SELECT " + us + `E'a\' ) SELECT 1 ' ) UPDATE qa_x SET a = 1 -- '`,
+			"WITH c AS (SELECT " + us + `E'a\' ) SELECT 1 ' ) DELETE FROM qa_x -- '`,
+		} {
+			err := ValidateDashboardStatement(app, sql)
+			assert.Error(t, err, "expected rejection for string-span desync U+%04X in %q", r, sql)
+		}
+
+		// Task validator must also reject Unicode whitespace bypasses
+		assert.Error(t, ValidateTaskStatement(app, "PRAGMA"+us+"version"), "PRAGMA with U+%04X", r)
+		assert.Error(t, ValidateTaskStatement(app, us+"PRAGMA version"), "leading U+%04X PRAGMA", r)
+		assert.Error(t, ValidateTaskStatement(app, "SET"+us+"threads = 1"), "SET with U+%04X", r)
+	}
+
+	// Legitimate string literals containing Unicode spaces must remain allowed
+	assert.NoError(t, ValidateDashboardStatement(app, "SELECT 'hello\u00a0world' AS greeting"))
+
+	// Reverse lexer desync: Unicode whitespace NOT stripped by DuckDB (e.g. U+0085, U+1680, U+2028, U+2029)
+	// must NOT be normalized to ASCII space, and AST validation must reject any hidden DML or denied call.
+	for _, r := range []rune{0x0085, 0x1680, 0x2028, 0x2029} {
+		us := string(r)
+		assert.False(t, util.IsDuckDBUnicodeSpace(r), "U+%04X is not stripped by DuckDB", r)
+		for _, sql := range []string{
+			"SELECT " + us + `E'a\' ' , error('QA_MARKER') -- '`,
+			"SELECT " + us + `$q$ x $q$ , m FROM query('SELECT 42 AS m') -- $q$`,
+		} {
+			assert.Error(t, ValidateDashboardStatement(app, sql), "reverse desync U+%04X in %q", r, sql)
+		}
+	}
+
+	// PIVOT keyword inside string literal / CTE must not bypass AST check for DML
+	assert.Error(t, ValidateDashboardStatement(app, "WITH c AS (SELECT 'PIVOT' AS x) INSERT INTO t VALUES (1)"))
+	assert.NoError(t, ValidateDashboardStatement(app, "PIVOT (SELECT 'a' AS k, 1 AS v) ON k USING SUM(v)"))
+	assert.NoError(t, ValidateDashboardStatement(app, "WITH c AS (SELECT 'a' AS k, 1 AS v) PIVOT c ON k USING SUM(v)"))
+
+	// Task validator: multi-space FORCE INSTALL and EXPLAIN [ANALYZE] wrapping disallowed statements
+	restrictedExtApp := &App{AllowedDuckDBExtensions: []string{"postgres"}}
+	assert.Error(t, ValidateTaskStatement(restrictedExtApp, "FORCE  INSTALL httpfs"))
+	assert.Error(t, ValidateTaskStatement(restrictedExtApp, "FORCE\tINSTALL httpfs"))
+	assert.Error(t, ValidateTaskStatement(restrictedExtApp, "EXPLAIN ANALYZE FORCE  INSTALL httpfs"))
+	assert.Error(t, ValidateTaskStatement(app, "EXPLAIN PRAGMA version"))
+	assert.Error(t, ValidateTaskStatement(app, "EXPLAIN ANALYZE SET threads = 1"))
 }

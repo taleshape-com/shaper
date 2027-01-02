@@ -29,6 +29,10 @@ type sqlExecHooks struct {
 	onBeforeQuery func(queryIndex int, sqlString string) (stop bool, err error)
 	// onDownloadDataQuery is invoked when a query is skipped by nextIsDownload.
 	onDownloadDataQuery func(queryIndex int, sqlString string)
+	// shouldSkipQuery is invoked after allow-list, tab-skip, hidden-section,
+	// onBeforeQuery, and nextIsDownload checks. Returning true skips executing
+	// sqls[queryIndex] without halting execution.
+	shouldSkipQuery func(queryIndex int, sqlString string, hideNextContentSection bool) bool
 	// onActiveSQL is invoked for each non-skipped statement before execution.
 	onActiveSQL func(sqlString string)
 	// onTabActivated is invoked when a tab value becomes active.
@@ -263,19 +267,24 @@ func (r *sqlExecRunner) runRange(startIdx int, endIdx int, baseDepth int) error 
 			continue
 		}
 
+		if r.hooks.shouldSkipQuery != nil && r.hooks.shouldSkipQuery(queryIndex, sqlString, r.hideNextContentSection) {
+			continue
+		}
+
 		if r.hooks.onActiveSQL != nil {
 			r.hooks.onActiveSQL(sqlString)
 		}
 
-		// Track SET VARIABLE / RESET VARIABLE statements
-		setMatches := setVariableRegex.FindAllStringSubmatch(sqlString, -1)
+		// Track SET VARIABLE / RESET VARIABLE statements (normalize DuckDB Unicode spaces)
+		normSQL := util.NormalizeSQLUnicodeSpaces(sqlString)
+		setMatches := setVariableRegex.FindAllStringSubmatch(normSQL, -1)
 		for _, m := range setMatches {
 			if len(m) > 1 {
 				varName := strings.ToLower(m[1])
 				r.definedVars[varName] = true
 			}
 		}
-		resetMatches := resetVariableRegex.FindAllStringSubmatch(sqlString, -1)
+		resetMatches := resetVariableRegex.FindAllStringSubmatch(normSQL, -1)
 		for _, m := range resetMatches {
 			if len(m) > 1 {
 				varName := strings.ToLower(m[1])

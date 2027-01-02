@@ -11,7 +11,78 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jmoiron/sqlx"
 )
+
+const (
+	maxFolderDepth      = 64
+	stateHandlerTimeout = 30 * time.Second
+)
+
+// getFolderDepth returns the nesting depth of folderID (0 for root nil, 1 for direct child of root).
+func getFolderDepth(q sqlx.QueryerContext, ctx context.Context, folderID *string) (int, error) {
+	if folderID == nil {
+		return 0, nil
+	}
+	var depth int
+	err := sqlx.GetContext(ctx, q, &depth, `
+		WITH RECURSIVE anc(id, parent_folder_id) AS (
+			SELECT id, parent_folder_id FROM folders WHERE id = $1
+			UNION
+			SELECT f.id, f.parent_folder_id FROM folders f
+			JOIN anc a ON f.id = a.parent_folder_id
+			WHERE a.parent_folder_id IS NOT NULL
+		)
+		SELECT COUNT(*) FROM anc
+	`, *folderID)
+	return depth, err
+}
+
+// getFolderSubtreeHeight returns the maximum descendant depth below folderID (0 for a leaf folder).
+func getFolderSubtreeHeight(q sqlx.QueryerContext, ctx context.Context, folderID string) (int, error) {
+	var height int
+	err := sqlx.GetContext(ctx, q, &height, `
+		WITH RECURSIVE sub(id, depth) AS (
+			SELECT id, 0 FROM folders WHERE id = $1
+			UNION
+			SELECT f.id, s.depth + 1 FROM folders f
+			JOIN sub s ON f.parent_folder_id = s.id
+			WHERE s.depth < $2
+		)
+		SELECT COALESCE(MAX(depth), 0) FROM sub
+	`, folderID, maxFolderDepth)
+	return height, err
+}
+
+// isFolderInSubtree reports whether destFolderID equals folderID or has folderID as an ancestor.
+// Uses UNION (deduplicating) so it always terminates even if a cycle exists in the database.
+func isFolderInSubtree(q sqlx.QueryerContext, ctx context.Context, folderID, destFolderID string) (bool, error) {
+	if folderID == destFolderID {
+		return true, nil
+	}
+	var isCircular bool
+	err := sqlx.GetContext(ctx, q, &isCircular, `
+		WITH RECURSIVE folder_ancestors(id) AS (
+			SELECT id FROM folders WHERE id = $1
+			UNION
+			SELECT f.parent_folder_id FROM folders f
+			JOIN folder_ancestors fa ON f.id = fa.id
+			WHERE f.parent_folder_id IS NOT NULL
+		)
+		SELECT EXISTS(SELECT 1 FROM folder_ancestors WHERE id = $2)
+	`, destFolderID, folderID)
+	return isCircular, err
+}
+
+func sameFolderPtr(a, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
 
 type CreateFolderRequest struct {
 	Name string `json:"name"`
@@ -84,11 +155,20 @@ func ResolveFolderIDToPath(app *App, ctx context.Context, folderID *string) (str
 		return "/", nil
 	}
 
-	// Build path by walking up the folder hierarchy
+	// Build path by walking up the folder hierarchy with cycle and depth protection
 	var pathComponents []string
+	visited := make(map[string]struct{})
 	currentFolderID := folderID
 
 	for currentFolderID != nil {
+		if _, seen := visited[*currentFolderID]; seen {
+			return "", fmt.Errorf("circular folder reference detected at folder %s", *currentFolderID)
+		}
+		if len(visited) >= maxFolderDepth {
+			return "", fmt.Errorf("folder nesting depth exceeded maximum (%d)", maxFolderDepth)
+		}
+		visited[*currentFolderID] = struct{}{}
+
 		var folderInfo struct {
 			Name           string  `db:"name"`
 			ParentFolderID *string `db:"parent_folder_id"`
@@ -119,7 +199,14 @@ func CreateFolder(app *App, ctx context.Context, req CreateFolderRequest) (Folde
 		return FolderListItem{}, fmt.Errorf("no actor in context")
 	}
 
-	// Validate folder name doesn't contain slashes
+	// Validate folder name
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		return FolderListItem{}, fmt.Errorf("folder name cannot be empty")
+	}
+	if len(req.Name) > MaxObjectNameLength {
+		return FolderListItem{}, fmt.Errorf("folder name exceeds maximum length (%d characters)", MaxObjectNameLength)
+	}
 	if strings.Contains(req.Name, "/") {
 		return FolderListItem{}, fmt.Errorf("folder name cannot contain slashes")
 	}
@@ -128,6 +215,15 @@ func CreateFolder(app *App, ctx context.Context, req CreateFolderRequest) (Folde
 	parentFolderID, err := ResolveFolderPath(app, ctx, req.Path)
 	if err != nil {
 		return FolderListItem{}, fmt.Errorf("error resolving parent path: %w", err)
+	}
+
+	// Enforce maximum folder nesting depth
+	parentDepth, err := getFolderDepth(app.Sqlite, ctx, parentFolderID)
+	if err != nil {
+		return FolderListItem{}, fmt.Errorf("error checking folder depth: %w", err)
+	}
+	if parentDepth >= maxFolderDepth {
+		return FolderListItem{}, fmt.Errorf("folder nesting depth exceeds maximum (%d)", maxFolderDepth)
 	}
 
 	// Check if a folder with the same parent folder and name already exists
@@ -162,6 +258,27 @@ func CreateFolder(app *App, ctx context.Context, req CreateFolderRequest) (Folde
 	err = app.SubmitState(ctx, "create_folder", payload)
 	if err != nil {
 		return FolderListItem{}, fmt.Errorf("error creating folder: %w", err)
+	}
+
+	// Verify this folder was actually created and not rejected by the uniqueness constraint
+	// due to a concurrent creation race.
+	var created bool
+	err = app.Sqlite.GetContext(ctx, &created, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, id)
+	if err != nil {
+		return FolderListItem{}, fmt.Errorf("error verifying folder creation: %w", err)
+	}
+	if !created {
+		if parentFolderID != nil {
+			var parentExists bool
+			if pErr := app.Sqlite.GetContext(ctx, &parentExists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)`, *parentFolderID); pErr == nil && !parentExists {
+				return FolderListItem{}, fmt.Errorf("parent folder no longer exists")
+			}
+		}
+		parentDesc := "root"
+		if parentFolderID != nil {
+			parentDesc = fmt.Sprintf("path '%s'", req.Path)
+		}
+		return FolderListItem{}, fmt.Errorf("a folder with the name '%s' already exists in %s", req.Name, parentDesc)
 	}
 
 	// Return the created folder
@@ -239,6 +356,12 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 		}
 	}
 
+	destDepth, err := getFolderDepth(app.Sqlite, ctx, toFolderID)
+	if err != nil {
+		return fmt.Errorf("error checking destination folder depth: %w", err)
+	}
+
+	seenMovedFolderNames := make(map[string]string, len(req.Folders))
 	for _, folderID := range req.Folders {
 		if folderID == "" {
 			continue
@@ -252,19 +375,9 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			return fmt.Errorf("folder %s not found", folderID)
 		}
 
-		// Check for circular references - prevent moving a folder into its own subtree
+		// Check for circular references - prevent moving a folder into itself or its own subtree
 		if toFolderID != nil {
-			var isCircular bool
-			err := app.Sqlite.GetContext(ctx, &isCircular, `
-				WITH RECURSIVE folder_ancestors(id) AS (
-					SELECT parent_folder_id FROM folders WHERE id = ?
-					UNION
-					SELECT f.parent_folder_id FROM folders f
-					JOIN folder_ancestors fa ON f.id = fa.id
-					WHERE f.parent_folder_id IS NOT NULL
-				)
-				SELECT COUNT(*) > 0 FROM folder_ancestors WHERE id = ?
-			`, *toFolderID, folderID)
+			isCircular, err := isFolderInSubtree(app.Sqlite, ctx, folderID, *toFolderID)
 			if err != nil {
 				return fmt.Errorf("error checking for circular reference for folder %s: %w", folderID, err)
 			}
@@ -273,12 +386,29 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 			}
 		}
 
-		// Check for duplicate folder names in destination
+		// Enforce maximum folder nesting depth including moved folder's subtree
+		subHeight, err := getFolderSubtreeHeight(app.Sqlite, ctx, folderID)
+		if err != nil {
+			return fmt.Errorf("error checking moved folder depth: %w", err)
+		}
+		if destDepth+1+subHeight > maxFolderDepth {
+			return fmt.Errorf("folder nesting depth exceeds maximum (%d)", maxFolderDepth)
+		}
+
+		// Check for duplicate folder names in destination and among the moved batch itself
 		var folderName string
 		err = app.Sqlite.GetContext(ctx, &folderName, `SELECT name FROM folders WHERE id = ?`, folderID)
 		if err != nil {
 			return fmt.Errorf("error getting folder name: %w", err)
 		}
+		if prevID, dup := seenMovedFolderNames[folderName]; dup && prevID != folderID {
+			destinationDesc := "root"
+			if toFolderID != nil {
+				destinationDesc = "this location"
+			}
+			return fmt.Errorf("a folder with the name '%s' already exists in %s", folderName, destinationDesc)
+		}
+		seenMovedFolderNames[folderName] = folderID
 
 		var duplicateCount int
 		err = app.Sqlite.GetContext(ctx, &duplicateCount, `
@@ -312,6 +442,37 @@ func MoveItems(app *App, ctx context.Context, req MoveItemsRequest) error {
 		return fmt.Errorf("error moving items: %w", err)
 	}
 
+	// Verify moved folders were not rejected by concurrent conflict/cycle checks in HandleMoveItems
+	for _, folderID := range req.Folders {
+		if folderID == "" {
+			continue
+		}
+		var current struct {
+			Name           string  `db:"name"`
+			ParentFolderID *string `db:"parent_folder_id"`
+		}
+		if err := app.Sqlite.GetContext(ctx, &current, `SELECT name, parent_folder_id FROM folders WHERE id = ?`, folderID); err != nil {
+			continue
+		}
+		if !sameFolderPtr(current.ParentFolderID, toFolderID) {
+			if toFolderID != nil {
+				if isCircular, err := isFolderInSubtree(app.Sqlite, ctx, folderID, *toFolderID); err == nil && isCircular {
+					return fmt.Errorf("cannot move folder into its own subtree")
+				}
+			}
+			var dupExists bool
+			if err := app.Sqlite.GetContext(ctx, &dupExists, `
+				SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS ? AND name = ? AND id != ?)
+			`, toFolderID, current.Name, folderID); err == nil && dupExists {
+				destinationDesc := "root"
+				if toFolderID != nil {
+					destinationDesc = "this location"
+				}
+				return fmt.Errorf("a folder with the name '%s' already exists in %s", current.Name, destinationDesc)
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -325,7 +486,14 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 		return fmt.Errorf("no actor in context")
 	}
 
-	// Validate folder name doesn't contain slashes
+	// Validate folder name
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		return fmt.Errorf("folder name cannot be empty")
+	}
+	if len(req.Name) > MaxObjectNameLength {
+		return fmt.Errorf("folder name exceeds maximum length (%d characters)", MaxObjectNameLength)
+	}
 	if strings.Contains(req.Name, "/") {
 		return fmt.Errorf("folder name cannot contain slashes")
 	}
@@ -374,6 +542,21 @@ func RenameFolder(app *App, ctx context.Context, id string, req RenameFolderRequ
 	err = app.SubmitState(ctx, "rename_folder", payload)
 	if err != nil {
 		return fmt.Errorf("error renaming folder: %w", err)
+	}
+
+	// Verify rename was not rejected by concurrent duplicate name check in HandleRenameFolder
+	var actualName string
+	if err := app.Sqlite.GetContext(ctx, &actualName, `SELECT name FROM folders WHERE id = ?`, id); err == nil && actualName != req.Name {
+		var dupExists bool
+		if err := app.Sqlite.GetContext(ctx, &dupExists, `
+			SELECT EXISTS(SELECT 1 FROM folders WHERE parent_folder_id IS ? AND name = ? AND id != ?)
+		`, parentFolderID, req.Name, id); err == nil && dupExists {
+			parentDesc := "root"
+			if parentFolderID != nil {
+				parentDesc = "this location"
+			}
+			return fmt.Errorf("a folder with the name '%s' already exists in %s", req.Name, parentDesc)
+		}
 	}
 
 	return nil
@@ -440,7 +623,10 @@ func HandleDeleteFolder(app *App, data []byte) bool {
 		return false
 	}
 
-	tx, err := app.Sqlite.Beginx()
+	ctx, cancel := context.WithTimeout(context.Background(), stateHandlerTimeout)
+	defer cancel()
+
+	tx, err := app.Sqlite.BeginTxx(ctx, nil)
 	if err != nil {
 		app.Logger.Error("failed to begin transaction for folder deletion", slog.Any("error", err))
 		return false
@@ -449,15 +635,16 @@ func HandleDeleteFolder(app *App, data []byte) bool {
 
 	// Execute DELETE as the first statement in the transaction so SQLite immediately acquires
 	// a write lock (honoring busy_timeout instead of risking a DEFERRED read-to-write
-	// SQLITE_BUSY_SNAPSHOT), and use a single bound parameter instead of sqlx.In.
+	// SQLITE_BUSY_SNAPSHOT), and use UNION (deduplicating) so a cyclic parent reference
+	// cannot cause infinite recursion.
 	var deletedApps []struct {
 		ID   string `db:"id"`
 		Type string `db:"type"`
 	}
-	if err := tx.Select(&deletedApps, `
+	if err := tx.SelectContext(ctx, &deletedApps, `
 		WITH RECURSIVE folder_tree(id) AS (
 			SELECT id FROM folders WHERE id = $1
-			UNION ALL
+			UNION
 			SELECT f.id FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
 		)
 		DELETE FROM apps WHERE folder_id IN (SELECT id FROM folder_tree)
@@ -467,10 +654,10 @@ func HandleDeleteFolder(app *App, data []byte) bool {
 		return false
 	}
 
-	result, err := tx.Exec(`
+	result, err := tx.ExecContext(ctx, `
 		WITH RECURSIVE folder_tree(id) AS (
 			SELECT id FROM folders WHERE id = $1
-			UNION ALL
+			UNION
 			SELECT f.id FROM folders f JOIN folder_tree ft ON f.parent_folder_id = ft.id
 		)
 		DELETE FROM folders WHERE id IN (SELECT id FROM folder_tree)
@@ -536,13 +723,34 @@ func HandleMoveItems(app *App, data []byte) bool {
 		return false
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), stateHandlerTimeout)
+	defer cancel()
+
 	// Start a transaction to ensure atomicity
-	tx, err := app.Sqlite.Beginx()
+	tx, err := app.Sqlite.BeginTxx(ctx, nil)
 	if err != nil {
 		app.Logger.Error("failed to begin transaction", slog.Any("error", err))
 		return false
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Verify destination folder still exists so a concurrent delete cannot cause
+	// an FK failure that blocks the ordered state consumer.
+	if payload.ToFolderID != nil {
+		var destExists bool
+		if err := tx.GetContext(ctx, &destExists, `SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1)`, *payload.ToFolderID); err != nil {
+			if app.Logger != nil {
+				app.Logger.Error("failed to check destination folder existence", slog.String("toFolderId", *payload.ToFolderID), slog.Any("error", err))
+			}
+			return false
+		}
+		if !destExists {
+			if app.Logger != nil {
+				app.Logger.Warn("ignoring move_items event because destination folder no longer exists", slog.String("toFolderId", *payload.ToFolderID))
+			}
+			return true
+		}
+	}
 
 	// Move apps
 	for _, appID := range payload.Apps {
@@ -550,7 +758,7 @@ func HandleMoveItems(app *App, data []byte) bool {
 			continue
 		}
 
-		result, err := tx.Exec(`
+		result, err := tx.ExecContext(ctx, `
 			UPDATE apps
 			SET folder_id = $1, updated_at = $2, updated_by = $3
 			WHERE id = $4
@@ -578,31 +786,38 @@ func HandleMoveItems(app *App, data []byte) bool {
 			continue
 		}
 
-		// Check for circular references - prevent moving a folder into its own subtree
+		// Check for circular references - prevent moving a folder into itself or its own subtree
 		if payload.ToFolderID != nil {
-			var isCircular bool
-			err := tx.Get(&isCircular, `
-				WITH RECURSIVE folder_ancestors(id) AS (
-					SELECT parent_folder_id FROM folders WHERE id = $1
-					UNION ALL
-					SELECT f.parent_folder_id FROM folders f
-					JOIN folder_ancestors fa ON f.id = fa.id
-					WHERE f.parent_folder_id IS NOT NULL
-				)
-				SELECT COUNT(*) > 0 FROM folder_ancestors WHERE id = $2
-			`, *payload.ToFolderID, folderID)
+			isCircular, err := isFolderInSubtree(tx, ctx, folderID, *payload.ToFolderID)
 			if err != nil {
 				app.Logger.Error("failed to check for circular reference", slog.String("folderId", folderID), slog.Any("error", err))
 				return false
 			}
 			if isCircular {
-				app.Logger.Error("cannot move folder into its own subtree", slog.String("folderId", folderID))
-				return false
+				app.Logger.Warn("ignoring move_items event that would move folder into its own subtree", slog.String("folderId", folderID))
+				return true
 			}
 		}
 
+		// Enforce folder name uniqueness in the destination inside the state transaction
+		var dupExists bool
+		if err := tx.GetContext(ctx, &dupExists, `
+			SELECT EXISTS(
+				SELECT 1 FROM folders dest
+				JOIN folders src ON src.id = $2
+				WHERE dest.parent_folder_id IS $1 AND dest.name = src.name AND dest.id != $2
+			)
+		`, payload.ToFolderID, folderID); err != nil {
+			app.Logger.Error("failed to check for duplicate folder name in destination", slog.String("folderId", folderID), slog.Any("error", err))
+			return false
+		}
+		if dupExists {
+			app.Logger.Warn("ignoring move_items event due to duplicate folder name in destination", slog.String("folderId", folderID))
+			return true
+		}
+
 		// Update the folder itself
-		result, err := tx.Exec(`
+		result, err := tx.ExecContext(ctx, `
 			UPDATE folders
 			SET parent_folder_id = $1, updated_at = $2, updated_by = $3
 			WHERE id = $4
@@ -641,7 +856,35 @@ func HandleRenameFolder(app *App, data []byte) bool {
 		return false
 	}
 
-	_, err = app.Sqlite.Exec(
+	ctx, cancel := context.WithTimeout(context.Background(), stateHandlerTimeout)
+	defer cancel()
+
+	tx, err := app.Sqlite.BeginTxx(ctx, nil)
+	if err != nil {
+		app.Logger.Error("failed to begin transaction for folder rename", slog.Any("error", err))
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var dupExists bool
+	if err := tx.GetContext(ctx, &dupExists, `
+		SELECT EXISTS(
+			SELECT 1 FROM folders sibling
+			JOIN folders target ON target.id = $2
+			WHERE sibling.parent_folder_id IS target.parent_folder_id
+			  AND sibling.name = $1
+			  AND sibling.id != $2
+		)
+	`, payload.Name, payload.ID); err != nil {
+		app.Logger.Error("failed to check duplicate folder name on rename", slog.Any("error", err))
+		return false
+	}
+	if dupExists {
+		app.Logger.Warn("ignoring rename_folder event due to duplicate folder name", slog.String("folderId", payload.ID))
+		return true
+	}
+
+	_, err = tx.ExecContext(ctx,
 		`UPDATE folders
 		 SET name = $1, updated_at = $2, updated_by = $3
 		 WHERE id = $4`,
@@ -649,6 +892,10 @@ func HandleRenameFolder(app *App, data []byte) bool {
 	)
 	if err != nil {
 		app.Logger.Error("failed to rename folder in DB", slog.Any("error", err))
+		return false
+	}
+	if err := tx.Commit(); err != nil {
+		app.Logger.Error("failed to commit folder rename", slog.Any("error", err))
 		return false
 	}
 	return true

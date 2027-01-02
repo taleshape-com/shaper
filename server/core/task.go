@@ -104,6 +104,9 @@ func CreateTask(app *App, ctx context.Context, name string, content string, path
 	if name == "" {
 		return "", fmt.Errorf("task name cannot be empty")
 	}
+	if len(name) > MaxObjectNameLength {
+		return "", fmt.Errorf("task name exceeds maximum length (%d characters)", MaxObjectNameLength)
+	}
 
 	id := cuid2.Generate()
 	if requestedID != "" {
@@ -213,6 +216,13 @@ func SaveTaskName(app *App, ctx context.Context, id string, name string) error {
 	actor := ActorFromContext(ctx)
 	if actor == nil {
 		return fmt.Errorf("no actor in context")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("task name cannot be empty")
+	}
+	if len(name) > MaxObjectNameLength {
+		return fmt.Errorf("task name exceeds maximum length (%d characters)", MaxObjectNameLength)
 	}
 	var count int
 	err := app.Sqlite.GetContext(ctx, &count, `SELECT COUNT(*) FROM apps WHERE id = $1 AND type = 'task'`, id)

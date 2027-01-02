@@ -11,8 +11,13 @@ import { MenuTrigger } from "../components/MenuTrigger";
 import { RiAdminLine } from "@remixicon/react";
 import { useQueryApi } from "../hooks/useQueryApi";
 import { useAuth, localStorageJwtKey } from "../lib/auth";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { getSystemConfig } from "../lib/system";
+
+interface APIKeySummary {
+  id: string;
+  createdBy?: string;
+}
 
 export const Route = createFileRoute("/settings")({
   loader: () => {
@@ -30,7 +35,28 @@ function Settings () {
   const navigate = useNavigate();
   const { toast } = useToast();
   const queryApi = useQueryApi();
+  const config = getSystemConfig();
   const { userName, userId, refreshUserName } = useAuth();
+  const [ownedApiKeyCount, setOwnedApiKeyCount] = useState(0);
+
+  useEffect(() => {
+    if (!config.apiKeysEnabled || !userId) {
+      return;
+    }
+    let cancelled = false;
+    (queryApi("keys") as Promise<{ keys: APIKeySummary[] }>)
+      .then((res) => {
+        if (cancelled || !res?.keys) return;
+        const actor = `user:${userId}`;
+        setOwnedApiKeyCount(res.keys.filter((k) => k.createdBy === actor).length);
+      })
+      .catch(() => {
+        // Non-critical: leave checkbox hidden if key list cannot be fetched
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [config.apiKeysEnabled, userId, queryApi]);
 
   useEffect(() => {
     if (!userName && !userId) {
@@ -91,6 +117,7 @@ function Settings () {
     const currentPassword = formData.get("currentPassword") as string;
     const newPassword = formData.get("newPassword") as string;
     const confirmPassword = formData.get("confirmPassword") as string;
+    const revokeApiKeys = formData.get("revokeApiKeys") === "on";
 
     if (newPassword !== confirmPassword) {
       toast({
@@ -107,14 +134,20 @@ function Settings () {
         body: {
           currentPassword,
           newPassword,
+          revokeApiKeys,
         },
       });
 
       await refreshUserName();
+      if (revokeApiKeys) {
+        setOwnedApiKeyCount(0);
+      }
 
       toast({
         title: "Success",
-        description: "Password updated successfully.",
+        description: revokeApiKeys
+          ? "Password updated and your API keys were revoked."
+          : "Password updated successfully.",
       });
 
       // Clear the form
@@ -161,7 +194,10 @@ function Settings () {
           </div>
 
           <div className="bg-cbgs dark:bg-dbgs rounded-md shadow-sm p-6">
-            <h2 className="text-lg font-semibold mb-4">Change Password</h2>
+            <h2 className="text-lg font-semibold mb-2">Change Password</h2>
+            <p className="text-sm text-ctext2 dark:text-dtext2 mb-4 max-w-md">
+              Changing your password signs out your other sessions.
+            </p>
             <form onSubmit={handleUpdatePassword} className="space-y-4 max-w-md">
               <div>
                 <Label htmlFor="currentPassword">Current Password</Label>
@@ -195,6 +231,23 @@ function Settings () {
                   className="mt-1"
                 />
               </div>
+              {ownedApiKeyCount > 0 && (
+                <label className="flex items-start gap-2 cursor-pointer text-sm">
+                  <input
+                    type="checkbox"
+                    name="revokeApiKeys"
+                    defaultChecked={false}
+                    className="mt-0.5 rounded-sm border-cb dark:border-db text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>
+                    Also revoke{" "}
+                    {ownedApiKeyCount === 1
+                      ? "the API key"
+                      : `all ${ownedApiKeyCount} API keys`}{" "}
+                    I created
+                  </span>
+                </label>
+              )}
               <Button type="submit">Change Password</Button>
             </form>
           </div>

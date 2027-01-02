@@ -4,7 +4,7 @@ import { z } from "zod";
 import { createFileRoute, isRedirect, Link } from "@tanstack/react-router";
 import { ErrorComponent } from "../components/ErrorComponent";
 import type { ErrorComponentProps } from "@tanstack/react-router";
-import { RiPencilLine, RiFileCopyLine, RiCodeSSlashFill } from "@remixicon/react";
+import { RiPencilLine, RiFileCopyLine, RiFileCodeLine } from "@remixicon/react";
 import { Dashboard } from "../components/dashboard";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -195,8 +195,8 @@ function DashboardViewComponent () {
                 </>
               ) : (
                 <>
-                  <RiCodeSSlashFill className="size-4 inline mr-1.5 mb-1" />
-                  Test SQL
+                  <RiFileCodeLine className="size-4 inline mr-1.5 mb-1" />
+                  View SQL
                 </>
               )}
             </Link>
@@ -239,7 +239,7 @@ function DashboardViewComponent () {
   }, []);
 
   return (
-    <MenuProvider currentPath={path}>
+    <MenuProvider isDashboard currentPath={path}>
       <title>{title}</title>
       <meta name="description" content={title} />
 

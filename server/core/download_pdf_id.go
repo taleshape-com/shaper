@@ -24,7 +24,7 @@ var ErrDynamicDownloadPDFID = errors.New("custom dashboard ID for DOWNLOAD_PDF m
 //
 // It returns the unescaped static dashboard ID literal or ErrDynamicDownloadPDFID.
 func extractStaticDownloadPDFID(sqlString string, idColIndex int, expectedColCount int) (string, error) {
-	cleaned := strings.TrimSpace(util.StripSQLComments(sqlString))
+	cleaned := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(util.StripSQLComments(sqlString)))
 	for strings.HasSuffix(cleaned, ";") {
 		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, ";"))
 	}

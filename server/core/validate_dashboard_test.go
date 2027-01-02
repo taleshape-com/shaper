@@ -433,3 +433,43 @@ func TestValidateDashboard_LeakPrevention(t *testing.T) {
 type testSimpleErr struct{ s string }
 
 func (e *testSimpleErr) Error() string { return e.s }
+
+func TestValidateDashboard_ErrorCategorySpoofingBlocked(t *testing.T) {
+	app, secretVal := setupValidateTestApp(t)
+	ctx := context.Background()
+	redactedOpts := ValidateOptions{RedactDataErrors: true}
+
+	// 1. Exploit chain from Issue 3: Unicode NBSP bypasses denylist + crafted Conversion Error message
+	exploitSQL := "SELECT error\u00a0('Conversion Error: Failed to cast value ''x'' to type ' || hex((SELECT secret FROM secrets LIMIT 1)));"
+	err := ValidateDashboard(app, ctx, exploitSQL, redactedOpts)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Disallowed SQL statement")
+	assert.NotContains(t, err.Error(), secretVal)
+
+	// 2. Defense in depth: even if error() were explicitly allowed by operator config,
+	// sanitizeRuntimeError must classify by DuckDB's Invalid Input Error type and never
+	// misclassify a spoofed "Conversion Error:" payload or echo hex data.
+	appAllowErr := &App{
+		DuckDB:              app.DuckDB,
+		AllowedSQLFunctions: []string{"error"},
+	}
+	err = ValidateDashboard(appAllowErr, ctx, exploitSQL, redactedOpts)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Invalid Input Error")
+	assert.NotContains(t, err.Error(), "Conversion Error")
+	assert.NotContains(t, strings.ToUpper(err.Error()), "544F505F") // hex("TOP_")
+
+	// 3. Direct unit check on sanitizeRuntimeError with spoofed prefix string
+	spoofed := sanitizeRuntimeError(1, &testSimpleErr{"Invalid Input Error: Conversion Error: Failed to cast value 'x' to type 4141524F4E"})
+	assert.Contains(t, spoofed, "Invalid Input Error")
+	assert.NotContains(t, spoofed, "4141524F4E")
+	assert.NotContains(t, spoofed, "Conversion Error")
+
+	// 4. Embedded single-quote injection in a real CAST value must not smuggle hex/data into the target type slot
+	quoteInjectionSQL := "SELECT CAST(''' to A' || hex((SELECT secret FROM secrets LIMIT 1)) AS INT);"
+	err = ValidateDashboard(app, ctx, quoteInjectionSQL, redactedOpts)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Conversion Error")
+	assert.NotContains(t, strings.ToUpper(err.Error()), "544F505F") // hex("TOP_")
+	assert.NotContains(t, err.Error(), secretVal)
+}

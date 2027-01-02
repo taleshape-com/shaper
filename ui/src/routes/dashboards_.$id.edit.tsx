@@ -479,7 +479,7 @@ function DashboardEditor () {
 
   return (
     <MenuProvider currentPath={dashboard.path}>
-      <title>{`${systemConfig.editEnabled ? "Edit Dashboard" : "Test SQL"} - ${dashboard.name}`}</title>
+      <title>{`${systemConfig.editEnabled ? "Edit Dashboard" : "View SQL"} - ${dashboard.name}`}</title>
 
       <div className="h-dvh flex flex-col">
         <ResizableEditorPane>
@@ -522,12 +522,12 @@ function DashboardEditor () {
                       <RiArrowDownSLine className="size-4 inline ml-1.5 mt-0.5 fill-ctext2 dark:fill-dtext2" />
                     </Button>
                     {(dashboard.visibility === "public" ||
-                      dashboard.visibility === "password-protected") && (
+                    dashboard.visibility === "password-protected") && (
                       <PublicLink href={`../../view/${params.id}`} />
                     )}
                   </div>
                 ) : (dashboard.visibility === "public" ||
-                  dashboard.visibility === "password-protected") && (
+                dashboard.visibility === "password-protected") && (
                   <div className="my-2 px-4">
                     <PublicLink href={`../../view/${params.id}`} />
                   </div>
@@ -628,7 +628,7 @@ function DashboardEditor () {
               to="/dashboards/$id"
               params={{ id: params.id }}
               search={() => ({ vars })}
-              className="text-sm text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext hover:underline transition-colors duration-200 grow sm:grow-0"
+              className="text-sm text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext hover:underline transition-colors duration-200 grow sm:grow-0 mr-2"
             >
               View Dashboard
             </Link>
@@ -637,7 +637,7 @@ function DashboardEditor () {
               <Tooltip showArrow={false} asChild content="Discard Changes">
                 <Button
                   onClick={() => setShowDiscardDialog(true)}
-                  className={cx("ml-2", {
+                  className={cx({
                     hidden: editorQuery === dashboard.content,
                   })}
                   disabled={editorQuery === dashboard.content}
@@ -650,7 +650,7 @@ function DashboardEditor () {
                 <Tooltip showArrow={false} asChild content="Save Dashboard">
                   <Button
                     onClick={handleSave}
-                    className={cx("ml-2", {
+                    className={cx({
                       hidden: editorQuery === dashboard.content,
                     })}
                     disabled={saving || editorQuery === dashboard.content}

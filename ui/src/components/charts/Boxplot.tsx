@@ -21,6 +21,7 @@ import {
   isCategoryLabelShown,
   getCategoryXAxisNameGap,
   measureCategoryAxisLength,
+  getSyncedHoverIndex,
   CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx } from "../../lib/utils";
@@ -137,12 +138,20 @@ const Boxplot = (props: BoxplotProps) => {
   const { isDarkMode } = React.useContext(DarkModeContext);
   const dateFormats = useDateFormats();
   const isHovering = React.useMemo(() => {
-    if (hoveredIndex != null && hoveredIndexType === indexType && hoveredChartId != null && hoveredChartId !== chartId) {
-      return isDatableType(indexType)
-        ? new Date(hoveredIndex as number).toUTCString()
-        : hoveredIndex.toString();
+    const synced = getSyncedHoverIndex({
+      hoveredIndex,
+      hoveredIndexType,
+      hoveredChartId,
+      chartId,
+      indexType,
+      truncateTime: true,
+    });
+    if (synced == null) {
+      return null;
     }
-    return null;
+    return isDatableType(indexType)
+      ? new Date(synced).toUTCString()
+      : synced.toString();
   }, [hoveredIndex, hoveredIndexType, indexType, hoveredChartId, chartId]);
 
   // Update hoveredChartId ref whenever it changes

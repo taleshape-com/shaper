@@ -581,7 +581,7 @@ export function VariablesMenu ({
             )}
           </div>
 
-          <DialogFooter className="mt-4 flex items-center justify-end space-x-2">
+          <DialogFooter className="mt-4">
             {isReadOnly ? (
               <Button
                 type="button"

@@ -81,13 +81,25 @@ var (
 // when Shaper manages an active transaction (e.g. for PostgreSQL SET LOCAL
 // session variable isolation).
 func isTransactionControlStatement(sqlString string) bool {
-	cur := strings.TrimSpace(sqlString)
+	return isTransactionControlStatementDepth(sqlString, 0)
+}
+
+func isTransactionControlStatementDepth(sqlString string, depth int) bool {
+	if depth > 64 {
+		// Fail closed on pathologically nested statements.
+		return true
+	}
+	cur := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString))
 	for cur != "" {
 		// Unwrap EXPLAIN [ANALYZE] <stmt>: DuckDB actually executes COMMIT/ROLLBACK
 		// inside EXPLAIN ANALYZE.
 		if matchesPrefix(cur, []string{"EXPLAIN"}) {
 			cur = strings.TrimSpace(cur[len("EXPLAIN"):])
-			if matchesPrefix(cur, []string{"ANALYZE"}) {
+			if strings.HasPrefix(cur, "(") {
+				if _, afterParens, err := splitParenthesized(cur); err == nil {
+					cur = strings.TrimSpace(afterParens)
+				}
+			} else if matchesPrefix(cur, []string{"ANALYZE"}) {
 				cur = strings.TrimSpace(cur[len("ANALYZE"):])
 			}
 			continue
@@ -95,11 +107,15 @@ func isTransactionControlStatement(sqlString string) bool {
 
 		// Unwrap parenthesized statements like (COMMIT) or (SELECT 1) UNION (COMMIT)
 		if strings.HasPrefix(cur, "(") {
+			if unwrapped, ok := unwrapLeadingParens(cur, true); ok {
+				cur = strings.TrimSpace(unwrapped)
+				continue
+			}
 			inner, remaining, err := splitParenthesized(cur)
 			if err != nil {
 				return false
 			}
-			if isTransactionControlStatement(inner) {
+			if isTransactionControlStatementDepth(inner, depth+1) {
 				return true
 			}
 			remaining = strings.TrimSpace(remaining)
@@ -133,7 +149,7 @@ func isTransactionControlStatement(sqlString string) bool {
 				return false
 			}
 			for _, cte := range ctes {
-				if isTransactionControlStatement(cte) {
+				if isTransactionControlStatementDepth(cte, depth+1) {
 					return true
 				}
 			}
@@ -155,7 +171,7 @@ func isTransactionControlStatement(sqlString string) bool {
 // PostgreSQL database (via TYPE POSTGRES / postgres_scanner or a postgres://
 // connection URI).
 func isPostgresAttachStatement(sqlString string) bool {
-	trimmed := strings.TrimSpace(sqlString)
+	trimmed := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString))
 	if !matchesPrefix(strings.ToUpper(trimmed), []string{"ATTACH"}) {
 		return false
 	}
@@ -165,7 +181,7 @@ func isPostgresAttachStatement(sqlString string) bool {
 // Some SQL statements are only used for their side effects and should not be shown on the dashboard.
 // We ignore case and extra whitespace when matching the statements
 func isSideEffect(app *App, sqlString string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(sqlString))
+	upper := strings.ToUpper(strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sqlString)))
 	if app != nil && app.DuckDBDSN == ":memory:" && matchesPrefix(upper, []string{"ATTACH"}) {
 		return true
 	}
@@ -226,6 +242,7 @@ var disallowedDashboardFunctions = []string{
 	"add_parquet_key",
 	"checkpoint",
 	"force_checkpoint",
+	shaperBudgetUDFName,
 }
 
 // pgSessionVarsDisallowedFunctions lists PostgreSQL read/pushdown functions
@@ -311,6 +328,10 @@ func ParseBlockedDuckDBFunctions(list string) ([]string, error) {
 	return result, nil
 }
 
+func isSQLSpaceRune(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\r' || r == '\n' || r == '\f' || r == '\v' || util.IsDuckDBUnicodeSpace(r)
+}
+
 func matchesFunctionCall(lower string, fn string) bool {
 	for idx := 0; idx < len(lower); {
 		pos := strings.Index(lower[idx:], fn)
@@ -325,13 +346,13 @@ func matchesFunctionCall(lower string, fn string) bool {
 				continue
 			}
 		}
-		rest := strings.TrimLeft(lower[pos+len(fn):], " \t\r\n\f\v")
+		rest := strings.TrimLeftFunc(lower[pos+len(fn):], isSQLSpaceRune)
 		if strings.HasPrefix(rest, "(") {
 			return true
 		}
 		// Handle quoted identifiers: "postgres_query"(
 		if strings.HasPrefix(rest, "\"") {
-			rest2 := strings.TrimLeft(rest[1:], " \t\r\n\f\v")
+			rest2 := strings.TrimLeftFunc(rest[1:], isSQLSpaceRune)
 			if strings.HasPrefix(rest2, "(") {
 				return true
 			}
@@ -339,6 +360,46 @@ func matchesFunctionCall(lower string, fn string) bool {
 		idx = pos + len(fn)
 	}
 	return false
+}
+
+// checkDisallowedFunctionName checks a single parsed function identifier against
+// the built-in denylist, PostgreSQL session-variable denylist, and operator-configured
+// blocked functions.
+func checkDisallowedFunctionName(app *App, rawName string) error {
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	if name == "" {
+		return nil
+	}
+	for _, fn := range disallowedDashboardFunctions {
+		if app.IsSQLFunctionAllowed(fn) {
+			continue
+		}
+		if name == fn {
+			if fn == "query" {
+				return fmt.Errorf("function %q is not allowed in dashboards (use query_table() for dynamic table names)", fn)
+			}
+			return fmt.Errorf("function %q is not allowed in dashboards", fn)
+		}
+	}
+	if app == nil || !app.NoPgSessionVars {
+		for _, fn := range pgSessionVarsDisallowedFunctions {
+			if app.IsSQLFunctionAllowed(fn) {
+				continue
+			}
+			if name == fn {
+				return fmt.Errorf("function %q is not allowed while PostgreSQL session variables are enabled (pass --no-pg-session-vars if you do not use PostgreSQL RLS)", fn)
+			}
+		}
+	}
+	if app != nil {
+		for _, fn := range app.BlockedDuckDBFunctions {
+			normalized := strings.ToLower(strings.TrimSpace(fn))
+			if normalized != "" && name == normalized {
+				return fmt.Errorf("function %q is not allowed in dashboards", normalized)
+			}
+		}
+	}
+	return nil
 }
 
 // containsDisallowedFunction reports whether sql calls one of the built-in
@@ -351,7 +412,8 @@ func containsDisallowedFunction(app *App, sql string) bool {
 }
 
 func checkDisallowedFunctions(app *App, sql string) error {
-	lower := strings.ToLower(stripStringsAndComments(sql))
+	norm := util.NormalizeSQLUnicodeSpaces(sql)
+	lower := strings.ToLower(stripStringsAndComments(norm))
 	for _, fn := range disallowedDashboardFunctions {
 		if app.IsSQLFunctionAllowed(fn) {
 			continue
@@ -443,22 +505,81 @@ func CheckStatement(app *App, sql string) error {
 // errMultipleStatements, or an error wrapping errDisallowedStatement. None of
 // these errors contain data beyond the submitted SQL.
 func ValidateDashboardStatement(app *App, sql string) error {
-	sql = strings.TrimSpace(sql)
-	if sql == "" {
+	norm := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sql))
+	if norm == "" {
 		return nil
 	}
 	// DuckDB executes every statement it is given, while the checks below only
 	// inspect the leading statement. Never rely on Shaper's own splitting.
-	if err := checkSingleStatement(sql); err != nil {
+	expandedDynamicPivot, err := checkSingleStatementWithPivotInfo(sql)
+	if err != nil {
 		return err
 	}
-	if err := checkDisallowedFunctions(app, sql); err != nil {
+	if err := checkDisallowedFunctions(app, norm); err != nil {
 		return &disallowedStatementError{reason: err.Error()}
 	}
-	if err := validateAllowedStatementStructure(app, sql); err != nil {
+	if err := validateAllowedStatementStructure(app, norm); err != nil {
 		return &disallowedStatementError{reason: err.Error()}
+	}
+	// Defense in depth: inspect DuckDB's own parsed AST via json_serialize_sql
+	// so lexer/whitespace/quoting differentials cannot hide disallowed function
+	// calls or non-SELECT DML statements (e.g. INSERT/UPDATE/DELETE in a WITH).
+	isSelect, astFuncs, astErr := inspectSQLAST(sql)
+	if astErr != nil {
+		return &disallowedStatementError{reason: "failed to parse SQL statement"}
+	}
+	if isSelect {
+		for _, fn := range astFuncs {
+			if err := checkDisallowedFunctionName(app, fn); err != nil {
+				return &disallowedStatementError{reason: err.Error()}
+			}
+		}
+	} else if !isAllowedNonSelectDashboardStatement(app, norm) && !(expandedDynamicPivot && containsPivotKeyword(norm)) {
+		return &disallowedStatementError{reason: "statement is not allowed in dashboards"}
 	}
 	return nil
+}
+
+// isAllowedNonSelectDashboardStatement structurally checks whether an already
+// allow-listed statement legitimately does not serialize as a DuckDB SELECT AST
+// (side-effect DDL/session statements, EXPLAIN, PIVOT/UNPIVOT, DESCRIBE/DESC,
+// SHOW TABLES, SUMMARIZE, including WITH ... PIVOT or parenthesized PIVOT).
+func isAllowedNonSelectDashboardStatement(app *App, normSQL string) bool {
+	s := strings.TrimSpace(normSQL)
+	if s == "" {
+		return false
+	}
+	if isSideEffect(app, s) {
+		return true
+	}
+	upper := strings.ToUpper(s)
+	for _, p := range [][]string{
+		{"EXPLAIN"},
+		{"PIVOT"},
+		{"UNPIVOT"},
+		{"DESCRIBE"},
+		{"DESC"},
+		{"SHOW", "TABLES"},
+		{"SHOW", "ALL", "TABLES"},
+		{"SUMMARIZE"},
+	} {
+		if matchesPrefix(upper, p) {
+			return true
+		}
+	}
+	if matchesPrefix(upper, []string{"WITH"}) {
+		remaining, _, err := splitWithStatement(s)
+		if err == nil {
+			return isAllowedNonSelectDashboardStatement(app, remaining)
+		}
+	}
+	if strings.HasPrefix(s, "(") {
+		inner, _, err := splitParenthesized(s)
+		if err == nil {
+			return isAllowedNonSelectDashboardStatement(app, inner)
+		}
+	}
+	return false
 }
 
 func validateAllowedStatementStructure(app *App, sql string) error {
@@ -670,8 +791,8 @@ func readToken(s string) (token string, remaining string, err error) {
 }
 
 func ValidateTaskStatement(app *App, sql string) error {
-	sql = strings.TrimSpace(sql)
-	if sql == "" {
+	norm := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(sql))
+	if norm == "" {
 		return nil
 	}
 	// Ensure DuckDB parses this as a single statement so task restrictions
@@ -679,7 +800,7 @@ func ValidateTaskStatement(app *App, sql string) error {
 	if err := checkSingleStatement(sql); err != nil {
 		return err
 	}
-	return validateTaskStatement(app, sql)
+	return validateTaskStatement(app, norm)
 }
 
 func validateTaskStatement(app *App, sql string) error {
@@ -738,6 +859,19 @@ func validateTaskStatement(app *App, sql string) error {
 		return fmt.Errorf("unexpected tokens after parenthesized statement")
 	}
 
+	// Unwrap EXPLAIN [ANALYZE] <stmt> so disallowed task statements (e.g. PRAGMA,
+	// SET config, disallowed INSTALL/LOAD) cannot be hidden behind EXPLAIN ANALYZE.
+	if matchesPrefix(upper, []string{"EXPLAIN"}) {
+		rest := strings.TrimSpace(sql[len("EXPLAIN"):])
+		if matchesPrefix(strings.ToUpper(rest), []string{"ANALYZE"}) {
+			rest = strings.TrimSpace(rest[len("ANALYZE"):])
+		}
+		if rest == "" {
+			return nil
+		}
+		return validateTaskStatement(app, rest)
+	}
+
 	// Block specific statements
 	for _, stmt := range disallowedTaskStatements {
 		if matchesPrefix(upper, stmt) {
@@ -745,8 +879,8 @@ func validateTaskStatement(app *App, sql string) error {
 		}
 	}
 
-	// Handle INSTALL/LOAD
-	if strings.HasPrefix(upper, "INSTALL") || strings.HasPrefix(upper, "LOAD") || strings.HasPrefix(upper, "FORCE INSTALL") {
+	// Handle INSTALL/LOAD (including multi-space "FORCE  INSTALL")
+	if matchesPrefix(upper, []string{"INSTALL"}) || matchesPrefix(upper, []string{"LOAD"}) || matchesPrefix(upper, []string{"FORCE", "INSTALL"}) {
 		extInfo, ok := parseExtensionStatement(sql)
 		if !ok {
 			return fmt.Errorf("invalid %s statement", strings.Fields(upper)[0])

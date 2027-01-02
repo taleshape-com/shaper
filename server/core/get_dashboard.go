@@ -2703,6 +2703,8 @@ func (app *App) getDashboardConn(ctx context.Context, variables map[string]any) 
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("Error getting DB: %w", wrapQueryTimeoutErr(setupCtx, ctx, err))
 	}
+	// Register the per-DB budget UDF before opening a read-only PostgreSQL session-vars transaction.
+	ensureBudgetUDFForDB(setupCtx, db)
 
 	conn, err := db.Connx(setupCtx)
 	if err != nil {
@@ -2764,9 +2766,32 @@ func (app *App) runDashboardQueryWithBudget(ctx context.Context, conn *sqlx.Conn
 			return nil, nil, 0, fmt.Errorf("Error setting vars in query %d: %w", queryIndex, err)
 		}
 	}
-	rows, err := conn.QueryxContext(queryCtx, sqlString+";")
+	maxRows := app.queryMaxRows()
+	maxBytes := app.queryMaxBytes()
+	effectiveMaxBytes := maxBytes
+	dashboardBounded := false
+	if remainingDashboardBytes > 0 && (effectiveMaxBytes <= 0 || remainingDashboardBytes < effectiveMaxBytes) {
+		effectiveMaxBytes = remainingDashboardBytes
+		dashboardBounded = true
+	}
+
+	execSQL, isBudgetExceeded, budgetCleanup := prepareBoundedSelectQuery(app.hasBudgetUDF(queryCtx), sqlString, maxRows, inEngineRenderBudget(effectiveMaxBytes))
+	defer budgetCleanup()
+
+	budgetTooLargeErr := func() error {
+		if dashboardBounded {
+			return fmt.Errorf("%w (%d bytes total across dashboard)", ErrQueryResultTooLarge, app.dashboardMaxBytes())
+		}
+		return fmt.Errorf("%w (%d bytes) in query %d", ErrQueryResultTooLarge, maxBytes, queryIndex+1)
+	}
+
+	rows, err := conn.QueryxContext(queryCtx, execSQL+";")
 	if err != nil {
-		err = wrapQueryTimeoutErr(queryCtx, ctx, err)
+		if isBudgetExceeded() || isBudgetExceededErr(err) {
+			err = budgetTooLargeErr()
+		} else {
+			err = wrapQueryTimeoutErr(queryCtx, ctx, err)
+		}
 	}
 	if varCleanup != "" {
 		cCtx, cCancel := cleanupContext(ctx)
@@ -2789,6 +2814,9 @@ func (app *App) runDashboardQueryWithBudget(ctx context.Context, conn *sqlx.Conn
 
 	queryRows, colTypes, scannedBytes, scanErr := app.scanDashboardRowsWithBudget(queryCtx, rows, queryIndex, dashboardID, remainingDashboardBytes)
 	if scanErr != nil {
+		if isBudgetExceeded() || isBudgetExceededErr(scanErr) {
+			return nil, nil, scannedBytes, budgetTooLargeErr()
+		}
 		return nil, nil, scannedBytes, wrapQueryTimeoutErr(queryCtx, ctx, scanErr)
 	}
 	return queryRows, colTypes, scannedBytes, nil

@@ -226,7 +226,7 @@ func ContainsLegacyTypeTagSyntax(sqlString string) bool {
 	if strings.TrimSpace(sqlString) == "" {
 		return false
 	}
-	clean := util.StripSQLComments(sqlString)
+	clean := util.NormalizeSQLUnicodeSpaces(util.StripSQLComments(sqlString))
 	n := len(clean)
 
 	var (
@@ -1402,7 +1402,7 @@ var nonImplicitAliasPrevWords = map[string]bool{
 //   - implicit double-quoted aliases: `<expr> "#tag"`
 //   - DuckDB prefix aliases: `"#tag": <expr>` and `'#tag': <expr>`
 func extractTopLevelSelectProjections(sqlString string) []selectProjectionAlias {
-	cleaned := strings.TrimSpace(util.StripSQLComments(sqlString))
+	cleaned := strings.TrimSpace(util.NormalizeSQLUnicodeSpaces(util.StripSQLComments(sqlString)))
 	for strings.HasSuffix(cleaned, ";") {
 		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, ";"))
 	}

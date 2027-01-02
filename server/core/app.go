@@ -110,6 +110,16 @@ type App struct {
 	ThumbnailCacheDir          string
 	ThumbnailTTL               time.Duration
 	thumbnailInvalidator       *thumbnailInvalidator
+	tmpDashboardTracker        *tmpDashboardTracker
+}
+
+var fallbackTmpDashboardTracker tmpDashboardTracker
+
+func (app *App) getTmpDashboardTracker() *tmpDashboardTracker {
+	if app != nil && app.tmpDashboardTracker != nil {
+		return app.tmpDashboardTracker
+	}
+	return &fallbackTmpDashboardTracker
 }
 
 // SetOnDashboardThumbnailInvalidate registers a thread-safe callback invoked when a dashboard's
@@ -242,6 +252,8 @@ func New(
 			if err != nil {
 				return nil, err
 			}
+		} else {
+			ensureBudgetUDFForDB(context.Background(), duckDbx)
 		}
 
 		// TODO: Remove this once data is migrated for all active users
@@ -426,6 +438,7 @@ func New(
 		AllowedSQLFunctions:         allowedSQLFuncs,
 		ThumbnailTTL:                DefaultThumbnailTTL,
 		thumbnailInvalidator:        &thumbnailInvalidator{},
+		tmpDashboardTracker:         &tmpDashboardTracker{},
 	}
 	return app, nil
 }
@@ -446,6 +459,7 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 	dbx := sqlx.NewDb(db, "duckdb")
 
 	cleanup := func() {
+		unregisterBudgetUDFForDB(dbx)
 		if err := dbx.Close(); err != nil {
 			app.Logger.Error("failed to close in-memory DuckDB", slog.Any("error", err))
 		}
@@ -487,6 +501,8 @@ func (app *App) GetDuckDB(ctx context.Context) (*sqlx.DB, func(), error) {
 			cleanup()
 			return nil, nil, fmt.Errorf("failed to initialize DuckDB: %w", err)
 		}
+	} else {
+		ensureBudgetUDFForDB(ctx, dbx)
 	}
 
 	if app.InitSQL != "" {
@@ -649,8 +665,10 @@ func (app *App) setupStreamAndConsumer() error {
 	app.ConfigKV = configKV
 
 	tmpDashboardsKV, err := app.JetStream.CreateOrUpdateKeyValue(initCtx, jetstream.KeyValueConfig{
-		Bucket: app.TmpDashboardsKVBucketName,
-		TTL:    app.TmpDashboardsTTL,
+		Bucket:       app.TmpDashboardsKVBucketName,
+		TTL:          app.TmpDashboardsTTL,
+		MaxBytes:     256 * 1024 * 1024,        // 256 MiB total cap for temporary dashboards
+		MaxValueSize: MaxTmpDashboardValueSize, // 2 MiB max per temporary dashboard
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create or update temporary dashboards KV: %w", err)
@@ -850,6 +868,7 @@ func initDuckDB(duckDbx *sqlx.DB) (string, error) {
 	if err := createBoxlotFunction(duckDbx); err != nil {
 		return "", fmt.Errorf("failed to create BOXPLOT function: %w", err)
 	}
+	ensureBudgetUDFForDB(context.Background(), duckDbx)
 	return name, nil
 }
 

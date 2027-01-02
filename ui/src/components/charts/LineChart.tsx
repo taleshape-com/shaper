@@ -22,6 +22,8 @@ import {
   getCategoryXAxisNameGap,
   measureCategoryAxisLength,
   measureContinuousAxisSpan,
+  getSyncedHoverIndex,
+  getSinglePointHoverValue,
   CHART_EXPORT_SIZES,
 } from "../../lib/chartUtils";
 import { cx, getNameIfSet } from "../../lib/utils";
@@ -160,12 +162,10 @@ const LineChart = (props: LineChartProps) => {
 
   const { isDarkMode } = React.useContext(DarkModeContext);
   const dateFormats = useDateFormats();
-  const isHovering = React.useMemo(() => {
-    if (hoveredIndex != null && hoveredIndexType === indexType && hoveredChartId != null && hoveredChartId !== chartId) {
-      return hoveredIndex;
-    }
-    return null;
-  }, [hoveredIndex, hoveredIndexType, indexType, hoveredChartId, chartId]);
+  const isHovering = React.useMemo(
+    () => getSyncedHoverIndex({ hoveredIndex, hoveredIndexType, hoveredChartId, chartId, indexType }),
+    [hoveredIndex, hoveredIndexType, indexType, hoveredChartId, chartId],
+  );
 
   // Update hoveredChartId ref whenever it changes
   useEffect(() => {
@@ -926,6 +926,11 @@ const LineChart = (props: LineChartProps) => {
       return;
     }
     const { referenceLineColor } = getThemeColors(isDarkMode, chartId);
+    const hoverXAxis = isHovering == null
+      ? null
+      : data.length === 1
+        ? getSinglePointHoverValue(data[0][index], isHovering, indexType)
+        : isHovering;
     const series: LineSeriesOption[] = [{
       id: "shaper-hover-reference-line",
       type: "line" as const,
@@ -943,13 +948,14 @@ const LineChart = (props: LineChartProps) => {
           type: "solid",
           width: 0.65,
         },
-        data: isHovering != null && (data.length !== 1 || data[0][index] === isHovering) ? [{ xAxis: isHovering }] : [],
+        data: hoverXAxis != null ? [{ xAxis: hoverXAxis }] : [],
       },
     }];
     chart.setOption({ series }, { lazyUpdate: true });
   }, [
     data,
     index,
+    indexType,
     isDarkMode,
     isHovering,
     chartId,

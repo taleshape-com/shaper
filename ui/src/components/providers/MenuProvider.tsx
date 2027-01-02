@@ -36,6 +36,7 @@ export function MenuProvider ({
   isAdmin = false,
   isSettings = false,
   isNewPage = false,
+  isDashboard = false,
   currentPath = "/",
   appType,
 }: {
@@ -44,6 +45,7 @@ export function MenuProvider ({
   isAdmin?: boolean;
   isSettings?: boolean;
   isNewPage?: boolean;
+  isDashboard?: boolean;
   currentPath?: string;
   appType?: "dashboard" | "task";
 }) {
@@ -186,7 +188,7 @@ export function MenuProvider ({
               <span className={cx("w-full", { "hover:underline": !isHome })}>Browse</span>
             </Tooltip>
           </Link>
-          {(config.editEnabled || config.customSqlEnabled) && (
+          {(config.editEnabled || (config.customSqlEnabled && !isDashboard)) && (
             <Link
               to="/new"
               search={{ path: currentPath }}
@@ -217,6 +219,7 @@ export function MenuProvider ({
             href={getDocumentationUrl()}
             className="block px-4 pt-2 hover:text-ctext hover:dark:text-dtext text-sm text-ctext2 dark:text-dtext2 group hover:underline"
             target="shaper-docs"
+            rel="noopener noreferrer"
           >
             <RiBook2Line className="size-4 inline mr-1.5 mb-1" />
             Docs

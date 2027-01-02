@@ -17,9 +17,9 @@ const (
 )
 
 var (
-	isTabRegex         = regexp.MustCompile(`(?is)(::\s*TAB\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB\s*\))`)
-	isTabEndRegex      = regexp.MustCompile(`(?is)(::\s*TAB_END\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB_END\s*\))`)
-	tabAliasInSQLRegex = regexp.MustCompile(`(?is)(?:::\s*TAB\b|\b(?:TRY_)?CAST\s*\(.*\bAS\s+TAB\s*\))(?:\s+AS)?\s+(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))`)
+	isTabRegex         = regexp.MustCompile(`(?is)(::\s*TAB\b|\b(?:TRY_)?CAST\s*\([^)]*\bAS\s+TAB\s*\)|\bTAB\s*'')`)
+	isTabEndRegex      = regexp.MustCompile(`(?is)(::\s*TAB_END\b|\b(?:TRY_)?CAST\s*\([^)]*\bAS\s+TAB_END\s*\)|\bTAB_END\s*'')`)
+	tabAliasInSQLRegex = regexp.MustCompile(`(?is)(?:::\s*TAB\b|\b(?:TRY_)?CAST\s*\([^)]*\bAS\s+TAB\s*\)|\bTAB\s*'')(?:\s+AS)?\s+(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_]*))`)
 	sqlClauseKeywords  = map[string]bool{
 		"from": true, "where": true, "group": true, "order": true, "having": true,
 		"limit": true, "offset": true, "union": true, "except": true, "intersect": true,
@@ -36,6 +36,7 @@ var (
 // dollar-quoted string literals, and optionally double-quoted identifiers so
 // SQL keyword/cast regexes never false-positive on literal text.
 func stripSQLQuotes(s string, keepDoubleQuotes bool) string {
+	s = util.NormalizeSQLUnicodeSpaces(s)
 	var b strings.Builder
 	b.Grow(len(s))
 	n := len(s)
@@ -361,7 +362,7 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowType
 			}
 			return false, fmt.Errorf("maximum tab nesting depth (%d) exceeded", MaxTabNestingDepth)
 		}
-		markPossibleTab(top, sqlString)
+		markPossibleTab(top, sqlString, allowTypeTags)
 		return true, nil
 	}
 
@@ -390,20 +391,29 @@ func shouldSkipInTabStack(tabStack []*tabGroupState, sqlString string, allowType
 		top.skippedNestedVarLower = varLower
 		return true, nil
 	}
-	markPossibleTab(top, sqlString)
+	markPossibleTab(top, sqlString, allowTypeTags)
 	return true, nil
 }
 
 var errAmbiguousSkippedTab = errors.New(`#tab.end follows a query that may produce a #tab column but is not written as a top-level alias; nested #tab queries must declare every column as an explicit alias, e.g. SELECT 'A' AS "#tab:var"`)
 
-var possibleTabTagRegex = regexp.MustCompile(`#tab(?:[:."'\s]|$)`)
+var (
+	possibleTabTagRegex       = regexp.MustCompile(`#tab(?:[:."'\s]|$)`)
+	possibleLegacyTabTagRegex = regexp.MustCompile(`(?i)(?:\bTAB\b|tab_varchar|tab_end_varchar)`)
+)
 
 // markPossibleTab flags top when a skipped (not executed) query could open a
 // nested tab group at runtime (e.g. `SELECT "#tab:x" FROM t`,
-// `SELECT * FROM (SELECT 'A' AS "#tab:x")`, or `PIVOT`), while avoiding false
-// positives on `#table` CSS selectors, `#tabs` URL fragments, or `#tables` columns.
-func markPossibleTab(top *tabGroupState, sqlString string) {
+// `SELECT * FROM (SELECT 'A' AS "#tab:x")`, legacy `::"TAB"`, `union_value(tab_varchar := ...)`,
+// or `PIVOT`), while avoiding false positives on `#table` CSS selectors, `#tabs`
+// URL fragments, or `#tables` columns.
+func markPossibleTab(top *tabGroupState, sqlString string, allowTypeTags bool) {
 	if isSideEffect(nil, sqlString) {
+		return
+	}
+	clean := util.NormalizeSQLUnicodeSpaces(util.StripSQLComments(sqlString))
+	if allowTypeTags && possibleLegacyTabTagRegex.MatchString(stripSQLQuotes(clean, true)) {
+		top.skippedPossibleTab = true
 		return
 	}
 	if projs := extractTopLevelSelectProjections(sqlString); len(projs) > 0 {
@@ -423,7 +433,6 @@ func markPossibleTab(top *tabGroupState, sqlString string) {
 			return
 		}
 	}
-	clean := util.StripSQLComments(sqlString)
 	if possibleTabTagRegex.MatchString(clean) || containsPivotKeyword(clean) {
 		top.skippedPossibleTab = true
 	}

@@ -4,7 +4,9 @@ package core
 
 import (
 	"context"
+	"errors"
 	"shaper/server/api"
+	"strings"
 	"testing"
 	"time"
 
@@ -278,5 +280,79 @@ func TestListAppsQueryFilter(t *testing.T) {
 		if a.Type == "task" {
 			t.Fatalf("expected task to be filtered out when NoTasks is true, got %+v", a)
 		}
+	}
+}
+
+func TestListAppsInputBoundsAndNoWildcardInjection(t *testing.T) {
+	app := setupListAppsTestApp(t)
+	ctx := context.Background()
+
+	// Oversized query and path must be rejected cleanly
+	_, err := ListApps(app, ctx, ListAppsOptions{Query: strings.Repeat("a", MaxSearchQueryLength+1)})
+	if !errors.Is(err, ErrInvalidListAppsInput) {
+		t.Fatalf("expected ErrInvalidListAppsInput for oversized query, got: %v", err)
+	}
+	_, err = ListApps(app, ctx, ListAppsOptions{Path: "/" + strings.Repeat("a", MaxFolderPathLength), IncludeSubfolders: true})
+	if !errors.Is(err, ErrInvalidListAppsInput) {
+		t.Fatalf("expected ErrInvalidListAppsInput for oversized path, got: %v", err)
+	}
+
+	// Wildcard characters in path must NOT match unrelated folders (no LIKE wildcard expansion)
+	respWildcardPath, err := ListApps(app, ctx, ListAppsOptions{
+		Path:              "%",
+		IncludeSubfolders: true,
+	})
+	if err != nil {
+		t.Fatalf("ListApps wildcard path: %v", err)
+	}
+	if len(respWildcardPath.Apps) != 0 {
+		t.Fatalf("expected 0 results for wildcard path '%%', got %d", len(respWildcardPath.Apps))
+	}
+
+	// Wildcard characters in query must be matched literally, not as LIKE wildcards
+	respWildcardQuery, err := ListApps(app, ctx, ListAppsOptions{
+		Query: "%",
+	})
+	if err != nil {
+		t.Fatalf("ListApps wildcard query: %v", err)
+	}
+	if len(respWildcardQuery.Apps) != 0 {
+		t.Fatalf("expected 0 results for literal '%%' query, got %d", len(respWildcardQuery.Apps))
+	}
+
+	// Recursive prefix path filter still includes exact path and subfolders
+	respPrefix, err := ListApps(app, ctx, ListAppsOptions{
+		Path:              "/FolderA/",
+		IncludeSubfolders: true,
+	})
+	if err != nil {
+		t.Fatalf("ListApps recursive prefix: %v", err)
+	}
+	dashes := dashboardsOnly(respPrefix.Apps)
+	if len(dashes) != 2 {
+		t.Fatalf("expected 2 dashboards under /FolderA/, got %d", len(dashes))
+	}
+
+	// Object name length limits enforced on dashboard, folder, and task creation/rename
+	ctxActor := ContextWithActor(ctx, &Actor{Type: ActorUser, ID: "u1"})
+	longName := strings.Repeat("a", MaxObjectNameLength+1)
+	if _, err := CreateDashboard(app, ctxActor, longName, "SELECT 1", "/", false, ""); err == nil {
+		t.Fatalf("expected error for oversized dashboard name")
+	}
+	if err := SaveDashboardName(app, ctxActor, "dash-root", longName); err == nil {
+		t.Fatalf("expected error for oversized dashboard rename")
+	}
+	if _, err := CreateFolder(app, ctxActor, CreateFolderRequest{Name: longName, Path: "/"}); err == nil {
+		t.Fatalf("expected error for oversized folder name")
+	}
+	if err := RenameFolder(app, ctxActor, "folderA", RenameFolderRequest{Name: longName}); err == nil {
+		t.Fatalf("expected error for oversized folder rename")
+	}
+	app.NoTasks = false
+	if _, err := CreateTask(app, ctxActor, longName, "SELECT 1", "/", ""); err == nil {
+		t.Fatalf("expected error for oversized task name")
+	}
+	if err := SaveTaskName(app, ctxActor, "task-root", longName); err == nil {
+		t.Fatalf("expected error for oversized task rename")
 	}
 }
