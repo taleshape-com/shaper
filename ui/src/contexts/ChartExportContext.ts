@@ -7,7 +7,10 @@ type ChartExportGetter = () => ChartExportConfig;
 
 export interface ChartExportContextValue {
   registerChartExport: (chartId: string, getConfig: ChartExportGetter) => void;
-  unregisterChartExport: (chartId: string, getConfig: ChartExportGetter) => void;
+  unregisterChartExport: (
+    chartId: string,
+    getConfig: ChartExportGetter,
+  ) => void;
   getChartExport: (chartId: string) => ChartExportConfig | undefined;
 }
 
@@ -21,7 +24,8 @@ export const useChartExport = (
   chartId: string,
   config: ChartExportConfig,
 ): void => {
-  const { registerChartExport, unregisterChartExport } = React.useContext(ChartExportContext);
+  const { registerChartExport, unregisterChartExport } =
+    React.useContext(ChartExportContext);
   const configRef = React.useRef(config);
 
   React.useEffect(() => {

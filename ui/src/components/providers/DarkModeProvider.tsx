@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useState, useEffect } from "react";
+import type React from "react";
+import { useEffect, useState } from "react";
 import { DarkModeContext } from "../../contexts/DarkModeContext";
 
-export const DarkModeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+export const DarkModeProvider: React.FC<{ children: React.ReactNode }> = ({
+  children,
+}) => {
   // Initialize dark mode from system preference
   const [isDarkMode, setIsDarkMode] = useState(() => {
     if (typeof window !== "undefined") {
@@ -24,7 +27,9 @@ export const DarkModeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   return (
-    <DarkModeContext.Provider value={{ isDarkMode, setDarkMode: setIsDarkMode }}>
+    <DarkModeContext.Provider
+      value={{ isDarkMode, setDarkMode: setIsDarkMode }}
+    >
       {children}
     </DarkModeContext.Provider>
   );

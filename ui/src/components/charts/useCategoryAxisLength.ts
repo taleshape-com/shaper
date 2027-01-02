@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useCallback, useState, type RefObject } from "react";
 import type { ECharts } from "echarts/core";
-import { measureCategoryAxisLength, measureContinuousAxisSpan } from "../../lib/chartUtils";
+import { type RefObject, useCallback, useState } from "react";
+import {
+  measureCategoryAxisLength,
+  measureContinuousAxisSpan,
+} from "../../lib/chartUtils";
 
 // Ignore tiny changes so sub-pixel rounding cannot cause extra renders.
 const minAxisLengthChange = 2;
@@ -31,7 +34,11 @@ export const reduceMeasuredAxisLength = (
     }
     return { containerKey, measureKey, axisLength: measured };
   }
-  if (prev !== undefined && prev.containerKey === containerKey && Math.abs(prev.axisLength - measured) < minAxisLengthChange) {
+  if (
+    prev !== undefined &&
+    prev.containerKey === containerKey &&
+    Math.abs(prev.axisLength - measured) < minAxisLengthChange
+  ) {
     // Adopt the new measureKey so the shrink-only guard above applies to the rest of this layout pass.
     return { ...prev, measureKey };
   }
@@ -70,7 +77,10 @@ export const useCategoryAxisLength = (
     setLayoutGeneration(generation);
   }
 
-  const mode = spanFirst !== undefined && spanLast !== undefined ? "continuous" : "category";
+  const mode =
+    spanFirst !== undefined && spanLast !== undefined
+      ? "continuous"
+      : "category";
   const containerKey = `${axis}:${mode}:${containerWidth}x${containerHeight}`;
   const measureKey = `${containerKey}:${categoryCount}:${spanFirst}-${spanLast}:${generation}`;
 
@@ -83,21 +93,39 @@ export const useCategoryAxisLength = (
       return;
     }
     // Wait until ECharts' canvas size matches React's container size (avoids measuring mid-resize).
-    if (chart.getWidth() !== containerWidth || chart.getHeight() !== containerHeight) {
+    if (
+      chart.getWidth() !== containerWidth ||
+      chart.getHeight() !== containerHeight
+    ) {
       return;
     }
-    const measured = spanFirst !== undefined && spanLast !== undefined
-      ? measureContinuousAxisSpan(chart, axis, spanFirst, spanLast)
-      : measureCategoryAxisLength(chart, axis, categoryCount);
+    const measured =
+      spanFirst !== undefined && spanLast !== undefined
+        ? measureContinuousAxisSpan(chart, axis, spanFirst, spanLast)
+        : measureCategoryAxisLength(chart, axis, categoryCount);
     if (measured === undefined) {
       return;
     }
-    setState((prev) => reduceMeasuredAxisLength(prev, containerKey, measureKey, measured));
-  }, [chartRef, axis, enabled, categoryCount, containerWidth, containerHeight, containerKey, measureKey, spanFirst, spanLast]);
+    setState((prev) =>
+      reduceMeasuredAxisLength(prev, containerKey, measureKey, measured),
+    );
+  }, [
+    chartRef,
+    axis,
+    enabled,
+    categoryCount,
+    containerWidth,
+    containerHeight,
+    containerKey,
+    measureKey,
+    spanFirst,
+    spanLast,
+  ]);
 
-  const axisLength = enabled && categoryCount >= 2 && state?.containerKey === containerKey
-    ? state.axisLength
-    : undefined;
+  const axisLength =
+    enabled && categoryCount >= 2 && state?.containerKey === containerKey
+      ? state.axisLength
+      : undefined;
 
   return [axisLength, measure];
 };

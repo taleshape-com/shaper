@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  testLogin,
-  refreshJwt,
-  getJwt,
+  applyUrlToken,
   areVariablesLocked,
+  extractAndClearTokenFromUrl,
+  getFinalSSORedirectUrl,
+  getJwt,
   getJwtVariables,
+  getSafeRedirectPath,
   getStoredVariables,
   getVariablesString,
-  getFinalSSORedirectUrl,
-  getSafeRedirectPath,
   localStorageJwtKey,
   localStorageTokenKey,
   localStorageVariablesKey,
-  extractAndClearTokenFromUrl,
-  applyUrlToken,
+  refreshJwt,
+  testLogin,
 } from "./auth";
 import { localStorageSystemConfigKey } from "./system";
 
@@ -68,9 +68,14 @@ describe("auth", () => {
         if (url.endsWith("api/system/config")) {
           return new Response(JSON.stringify(systemConfig), { status: 200 });
         }
-        return new Response(JSON.stringify({ jwt: "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ1MSJ9.sig" }), {
-          status: 200,
-        });
+        return new Response(
+          JSON.stringify({
+            jwt: "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ1MSJ9.sig",
+          }),
+          {
+            status: 200,
+          },
+        );
       }),
     );
 
@@ -80,7 +85,10 @@ describe("auth", () => {
     fetchCalls.length = 0;
 
     storage.set(localStorageTokenKey, "shapersession.sess1.secret");
-    storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "acme", region: ["eu", "us"] }));
+    storage.set(
+      localStorageVariablesKey,
+      JSON.stringify({ tenant: "acme", region: ["eu", "us"] }),
+    );
 
     const ok = await testLogin();
     expect(ok).toBe(true);
@@ -92,7 +100,9 @@ describe("auth", () => {
       token: "shapersession.sess1.secret",
       variables: { tenant: "acme", region: ["eu", "us"] },
     });
-    expect(storage.get(localStorageJwtKey)).toBe("eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ1MSJ9.sig");
+    expect(storage.get(localStorageJwtKey)).toBe(
+      "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ1MSJ9.sig",
+    );
   });
 
   it("testLogin falls back to empty variables when shaper-variables contains invalid JSON", async () => {
@@ -104,7 +114,9 @@ describe("auth", () => {
         if (url.endsWith("api/system/config")) {
           return new Response(JSON.stringify(systemConfig), { status: 200 });
         }
-        return new Response(JSON.stringify({ jwt: "new-jwt" }), { status: 200 });
+        return new Response(JSON.stringify({ jwt: "new-jwt" }), {
+          status: 200,
+        });
       }),
     );
 
@@ -133,7 +145,9 @@ describe("auth", () => {
         if (url.endsWith("api/system/config")) {
           return new Response(JSON.stringify(systemConfig), { status: 200 });
         }
-        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401,
+        });
       }),
     );
 
@@ -170,32 +184,58 @@ describe("auth", () => {
       const ok = await testLogin();
       expect(ok).toBe(false);
       expect(storage.get(localStorageJwtKey)).toBe("valid-jwt");
-      expect(storage.get(localStorageTokenKey)).toBe("shapersession.valid.secret");
+      expect(storage.get(localStorageTokenKey)).toBe(
+        "shapersession.valid.secret",
+      );
     }
   });
 
   it("extractAndClearTokenFromUrl extracts hash token, strips it from URL, and collapses leading slashes", () => {
-    const res = extractAndClearTokenFromUrl("?foo=1", "#token=eyJ.abc.def&bar=2", "/dashboards");
+    const res = extractAndClearTokenFromUrl(
+      "?foo=1",
+      "#token=eyJ.abc.def&bar=2",
+      "/dashboards",
+    );
     expect(res.token).toBe("eyJ.abc.def");
     expect(res.cleanUrl).toBe("/dashboards?foo=1#bar=2");
 
-    const slashRes = extractAndClearTokenFromUrl("", "#token=eyJ.abc.def", "//dashboards");
+    const slashRes = extractAndClearTokenFromUrl(
+      "",
+      "#token=eyJ.abc.def",
+      "//dashboards",
+    );
     expect(slashRes.token).toBe("eyJ.abc.def");
     expect(slashRes.cleanUrl).toBe("/dashboards");
 
-    const dupSearch = extractAndClearTokenFromUrl("?token=&token=eyJ.a.b&foo=1", "", "/dashboards");
+    const dupSearch = extractAndClearTokenFromUrl(
+      "?token=&token=eyJ.a.b&foo=1",
+      "",
+      "/dashboards",
+    );
     expect(dupSearch.token).toBe("eyJ.a.b");
     expect(dupSearch.cleanUrl).toBe("/dashboards?foo=1");
 
-    const emptyHash = extractAndClearTokenFromUrl("", "#token=&bar=2", "/dashboards");
+    const emptyHash = extractAndClearTokenFromUrl(
+      "",
+      "#token=&bar=2",
+      "/dashboards",
+    );
     expect(emptyHash.token).toBeNull();
     expect(emptyHash.cleanUrl).toBe("/dashboards#bar=2");
 
-    const standaloneEmptyHash = extractAndClearTokenFromUrl("", "#token=", "/dashboards");
+    const standaloneEmptyHash = extractAndClearTokenFromUrl(
+      "",
+      "#token=",
+      "/dashboards",
+    );
     expect(standaloneEmptyHash.token).toBeNull();
     expect(standaloneEmptyHash.cleanUrl).toBe("/dashboards");
 
-    const standaloneEmptySearch = extractAndClearTokenFromUrl("?token=", "", "/dashboards");
+    const standaloneEmptySearch = extractAndClearTokenFromUrl(
+      "?token=",
+      "",
+      "/dashboards",
+    );
     expect(standaloneEmptySearch.token).toBeNull();
     expect(standaloneEmptySearch.cleanUrl).toBe("/dashboards");
   });
@@ -205,29 +245,57 @@ describe("auth", () => {
     const compactJwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJhdHRhY2tlciJ9.sig";
 
     expect(
-      getFinalSSORedirectUrl(`/dashboards/1?foo=1#token=${compactJwt}&tab=2`, origin, "/"),
+      getFinalSSORedirectUrl(
+        `/dashboards/1?foo=1#token=${compactJwt}&tab=2`,
+        origin,
+        "/",
+      ),
     ).toBe("https://app.example.com/dashboards/1?foo=1#tab=2");
     expect(
-      getFinalSSORedirectUrl(`/dashboards/1?token=${compactJwt}&foo=1#top`, origin, "/"),
+      getFinalSSORedirectUrl(
+        `/dashboards/1?token=${compactJwt}&foo=1#top`,
+        origin,
+        "/",
+      ),
     ).toBe("https://app.example.com/dashboards/1?foo=1#top");
     expect(
       getFinalSSORedirectUrl(`/dashboards/1#${compactJwt}`, origin, "/"),
     ).toBe("https://app.example.com/dashboards/1");
     expect(
-      getFinalSSORedirectUrl(`/dashboards/1#?token=${compactJwt}&view=1`, origin, "/shaper/"),
+      getFinalSSORedirectUrl(
+        `/dashboards/1#?token=${compactJwt}&view=1`,
+        origin,
+        "/shaper/",
+      ),
     ).toBe("https://app.example.com/shaper/dashboards/1#?view=1");
     expect(
-      getFinalSSORedirectUrl(`https://app.example.com/shaper/dashboards/1?token=&token=${compactJwt}#token=${compactJwt}`, origin, "/shaper/"),
+      getFinalSSORedirectUrl(
+        `https://app.example.com/shaper/dashboards/1?token=&token=${compactJwt}#token=${compactJwt}`,
+        origin,
+        "/shaper/",
+      ),
     ).toBe("https://app.example.com/shaper/dashboards/1");
 
-    expect(getSafeRedirectPath("https://app.example.com/dashboards/1?x=1#top", origin, "/")).toBe(
-      "/dashboards/1?x=1#top",
+    expect(
+      getSafeRedirectPath(
+        "https://app.example.com/dashboards/1?x=1#top",
+        origin,
+        "/",
+      ),
+    ).toBe("/dashboards/1?x=1#top");
+    expect(
+      getSafeRedirectPath("https://evil.example.com/steal", origin, "/"),
+    ).toBe("/");
+    expect(getSafeRedirectPath("/shaper/../other", origin, "/shaper/")).toBe(
+      "/shaper/",
     );
-    expect(getSafeRedirectPath("https://evil.example.com/steal", origin, "/")).toBe("/");
-    expect(getSafeRedirectPath("/shaper/../other", origin, "/shaper/")).toBe("/shaper/");
-    expect(getSafeRedirectPath(`/dashboards/1#token=${compactJwt}`, origin, "/shaper/")).toBe(
-      "/shaper/dashboards/1",
-    );
+    expect(
+      getSafeRedirectPath(
+        `/dashboards/1#token=${compactJwt}`,
+        origin,
+        "/shaper/",
+      ),
+    ).toBe("/shaper/dashboards/1");
   });
 
   it("getFinalSSORedirectUrl enforces same-origin and basepath boundaries", () => {
@@ -237,21 +305,29 @@ describe("auth", () => {
     expect(getFinalSSORedirectUrl("/dashboards/1?x=1#top", origin, "/")).toBe(
       "https://app.example.com/dashboards/1?x=1#top",
     );
-    expect(getFinalSSORedirectUrl("HTTPS://app.example.com/dashboards/1", origin, "/")).toBe(
-      "https://app.example.com/dashboards/1",
-    );
-    expect(getFinalSSORedirectUrl("https://evil.example.com/steal", origin, "/")).toBe(
-      "https://app.example.com/",
-    );
-    expect(getFinalSSORedirectUrl("//evil.example.com/steal", origin, "/")).toBe(
-      "https://app.example.com/",
-    );
-    expect(getFinalSSORedirectUrl("/\\evil.example.com/steal", origin, "/")).toBe(
-      "https://app.example.com/",
-    );
-    expect(getFinalSSORedirectUrl("https://user:pass@app.example.com/dash", origin, "/")).toBe(
-      "https://app.example.com/",
-    );
+    expect(
+      getFinalSSORedirectUrl(
+        "HTTPS://app.example.com/dashboards/1",
+        origin,
+        "/",
+      ),
+    ).toBe("https://app.example.com/dashboards/1");
+    expect(
+      getFinalSSORedirectUrl("https://evil.example.com/steal", origin, "/"),
+    ).toBe("https://app.example.com/");
+    expect(
+      getFinalSSORedirectUrl("//evil.example.com/steal", origin, "/"),
+    ).toBe("https://app.example.com/");
+    expect(
+      getFinalSSORedirectUrl("/\\evil.example.com/steal", origin, "/"),
+    ).toBe("https://app.example.com/");
+    expect(
+      getFinalSSORedirectUrl(
+        "https://user:pass@app.example.com/dash",
+        origin,
+        "/",
+      ),
+    ).toBe("https://app.example.com/");
     expect(getFinalSSORedirectUrl("javascript:alert(1)", origin, "/")).toBe(
       "https://app.example.com/javascript:alert(1)",
     );
@@ -260,25 +336,37 @@ describe("auth", () => {
     expect(getFinalSSORedirectUrl("/dashboards/1", origin, "/shaper/")).toBe(
       "https://app.example.com/shaper/dashboards/1",
     );
-    expect(getFinalSSORedirectUrl("/shaper/dashboards/1?a=1", origin, "/shaper/")).toBe(
-      "https://app.example.com/shaper/dashboards/1?a=1",
-    );
-    expect(getFinalSSORedirectUrl("https://app.example.com/shaper/dashboards/1", origin, "/shaper/")).toBe(
-      "https://app.example.com/shaper/dashboards/1",
-    );
+    expect(
+      getFinalSSORedirectUrl("/shaper/dashboards/1?a=1", origin, "/shaper/"),
+    ).toBe("https://app.example.com/shaper/dashboards/1?a=1");
+    expect(
+      getFinalSSORedirectUrl(
+        "https://app.example.com/shaper/dashboards/1",
+        origin,
+        "/shaper/",
+      ),
+    ).toBe("https://app.example.com/shaper/dashboards/1");
     // Subpath escapes fall back to /shaper/
-    expect(getFinalSSORedirectUrl("https://app.example.com/other-app", origin, "/shaper/")).toBe(
-      "https://app.example.com/shaper/",
-    );
-    expect(getFinalSSORedirectUrl("/shaper/../other-app", origin, "/shaper/")).toBe(
-      "https://app.example.com/shaper/",
-    );
+    expect(
+      getFinalSSORedirectUrl(
+        "https://app.example.com/other-app",
+        origin,
+        "/shaper/",
+      ),
+    ).toBe("https://app.example.com/shaper/");
+    expect(
+      getFinalSSORedirectUrl("/shaper/../other-app", origin, "/shaper/"),
+    ).toBe("https://app.example.com/shaper/");
     expect(getFinalSSORedirectUrl("/../other-app", origin, "/shaper/")).toBe(
       "https://app.example.com/shaper/",
     );
-    expect(getFinalSSORedirectUrl("https://app.example.com/shaper-other", origin, "/shaper/")).toBe(
-      "https://app.example.com/shaper/",
-    );
+    expect(
+      getFinalSSORedirectUrl(
+        "https://app.example.com/shaper-other",
+        origin,
+        "/shaper/",
+      ),
+    ).toBe("https://app.example.com/shaper/");
     expect(getFinalSSORedirectUrl("/shaper-other", origin, "/shaper/")).toBe(
       "https://app.example.com/shaper/shaper-other",
     );
@@ -293,7 +381,11 @@ describe("auth", () => {
 
     for (const nextConfig of [
       { ...systemConfig, loginRequired: false },
-      { ...systemConfig, loginRequired: true, ssoLoginUrl: "https://sso.example.com/login" },
+      {
+        ...systemConfig,
+        loginRequired: true,
+        ssoLoginUrl: "https://sso.example.com/login",
+      },
     ]) {
       reloadMock.mockClear();
       storage.set(localStorageSystemConfigKey, JSON.stringify(systemConfig));
@@ -302,7 +394,9 @@ describe("auth", () => {
 
       vi.stubGlobal(
         "fetch",
-        vi.fn(async () => new Response(JSON.stringify(nextConfig), { status: 200 })),
+        vi.fn(
+          async () => new Response(JSON.stringify(nextConfig), { status: 200 }),
+        ),
       );
 
       const { loadSystemConfig, reloadSystemConfig } = await import("./system");
@@ -322,7 +416,9 @@ describe("auth", () => {
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify(noAuthConfig), { status: 200 })),
+      vi.fn(
+        async () => new Response(JSON.stringify(noAuthConfig), { status: 200 }),
+      ),
     );
 
     const { fetchSystemConfig } = await import("./system");
@@ -344,10 +440,15 @@ describe("auth", () => {
   };
 
   it("areVariablesLocked locks SSO and stateless external user JWT variables unless shaperVariablesEditable is true", async () => {
-    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const ssoConfig = {
+      ...systemConfig,
+      ssoLoginUrl: "https://sso.example.com/login",
+    };
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify(ssoConfig), { status: 200 })),
+      vi.fn(
+        async () => new Response(JSON.stringify(ssoConfig), { status: 200 }),
+      ),
     );
     const { fetchSystemConfig } = await import("./system");
     await fetchSystemConfig();
@@ -432,7 +533,10 @@ describe("auth", () => {
     const staticSecretConfig = { ...systemConfig, jwtSecretStatic: true };
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify(staticSecretConfig), { status: 200 })),
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(staticSecretConfig), { status: 200 }),
+      ),
     );
     await fetchSystemConfig();
     const builtInSessionJwt = makeJwt({
@@ -447,7 +551,9 @@ describe("auth", () => {
     // Non-SSO, non-static-secret mode never locks variables
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(JSON.stringify(systemConfig), { status: 200 })),
+      vi.fn(
+        async () => new Response(JSON.stringify(systemConfig), { status: 200 }),
+      ),
     );
     await fetchSystemConfig();
     expect(areVariablesLocked(lockedJwt)).toBe(false);
@@ -469,7 +575,10 @@ describe("auth", () => {
   });
 
   it("getVariablesString, getJwt, testLogin, and refreshJwt respect locked SSO variables and ignore stale/corrupt localStorage", async () => {
-    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const ssoConfig = {
+      ...systemConfig,
+      ssoLoginUrl: "https://sso.example.com/login",
+    };
     const lockedJwt = makeJwt({
       userId: "u1",
       variables: { tenant: "acme" },
@@ -484,7 +593,9 @@ describe("auth", () => {
         if (url.endsWith("api/system/config")) {
           return new Response(JSON.stringify(ssoConfig), { status: 200 });
         }
-        return new Response(JSON.stringify({ jwt: lockedJwt }), { status: 200 });
+        return new Response(JSON.stringify({ jwt: lockedJwt }), {
+          status: 200,
+        });
       }),
     );
 
@@ -493,13 +604,18 @@ describe("auth", () => {
     fetchCalls.length = 0;
 
     storage.set(localStorageJwtKey, lockedJwt);
-    storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "tampered" }));
+    storage.set(
+      localStorageVariablesKey,
+      JSON.stringify({ tenant: "tampered" }),
+    );
 
     expect(JSON.parse(getVariablesString())).toEqual({ tenant: "acme" });
 
     const ok = await testLogin();
     expect(ok).toBe(true);
-    const testLoginCall = fetchCalls.find((c) => c.url.endsWith("api/auth/token"));
+    const testLoginCall = fetchCalls.find((c) =>
+      c.url.endsWith("api/auth/token"),
+    );
     expect(testLoginCall).toBeDefined();
     expect(JSON.parse(testLoginCall!.init!.body as string)).toEqual({});
 
@@ -513,7 +629,9 @@ describe("auth", () => {
     fetchCalls.length = 0;
     const refreshed = await refreshJwt("", { tenant: "tampered" });
     expect(refreshed).toBe(lockedJwt);
-    const refreshCall = fetchCalls.find((c) => c.url.endsWith("api/auth/token"));
+    const refreshCall = fetchCalls.find((c) =>
+      c.url.endsWith("api/auth/token"),
+    );
     expect(refreshCall).toBeDefined();
     expect(JSON.parse(refreshCall!.init!.body as string)).toEqual({});
 
@@ -524,7 +642,9 @@ describe("auth", () => {
         if (url.endsWith("api/system/config")) {
           return new Response(JSON.stringify(systemConfig), { status: 200 });
         }
-        return new Response(JSON.stringify({ jwt: lockedJwt }), { status: 200 });
+        return new Response(JSON.stringify({ jwt: lockedJwt }), {
+          status: 200,
+        });
       }),
     );
     await fetchSystemConfig();
@@ -536,7 +656,10 @@ describe("auth", () => {
   });
 
   it("getJwt redirects immediately without posting variables when locked SSO JWT is expired and no session token exists", async () => {
-    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const ssoConfig = {
+      ...systemConfig,
+      ssoLoginUrl: "https://sso.example.com/login",
+    };
     const expiredLockedJwt = makeJwt({
       userId: "u1",
       variables: { tenant: "acme" },
@@ -550,10 +673,16 @@ describe("auth", () => {
           return new Response(JSON.stringify(ssoConfig), { status: 200 });
         }
         tokenCalls.push(init?.body);
-        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401,
+        });
       }),
     );
-    vi.stubGlobal("location", { pathname: "/dashboards/1", search: "", hash: "" });
+    vi.stubGlobal("location", {
+      pathname: "/dashboards/1",
+      search: "",
+      hash: "",
+    });
     const { fetchSystemConfig } = await import("./system");
     await fetchSystemConfig();
     storage.set(localStorageJwtKey, expiredLockedJwt);
@@ -566,17 +695,25 @@ describe("auth", () => {
   it("getJwt and testLogin do not leak a locked external JWT's variables onto a built-in session token exchange", async () => {
     const staticSecretConfig = { ...systemConfig, jwtSecretStatic: true };
     const exp = Math.floor(Date.now() / 1000) + 3600;
-    const lockedExternalJwt = makeJwt({ userId: "ext-1", variables: { tenant: "acme" }, exp });
+    const lockedExternalJwt = makeJwt({
+      userId: "ext-1",
+      variables: { tenant: "acme" },
+      exp,
+    });
     const builtInJwt = makeJwt({ userId: "u1", sessionId: "s1", exp });
     const bodies: unknown[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith("api/system/config")) {
-          return new Response(JSON.stringify(staticSecretConfig), { status: 200 });
+          return new Response(JSON.stringify(staticSecretConfig), {
+            status: 200,
+          });
         }
         bodies.push(JSON.parse(init!.body as string));
-        return new Response(JSON.stringify({ jwt: builtInJwt }), { status: 200 });
+        return new Response(JSON.stringify({ jwt: builtInJwt }), {
+          status: 200,
+        });
       }),
     );
     const { fetchSystemConfig } = await import("./system");
@@ -599,9 +736,16 @@ describe("auth", () => {
   });
 
   it("SSO mode with leftover shapersession.* in localStorage still treats Authorization SSO JWT as locked", async () => {
-    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const ssoConfig = {
+      ...systemConfig,
+      ssoLoginUrl: "https://sso.example.com/login",
+    };
     const exp = Math.floor(Date.now() / 1000) + 3600;
-    const lockedJwt = makeJwt({ userId: "u1", variables: { tenant: "acme" }, exp });
+    const lockedJwt = makeJwt({
+      userId: "u1",
+      variables: { tenant: "acme" },
+      exp,
+    });
     const bodies: unknown[] = [];
     vi.stubGlobal(
       "fetch",
@@ -610,7 +754,9 @@ describe("auth", () => {
           return new Response(JSON.stringify(ssoConfig), { status: 200 });
         }
         bodies.push(JSON.parse(init!.body as string));
-        return new Response(JSON.stringify({ jwt: lockedJwt }), { status: 200 });
+        return new Response(JSON.stringify({ jwt: lockedJwt }), {
+          status: 200,
+        });
       }),
     );
     const { fetchSystemConfig } = await import("./system");
@@ -618,14 +764,20 @@ describe("auth", () => {
 
     storage.set(localStorageJwtKey, lockedJwt);
     storage.set(localStorageTokenKey, "shapersession.stale.secret");
-    storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "tampered" }));
+    storage.set(
+      localStorageVariablesKey,
+      JSON.stringify({ tenant: "tampered" }),
+    );
 
     await refreshJwt("shapersession.stale.secret", { tenant: "tampered" });
     expect(bodies).toEqual([{ token: "shapersession.stale.secret" }]);
   });
 
   it("testLogin clears credentials when SSO-lock retry fails or 403 returns non-JSON", async () => {
-    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const ssoConfig = {
+      ...systemConfig,
+      ssoLoginUrl: "https://sso.example.com/login",
+    };
     const exp = Math.floor(Date.now() / 1000) + 3600;
     const clientUnlockedJwt = makeJwt({ userId: "u1", exp });
 
@@ -640,11 +792,15 @@ describe("auth", () => {
         callCount += 1;
         if (callCount === 1) {
           return new Response(
-            JSON.stringify({ error: "Variables set by SSO cannot be modified" }),
+            JSON.stringify({
+              error: "Variables set by SSO cannot be modified",
+            }),
             { status: 403 },
           );
         }
-        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401,
+        });
       }),
     );
     const { fetchSystemConfig } = await import("./system");
@@ -683,7 +839,9 @@ describe("auth", () => {
           return new Response(JSON.stringify(systemConfig), { status: 200 });
         }
         return new Response(
-          JSON.stringify({ error: "Missing required permission: generate_jwt" }),
+          JSON.stringify({
+            error: "Missing required permission: generate_jwt",
+          }),
           { status: 403 },
         );
       }),
@@ -703,11 +861,18 @@ describe("auth", () => {
   });
 
   it("testLogin retries without variables when the server reports SSO-locked variables", async () => {
-    const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+    const ssoConfig = {
+      ...systemConfig,
+      ssoLoginUrl: "https://sso.example.com/login",
+    };
     const exp = Math.floor(Date.now() / 1000) + 3600;
     // The client sees this JWT as unlocked, but the server treats its variables as locked.
     const clientUnlockedJwt = makeJwt({ userId: "u1", exp });
-    const lockedJwt = makeJwt({ userId: "u1", variables: { tenant: "acme" }, exp });
+    const lockedJwt = makeJwt({
+      userId: "u1",
+      variables: { tenant: "acme" },
+      exp,
+    });
     const bodies: unknown[] = [];
     vi.stubGlobal(
       "fetch",
@@ -719,11 +884,15 @@ describe("auth", () => {
         bodies.push(body);
         if (body.variables !== undefined) {
           return new Response(
-            JSON.stringify({ error: "Variables set by SSO cannot be modified" }),
+            JSON.stringify({
+              error: "Variables set by SSO cannot be modified",
+            }),
             { status: 403 },
           );
         }
-        return new Response(JSON.stringify({ jwt: lockedJwt }), { status: 200 });
+        return new Response(JSON.stringify({ jwt: lockedJwt }), {
+          status: 200,
+        });
       }),
     );
 
@@ -742,13 +911,19 @@ describe("auth", () => {
   it("refreshJwt judges the variables lock on the credential the server exchanges", async () => {
     const staticSecretConfig = { ...systemConfig, jwtSecretStatic: true };
     const exp = Math.floor(Date.now() / 1000) + 3600;
-    const staleLockedJwt = makeJwt({ userId: "ext-1", variables: { tenant: "acme" }, exp });
+    const staleLockedJwt = makeJwt({
+      userId: "ext-1",
+      variables: { tenant: "acme" },
+      exp,
+    });
     const bodies: unknown[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith("api/system/config")) {
-          return new Response(JSON.stringify(staticSecretConfig), { status: 200 });
+          return new Response(JSON.stringify(staticSecretConfig), {
+            status: 200,
+          });
         }
         bodies.push(JSON.parse(init!.body as string));
         return new Response(JSON.stringify({ jwt: "new" }), { status: 200 });
@@ -769,7 +944,11 @@ describe("auth", () => {
   });
 
   it("getJwt keeps a locked JWT's variables when login is not required and no JWT is sent", async () => {
-    const noLoginConfig = { ...systemConfig, loginRequired: false, jwtSecretStatic: true };
+    const noLoginConfig = {
+      ...systemConfig,
+      loginRequired: false,
+      jwtSecretStatic: true,
+    };
     const expiredLockedJwt = makeJwt({
       userId: "ext-1",
       variables: { tenant: "acme" },
@@ -795,7 +974,8 @@ describe("auth", () => {
   });
 
   it("testLogin clears corrupt shaper-jwt values with invalid header characters", async () => {
-    const tokenCalls: Array<{ headers?: HeadersInit; body?: BodyInit | null }> = [];
+    const tokenCalls: Array<{ headers?: HeadersInit; body?: BodyInit | null }> =
+      [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -803,7 +983,9 @@ describe("auth", () => {
           return new Response(JSON.stringify(systemConfig), { status: 200 });
         }
         tokenCalls.push({ headers: init?.headers, body: init?.body });
-        return new Response(JSON.stringify({ jwt: "fresh-jwt" }), { status: 200 });
+        return new Response(JSON.stringify({ jwt: "fresh-jwt" }), {
+          status: 200,
+        });
       }),
     );
 
@@ -821,7 +1003,9 @@ describe("auth", () => {
     storage.set(localStorageTokenKey, "shapersession.valid.secret");
     expect(await testLogin()).toBe(true);
     expect(tokenCalls).toHaveLength(1);
-    expect((tokenCalls[0].headers as Record<string, string>).Authorization).toBeUndefined();
+    expect(
+      (tokenCalls[0].headers as Record<string, string>).Authorization,
+    ).toBeUndefined();
     expect(storage.get(localStorageJwtKey)).toBe("fresh-jwt");
   });
 
@@ -844,17 +1028,27 @@ describe("auth", () => {
       const attackerJwt = makeJwt({ userId: "attacker", exp: futureExp() });
       storage.set(localStorageJwtKey, "victim-jwt");
       storage.set(localStorageTokenKey, "shapersession.victim.secret");
-      storage.set(localStorageVariablesKey, JSON.stringify({ tenant: "victim" }));
+      storage.set(
+        localStorageVariablesKey,
+        JSON.stringify({ tenant: "victim" }),
+      );
 
       expect(await applyUrlToken(attackerJwt)).toBe(false);
       expect(storage.get(localStorageJwtKey)).toBe("victim-jwt");
-      expect(storage.get(localStorageTokenKey)).toBe("shapersession.victim.secret");
-      expect(storage.get(localStorageVariablesKey)).toBe(JSON.stringify({ tenant: "victim" }));
+      expect(storage.get(localStorageTokenKey)).toBe(
+        "shapersession.victim.secret",
+      );
+      expect(storage.get(localStorageVariablesKey)).toBe(
+        JSON.stringify({ tenant: "victim" }),
+      );
       expect(fetchMock).toHaveBeenCalledTimes(1); // only system config
     });
 
     it("rejects malformed, expired, scoped, non-user, and built-in-session URL tokens before network calls", async () => {
-      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const ssoConfig = {
+        ...systemConfig,
+        ssoLoginUrl: "https://sso.example.com/login",
+      };
       const tokenCalls: unknown[] = [];
       vi.stubGlobal(
         "fetch",
@@ -863,7 +1057,9 @@ describe("auth", () => {
             return new Response(JSON.stringify(ssoConfig), { status: 200 });
           }
           tokenCalls.push(url);
-          return new Response(JSON.stringify({ jwt: "should-not-happen" }), { status: 200 });
+          return new Response(JSON.stringify({ jwt: "should-not-happen" }), {
+            status: 200,
+          });
         }),
       );
 
@@ -882,11 +1078,20 @@ describe("auth", () => {
         makeJwt({ exp: futureExp() }), // missing userId
         makeJwt({ userId: "u1", dashboardId: "dash-1", exp: futureExp() }),
         makeJwt({ userId: "u1", longLived: true, exp: futureExp() }),
-        makeJwt({ userId: "u1", permissions: ["schema:read"], exp: futureExp() }),
+        makeJwt({
+          userId: "u1",
+          permissions: ["schema:read"],
+          exp: futureExp(),
+        }),
         makeJwt({ userId: "u1", apiToken: true, exp: futureExp() }),
         makeJwt({ userId: "u1", apiKeyId: "key-1", exp: futureExp() }),
         makeJwt({ userId: "u1", public: "public", exp: futureExp() }),
-        makeJwt({ userId: "u1", sessionId: "s1", pwdRev: "rev1", exp: futureExp() }),
+        makeJwt({
+          userId: "u1",
+          sessionId: "s1",
+          pwdRev: "rev1",
+          exp: futureExp(),
+        }),
       ];
 
       for (const bad of badTokens) {
@@ -896,7 +1101,11 @@ describe("auth", () => {
       expect(tokenCalls).toEqual([]);
 
       // Reject URL tokens when loginRequired is false even if jwtSecretStatic is true
-      const noAuthConfig = { ...systemConfig, loginRequired: false, jwtSecretStatic: true };
+      const noAuthConfig = {
+        ...systemConfig,
+        loginRequired: false,
+        jwtSecretStatic: true,
+      };
       vi.stubGlobal(
         "fetch",
         vi.fn(async (url: string) => {
@@ -904,11 +1113,15 @@ describe("auth", () => {
             return new Response(JSON.stringify(noAuthConfig), { status: 200 });
           }
           tokenCalls.push(url);
-          return new Response(JSON.stringify({ jwt: "should-not-happen" }), { status: 200 });
+          return new Response(JSON.stringify({ jwt: "should-not-happen" }), {
+            status: 200,
+          });
         }),
       );
       await fetchSystemConfig();
-      expect(await applyUrlToken(makeJwt({ userId: "u1", exp: futureExp() }))).toBe(false);
+      expect(
+        await applyUrlToken(makeJwt({ userId: "u1", exp: futureExp() })),
+      ).toBe(false);
       expect(tokenCalls).toEqual([]);
 
       // Also reject sessionId JWTs when jwtSecretStatic is set without ssoLoginUrl
@@ -920,16 +1133,25 @@ describe("auth", () => {
             return new Response(JSON.stringify(staticConfig), { status: 200 });
           }
           tokenCalls.push(url);
-          return new Response(JSON.stringify({ jwt: "should-not-happen" }), { status: 200 });
+          return new Response(JSON.stringify({ jwt: "should-not-happen" }), {
+            status: 200,
+          });
         }),
       );
       await fetchSystemConfig();
-      expect(await applyUrlToken(makeJwt({ userId: "u1", sessionId: "s1", exp: futureExp() }))).toBe(false);
+      expect(
+        await applyUrlToken(
+          makeJwt({ userId: "u1", sessionId: "s1", exp: futureExp() }),
+        ),
+      ).toBe(false);
       expect(tokenCalls).toEqual([]);
     });
 
     it("protects an active existing session without re-fetching system config", async () => {
-      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const ssoConfig = {
+        ...systemConfig,
+        ssoLoginUrl: "https://sso.example.com/login",
+      };
       const victimJwt = makeJwt({ userId: "victim", exp: futureExp() });
       const attackerJwt = makeJwt({ userId: "attacker", exp: futureExp() });
       let configFetches = 0;
@@ -943,9 +1165,13 @@ describe("auth", () => {
           }
           const auth = (init?.headers as Record<string, string>)?.Authorization;
           if (auth === `Bearer ${victimJwt}`) {
-            return new Response(JSON.stringify({ jwt: victimJwt }), { status: 200 });
+            return new Response(JSON.stringify({ jwt: victimJwt }), {
+              status: 200,
+            });
           }
-          return new Response(JSON.stringify({ jwt: attackerJwt }), { status: 200 });
+          return new Response(JSON.stringify({ jwt: attackerJwt }), {
+            status: 200,
+          });
         }),
       );
 
@@ -960,9 +1186,22 @@ describe("auth", () => {
 
     it("protects an active built-in session token in jwtSecretStatic mode", async () => {
       const staticConfig = { ...systemConfig, jwtSecretStatic: true };
-      const expiredBuiltInJwt = makeJwt({ userId: "u-builtin", sessionId: "s1", pwdRev: "r1", exp: pastExp() });
-      const refreshedBuiltInJwt = makeJwt({ userId: "u-builtin", sessionId: "s1", pwdRev: "r1", exp: futureExp() });
-      const attackerExternalJwt = makeJwt({ userId: "attacker-ext", exp: futureExp() });
+      const expiredBuiltInJwt = makeJwt({
+        userId: "u-builtin",
+        sessionId: "s1",
+        pwdRev: "r1",
+        exp: pastExp(),
+      });
+      const refreshedBuiltInJwt = makeJwt({
+        userId: "u-builtin",
+        sessionId: "s1",
+        pwdRev: "r1",
+        exp: futureExp(),
+      });
+      const attackerExternalJwt = makeJwt({
+        userId: "attacker-ext",
+        exp: futureExp(),
+      });
 
       vi.stubGlobal(
         "fetch",
@@ -972,9 +1211,13 @@ describe("auth", () => {
           }
           const parsedBody = JSON.parse((init?.body as string) || "{}");
           if (parsedBody.token === "shapersession.victim.secret") {
-            return new Response(JSON.stringify({ jwt: refreshedBuiltInJwt }), { status: 200 });
+            return new Response(JSON.stringify({ jwt: refreshedBuiltInJwt }), {
+              status: 200,
+            });
           }
-          return new Response(JSON.stringify({ jwt: attackerExternalJwt }), { status: 200 });
+          return new Response(JSON.stringify({ jwt: attackerExternalJwt }), {
+            status: 200,
+          });
         }),
       );
 
@@ -985,11 +1228,16 @@ describe("auth", () => {
 
       expect(await applyUrlToken(attackerExternalJwt)).toBe(false);
       expect(storage.get(localStorageJwtKey)).toBe(refreshedBuiltInJwt);
-      expect(storage.get(localStorageTokenKey)).toBe("shapersession.victim.secret");
+      expect(storage.get(localStorageTokenKey)).toBe(
+        "shapersession.victim.secret",
+      );
     });
 
     it("does not overwrite an existing session when testLogin encounters a transient 500 or network error", async () => {
-      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const ssoConfig = {
+        ...systemConfig,
+        ssoLoginUrl: "https://sso.example.com/login",
+      };
       const victimJwt = makeJwt({ userId: "victim", exp: futureExp() });
       const attackerJwt = makeJwt({ userId: "attacker", exp: futureExp() });
 
@@ -1004,7 +1252,9 @@ describe("auth", () => {
           if (auth === `Bearer ${victimJwt}`) {
             return new Response("server error", { status: 500 });
           }
-          return new Response(JSON.stringify({ jwt: attackerJwt }), { status: 200 });
+          return new Response(JSON.stringify({ jwt: attackerJwt }), {
+            status: 200,
+          });
         }),
       );
 
@@ -1030,7 +1280,10 @@ describe("auth", () => {
     });
 
     it("rejects server-invalid, malformed-response, or network-failing candidate URL tokens without writing to localStorage", async () => {
-      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const ssoConfig = {
+        ...systemConfig,
+        ssoLoginUrl: "https://sso.example.com/login",
+      };
       const forgedJwt = makeJwt({ userId: "attacker", exp: futureExp() });
 
       // 1. Server returns 401
@@ -1040,7 +1293,9 @@ describe("auth", () => {
           if (url.endsWith("api/system/config")) {
             return new Response(JSON.stringify(ssoConfig), { status: 200 });
           }
-          return new Response(JSON.stringify({ error: "Invalid token" }), { status: 401 });
+          return new Response(JSON.stringify({ error: "Invalid token" }), {
+            status: 401,
+          });
         }),
       );
 
@@ -1053,7 +1308,10 @@ describe("auth", () => {
       // 2. Server returns 200 with non-JWT body
       vi.stubGlobal(
         "fetch",
-        vi.fn(async () => new Response(JSON.stringify({ jwt: "not-a-jwt" }), { status: 200 })),
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ jwt: "not-a-jwt" }), { status: 200 }),
+        ),
       );
       expect(await applyUrlToken(forgedJwt)).toBe(false);
       expect(storage.has(localStorageJwtKey)).toBe(false);
@@ -1078,10 +1336,23 @@ describe("auth", () => {
     });
 
     it("accepts server-validated external URL tokens in SSO mode (clean and IdP sessionId) and jwtSecretStatic mode", async () => {
-      const ssoConfig = { ...systemConfig, ssoLoginUrl: "https://sso.example.com/login" };
+      const ssoConfig = {
+        ...systemConfig,
+        ssoLoginUrl: "https://sso.example.com/login",
+      };
       const staleJwt = makeJwt({ userId: "old-user", exp: futureExp() });
-      const freshSsoJwt = makeJwt({ userId: "sso-user", sessionId: "idp-sess-1", variables: { tenant: "acme" }, exp: futureExp() });
-      const verifiedJwt = makeJwt({ userId: "sso-user", sessionId: "idp-sess-1", variables: { tenant: "acme" }, exp: futureExp() + 60 });
+      const freshSsoJwt = makeJwt({
+        userId: "sso-user",
+        sessionId: "idp-sess-1",
+        variables: { tenant: "acme" },
+        exp: futureExp(),
+      });
+      const verifiedJwt = makeJwt({
+        userId: "sso-user",
+        sessionId: "idp-sess-1",
+        variables: { tenant: "acme" },
+        exp: futureExp() + 60,
+      });
 
       vi.stubGlobal(
         "fetch",
@@ -1091,12 +1362,18 @@ describe("auth", () => {
           }
           const auth = (init?.headers as Record<string, string>)?.Authorization;
           if (auth === `Bearer ${staleJwt}`) {
-            return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+            return new Response(JSON.stringify({ error: "Unauthorized" }), {
+              status: 401,
+            });
           }
           if (auth === `Bearer ${freshSsoJwt}`) {
-            return new Response(JSON.stringify({ jwt: verifiedJwt }), { status: 200 });
+            return new Response(JSON.stringify({ jwt: verifiedJwt }), {
+              status: 200,
+            });
           }
-          return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+          return new Response(JSON.stringify({ error: "Unauthorized" }), {
+            status: 401,
+          });
         }),
       );
 
@@ -1119,17 +1396,27 @@ describe("auth", () => {
       storage.clear();
       const staticConfig = { ...systemConfig, jwtSecretStatic: true };
       const extJwt = makeJwt({ userId: "ext-user", exp: futureExp() });
-      const verifiedExtJwt = makeJwt({ userId: "ext-user", exp: futureExp() + 60 });
+      const verifiedExtJwt = makeJwt({
+        userId: "ext-user",
+        exp: futureExp() + 60,
+      });
       vi.stubGlobal(
         "fetch",
         vi.fn(async (url: string, init?: RequestInit) => {
           if (url.endsWith("api/system/config")) {
             return new Response(JSON.stringify(staticConfig), { status: 200 });
           }
-          if ((init?.headers as Record<string, string>)?.Authorization === `Bearer ${extJwt}`) {
-            return new Response(JSON.stringify({ jwt: verifiedExtJwt }), { status: 200 });
+          if (
+            (init?.headers as Record<string, string>)?.Authorization ===
+            `Bearer ${extJwt}`
+          ) {
+            return new Response(JSON.stringify({ jwt: verifiedExtJwt }), {
+              status: 200,
+            });
           }
-          return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+          return new Response(JSON.stringify({ error: "Unauthorized" }), {
+            status: 401,
+          });
         }),
       );
       await fetchSystemConfig();

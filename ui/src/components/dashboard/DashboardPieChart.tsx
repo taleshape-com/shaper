@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { Column } from "../../lib/types";
-import { formatValue, formatCellValue } from "../../lib/render";
-import { useDateFormats } from "../../contexts/DateFormatContext";
-import { PieChart } from "../charts/PieChart";
 import { useCallback, useMemo } from "react";
-import { getNameIfSet } from "../../lib/utils";
-import { translate } from "../../lib/translate";
+import { useDateFormats } from "../../contexts/DateFormatContext";
 import { toSingleLine } from "../../lib/chartUtils";
+import { formatCellValue, formatValue } from "../../lib/render";
+import { translate } from "../../lib/translate";
+import type { Column } from "../../lib/types";
+import { getNameIfSet } from "../../lib/utils";
+import { PieChart } from "../charts/PieChart";
 
 type PieProps = {
   chartId: string;
@@ -41,7 +41,7 @@ const DashboardPieChart = ({
     const extraData: Record<string, Record<string, [any, Column["type"]]>> = {};
 
     // Calculate all original data first
-    const allData = data.map(row => {
+    const allData = data.map((row) => {
       const value = formatCellValue(row[valueIndex]) as number;
       const name = toSingleLine(
         categoryIndex !== -1
@@ -59,8 +59,12 @@ const DashboardPieChart = ({
     const totalValue = allData.reduce((sum, item) => sum + item.value, 0);
 
     // Separate items that are >= 5% from those that are < 5%
-    const significantItems = allData.filter(item => totalValue > 0 && (item.value / totalValue) * 100 >= 5);
-    const smallItems = allData.filter(item => totalValue > 0 && (item.value / totalValue) * 100 < 5);
+    const significantItems = allData.filter(
+      (item) => totalValue > 0 && (item.value / totalValue) * 100 >= 5,
+    );
+    const smallItems = allData.filter(
+      (item) => totalValue > 0 && (item.value / totalValue) * 100 < 5,
+    );
 
     // Process original data to create extra data for significant items
     data.forEach((row) => {
@@ -71,7 +75,7 @@ const DashboardPieChart = ({
       );
 
       // Only add extra data for significant items (not for "Other")
-      const isSignificant = significantItems.some(item => item.name === name);
+      const isSignificant = significantItems.some((item) => item.name === name);
       if (!isSignificant) {
         return; // Skip extra data for small items that will be combined into "Other"
       }
@@ -100,7 +104,7 @@ const DashboardPieChart = ({
     if (smallItems.length > 1) {
       // Create a summary of values for each category in "Other"
       const otherExtraData: Record<string, [any, Column["type"]]> = {};
-      smallItems.forEach(item => {
+      smallItems.forEach((item) => {
         otherExtraData[item.name] = [item.value, valueHeader.type];
       });
 
@@ -115,7 +119,7 @@ const DashboardPieChart = ({
         );
 
         // Add extra data for the single small item
-        const isSmall = smallItems.some(item => item.name === name);
+        const isSmall = smallItems.some((item) => item.name === name);
         if (isSmall) {
           row.forEach((cell, i) => {
             // Skip value, category, and color columns
@@ -130,7 +134,9 @@ const DashboardPieChart = ({
             if (extraDataForName != null) {
               extraDataForName[header.name] = [formattedValue, header.type];
             } else {
-              extraData[name] = { [header.name]: [formattedValue, header.type] };
+              extraData[name] = {
+                [header.name]: [formattedValue, header.type],
+              };
             }
           });
         }
@@ -143,7 +149,7 @@ const DashboardPieChart = ({
   // Transform data into pie chart format
   const pieData = useMemo(() => {
     // First, calculate all values to determine percentages
-    const allData = data.map(row => {
+    const allData = data.map((row) => {
       const value = formatCellValue(row[valueIndex]) as number;
       const name = toSingleLine(
         categoryIndex !== -1
@@ -168,8 +174,12 @@ const DashboardPieChart = ({
     }
 
     // Separate items that are >= 5% from those that are < 5%
-    const significantItems = allData.filter(item => (item.value / totalValue) * 100 >= 5);
-    const smallItems = allData.filter(item => (item.value / totalValue) * 100 < 5);
+    const significantItems = allData.filter(
+      (item) => (item.value / totalValue) * 100 >= 5,
+    );
+    const smallItems = allData.filter(
+      (item) => (item.value / totalValue) * 100 < 5,
+    );
 
     // If there's only one small item, keep it as is instead of combining into "Other"
     if (smallItems.length === 0) {
@@ -182,7 +192,9 @@ const DashboardPieChart = ({
     // Combine small items into "Other" category if there are multiple small items
     const otherValue = smallItems.reduce((sum, item) => sum + item.value, 0);
     // Use the color from the first small item if available, otherwise use undefined
-    const firstSmallItemWithColor = smallItems.find(item => item.color && item.color.length > 0);
+    const firstSmallItemWithColor = smallItems.find(
+      (item) => item.color && item.color.length > 0,
+    );
     const otherItem = {
       name: toSingleLine(translate("Other")),
       value: otherValue,
@@ -194,7 +206,8 @@ const DashboardPieChart = ({
   }, [data, valueHeader, categoryIndex, colorIndex, valueIndex]);
 
   const valueFormatter = useCallback(
-    (n: number) => formatValue(n, valueHeader.type, true, undefined, dateFormats).toString(),
+    (n: number) =>
+      formatValue(n, valueHeader.type, true, undefined, dateFormats).toString(),
     [valueHeader.type, dateFormats],
   );
 

@@ -29,41 +29,41 @@ export type IDashboard = Omit<IApp, "type"> & {
 export type Column = {
   name: string;
   type:
-  | "year"
-  | "month"
-  | "hour"
-  | "date"
-  | "timestamp"
-  | "duration"
-  | "time"
-  | "number"
-  | "string"
-  | "boolean"
-  | "object"
-  | "struct"
-  | "map"
-  | "array"
-  | "percent";
+    | "year"
+    | "month"
+    | "hour"
+    | "date"
+    | "timestamp"
+    | "duration"
+    | "time"
+    | "number"
+    | "string"
+    | "boolean"
+    | "object"
+    | "struct"
+    | "map"
+    | "array"
+    | "percent";
   nullable: boolean;
   tag:
-  | "index"
-  | "category"
-  | "value"
-  | "label"
-  | "hint"
-  | "download"
-  | "default"
-  | "defaultFrom"
-  | "defaultTo"
-  | "compare"
-  | "trend"
-  | "color"
-  | "small"
-  | "medium"
-  | "large"
-  | "band_lower"
-  | "band_upper"
-  | "";
+    | "index"
+    | "category"
+    | "value"
+    | "label"
+    | "hint"
+    | "download"
+    | "default"
+    | "defaultFrom"
+    | "defaultTo"
+    | "compare"
+    | "trend"
+    | "color"
+    | "small"
+    | "medium"
+    | "large"
+    | "band_lower"
+    | "band_upper"
+    | "";
 };
 
 export const isTimeType = (t: Column["type"]) => {
@@ -97,7 +97,7 @@ export type GaugeCategory = {
 
 export type MarkLine = {
   isYAxis: boolean;
-  value: (string | number);
+  value: string | number;
   label?: string;
 };
 
@@ -118,12 +118,12 @@ export type HeaderSection = {
   queries: {
     render: {
       type:
-      | "dropdown"
-      | "dropdownMulti"
-      | "button"
-      | "datepicker"
-      | "daterangePicker"
-      | "input";
+        | "dropdown"
+        | "dropdownMulti"
+        | "button"
+        | "datepicker"
+        | "daterangePicker"
+        | "input";
       label?: string;
       class?: string;
       defaultValue?: string | string[];
@@ -135,73 +135,78 @@ export type HeaderSection = {
 
 export type ContentSection =
   | {
-    type: "content";
-    class?: string;
-    queries: {
-      render:
-      | {
-        type:
-        | "table"
-        | "value"
-        | "placeholder"
-        | "linechart"
-        | "scatterplot"
-        | "barchartHorizontal"
-        | "barchartHorizontalStacked"
-        | "barchartVertical"
-        | "barchartVerticalStacked"
-        | "piechart"
-        | "donutchart";
-        label?: string;
-        subtitle?: string;
-        tooltip?: string;
-        class?: string;
-        link?: string;
-        linkNewTab?: boolean;
-        markLines: MarkLine[];
-      }
-      | {
-        type: "gauge";
-        label?: string;
-        subtitle?: string;
-        tooltip?: string;
-        class?: string;
-        link?: string;
-        linkNewTab?: boolean;
-        gaugeCategories: GaugeCategory[];
-      };
-      columns: Column[];
-      rows: (string | number | boolean | Record<string, any>)[][];
-    }[];
-  }
+      type: "content";
+      class?: string;
+      queries: {
+        render:
+          | {
+              type:
+                | "table"
+                | "value"
+                | "placeholder"
+                | "linechart"
+                | "scatterplot"
+                | "barchartHorizontal"
+                | "barchartHorizontalStacked"
+                | "barchartVertical"
+                | "barchartVerticalStacked"
+                | "piechart"
+                | "donutchart";
+              label?: string;
+              subtitle?: string;
+              tooltip?: string;
+              class?: string;
+              link?: string;
+              linkNewTab?: boolean;
+              markLines: MarkLine[];
+            }
+          | {
+              type: "gauge";
+              label?: string;
+              subtitle?: string;
+              tooltip?: string;
+              class?: string;
+              link?: string;
+              linkNewTab?: boolean;
+              gaugeCategories: GaugeCategory[];
+            };
+        columns: Column[];
+        rows: (string | number | boolean | Record<string, any>)[][];
+      }[];
+    }
   | {
-    type: "content";
-    class?: string;
-    queries: {
-      render: {
-        type: "boxplot";
-        label?: string;
-        subtitle?: string;
-        tooltip?: string;
-        class?: string;
-        link?: string;
-        linkNewTab?: boolean;
-        markLines: MarkLine[];
-      };
-      columns: Column[];
-      rows: (string | number | boolean | {
-        min: number;
-        max: number;
-        q1: number;
-        q2: number;
-        q3: number;
-        outliers: {
-          value: number;
-          info?: Record<string, string> | null;
-        }[];
-      })[][];
-    }[];
-  };
+      type: "content";
+      class?: string;
+      queries: {
+        render: {
+          type: "boxplot";
+          label?: string;
+          subtitle?: string;
+          tooltip?: string;
+          class?: string;
+          link?: string;
+          linkNewTab?: boolean;
+          markLines: MarkLine[];
+        };
+        columns: Column[];
+        rows: (
+          | string
+          | number
+          | boolean
+          | {
+              min: number;
+              max: number;
+              q1: number;
+              q2: number;
+              q3: number;
+              outliers: {
+                value: number;
+                info?: Record<string, string> | null;
+              }[];
+            }
+        )[][];
+      }[];
+    };
 
 export type TabsSection = {
   type: "tabs";

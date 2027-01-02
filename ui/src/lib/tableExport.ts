@@ -5,12 +5,7 @@ import type { Column } from "./types";
 export type TableExportFormat = "csv" | "xlsx" | "json";
 
 export type TableCellValue =
-  | string
-  | number
-  | boolean
-  | null
-  | undefined
-  | Record<string, any>;
+  string | number | boolean | null | undefined | Record<string, any>;
 
 const MS_PER_DAY = 86_400_000;
 const EXCEL_EPOCH_OFFSET = 25_569; // Days between 1899-12-30 and 1970-01-01
@@ -24,25 +19,26 @@ const MAX_ZIP32_SIZE = 0xffffffff;
 const MAX_FILENAME_LENGTH = 120;
 
 const FORMULA_TRIGGER_REGEX = /^[\t\r]|^[ \t]*[=+\-@]/;
-const WINDOWS_RESERVED_NAME_REGEX = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+const WINDOWS_RESERVED_NAME_REGEX =
+  /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 const OOXML_XSTRING_ESCAPE_REGEX = /_x([0-9A-Fa-f]{4})_/g;
 
-function pad2 (n: number): string {
+function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
-function pad3 (n: number): string {
+function pad3(n: number): string {
   return String(n).padStart(3, "0");
 }
 
-function formatYear (year: number): string {
+function formatYear(year: number): string {
   if (year < 0) {
     return `-${String(-year).padStart(4, "0")}`;
   }
   return String(year).padStart(4, "0");
 }
 
-export function sanitizeFilename (label?: string): string {
+export function sanitizeFilename(label?: string): string {
   if (!label) {
     return "table";
   }
@@ -60,7 +56,10 @@ export function sanitizeFilename (label?: string): string {
   // Replace filesystem-unsafe characters
   cleaned = cleaned.replace(/[<>:"/\\|?*]+/g, "_");
   // Trim whitespace and leading/trailing dots
-  cleaned = cleaned.trim().replace(/^\.+|\.+$/g, "").trim();
+  cleaned = cleaned
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .trim();
   if (!cleaned) {
     return "table";
   }
@@ -76,7 +75,7 @@ export function sanitizeFilename (label?: string): string {
   return cleaned;
 }
 
-export function formatTimeOfDay (ms: number): string {
+export function formatTimeOfDay(ms: number): string {
   if (!Number.isFinite(ms)) {
     return "";
   }
@@ -92,7 +91,7 @@ export function formatTimeOfDay (ms: number): string {
 }
 
 // Matches server/core/stream_query.go intervalToString (e.g. "10d 5h 30m 15.068s", "0.000s").
-export function formatDuration (ms: number): string {
+export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms)) {
     return "";
   }
@@ -119,7 +118,7 @@ export function formatDuration (ms: number): string {
 }
 
 // Matches Go's time.Time.Format(time.RFC3339) used by server/core/stream_query.go.
-function formatRFC3339 (ms: number): string {
+function formatRFC3339(ms: number): string {
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) {
     return "";
@@ -135,7 +134,7 @@ function formatRFC3339 (ms: number): string {
   return millis > 0 ? `${base}.${pad3(millis)}Z` : `${base}Z`;
 }
 
-function isTimestampColumnType (colType?: Column["type"]): boolean {
+function isTimestampColumnType(colType?: Column["type"]): boolean {
   return (
     colType === "year" ||
     colType === "month" ||
@@ -146,7 +145,7 @@ function isTimestampColumnType (colType?: Column["type"]): boolean {
 }
 
 // Matches server/core/stream_query.go formatValue for text/CSV/XLSX fallback values.
-function formatExportTextValue (value: TableCellValue, column?: Column): string {
+function formatExportTextValue(value: TableCellValue, column?: Column): string {
   if (value === null || value === undefined) {
     return "";
   }
@@ -174,7 +173,10 @@ function formatExportTextValue (value: TableCellValue, column?: Column): string 
   return String(value);
 }
 
-function serializeValueForCSV (value: TableCellValue, column?: Column): { text: string; isNumericLiteral: boolean } {
+function serializeValueForCSV(
+  value: TableCellValue,
+  column?: Column,
+): { text: string; isNumericLiteral: boolean } {
   if (value === null || value === undefined) {
     return { text: "", isNumericLiteral: false };
   }
@@ -188,10 +190,16 @@ function serializeValueForCSV (value: TableCellValue, column?: Column): { text: 
   ) {
     return { text: String(value), isNumericLiteral: true };
   }
-  return { text: formatExportTextValue(value, column), isNumericLiteral: false };
+  return {
+    text: formatExportTextValue(value, column),
+    isNumericLiteral: false,
+  };
 }
 
-function serializeValueForJSON (value: TableCellValue, column?: Column): unknown {
+function serializeValueForJSON(
+  value: TableCellValue,
+  column?: Column,
+): unknown {
   if (value === null || value === undefined) {
     return null;
   }
@@ -218,21 +226,24 @@ function serializeValueForJSON (value: TableCellValue, column?: Column): unknown
 
 // Neutralize spreadsheet formula injection (CWE-1236) on non-numeric cells/headers
 // and apply RFC 4180 quoting.
-function escapeCSV (value: string, isNumericLiteral = false): string {
-  const safe = !isNumericLiteral && FORMULA_TRIGGER_REGEX.test(value) ? `'${value}` : value;
+function escapeCSV(value: string, isNumericLiteral = false): string {
+  const safe =
+    !isNumericLiteral && FORMULA_TRIGGER_REGEX.test(value)
+      ? `'${value}`
+      : value;
   if (
     safe.includes(",") ||
-    safe.includes("\"") ||
+    safe.includes('"') ||
     safe.includes("\n") ||
     safe.includes("\r")
   ) {
-    return `"${safe.replace(/"/g, "\"\"")}"`;
+    return `"${safe.replace(/"/g, '""')}"`;
   }
   return safe;
 }
 
 // Matches Go's encoding/csv output in server/core/stream_query.go (LF-terminated rows).
-export function generateTableCSV (
+export function generateTableCSV(
   headers: Column[],
   data: TableCellValue[][],
 ): string {
@@ -248,7 +259,7 @@ export function generateTableCSV (
   return rows.map((row) => row.join(",")).join("\n") + "\n";
 }
 
-function buildUniqueColumnKeys (headers: Column[]): string[] {
+function buildUniqueColumnKeys(headers: Column[]): string[] {
   const used = new Set<string>();
   const nextSuffix = new Map<string, number>();
   return headers.map((h) => {
@@ -267,7 +278,7 @@ function buildUniqueColumnKeys (headers: Column[]): string[] {
 }
 
 // Matches server/core/stream_query.go StreamSQLToJSONWithConn (array of typed row objects).
-export function generateTableJSON (
+export function generateTableJSON(
   headers: Column[],
   data: TableCellValue[][],
 ): string {
@@ -284,7 +295,7 @@ export function generateTableJSON (
 
 // --- XLSX (OOXML SpreadsheetML) generator matching server/core/stream_query.go StreamQueryXLSX ---
 
-export function columnIndexToName (index: number): string {
+export function columnIndexToName(index: number): string {
   let name = "";
   let n = index + 1;
   while (n > 0) {
@@ -296,7 +307,7 @@ export function columnIndexToName (index: number): string {
 }
 
 // Strip XML 1.0 illegal control characters & unpaired UTF-16 surrogates, and escape XML entities.
-function escapeXML (str: string): string {
+function escapeXML(str: string): string {
   const chunks: string[] = [];
   let lastClean = 0;
 
@@ -351,12 +362,19 @@ function escapeXML (str: string): string {
   return chunks.join("");
 }
 
-function toExcelDateSerial (ms: number): number | null {
-  if (!Number.isFinite(ms) || ms < EXCEL_MIN_DATE_MS || ms >= EXCEL_MAX_DATE_MS) {
+function toExcelDateSerial(ms: number): number | null {
+  if (
+    !Number.isFinite(ms) ||
+    ms < EXCEL_MIN_DATE_MS ||
+    ms >= EXCEL_MAX_DATE_MS
+  ) {
     return null;
   }
   // Account for Excel's 1900 leap-year bug (serial 60 is the non-existent 1900-02-29).
-  const offset = ms < EXCEL_LEAP_BUG_THRESHOLD_MS ? EXCEL_EPOCH_OFFSET - 1 : EXCEL_EPOCH_OFFSET;
+  const offset =
+    ms < EXCEL_LEAP_BUG_THRESHOLD_MS
+      ? EXCEL_EPOCH_OFFSET - 1
+      : EXCEL_EPOCH_OFFSET;
   return ms / MS_PER_DAY + offset;
 }
 
@@ -368,7 +386,10 @@ const STYLE_TEXT = 4; // NumFmt 49 ("@"), left, wrapText
 const STYLE_INTERVAL = 5; // NumFmt 46 ("[h]:mm:ss"), center
 const STYLE_TIME = 6; // NumFmt 21 ("h:mm:ss"), center
 
-function sliceWithoutSplittingSurrogate (text: string, maxUnits: number): string {
+function sliceWithoutSplittingSurrogate(
+  text: string,
+  maxUnits: number,
+): string {
   if (text.length <= maxUnits) {
     return text;
   }
@@ -380,13 +401,20 @@ function sliceWithoutSplittingSurrogate (text: string, maxUnits: number): string
   return text.slice(0, end);
 }
 
-function inlineStringCell (ref: string, text: string, styleIndex: number): string {
+function inlineStringCell(
+  ref: string,
+  text: string,
+  styleIndex: number,
+): string {
   // Escape OOXML ST_Xstring `_xHHHH_` sequences so Excel doesn't decode them into control/bidi chars.
   const xstringSafe = text.includes("_x")
     ? text.replace(OOXML_XSTRING_ESCAPE_REGEX, "_x005F_x$1_")
     : text;
   // Excel enforces a 32,767-character maximum per cell and treats longer strings as corrupt.
-  const bounded = sliceWithoutSplittingSurrogate(xstringSafe, EXCEL_MAX_CELL_CHARS);
+  const bounded = sliceWithoutSplittingSurrogate(
+    xstringSafe,
+    EXCEL_MAX_CELL_CHARS,
+  );
   const escaped = escapeXML(bounded);
   const preserve =
     escaped.length > 0 &&
@@ -395,11 +423,11 @@ function inlineStringCell (ref: string, text: string, styleIndex: number): strin
       escaped.includes("\n") ||
       escaped.includes("\r") ||
       escaped.includes("\t"));
-  const tAttr = preserve ? " xml:space=\"preserve\"" : "";
+  const tAttr = preserve ? ' xml:space="preserve"' : "";
   return `<c r="${ref}" t="inlineStr" s="${styleIndex}"><is><t${tAttr}>${escaped}</t></is></c>`;
 }
 
-function renderXLSXCell (
+function renderXLSXCell(
   ref: string,
   value: TableCellValue,
   column: Column | undefined,
@@ -488,13 +516,20 @@ function renderXLSXCell (
   };
 }
 
-function buildSheetXML (headers: Column[], data: TableCellValue[][]): { sheetXML: string; filterRange: string | null } {
+function buildSheetXML(
+  headers: Column[],
+  data: TableCellValue[][],
+): { sheetXML: string; filterRange: string | null } {
   const numCols = headers.length;
   if (numCols > EXCEL_MAX_COLS) {
-    throw new Error(`XLSX export supports at most ${EXCEL_MAX_COLS} columns (got ${numCols})`);
+    throw new Error(
+      `XLSX export supports at most ${EXCEL_MAX_COLS} columns (got ${numCols})`,
+    );
   }
   if (data.length + (numCols > 0 ? 1 : 0) > EXCEL_MAX_ROWS) {
-    throw new Error(`XLSX export supports at most ${EXCEL_MAX_ROWS} rows including headers`);
+    throw new Error(
+      `XLSX export supports at most ${EXCEL_MAX_ROWS} rows including headers`,
+    );
   }
 
   const maxWidths = headers.map((h) => h.name.length + 2);
@@ -505,7 +540,9 @@ function buildSheetXML (headers: Column[], data: TableCellValue[][]): { sheetXML
   if (numCols > 0) {
     const headerCells: string[] = [];
     for (let c = 0; c < numCols; c++) {
-      headerCells.push(inlineStringCell(`${colNames[c]}1`, headers[c].name, STYLE_HEADER));
+      headerCells.push(
+        inlineStringCell(`${colNames[c]}1`, headers[c].name, STYLE_HEADER),
+      );
     }
     rowChunks.push(`<row r="1">${headerCells.join("")}</row>`);
 
@@ -514,7 +551,11 @@ function buildSheetXML (headers: Column[], data: TableCellValue[][]): { sheetXML
       const rowNum = r + 2;
       const cells: string[] = [];
       for (let c = 0; c < numCols; c++) {
-        const { xml, displayWidth } = renderXLSXCell(`${colNames[c]}${rowNum}`, row[c], headers[c]);
+        const { xml, displayWidth } = renderXLSXCell(
+          `${colNames[c]}${rowNum}`,
+          row[c],
+          headers[c],
+        );
         if (xml) {
           cells.push(xml);
         }
@@ -528,34 +569,38 @@ function buildSheetXML (headers: Column[], data: TableCellValue[][]): { sheetXML
   }
 
   const lastRow = data.length + 1;
-  const filterRange = numCols > 0 ? `$A$1:$${colNames[numCols - 1]}$${lastRow}` : null;
-  const sheetPrXML = filterRange ? "<sheetPr filterMode=\"true\"/>" : "";
-  const dimensionXML = numCols > 0 ? `<dimension ref="A1:${colNames[numCols - 1]}${lastRow}"/>` : "<dimension ref=\"A1\"/>";
+  const filterRange =
+    numCols > 0 ? `$A$1:$${colNames[numCols - 1]}$${lastRow}` : null;
+  const sheetPrXML = filterRange ? '<sheetPr filterMode="true"/>' : "";
+  const dimensionXML =
+    numCols > 0
+      ? `<dimension ref="A1:${colNames[numCols - 1]}${lastRow}"/>`
+      : '<dimension ref="A1"/>';
 
   const sheetViews =
     numCols > 0
-      ? "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>"
-      : "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"/></sheetViews>";
+      ? '<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+      : '<sheetViews><sheetView tabSelected="1" workbookViewId="0"/></sheetViews>';
 
   const colsXML =
     numCols > 0
       ? `<cols>${maxWidths
-        .map((w, idx) => {
-          const clamped = Math.max(6, Math.min(100, w));
-          return `<col min="${idx + 1}" max="${idx + 1}" width="${clamped}" customWidth="1"/>`;
-        })
-        .join("")}</cols>`
+          .map((w, idx) => {
+            const clamped = Math.max(6, Math.min(100, w));
+            return `<col min="${idx + 1}" max="${idx + 1}" width="${clamped}" customWidth="1"/>`;
+          })
+          .join("")}</cols>`
       : "";
 
   const autoFilterXML = filterRange ? `<autoFilter ref="${filterRange}"/>` : "";
 
   const sheetXML = [
-    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
-    "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
     sheetPrXML,
     dimensionXML,
     sheetViews,
-    "<sheetFormatPr defaultRowHeight=\"15\"/>",
+    '<sheetFormatPr defaultRowHeight="15"/>',
     colsXML,
     `<sheetData>${rowChunks.join("")}</sheetData>`,
     autoFilterXML,
@@ -566,64 +611,64 @@ function buildSheetXML (headers: Column[], data: TableCellValue[][]): { sheetXML
 }
 
 const CONTENT_TYPES_XML =
-  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
-  "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
-  "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>" +
-  "<Default Extension=\"xml\" ContentType=\"application/xml\"/>" +
-  "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>" +
-  "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" +
-  "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>" +
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+  '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+  '<Default Extension="xml" ContentType="application/xml"/>' +
+  '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+  '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+  '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
   "</Types>";
 
 const ROOT_RELS_XML =
-  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
-  "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
-  "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>" +
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+  '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
   "</Relationships>";
 
-function buildWorkbookXML (filterRange: string | null): string {
+function buildWorkbookXML(filterRange: string | null): string {
   const definedNames = filterRange
     ? `<definedNames><definedName hidden="1" localSheetId="0" name="_xlnm._FilterDatabase">&apos;Sheet1&apos;!${filterRange}</definedName></definedNames>`
     : "";
   return (
-    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
-    "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">" +
-    "<sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets>" +
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>' +
     definedNames +
     "</workbook>"
   );
 }
 
 const WORKBOOK_RELS_XML =
-  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
-  "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
-  "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>" +
-  "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>" +
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+  '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+  '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
   "</Relationships>";
 
 const STYLES_XML =
-  "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
-  "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">" +
-  "<fonts count=\"2\">" +
-  "<font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>" +
-  "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>" +
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+  '<fonts count="2">' +
+  '<font><sz val="11"/><name val="Calibri"/><family val="2"/></font>' +
+  '<font><b/><sz val="11"/><name val="Calibri"/><family val="2"/></font>' +
   "</fonts>" +
-  "<fills count=\"2\">" +
-  "<fill><patternFill patternType=\"none\"/></fill>" +
-  "<fill><patternFill patternType=\"gray125\"/></fill>" +
+  '<fills count="2">' +
+  '<fill><patternFill patternType="none"/></fill>' +
+  '<fill><patternFill patternType="gray125"/></fill>' +
   "</fills>" +
-  "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>" +
-  "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>" +
-  "<cellXfs count=\"7\">" +
-  "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>" +
-  "<xf numFmtId=\"49\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>" +
-  "<xf numFmtId=\"22\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
-  "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>" +
-  "<xf numFmtId=\"49\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" wrapText=\"1\"/></xf>" +
-  "<xf numFmtId=\"46\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
-  "<xf numFmtId=\"21\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>" +
+  '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+  '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+  '<cellXfs count="7">' +
+  '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+  '<xf numFmtId="49" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+  '<xf numFmtId="22" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="center"/></xf>' +
+  '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="right"/></xf>' +
+  '<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" wrapText="1"/></xf>' +
+  '<xf numFmtId="46" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="center"/></xf>' +
+  '<xf numFmtId="21" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="center"/></xf>' +
   "</cellXfs>" +
-  "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>" +
+  '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
   "</styleSheet>";
 
 // --- Minimal ZIP archive builder (RFC 1951 deflate-raw with STORE fallback) ---
@@ -640,7 +685,7 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-export function crc32 (data: Uint8Array): number {
+export function crc32(data: Uint8Array): number {
   let crc = 0xffffffff;
   for (let i = 0; i < data.length; i++) {
     crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
@@ -648,7 +693,7 @@ export function crc32 (data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-async function readAllChunks (
+async function readAllChunks(
   reader: ReadableStreamDefaultReader<Uint8Array>,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const chunks: Uint8Array[] = [];
@@ -668,7 +713,9 @@ async function readAllChunks (
   return result;
 }
 
-async function tryDeflateRaw (data: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer> | null> {
+async function tryDeflateRaw(
+  data: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer> | null> {
   if (typeof CompressionStream === "undefined") {
     return null;
   }
@@ -686,7 +733,9 @@ async function tryDeflateRaw (data: Uint8Array<ArrayBuffer>): Promise<Uint8Array
   }
 }
 
-async function createZip (files: { name: string; content: string }[]): Promise<Uint8Array<ArrayBuffer>> {
+async function createZip(
+  files: { name: string; content: string }[],
+): Promise<Uint8Array<ArrayBuffer>> {
   const encoder = new TextEncoder();
 
   const entries = await Promise.all(
@@ -785,7 +834,7 @@ async function createZip (files: { name: string; content: string }[]): Promise<U
   return out;
 }
 
-export async function generateTableXLSX (
+export async function generateTableXLSX(
   headers: Column[],
   data: TableCellValue[][],
 ): Promise<Uint8Array<ArrayBuffer>> {
@@ -800,7 +849,7 @@ export async function generateTableXLSX (
   ]);
 }
 
-function triggerBlobDownload (blob: Blob, filename: string): void {
+function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -814,7 +863,7 @@ function triggerBlobDownload (blob: Blob, filename: string): void {
   }, 1000);
 }
 
-export async function downloadTable (
+export async function downloadTable(
   headers: Column[],
   data: TableCellValue[][],
   format: TableExportFormat,

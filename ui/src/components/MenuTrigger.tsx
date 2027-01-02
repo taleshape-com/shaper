@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useEffect, useContext } from "react";
 import { RiMenuLine } from "@remixicon/react";
+import type React from "react";
+import { useContext, useEffect } from "react";
 import { MenuContext } from "../contexts/MenuContext";
 import { cx } from "../lib/utils";
 
-export function MenuTrigger ({
+export function MenuTrigger({
   children,
   className,
   title,
@@ -14,7 +15,8 @@ export function MenuTrigger ({
   className?: string;
   title?: string | React.ReactNode;
 }) {
-  const { isMenuOpen, setIsMenuOpen, setExtraContent, setTitle } = useContext(MenuContext);
+  const { isMenuOpen, setIsMenuOpen, setExtraContent, setTitle } =
+    useContext(MenuContext);
 
   useEffect(() => {
     setExtraContent(children);
@@ -30,6 +32,7 @@ export function MenuTrigger ({
 
   return (
     <button
+      type="button"
       className={cx(className, "print:hidden")}
       onClick={() => {
         setIsMenuOpen(true);

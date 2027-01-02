@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { redirect } from "@tanstack/react-router";
-import { z } from "zod";
 import clsx, { type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { z } from "zod";
 
-export function cx (...args: ClassValue[]) {
+export function cx(...args: ClassValue[]) {
   return twMerge(clsx(...args));
 }
 
@@ -66,7 +66,9 @@ export const goToLoginPage = (isLogout?: boolean) => {
       // Use the current location to power a redirect after login
       // (Do not use `router.state.resolvedLocation` as it can
       // potentially lag behind the actual current location)
-      redirect: isLogout ? undefined : location.pathname + location.search + location.hash,
+      redirect: isLogout
+        ? undefined
+        : location.pathname + location.search + location.hash,
       logout: isLogout ? true : undefined,
     },
   });
@@ -75,9 +77,15 @@ export const goToLoginPage = (isLogout?: boolean) => {
 const castRegex = /^CAST\(.+ AS .+\)$/s;
 const boxplotRegex = /^boxplot\(.+\)$/s;
 const singleQuoteEscapedRegex = /^'(?:[^']|'')*'$/s;
-const sqlFunctionRegex = /^(cast|count|count_star|round|sum|avg|min|max|coalesce|ifnull|nullif|abs|ceil|ceiling|floor|length|lower|upper|trim|replace|substr|substring|strftime|date_trunc|date_part|date_diff|epoch_ms|unnest|list_aggr|string_agg|group_concat|median|stddev|variance|quantile|approx_count_distinct|any_value|first|last|arbitrary|arg_min|arg_max|bit_count|pow|power|sqrt|log|ln|exp|sign|pi|greatest|least)\(/i;
+const sqlFunctionRegex =
+  /^(cast|count|count_star|round|sum|avg|min|max|coalesce|ifnull|nullif|abs|ceil|ceiling|floor|length|lower|upper|trim|replace|substr|substring|strftime|date_trunc|date_part|date_diff|epoch_ms|unnest|list_aggr|string_agg|group_concat|median|stddev|variance|quantile|approx_count_distinct|any_value|first|last|arbitrary|arg_min|arg_max|bit_count|pow|power|sqrt|log|ln|exp|sign|pi|greatest|least)\(/i;
 export const getNameIfSet = (name: string) => {
-  if (castRegex.test(name) || singleQuoteEscapedRegex.test(name) || boxplotRegex.test(name) || sqlFunctionRegex.test(name)) {
+  if (
+    castRegex.test(name) ||
+    singleQuoteEscapedRegex.test(name) ||
+    boxplotRegex.test(name) ||
+    sqlFunctionRegex.test(name)
+  ) {
     return undefined;
   }
   return name;
@@ -85,26 +93,24 @@ export const getNameIfSet = (name: string) => {
 
 export const isMac = () => navigator.userAgent.includes("Mac");
 
-export function parseJwt (token: string) {
+export function parseJwt(token: string) {
   const base64Url = token.split(".")[1];
   const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
   const jsonPayload = decodeURIComponent(
     window
       .atob(base64)
       .split("")
-      .map(function (c) {
-        return "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2);
-      })
+      .map((c) => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2))
       .join(""),
   );
   return JSON.parse(jsonPayload);
 }
 
-export function removeTrailingSlash (s: string) {
+export function removeTrailingSlash(s: string) {
   return s.replace(/\/+$/, "");
 }
 
-export async function copyToClipboard (text: string): Promise<boolean> {
+export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -128,7 +134,7 @@ export async function copyToClipboard (text: string): Promise<boolean> {
   }
 }
 
-export function getLocalDate (input: string | number) {
+export function getLocalDate(input: string | number) {
   const date = new Date(input);
   const utcDate = new Date(date.toLocaleString("en-US", { timeZone: "UTC" }));
   const localDate = new Date(date.toLocaleString("en-US"));
@@ -137,7 +143,7 @@ export function getLocalDate (input: string | number) {
   return date;
 }
 
-export function getUTCDate (input: Date) {
+export function getUTCDate(input: Date) {
   const date = new Date(input);
   const utcDate = new Date(date.toLocaleString("en-US", { timeZone: "UTC" }));
   const localDate = new Date(date.toLocaleString("en-US"));
@@ -152,8 +158,7 @@ export const getRenderMode = (): "interactive" | "pdf" => {
   if (typeof window === "undefined") {
     return "interactive";
   }
-  // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-  // @ts-ignore
+  // @ts-expect-error renderMode is set dynamically on window.shaper
   const mode = window.shaper?.renderMode;
   return mode === "pdf" ? "pdf" : "interactive";
 };

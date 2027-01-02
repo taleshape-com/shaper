@@ -2,25 +2,26 @@
 
 import "./lib/initBaseUrl";
 import "./index.css";
+import { createRouter } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import ReactDOM from "react-dom/client";
-import { createRouter } from "@tanstack/react-router";
-import { AuthProvider } from "./components/providers/AuthProvider";
 import { App } from "./App";
-
+import { ErrorComponent } from "./components/ErrorComponent";
+import { AuthProvider } from "./components/providers/AuthProvider";
+import { applyUrlToken, extractAndClearTokenFromUrl } from "./lib/auth";
+import { waitForChartFonts } from "./lib/chartUtils";
+import { fetchSystemConfig, loadSystemConfig } from "./lib/system";
 // Import the generated route tree
 import { routeTree } from "./routeTree.gen";
-import { ErrorComponent } from "./components/ErrorComponent";
-import { fetchSystemConfig, loadSystemConfig } from "./lib/system";
-import { waitForChartFonts } from "./lib/chartUtils";
-import { applyUrlToken, extractAndClearTokenFromUrl } from "./lib/auth";
 
 // Create a new router instance
 const router = createRouter({
   routeTree,
-  basepath: window.shaper.defaultBaseUrl.startsWith("http://") || window.shaper.defaultBaseUrl.startsWith("https://")
-    ? new URL(window.shaper.defaultBaseUrl).pathname
-    : window.shaper.defaultBaseUrl || "/",
+  basepath:
+    window.shaper.defaultBaseUrl.startsWith("http://") ||
+    window.shaper.defaultBaseUrl.startsWith("https://")
+      ? new URL(window.shaper.defaultBaseUrl).pathname
+      : window.shaper.defaultBaseUrl || "/",
   defaultPreload: false,
   defaultErrorComponent: ({ error }) => <ErrorComponent error={error} />,
   defaultStaleTime: 5000,
@@ -43,7 +44,10 @@ declare module "@tanstack/react-router" {
   if (!rootElement.innerHTML) {
     let urlToken: string | null = null;
     if (typeof window !== "undefined") {
-      const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+      const currentUrl =
+        window.location.pathname +
+        window.location.search +
+        window.location.hash;
       const { token, cleanUrl } = extractAndClearTokenFromUrl();
       urlToken = token;
       if (token || cleanUrl !== currentUrl) {
@@ -51,7 +55,11 @@ declare module "@tanstack/react-router" {
           window.history.replaceState({}, "", cleanUrl);
         } catch {
           try {
-            window.history.replaceState({}, "", window.shaper.defaultBaseUrl || "/");
+            window.history.replaceState(
+              {},
+              "",
+              window.shaper.defaultBaseUrl || "/",
+            );
           } catch {
             window.location.hash = "";
           }

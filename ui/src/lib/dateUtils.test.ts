@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, it, expect } from "vitest";
-import { addYears, isSameMonth, formatDate } from "./dateUtils";
+import { describe, expect, it } from "vitest";
+import { addYears, formatDate, isSameMonth } from "./dateUtils";
 
 describe("dateUtils helpers", () => {
   describe("addYears", () => {

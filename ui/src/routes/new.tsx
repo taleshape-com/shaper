@@ -1,25 +1,27 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { z } from "zod";
+import {
+  RiArrowRightSLine,
+  RiBarChart2Line,
+  RiCodeSSlashFill,
+} from "@remixicon/react";
 import {
   createFileRoute,
   isRedirect,
-  useNavigate,
   Link,
   redirect,
+  useNavigate,
 } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useAuth, getJwt } from "../lib/auth";
+import { z } from "zod";
 import { Dashboard } from "../components/dashboard";
-import { isMac, varsParamSchema, cx } from "../lib/utils";
-import { editorStorage } from "../lib/editorStorage";
-import { Result } from "../lib/types";
-import { Button } from "../components/tremor/Button";
-import { useQueryApi } from "../hooks/useQueryApi";
-import { MenuProvider } from "../components/providers/MenuProvider";
 import { MenuTrigger } from "../components/MenuTrigger";
-import { useToast } from "../hooks/useToast";
-import { Tooltip } from "../components/tremor/Tooltip";
+import { PreviewError } from "../components/PreviewError";
+import { MenuProvider } from "../components/providers/MenuProvider";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
+import { SqlEditor } from "../components/SqlEditor";
+import { type TaskResult, TaskResults } from "../components/TaskResults";
+import { Button } from "../components/tremor/Button";
 import {
   Dialog,
   DialogContent,
@@ -28,13 +30,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "../components/tremor/Dialog";
-import { RiCodeSSlashFill, RiBarChart2Line, RiArrowRightSLine } from "@remixicon/react";
 import { Input } from "../components/tremor/Input";
-import { VariablesMenu } from "../components/VariablesMenu";
-import { SqlEditor } from "../components/SqlEditor";
-import { ResizableEditorPane } from "../components/ResizableEditorPane";
-import { PreviewError } from "../components/PreviewError";
-import { TaskResults, TaskResult } from "../components/TaskResults";
 import {
   Select,
   SelectContent,
@@ -42,9 +38,17 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../components/tremor/Select";
+import { Tooltip } from "../components/tremor/Tooltip";
+import { VariablesMenu } from "../components/VariablesMenu";
+import { useQueryApi } from "../hooks/useQueryApi";
+import { useToast } from "../hooks/useToast";
+import { getJwt, useAuth } from "../lib/auth";
+import { editorStorage } from "../lib/editorStorage";
+import type { Result } from "../lib/types";
+import { cx, isMac, varsParamSchema } from "../lib/utils";
 import "../lib/editorInit";
-import { getSystemConfig } from "../lib/system";
 import { DashboardWrapper } from "../components/DashboardWrapper";
+import { getSystemConfig } from "../lib/system";
 
 const defaultDashboardQuery = `SELECT 'Dashboard Title'::SECTION;
 
@@ -120,18 +124,26 @@ export const Route = createFileRoute("/new")({
   component: NewDashboard,
 });
 
-function NewDashboard () {
+function NewDashboard() {
   const { vars, path } = Route.useSearch();
   const auth = useAuth();
   const queryApi = useQueryApi();
   const navigate = useNavigate({ from: "/new" });
   const systemConfig = getSystemConfig();
   const [appType, setAppType] = useState<"dashboard" | "task">(() =>
-    systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard",
+    systemConfig.editEnabled && systemConfig.tasksEnabled
+      ? getStoredAppType()
+      : "dashboard",
   );
   const [editorQuery, setEditorQuery] = useState(() => {
-    const defaultAppType = systemConfig.editEnabled && systemConfig.tasksEnabled ? getStoredAppType() : "dashboard";
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new", defaultAppType) : null;
+    const defaultAppType =
+      systemConfig.editEnabled && systemConfig.tasksEnabled
+        ? getStoredAppType()
+        : "dashboard";
+    const unsavedContent =
+      typeof window !== "undefined"
+        ? editorStorage.getChanges("new", defaultAppType)
+        : null;
     if (unsavedContent) {
       return unsavedContent;
     }
@@ -143,7 +155,10 @@ function NewDashboard () {
   // Sync state with editorStorage/appType when appType changes in render phase
   if (appType !== prevAppType) {
     setPrevAppType(appType);
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges("new", appType) : null;
+    const unsavedContent =
+      typeof window !== "undefined"
+        ? editorStorage.getChanges("new", appType)
+        : null;
     if (unsavedContent) {
       setEditorQuery(unsavedContent);
       setRunningQuery(unsavedContent);
@@ -217,7 +232,6 @@ function NewDashboard () {
 
   useEffect(() => {
     if (appType === "dashboard") {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       previewDashboard();
     }
   }, [previewDashboard, appType]);
@@ -337,7 +351,16 @@ function NewDashboard () {
       setCreating(false);
       setShowCreateDialog(false);
     }
-  }, [queryApi, editorQuery, navigate, vars, toast, dashboardName, appType, path, setCreating, setShowCreateDialog]);
+  }, [
+    queryApi,
+    editorQuery,
+    navigate,
+    vars,
+    toast,
+    dashboardName,
+    appType,
+    path,
+  ]);
 
   const handleVarsChanged = useCallback(
     (newVars: any) => {
@@ -365,7 +388,7 @@ function NewDashboard () {
     setTaskData(undefined);
     setPreviewError(null);
     setUnsetVariables([]);
-  }, [appType, setEditorQuery, setRunningQuery, setShowDiscardDialog, setPreviewId, setTaskData, setPreviewError, setUnsetVariables]);
+  }, [appType]);
 
   // Helper to check if content has been modified
   const hasUnsavedChanges = () => {
@@ -374,19 +397,22 @@ function NewDashboard () {
     return editorQuery !== defaultContent;
   };
 
-  const handleError = useCallback((err: Error) => {
-    setIsPreviewLoading(false);
-    setLoadEndTime(Date.now());
-    if (isRedirect(err)) {
-      navigate(err.options);
-    }
-  }, [navigate, setIsPreviewLoading, setLoadEndTime]);
+  const handleError = useCallback(
+    (err: Error) => {
+      setIsPreviewLoading(false);
+      setLoadEndTime(Date.now());
+      if (isRedirect(err)) {
+        navigate(err.options);
+      }
+    },
+    [navigate],
+  );
 
   const handleDataChange = useCallback((data: Result) => {
     setIsPreviewLoading(false);
     setLoadEndTime(Date.now());
     setUnsetVariables(data.unsetVariables || []);
-  }, [setIsPreviewLoading, setLoadEndTime]);
+  }, []);
 
   const loadDuration = useMemo(() => {
     if (!loadStartTime || !loadEndTime) {
@@ -454,7 +480,10 @@ function NewDashboard () {
             <div className="grow flex pb-2 pt-2 gap-2 overflow-x-auto">
               <nav className="flex items-center gap-1 font-semibold font-display">
                 {generateBreadcrumbs().map((breadcrumb, index) => (
-                  <div key={breadcrumb.path} className="flex items-center gap-1">
+                  <div
+                    key={breadcrumb.path}
+                    className="flex items-center gap-1"
+                  >
                     {index > 0 && (
                       <RiArrowRightSLine
                         className="size-4 text-ctext2 dark:text-dtext2"
@@ -513,7 +542,6 @@ function NewDashboard () {
                   "Test SQL"
                 )}
               </h1>
-
             </div>
 
             <Tooltip showArrow={false} asChild content="Discard Changes">
@@ -536,7 +564,10 @@ function NewDashboard () {
                   onClick={() => setShowCreateDialog(true)}
                   disabled={creating}
                   variant="secondary"
-                  className={cx("my-2", { "ml-2": hasUnsavedChanges(), "ml-4": !hasUnsavedChanges() })}
+                  className={cx("my-2", {
+                    "ml-2": hasUnsavedChanges(),
+                    "ml-4": !hasUnsavedChanges(),
+                  })}
                 >
                   Create
                 </Button>

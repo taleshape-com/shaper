@@ -2,7 +2,7 @@
 
 import React from "react";
 import { ChartHoverContext } from "../../contexts/ChartHoverContext";
-import { Column } from "../../lib/types";
+import type { Column } from "../../lib/types";
 
 export const ChartHoverProvider = ({
   children,
@@ -15,12 +15,16 @@ export const ChartHoverProvider = ({
   const [hoveredChartId, setHoveredChartId] = React.useState<string | null>(
     null,
   );
-  const [hoveredIndexType, setHoveredIndexType] = React.useState<Column["type"] | null>(
-    null,
-  );
+  const [hoveredIndexType, setHoveredIndexType] = React.useState<
+    Column["type"] | null
+  >(null);
 
   const setHoverState = React.useCallback(
-    (index: string | number | null, chartId: string | null, indexType: Column["type"] | null) => {
+    (
+      index: string | number | null,
+      chartId: string | null,
+      indexType: Column["type"] | null,
+    ) => {
       setHoveredIndex(index);
       setHoveredChartId(chartId);
       setHoveredIndexType(indexType);

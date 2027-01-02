@@ -1,5 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import {
+  RiAddFill,
+  RiArrowDownSLine,
+  RiKeyFill,
+  RiTableFill,
+} from "@remixicon/react";
+import {
+  createFileRoute,
+  isRedirect,
+  redirect,
+  useNavigate,
+  useRouter,
+} from "@tanstack/react-router";
+import { useState } from "react";
 import { Button } from "../components/tremor/Button";
 import {
   Dialog,
@@ -10,18 +24,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from "../components/tremor/Dialog";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "../components/tremor/DropdownMenu";
 import { Input } from "../components/tremor/Input";
 import { Label } from "../components/tremor/Label";
-import { useState } from "react";
-import {
-  createFileRoute,
-  isRedirect,
-  redirect,
-  useNavigate,
-  useRouter,
-} from "@tanstack/react-router";
-import { getSystemConfig } from "../lib/system";
-import { useToast } from "../hooks/useToast";
 import {
   Table,
   TableBody,
@@ -31,22 +43,10 @@ import {
   TableRoot,
   TableRow,
 } from "../components/tremor/Table";
-import { useQueryApi } from "../hooks/useQueryApi";
-import {
-  RiAddFill,
-  RiArrowDownSLine,
-  RiKeyFill,
-  RiTableFill,
-} from "@remixicon/react";
 import { Tooltip } from "../components/tremor/Tooltip";
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "../components/tremor/DropdownMenu";
+import { useQueryApi } from "../hooks/useQueryApi";
+import { useToast } from "../hooks/useToast";
+import { getSystemConfig } from "../lib/system";
 
 interface APIKey {
   id: string;
@@ -81,7 +81,11 @@ export const Route = createFileRoute("/admin/keys")({
     const config = getSystemConfig();
     if (!config.apiKeysEnabled) {
       throw redirect({
-        to: !config.ssoLoginUrl ? "/admin" : !config.jwtSecretStatic ? "/admin/security" : "/",
+        to: !config.ssoLoginUrl
+          ? "/admin"
+          : !config.jwtSecretStatic
+            ? "/admin/security"
+            : "/",
       });
     }
     return queryApi("keys") as Promise<APIKeysResponse>;
@@ -89,11 +93,15 @@ export const Route = createFileRoute("/admin/keys")({
   component: Admin,
 });
 
-function Admin () {
+function Admin() {
   const config = getSystemConfig();
   const isPermissionEnabled = (value: string) => {
     if (value === "data:ingest" && !config.ingestEnabled) return false;
-    if ((value === "data:query" || value === "dashboard:preview") && !config.customSqlEnabled) return false;
+    if (
+      (value === "data:query" || value === "dashboard:preview") &&
+      !config.customSqlEnabled
+    )
+      return false;
     return true;
   };
   const allPermissions = PERMISSIONS.map((p) =>
@@ -101,7 +109,9 @@ function Admin () {
       ? { ...p, label: "Pull Dashboards" }
       : p,
   );
-  const availablePermissions = allPermissions.filter((p) => isPermissionEnabled(p.value));
+  const availablePermissions = allPermissions.filter((p) =>
+    isPermissionEnabled(p.value),
+  );
   const data = Route.useLoaderData();
   const [showNewKeyDialog, setShowNewKeyDialog] = useState(false);
   const [newKey, setNewKey] = useState<NewAPIKeyResponse | null>(null);
@@ -128,9 +138,7 @@ function Admin () {
       toast({
         title: "Error",
         description:
-          error instanceof Error
-            ? error.message
-            : "An error occurred",
+          error instanceof Error ? error.message : "An error occurred",
         variant: "error",
       });
     }
@@ -151,9 +159,7 @@ function Admin () {
       toast({
         title: "Error",
         description:
-          error instanceof Error
-            ? error.message
-            : "An error occurred",
+          error instanceof Error ? error.message : "An error occurred",
         variant: "error",
       });
     }
@@ -177,9 +183,7 @@ function Admin () {
       toast({
         title: "Error",
         description:
-          error instanceof Error
-            ? error.message
-            : "An error occurred",
+          error instanceof Error ? error.message : "An error occurred",
         variant: "error",
       });
     }
@@ -218,9 +222,15 @@ function Admin () {
           <Table>
             <TableHead>
               <TableRow className="bg-cbgs dark:bg-dbgs">
-                <TableHeaderCell className="text-md text-ctext dark:text-dtext">Name</TableHeaderCell>
-                <TableHeaderCell className="text-md text-ctext dark:text-dtext hidden md:table-cell">Created</TableHeaderCell>
-                <TableHeaderCell className="text-md text-ctext dark:text-dtext">Permissions</TableHeaderCell>
+                <TableHeaderCell className="text-md text-ctext dark:text-dtext">
+                  Name
+                </TableHeaderCell>
+                <TableHeaderCell className="text-md text-ctext dark:text-dtext hidden md:table-cell">
+                  Created
+                </TableHeaderCell>
+                <TableHeaderCell className="text-md text-ctext dark:text-dtext">
+                  Permissions
+                </TableHeaderCell>
                 <TableHeaderCell>Actions</TableHeaderCell>
               </TableRow>
             </TableHead>
@@ -250,7 +260,9 @@ function Admin () {
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="start">
-                        <DropdownMenuLabel>Manage Permissions</DropdownMenuLabel>
+                        <DropdownMenuLabel>
+                          Manage Permissions
+                        </DropdownMenuLabel>
                         <DropdownMenuSeparator />
                         {allPermissions
                           .filter(
@@ -263,7 +275,9 @@ function Admin () {
                             return (
                               <DropdownMenuCheckboxItem
                                 key={perm.value}
-                                checked={key.permissions?.includes(perm.value) ?? false}
+                                checked={
+                                  key.permissions?.includes(perm.value) ?? false
+                                }
                                 onCheckedChange={() =>
                                   handleUpdatePermissions(key, perm.value)
                                 }
@@ -277,7 +291,9 @@ function Admin () {
                                       </span>
                                     )}
                                   </span>
-                                  <span className="font-mono text-xs text-ctext2">{perm.value}</span>
+                                  <span className="font-mono text-xs text-ctext2">
+                                    {perm.value}
+                                  </span>
                                 </div>
                               </DropdownMenuCheckboxItem>
                             );
@@ -287,6 +303,7 @@ function Admin () {
                   </TableCell>
                   <TableCell>
                     <button
+                      type="button"
                       className="text-cerr dark:text-derr hover:text-cerra dark:hover:text-derra hover:underline"
                       onClick={() => setDeleteKeyDialog(key)}
                     >
@@ -298,22 +315,30 @@ function Admin () {
             </TableBody>
           </Table>
         </TableRoot>
-      )
-      }
+      )}
 
-      <Dialog open={deleteKeyDialog !== null} onOpenChange={(open) => !open && setDeleteKeyDialog(null)}>
+      <Dialog
+        open={deleteKeyDialog !== null}
+        onOpenChange={(open) => !open && setDeleteKeyDialog(null)}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Confirm Deletion</DialogTitle>
             <DialogDescription>
-              {deleteKeyDialog && ("Are you sure you want to delete this API key \"%%\"?").replace(
-                "%%",
-                deleteKeyDialog.name,
-              )}
+              {deleteKeyDialog &&
+                'Are you sure you want to delete this API key "%%"?'.replace(
+                  "%%",
+                  deleteKeyDialog.name,
+                )}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button onClick={() => setDeleteKeyDialog(null)} variant="secondary">Cancel</Button>
+            <Button
+              onClick={() => setDeleteKeyDialog(null)}
+              variant="secondary"
+            >
+              Cancel
+            </Button>
             <Button
               variant="destructive"
               onClick={() => {
@@ -372,7 +397,8 @@ function Admin () {
               </div>
 
               <p className="text-sm text-cerr dark:text-derr">
-                Make sure to copy this key now. You won't be able to see it again!
+                Make sure to copy this key now. You won't be able to see it
+                again!
               </p>
 
               <DialogFooter>
@@ -393,13 +419,10 @@ function Admin () {
               onSubmit={(e) => {
                 e.preventDefault();
                 const formData = new FormData(e.currentTarget);
-                const selectedPerms = availablePermissions.filter(
-                  (p) => formData.get(`perm-${p.value}`) === "on",
-                ).map((p) => p.value);
-                handleCreateKey(
-                  formData.get("name") as string,
-                  selectedPerms,
-                );
+                const selectedPerms = availablePermissions
+                  .filter((p) => formData.get(`perm-${p.value}`) === "on")
+                  .map((p) => p.value);
+                handleCreateKey(formData.get("name") as string, selectedPerms);
               }}
             >
               <div className="space-y-2">
@@ -428,7 +451,9 @@ function Admin () {
                         className="rounded-sm border-cb dark:border-db text-blue-600 focus:ring-blue-500"
                       />
                       <span className="text-sm grow">{perm.label}</span>
-                      <span className="font-mono text-xs text-ctext2">{perm.value}</span>
+                      <span className="font-mono text-xs text-ctext2">
+                        {perm.value}
+                      </span>
                     </label>
                   ))}
                 </div>
@@ -436,7 +461,9 @@ function Admin () {
 
               <DialogFooter>
                 <DialogClose asChild>
-                  <Button type="button" variant="secondary">Cancel</Button>
+                  <Button type="button" variant="secondary">
+                    Cancel
+                  </Button>
                 </DialogClose>
                 <Button type="submit">Create Key</Button>
               </DialogFooter>
@@ -444,6 +471,6 @@ function Admin () {
           )}
         </DialogContent>
       </Dialog>
-    </div >
+    </div>
   );
 }

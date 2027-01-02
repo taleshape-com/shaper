@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import { cx, focusRing } from "../lib/utils";
+import type React from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
-  DEFAULT_EDITOR_HEIGHT_PERCENT,
-  MIN_EDITOR_HEIGHT_PERCENT,
-  MAX_EDITOR_HEIGHT_PERCENT,
   clampHeightPercent,
-  computeResizedHeightPercent,
   computeKeyboardResizedHeightPercent,
+  computeResizedHeightPercent,
+  DEFAULT_EDITOR_HEIGHT_PERCENT,
+  MAX_EDITOR_HEIGHT_PERCENT,
+  MIN_EDITOR_HEIGHT_PERCENT,
 } from "../lib/resizeUtils";
+import { cx, focusRing } from "../lib/utils";
 
 interface ResizableEditorPaneProps {
   children: React.ReactNode;
@@ -27,7 +28,7 @@ interface DragState {
   hasCapture: boolean;
 }
 
-export function ResizableEditorPane ({
+export function ResizableEditorPane({
   children,
   resizable = true,
   defaultHeightPercent = DEFAULT_EDITOR_HEIGHT_PERCENT,
@@ -110,46 +111,54 @@ export function ResizableEditorPane ({
     };
   }, [isDragging, resizable, minHeightPercent, maxHeightPercent, endDrag]);
 
-  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (!e.isPrimary || dragStateRef.current) {
-      return;
-    }
-    if (e.pointerType === "mouse" && e.button !== 0) {
-      return;
-    }
-    const pane = paneRef.current;
-    if (!pane) {
-      return;
-    }
-    e.preventDefault();
-    const startHeightPx = pane.getBoundingClientRect().height;
-    const containerHeightPx =
-      pane.parentElement?.getBoundingClientRect().height || window.innerHeight;
-
-    let hasCapture = false;
-    try {
-      if (typeof e.currentTarget.setPointerCapture === "function") {
-        e.currentTarget.setPointerCapture(e.pointerId);
-        hasCapture = true;
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!e.isPrimary || dragStateRef.current) {
+        return;
       }
-    } catch {
-      hasCapture = false;
-    }
+      if (e.pointerType === "mouse" && e.button !== 0) {
+        return;
+      }
+      const pane = paneRef.current;
+      if (!pane) {
+        return;
+      }
+      e.preventDefault();
+      const startHeightPx = pane.getBoundingClientRect().height;
+      const containerHeightPx =
+        pane.parentElement?.getBoundingClientRect().height ||
+        window.innerHeight;
 
-    dragStateRef.current = {
-      pointerId: e.pointerId,
-      startY: e.clientY,
-      startHeightPx,
-      containerHeightPx,
-      hasCapture,
-    };
-    setIsDragging(true);
-  }, []);
+      let hasCapture = false;
+      try {
+        if (typeof e.currentTarget.setPointerCapture === "function") {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          hasCapture = true;
+        }
+      } catch {
+        hasCapture = false;
+      }
+
+      dragStateRef.current = {
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        startHeightPx,
+        containerHeightPx,
+        hasCapture,
+      };
+      setIsDragging(true);
+    },
+    [],
+  );
 
   const handlePointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       const dragState = dragStateRef.current;
-      if (!dragState || !dragState.hasCapture || e.pointerId !== dragState.pointerId) {
+      if (
+        !dragState ||
+        !dragState.hasCapture ||
+        e.pointerId !== dragState.pointerId
+      ) {
         return;
       }
       const nextPercent = computeResizedHeightPercent(
@@ -227,6 +236,7 @@ export function ResizableEditorPane ({
         {children}
       </div>
       {resizable && (
+        // biome-ignore lint/a11y/useSemanticElements: interactive resize handle contains a visual grip element and cannot be an <hr>
         <div
           role="separator"
           aria-orientation="horizontal"

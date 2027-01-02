@@ -1,13 +1,13 @@
 // Tremor Label [v0.0.2]
 
-import React from "react";
 import * as LabelPrimitives from "@radix-ui/react-label";
+import React from "react";
 
 import { cx } from "../../lib/utils";
 
 interface LabelProps
   extends React.ComponentPropsWithoutRef<typeof LabelPrimitives.Root> {
-  disabled?: boolean
+  disabled?: boolean;
 }
 
 const Label = React.forwardRef<

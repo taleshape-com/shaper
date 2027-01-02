@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-function getRandomInt (max: number): number {
+function getRandomInt(max: number): number {
   if (max <= 0) {
     return 0;
   }
@@ -15,7 +15,7 @@ function getRandomInt (max: number): number {
   return randomValue % max;
 }
 
-export function generatePassword (length: number = 16): string {
+export function generatePassword(length: number = 16): string {
   if (length <= 0) {
     return "";
   }

@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { createFileRoute, isRedirect, redirect, useNavigate, useRouter } from "@tanstack/react-router";
-import { useCallback, useState, useEffect } from "react";
-import { RiPencilLine, RiCloseLine } from "@remixicon/react";
+import { RiCloseLine, RiPencilLine } from "@remixicon/react";
 import {
-  cx,
-  focusRing,
-  isMac,
-} from "../lib/utils";
-import { editorStorage } from "../lib/editorStorage";
-import { Button } from "../components/tremor/Button";
-import { useQueryApi } from "../hooks/useQueryApi";
-import { MenuProvider } from "../components/providers/MenuProvider";
+  createFileRoute,
+  isRedirect,
+  redirect,
+  useNavigate,
+  useRouter,
+} from "@tanstack/react-router";
+import { useCallback, useEffect, useState } from "react";
 import { MenuTrigger } from "../components/MenuTrigger";
-import { useToast } from "../hooks/useToast";
-import { Tooltip } from "../components/tremor/Tooltip";
+import { PreviewError } from "../components/PreviewError";
+import { MenuProvider } from "../components/providers/MenuProvider";
+import { RelativeDate } from "../components/RelativeDate";
+import { ResizableEditorPane } from "../components/ResizableEditorPane";
+import { SqlEditor } from "../components/SqlEditor";
+import { type TaskResult, TaskResults } from "../components/TaskResults";
+import { Button } from "../components/tremor/Button";
 import {
   Dialog,
   DialogContent,
@@ -23,25 +25,25 @@ import {
   DialogHeader,
   DialogTitle,
 } from "../components/tremor/Dialog";
-import { SqlEditor } from "../components/SqlEditor";
-import { ResizableEditorPane } from "../components/ResizableEditorPane";
-import { PreviewError } from "../components/PreviewError";
-import { TaskResults, TaskResult } from "../components/TaskResults";
-import { RelativeDate } from "../components/RelativeDate";
-import { getSystemConfig } from "../lib/system";
+import { Tooltip } from "../components/tremor/Tooltip";
+import { useQueryApi } from "../hooks/useQueryApi";
 import { useRecentApps } from "../hooks/useRecentApps";
+import { useToast } from "../hooks/useToast";
+import { editorStorage } from "../lib/editorStorage";
+import { getSystemConfig } from "../lib/system";
+import { cx, focusRing, isMac } from "../lib/utils";
 import "../lib/editorInit";
 
 interface TaskData {
-  id: string
-  name: string
-  path: string
-  content: string
-  nextRunAt?: string
-  nextRunType?: string
-  lastRunAt?: string
-  lastRunSuccess?: boolean
-  lastRunDuration?: number
+  id: string;
+  name: string;
+  path: string;
+  content: string;
+  nextRunAt?: string;
+  nextRunType?: string;
+  lastRunAt?: string;
+  lastRunSuccess?: boolean;
+  lastRunDuration?: number;
 }
 
 export const Route = createFileRoute("/tasks/$id")({
@@ -57,7 +59,7 @@ export const Route = createFileRoute("/tasks/$id")({
   component: TaskEdit,
 });
 
-function TaskEdit () {
+function TaskEdit() {
   const systemConfig = getSystemConfig();
   const canRunTask = systemConfig.editEnabled && systemConfig.customSqlEnabled;
   const { id } = Route.useParams();
@@ -69,8 +71,13 @@ function TaskEdit () {
     if (!systemConfig.editEnabled) {
       return task.content;
     }
-    const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges(id, "task") : null;
-    return (unsavedContent && unsavedContent !== task.content) ? unsavedContent : task.content;
+    const unsavedContent =
+      typeof window !== "undefined"
+        ? editorStorage.getChanges(id, "task")
+        : null;
+    return unsavedContent && unsavedContent !== task.content
+      ? unsavedContent
+      : task.content;
   });
   const [prevId, setPrevId] = useState(id);
   const [prevTaskContent, setPrevTaskContent] = useState(task.content);
@@ -82,8 +89,14 @@ function TaskEdit () {
     if (!systemConfig.editEnabled) {
       setEditorQuery(task.content);
     } else {
-      const unsavedContent = typeof window !== "undefined" ? editorStorage.getChanges(id, "task") : null;
-      const initialContent = (unsavedContent && unsavedContent !== task.content) ? unsavedContent : task.content;
+      const unsavedContent =
+        typeof window !== "undefined"
+          ? editorStorage.getChanges(id, "task")
+          : null;
+      const initialContent =
+        unsavedContent && unsavedContent !== task.content
+          ? unsavedContent
+          : task.content;
       setEditorQuery(initialContent);
     }
   }
@@ -127,17 +140,20 @@ function TaskEdit () {
     }
   }, [queryApi, editorQuery, navigate, canRunTask]);
 
-  const handleQueryChange = useCallback((value: string | undefined) => {
-    const newQuery = value || "";
+  const handleQueryChange = useCallback(
+    (value: string | undefined) => {
+      const newQuery = value || "";
 
-    // Save to localStorage
-    if (task && newQuery !== task.content && newQuery.trim() !== "") {
-      editorStorage.saveChanges(id, newQuery, "task");
-    } else {
-      editorStorage.clearChanges(id, "task");
-    }
-    setEditorQuery(newQuery);
-  }, [task, id]);
+      // Save to localStorage
+      if (task && newQuery !== task.content && newQuery.trim() !== "") {
+        editorStorage.saveChanges(id, newQuery, "task");
+      } else {
+        editorStorage.clearChanges(id, "task");
+      }
+      setEditorQuery(newQuery);
+    },
+    [task, id],
+  );
 
   const handleSave = useCallback(async () => {
     setSaving(true);
@@ -251,29 +267,35 @@ function TaskEdit () {
                     <div className="mt-4 mb-4 text-sm text-ctext2 dark:text-dtext2">
                       <div className="font-medium">Task Scheduled</div>
                       <div>
-                        <RelativeDate
-                          refresh
-                          date={new Date(task.nextRunAt)}
-                        />
+                        <RelativeDate refresh date={new Date(task.nextRunAt)} />
                       </div>
                     </div>
                   )
                 )}
                 {task.lastRunAt && (
                   <div className="mt-4 mb-4 text-sm text-ctext2 dark:text-dtext2">
-                    <div className={`font-medium ${task.lastRunSuccess === false ? "text-cerr" : ""}`}>
-                      {task.lastRunSuccess === false ? "Last Run Failed" : "Last Run"}
+                    <div
+                      className={`font-medium ${task.lastRunSuccess === false ? "text-cerr" : ""}`}
+                    >
+                      {task.lastRunSuccess === false
+                        ? "Last Run Failed"
+                        : "Last Run"}
                     </div>
-                    <div className={task.lastRunSuccess === false ? "text-cerr" : ""}>
-                      <RelativeDate refresh date={new Date(task.lastRunAt)} /> ({task.lastRunDuration}ms)
+                    <div
+                      className={
+                        task.lastRunSuccess === false ? "text-cerr" : ""
+                      }
+                    >
+                      <RelativeDate refresh date={new Date(task.lastRunAt)} /> (
+                      {task.lastRunDuration}ms)
                     </div>
                   </div>
                 )}
                 {systemConfig.editEnabled && (
                   <Button
                     onClick={() => setShowDeleteDialog(true)}
-                    variant='destructive'
-                    className='mt-4'
+                    variant="destructive"
+                    className="mt-4"
                   >
                     Delete Task
                   </Button>
@@ -293,7 +315,7 @@ function TaskEdit () {
                 className="flex grow"
               >
                 <input
-                  type='text'
+                  type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   className={cx(
@@ -305,9 +327,9 @@ function TaskEdit () {
                   disabled={savingName}
                 />
                 <Button
-                  variant='destructive'
-                  type='reset'
-                  className='ml-2'
+                  variant="destructive"
+                  type="reset"
+                  className="ml-2"
                   onClick={(e) => {
                     e.preventDefault();
                     setEditingName(false);
@@ -317,9 +339,9 @@ function TaskEdit () {
                   <RiCloseLine className="size-5" />
                 </Button>
                 <Button
-                  type='submit'
-                  variant='primary'
-                  className='inline ml-2'
+                  type="submit"
+                  variant="primary"
+                  className="inline ml-2"
                   disabled={savingName}
                   isLoading={savingName}
                 >
@@ -353,31 +375,27 @@ function TaskEdit () {
             <div className="space-x-2">
               {systemConfig.editEnabled && (
                 <>
-                  <Tooltip
-                    showArrow={false}
-                    asChild
-                    content='Discard Changes'
-                  >
+                  <Tooltip showArrow={false} asChild content="Discard Changes">
                     <Button
                       onClick={() => setShowDiscardDialog(true)}
-                      className={cx("ml-2", { "hidden": editorQuery === task?.content })}
+                      className={cx("ml-2", {
+                        hidden: editorQuery === task?.content,
+                      })}
                       disabled={editorQuery === task?.content}
-                      variant='destructive'
+                      variant="destructive"
                     >
                       Discard
                     </Button>
                   </Tooltip>
-                  <Tooltip
-                    showArrow={false}
-                    asChild
-                    content='Save Task'
-                  >
+                  <Tooltip showArrow={false} asChild content="Save Task">
                     <Button
                       onClick={handleSave}
-                      className={cx("ml-2", { "hidden": editorQuery === task?.content })}
+                      className={cx("ml-2", {
+                        hidden: editorQuery === task?.content,
+                      })}
                       disabled={saving || editorQuery === task?.content}
                       isLoading={saving}
-                      variant='secondary'
+                      variant="secondary"
                     >
                       Save
                     </Button>
@@ -414,13 +432,8 @@ function TaskEdit () {
 
         {canRunTask && (
           <div className="grow min-h-0 overflow-y-auto relative">
-            {previewError && (
-              <PreviewError>{previewError}</PreviewError>
-            )}
-            <TaskResults
-              data={taskData}
-              loading={isPreviewLoading}
-            />
+            {previewError && <PreviewError>{previewError}</PreviewError>}
+            <TaskResults data={taskData} loading={isPreviewLoading} />
           </div>
         )}
       </div>
@@ -430,18 +443,16 @@ function TaskEdit () {
           <DialogHeader>
             <DialogTitle>Confirm Deletion</DialogTitle>
             <DialogDescription>
-              {"Are you sure you want to delete the task \"%%\"?".replace(
+              {'Are you sure you want to delete the task "%%"?'.replace(
                 "%%",
                 task.name,
               )}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button onClick={() => setShowDeleteDialog(false)}>
-              Cancel
-            </Button>
+            <Button onClick={() => setShowDeleteDialog(false)}>Cancel</Button>
             <Button
-              variant='destructive'
+              variant="destructive"
               onClick={() => {
                 handleDelete();
                 setShowDeleteDialog(false);
@@ -458,17 +469,13 @@ function TaskEdit () {
           <DialogHeader>
             <DialogTitle>Discard Changes</DialogTitle>
             <DialogDescription>
-              Are you sure you want to discard your unsaved changes? This action cannot be undone.
+              Are you sure you want to discard your unsaved changes? This action
+              cannot be undone.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button onClick={() => setShowDiscardDialog(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={handleDiscardChanges}
-            >
+            <Button onClick={() => setShowDiscardDialog(false)}>Cancel</Button>
+            <Button variant="destructive" onClick={handleDiscardChanges}>
               Discard
             </Button>
           </DialogFooter>

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useState, useRef, useEffect, useCallback } from "react";
 import * as PopoverPrimitives from "@radix-ui/react-popover";
 import { RiInformationLine } from "@remixicon/react";
+import type React from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { cx } from "../../lib/utils";
 import TextWithLinks from "../TextWithLinks";
 
@@ -108,8 +109,14 @@ export const DashboardTooltip: React.FC<DashboardTooltipProps> = ({
     }
   };
 
-  let container = typeof document !== "undefined" ? document.querySelector(".shaper-scope") as HTMLElement | null : null;
-  if (container === (typeof document !== "undefined" ? document.querySelector("html") : null)) {
+  let container =
+    typeof document !== "undefined"
+      ? (document.querySelector(".shaper-scope") as HTMLElement | null)
+      : null;
+  if (
+    container ===
+    (typeof document !== "undefined" ? document.querySelector("html") : null)
+  ) {
     container = document.body;
   }
 
@@ -132,7 +139,10 @@ export const DashboardTooltip: React.FC<DashboardTooltipProps> = ({
           )}
         >
           <RiInformationLine
-            className={cx("shaper-tooltip-anchor", size === "md" ? "size-5" : "size-4")}
+            className={cx(
+              "shaper-tooltip-anchor",
+              size === "md" ? "size-5" : "size-4",
+            )}
             aria-hidden="true"
           />
         </button>

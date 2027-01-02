@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, it, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   computeMissingVariables,
   findDuplicateVariableKey,
@@ -24,22 +24,36 @@ describe("computeMissingVariables", () => {
 
   it("excludes draft keys only when excludeDrafts is true and ignores blank drafts", () => {
     expect(
-      computeMissingVariables(["tenant", "region"], {}, ["Tenant", "", "   "], false),
+      computeMissingVariables(
+        ["tenant", "region"],
+        {},
+        ["Tenant", "", "   "],
+        false,
+      ),
     ).toEqual(["tenant", "region"]);
 
     expect(
-      computeMissingVariables(["tenant", "region"], {}, ["  Tenant  ", "", "   "], true),
+      computeMissingVariables(
+        ["tenant", "region"],
+        {},
+        ["  Tenant  ", "", "   "],
+        true,
+      ),
     ).toEqual(["region"]);
   });
 });
 
 describe("findDuplicateVariableKey", () => {
   it("returns null for unique keys and ignores blank entries", () => {
-    expect(findDuplicateVariableKey(["tenant", "region", "", "   "])).toBeNull();
+    expect(
+      findDuplicateVariableKey(["tenant", "region", "", "   "]),
+    ).toBeNull();
   });
 
   it("detects exact and case-insensitive duplicates", () => {
-    expect(findDuplicateVariableKey(["tenant", "region", "tenant"])).toBe("tenant");
+    expect(findDuplicateVariableKey(["tenant", "region", "tenant"])).toBe(
+      "tenant",
+    );
     expect(findDuplicateVariableKey(["tenant", " Tenant "])).toBe("Tenant");
   });
 });

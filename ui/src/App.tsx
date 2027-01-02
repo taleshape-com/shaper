@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { RouterProvider } from "@tanstack/react-router";
 import type { AnyRouter } from "@tanstack/react-router";
-import { useAuth } from "./lib/auth";
-import { useQueryApi } from "./hooks/useQueryApi";
+import { RouterProvider } from "@tanstack/react-router";
 import { RouterLoadingIndicator } from "./components/RouterLoadingIndicator";
+import { useQueryApi } from "./hooks/useQueryApi";
+import { useAuth } from "./lib/auth";
 
-export function App ({ router }: { router: AnyRouter }) {
+export function App({ router }: { router: AnyRouter }) {
   const auth = useAuth();
   const queryApi = useQueryApi();
   return (

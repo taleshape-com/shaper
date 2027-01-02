@@ -10,7 +10,7 @@ import type { Variables } from "./auth";
  * When `excludeDrafts` is true (e.g. inside an open editable dialog), keys
  * currently present in `draftKeys` are also excluded.
  */
-export function computeMissingVariables (
+export function computeMissingVariables(
   unsetVariables: string[],
   authVariables: Variables,
   draftKeys: string[] = [],
@@ -39,7 +39,7 @@ export function computeMissingVariables (
  * Returns the first duplicate variable key (matched case-insensitively, ignoring
  * blank keys) or null when all non-empty keys are unique.
  */
-export function findDuplicateVariableKey (keys: string[]): string | null {
+export function findDuplicateVariableKey(keys: string[]): string | null {
   const seen = new Set<string>();
   for (const raw of keys) {
     const trimmed = raw.trim();

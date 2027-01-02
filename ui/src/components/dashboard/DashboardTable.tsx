@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as TooltipPrimitives from "@radix-ui/react-tooltip";
-import { RiArrowRightUpLine, RiArrowRightDownLine, RiBarChartFill } from "@remixicon/react";
-import { Column } from "../../lib/types";
-import { formatValue, isJSONType, type DateFormatOptions } from "../../lib/render";
+import {
+  RiArrowRightDownLine,
+  RiArrowRightUpLine,
+  RiBarChartFill,
+} from "@remixicon/react";
+import type React from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useDateFormats } from "../../contexts/DateFormatContext";
+import {
+  type DateFormatOptions,
+  formatValue,
+  isJSONType,
+} from "../../lib/render";
 import {
   calculateColumnMaxChars,
   measureVisibleText,
-  truncateVisibleText,
   type TruncatedTextResult,
+  truncateVisibleText,
 } from "../../lib/tableTruncate";
-import { useDateFormats } from "../../contexts/DateFormatContext";
 import { translate } from "../../lib/translate";
+import type { Column } from "../../lib/types";
+import { cx, getRenderMode } from "../../lib/utils";
+import TextWithLinks, { TextParts } from "../TextWithLinks";
 import {
   Table,
   TableBody,
@@ -22,15 +33,13 @@ import {
   TableRoot,
   TableRow,
 } from "../tremor/Table";
-import { cx, getRenderMode } from "../../lib/utils";
-import TextWithLinks, { TextParts } from "../TextWithLinks";
 
 type TableProps = {
   headers: Column[];
   data: (string | number | boolean | Record<string, any>)[][];
 };
 
-function TruncatedCellTooltip ({
+function TruncatedCellTooltip({
   fullText,
   isMono,
   portalContainer,
@@ -43,9 +52,7 @@ function TruncatedCellTooltip ({
 }) {
   return (
     <TooltipPrimitives.Root>
-      <TooltipPrimitives.Trigger asChild>
-        {children}
-      </TooltipPrimitives.Trigger>
+      <TooltipPrimitives.Trigger asChild>{children}</TooltipPrimitives.Trigger>
       <TooltipPrimitives.Portal container={portalContainer}>
         <TooltipPrimitives.Content
           side="top"
@@ -74,7 +81,7 @@ function TruncatedCellTooltip ({
   );
 }
 
-export function PivotedTable ({ entries }: { entries: [string, any][] }) {
+export function PivotedTable({ entries }: { entries: [string, any][] }) {
   const dateFormats = useDateFormats();
   const isSmall = useMemo(() => {
     return entries.some(([key, item]) => {
@@ -86,12 +93,16 @@ export function PivotedTable ({ entries }: { entries: [string, any][] }) {
             : typeof item === "object" && item !== null
               ? "object"
               : "string";
-      return isCellLong(item, {
-        name: key,
-        type: fieldType,
-        nullable: true,
-        tag: "",
-      }, dateFormats);
+      return isCellLong(
+        item,
+        {
+          name: key,
+          type: fieldType,
+          nullable: true,
+          tag: "",
+        },
+        dateFormats,
+      );
     });
   }, [entries, dateFormats]);
 
@@ -142,11 +153,13 @@ export function PivotedTable ({ entries }: { entries: [string, any][] }) {
   );
 }
 
-function DashboardTable ({ headers, data }: TableProps) {
+function DashboardTable({ headers, data }: TableProps) {
   const dateFormats = useDateFormats();
   const tableRootRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(0);
-  const [portalContainer, setPortalContainer] = useState<HTMLElement | undefined>(undefined);
+  const [portalContainer, setPortalContainer] = useState<
+    HTMLElement | undefined
+  >(undefined);
   const [isPrinting, setIsPrinting] = useState(false);
   const isPdf = getRenderMode() === "pdf";
 
@@ -192,7 +205,8 @@ function DashboardTable ({ headers, data }: TableProps) {
     const handleBeforePrint = () => setIsPrinting(true);
     const handleAfterPrint = () => setIsPrinting(false);
     const mql = window.matchMedia?.("print");
-    const handleMediaChange = (e: MediaQueryListEvent) => setIsPrinting(e.matches);
+    const handleMediaChange = (e: MediaQueryListEvent) =>
+      setIsPrinting(e.matches);
 
     window.addEventListener("beforeprint", handleBeforePrint);
     window.addEventListener("afterprint", handleAfterPrint);
@@ -228,9 +242,16 @@ function DashboardTable ({ headers, data }: TableProps) {
           }
           continue;
         }
-        const formattedValue = formatValue(item, header.type, true, undefined, dateFormats).toString();
+        const formattedValue = formatValue(
+          item,
+          header.type,
+          true,
+          undefined,
+          dateFormats,
+        ).toString();
         formattedRow[i] = formattedValue;
-        const { totalLength, maxLineLength } = measureVisibleText(formattedValue);
+        const { totalLength, maxLineLength } =
+          measureVisibleText(formattedValue);
         if (totalLength > 30) {
           small = true;
         }
@@ -240,19 +261,30 @@ function DashboardTable ({ headers, data }: TableProps) {
       }
     }
 
-    return { isSmall: small, columnNaturalLengths: naturalLengths, formattedRows: formatted };
+    return {
+      isSmall: small,
+      columnNaturalLengths: naturalLengths,
+      formattedRows: formatted,
+    };
   }, [data, headers, dateFormats]);
 
   const columnMaxChars = useMemo(
     () =>
       isPdf || isPrinting
         ? headers.map(() => null)
-        : calculateColumnMaxChars(headers, columnNaturalLengths, containerWidth, isSmall),
+        : calculateColumnMaxChars(
+            headers,
+            columnNaturalLengths,
+            containerWidth,
+            isSmall,
+          ),
     [isPdf, isPrinting, headers, columnNaturalLengths, containerWidth, isSmall],
   );
 
   const truncatedRows = useMemo(() => {
-    const hasTruncatedCol = columnMaxChars.some((limit) => limit !== null && limit > 0);
+    const hasTruncatedCol = columnMaxChars.some(
+      (limit) => limit !== null && limit > 0,
+    );
     if (!hasTruncatedCol) {
       return null;
     }
@@ -270,65 +302,66 @@ function DashboardTable ({ headers, data }: TableProps) {
 
   return (
     <TooltipPrimitives.Provider delayDuration={200} skipDelayDuration={300}>
-      <TableRoot ref={tableRootRef} className="h-full overflow-auto flex flex-col">
+      <TableRoot
+        ref={tableRootRef}
+        className="h-full overflow-auto flex flex-col"
+      >
         <Table className={cx(isSmall && "text-xs")}>
           <TableHead className="z-10">
             <TableRow>
               {headers.map((header, colIndex) => (
                 <TableHeaderCell
-                  className={cx("text-ctext dark:text-dtext z-10 sticky top-0", {
-                    "text-right": alignRight(header),
-                    "text-xs": isSmall,
-                  })}
+                  className={cx(
+                    "text-ctext dark:text-dtext z-10 sticky top-0",
+                    {
+                      "text-right": alignRight(header),
+                      "text-xs": isSmall,
+                    },
+                  )}
                   key={`${header.name}-${colIndex}`}
-                >{header.name}</TableHeaderCell>
+                >
+                  {header.name}
+                </TableHeaderCell>
               ))}
             </TableRow>
           </TableHead>
           {data.length > 0 && (
             <TableBody>
-              {
-                data.map((items, rowIndex) => (
-                  <TableRow key={rowIndex}>
-                    {items.map((item, colIndex) => {
-                      const header = headers[colIndex];
-                      return (
-                        <TableCell
-                          key={colIndex}
-                          className={cx("text-ctext dark:text-dtext", {
-                            "text-right": alignRight(header),
-                            "text-xs": isSmall,
-                          })}
-                        >
-                          {renderCellContent(
-                            header,
-                            item,
-                            false,
-                            isSmall,
-                            dateFormats,
-                            truncatedRows?.[rowIndex]?.[colIndex] ?? null,
-                            portalContainer,
-                            formattedRows[rowIndex]?.[colIndex],
-                          )}
-                        </TableCell>
-                      );
-                    })}
-                  </TableRow>
-                ))
-              }
+              {data.map((items, rowIndex) => (
+                <TableRow key={rowIndex}>
+                  {items.map((item, colIndex) => {
+                    const header = headers[colIndex];
+                    return (
+                      <TableCell
+                        key={colIndex}
+                        className={cx("text-ctext dark:text-dtext", {
+                          "text-right": alignRight(header),
+                          "text-xs": isSmall,
+                        })}
+                      >
+                        {renderCellContent(
+                          header,
+                          item,
+                          false,
+                          isSmall,
+                          dateFormats,
+                          truncatedRows?.[rowIndex]?.[colIndex] ?? null,
+                          portalContainer,
+                          formattedRows[rowIndex]?.[colIndex],
+                        )}
+                      </TableCell>
+                    );
+                  })}
+                </TableRow>
+              ))}
             </TableBody>
           )}
         </Table>
         {data.length === 0 && (
           <div className="sticky left-0 flex-1 min-h-[140px] flex items-center justify-center p-4 text-ctext2 dark:text-ctext2">
             <div className="text-center">
-              <RiBarChartFill
-                className="mx-auto size-9"
-                aria-hidden={true}
-              />
-              <p className="mt-2 font-medium">
-                {translate("No Data")}
-              </p>
+              <RiBarChartFill className="mx-auto size-9" aria-hidden={true} />
+              <p className="mt-2 font-medium">{translate("No Data")}</p>
             </div>
           </div>
         )}
@@ -346,7 +379,13 @@ const isCellLong = (
   if (header.tag === "trend" && typeof item === "number") {
     return false;
   }
-  const formattedValue = formatValue(item, header.type, true, undefined, dateFormats).toString();
+  const formattedValue = formatValue(
+    item,
+    header.type,
+    true,
+    undefined,
+    dateFormats,
+  ).toString();
   return measureVisibleText(formattedValue).totalLength > 30;
 };
 
@@ -360,8 +399,8 @@ const renderCellContent = (
   portalContainer?: HTMLElement,
   preformattedValue?: string,
 ) => {
-  let percent = undefined;
-  let percentDisplay = undefined;
+  let percent: number | undefined;
+  let percentDisplay: string | undefined;
 
   if (header.tag === "trend" && typeof item === "number") {
     // Calculate the percentage change: -100 * (1 - item) = 100 * (item - 1)
@@ -386,7 +425,14 @@ const renderCellContent = (
   const formattedValue =
     percent !== undefined
       ? ""
-      : preformattedValue ?? formatValue(item, header.type, true, undefined, dateFormats).toString();
+      : (preformattedValue ??
+        formatValue(
+          item,
+          header.type,
+          true,
+          undefined,
+          dateFormats,
+        ).toString());
 
   if (percent !== undefined) {
     if (percent === 0) return "-";
@@ -395,17 +441,18 @@ const renderCellContent = (
         className={cx(
           "rounded-sm px-1.5 py-1 font-medium flex flex-nowrap items-center justify-center text-ctexti bg-cbgi dark:text-dtexti dark:bg-dbgi opacity-55",
           isSmall ? "text-xs" : "text-sm",
-          isPivoted ? "inline-flex w-fit -my-0.5" : "ml-2 -my-1 max-w-28 ml-auto",
+          isPivoted
+            ? "inline-flex w-fit -my-0.5"
+            : "ml-2 -my-1 max-w-28 ml-auto",
         )}
       >
         {percent > 0 ? "+" : ""}
-        {percentDisplay}%{
-          percent > 0 ? (
-            <RiArrowRightUpLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" />
-          ) : (
-            <RiArrowRightDownLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" />
-          )
-        }
+        {percentDisplay}%
+        {percent > 0 ? (
+          <RiArrowRightUpLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" />
+        ) : (
+          <RiArrowRightDownLine className="ml-1 size-4 shrink-0 text-ctexti dark:text-dtexti" />
+        )}
       </div>
     );
   }
@@ -446,7 +493,12 @@ const renderCellContent = (
 };
 
 const alignRight = (header: Column) => {
-  return header.type === "number" || header.type === "percent" || header.type === "duration" || header.type === "boolean";
+  return (
+    header.type === "number" ||
+    header.type === "percent" ||
+    header.type === "duration" ||
+    header.type === "boolean"
+  );
 };
 
 export default DashboardTable;

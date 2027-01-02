@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 export interface RecentApp {
   id: string;
@@ -11,7 +11,7 @@ export interface RecentApp {
 const STORAGE_KEY = "shaper-recent-apps";
 const MAX_RECENT = 10;
 
-export function useRecentApps () {
+export function useRecentApps() {
   const [recentApps, setRecentApps] = useState<RecentApp[]>(() => {
     if (typeof window !== "undefined") {
       const stored = localStorage.getItem(STORAGE_KEY);
@@ -35,7 +35,9 @@ export function useRecentApps () {
         try {
           const parsed = JSON.parse(e.newValue);
           const apps = (Array.isArray(parsed) ? parsed : []) as RecentApp[];
-          setRecentApps(apps.filter((app) => !app.id.startsWith("shaper-tmp.")));
+          setRecentApps(
+            apps.filter((app) => !app.id.startsWith("shaper-tmp.")),
+          );
         } catch {
           setRecentApps([]);
         }
@@ -65,28 +67,31 @@ export function useRecentApps () {
     };
   }, []);
 
-  const addRecentApp = useCallback((id: string, name: string, type?: string, path?: string) => {
-    if (id.startsWith("shaper-tmp.")) {
-      return;
-    }
-    setRecentApps((currentApps) => {
-      const timestamp = Date.now();
-      const newApp: RecentApp = { id, name, type, path, timestamp };
+  const addRecentApp = useCallback(
+    (id: string, name: string, type?: string, path?: string) => {
+      if (id.startsWith("shaper-tmp.")) {
+        return;
+      }
+      setRecentApps((currentApps) => {
+        const timestamp = Date.now();
+        const newApp: RecentApp = { id, name, type, path, timestamp };
 
-      const filtered = currentApps.filter((app) => app.id !== id);
-      const updated = [newApp, ...filtered].slice(0, MAX_RECENT);
+        const filtered = currentApps.filter((app) => app.id !== id);
+        const updated = [newApp, ...filtered].slice(0, MAX_RECENT);
 
-      const updatedJson = JSON.stringify(updated);
-      localStorage.setItem(STORAGE_KEY, updatedJson);
+        const updatedJson = JSON.stringify(updated);
+        localStorage.setItem(STORAGE_KEY, updatedJson);
 
-      // Dispatch custom event to notify other components on the same page
-      window.dispatchEvent(
-        new CustomEvent("recent-apps-updated", { detail: updatedJson }),
-      );
+        // Dispatch custom event to notify other components on the same page
+        window.dispatchEvent(
+          new CustomEvent("recent-apps-updated", { detail: updatedJson }),
+        );
 
-      return updated;
-    });
-  }, []);
+        return updated;
+      });
+    },
+    [],
+  );
 
   const getRecentApps = useCallback((): RecentApp[] => {
     return recentApps.slice(0, MAX_RECENT);

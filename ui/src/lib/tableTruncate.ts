@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import type { Column } from "./types";
 import { FAST_CHECK_REGEX, splitTextAndUrls, type TextPart } from "./linkUtils";
+import type { Column } from "./types";
 
 export const MIN_TRUNCATE_CHARS = 20;
 export const DEFAULT_TABLE_WIDTH = 800;
@@ -10,7 +10,7 @@ const CHAR_WIDTH_NORMAL = 8; // text-sm (14px)
 const CHAR_WIDTH_SMALL = 7; // text-xs (12px)
 const ELLIPSIS = "...";
 
-export function isTruncatableColumn (header?: Column): boolean {
+export function isTruncatableColumn(header?: Column): boolean {
   if (!header) return false;
   if (header.tag === "trend") return false;
   return (
@@ -24,7 +24,10 @@ export function isTruncatableColumn (header?: Column): boolean {
 
 // Compute the visible character length (total) and longest single line length,
 // accounting for markdown links like [label](url) whose displayed text is `label`.
-export function measureVisibleText (text: string): { totalLength: number; maxLineLength: number } {
+export function measureVisibleText(text: string): {
+  totalLength: number;
+  maxLineLength: number;
+} {
   if (!text) {
     return { totalLength: 0, maxLineLength: 0 };
   }
@@ -55,7 +58,10 @@ export function measureVisibleText (text: string): { totalLength: number; maxLin
 }
 
 // O(maxLen) code-point slicing without allocating an Array for the entire input string.
-function sliceCodePoints (str: string, maxLen: number): { sliced: string; exceeded: boolean; count: number } {
+function sliceCodePoints(
+  str: string,
+  maxLen: number,
+): { sliced: string; exceeded: boolean; count: number } {
   if (maxLen <= 0) {
     return { sliced: "", exceeded: str.length > 0, count: 0 };
   }
@@ -72,7 +78,7 @@ function sliceCodePoints (str: string, maxLen: number): { sliced: string; exceed
 }
 
 // O(limit) check for whether `str` has strictly more than `limit` Unicode code points.
-function exceedsCodePoints (str: string, limit: number): boolean {
+function exceedsCodePoints(str: string, limit: number): boolean {
   // Fast path: UTF-16 code units >= code points, so if length <= limit it cannot exceed.
   if (str.length <= limit) {
     return false;
@@ -96,7 +102,7 @@ export interface TruncatedTextResult {
   parts?: TextPart[];
 }
 
-function appendEllipsisToParts (resultParts: TextPart[]): TextPart[] {
+function appendEllipsisToParts(resultParts: TextPart[]): TextPart[] {
   while (resultParts.length > 0) {
     const last = resultParts[resultParts.length - 1];
     if (last.type === "linebreak") {
@@ -122,7 +128,10 @@ function appendEllipsisToParts (resultParts: TextPart[]): TextPart[] {
   return [{ type: "text", content: ELLIPSIS }];
 }
 
-export function truncateVisibleText (text: string, maxChars: number): TruncatedTextResult {
+export function truncateVisibleText(
+  text: string,
+  maxChars: number,
+): TruncatedTextResult {
   if (!text || maxChars <= 0) {
     return { truncated: false, plainText: text };
   }
@@ -166,7 +175,10 @@ export function truncateVisibleText (text: string, maxChars: number): TruncatedT
     return { truncated: false, parts };
   }
   if (maxChars <= ELLIPSIS.length) {
-    return { truncated: true, parts: [{ type: "text", content: ELLIPSIS.slice(0, maxChars) }] };
+    return {
+      truncated: true,
+      parts: [{ type: "text", content: ELLIPSIS.slice(0, maxChars) }],
+    };
   }
 
   const resultParts: TextPart[] = [];
@@ -181,13 +193,20 @@ export function truncateVisibleText (text: string, maxChars: number): TruncatedT
       remaining -= 1;
       continue;
     }
-    const { sliced, exceeded, count } = sliceCodePoints(part.content, remaining);
+    const { sliced, exceeded, count } = sliceCodePoints(
+      part.content,
+      remaining,
+    );
     if (!exceeded) {
       resultParts.push(part);
       remaining -= count;
     } else {
       const trimmed = sliced.trimEnd();
-      if (trimmed.length === 0 && part.type === "text" && resultParts.length > 0) {
+      if (
+        trimmed.length === 0 &&
+        part.type === "text" &&
+        resultParts.length > 0
+      ) {
         return { truncated: true, parts: appendEllipsisToParts(resultParts) };
       }
       resultParts.push({
@@ -205,7 +224,7 @@ export function truncateVisibleText (text: string, maxChars: number): TruncatedT
 // and natural column widths using water-filling allocation.
 // Returns `null` for non-truncatable columns (numbers, dates, booleans, trends)
 // and for columns whose natural width already fits within their fair share.
-export function calculateColumnMaxChars (
+export function calculateColumnMaxChars(
   headers: Column[],
   columnNaturalLengths: number[],
   containerWidth: number,
@@ -218,15 +237,20 @@ export function calculateColumnMaxChars (
   }
 
   const charWidth = isSmall ? CHAR_WIDTH_SMALL : CHAR_WIDTH_NORMAL;
-  const effectiveWidth = containerWidth > 0 ? containerWidth : DEFAULT_TABLE_WIDTH;
+  const effectiveWidth =
+    containerWidth > 0 ? containerWidth : DEFAULT_TABLE_WIDTH;
 
   let remainingWidth = effectiveWidth;
   const truncatableIndices: number[] = [];
 
   for (let i = 0; i < numCols; i++) {
-    const naturalLen = Math.max(headers[i].name.length, columnNaturalLengths[i] ?? 0);
+    const naturalLen = Math.max(
+      headers[i].name.length,
+      columnNaturalLengths[i] ?? 0,
+    );
     if (!isTruncatableColumn(headers[i])) {
-      remainingWidth -= Math.max(1, naturalLen) * charWidth + CELL_HORIZONTAL_PADDING;
+      remainingWidth -=
+        Math.max(1, naturalLen) * charWidth + CELL_HORIZONTAL_PADDING;
     } else {
       truncatableIndices.push(i);
     }
@@ -250,9 +274,13 @@ export function calculateColumnMaxChars (
 
   for (let k = 0; k < truncatableIndices.length; k++) {
     const idx = truncatableIndices[k];
-    const naturalLen = Math.max(headers[idx].name.length, columnNaturalLengths[idx] ?? 0);
+    const naturalLen = Math.max(
+      headers[idx].name.length,
+      columnNaturalLengths[idx] ?? 0,
+    );
     const fairSharePx = remainingWidth / remainingCols;
-    const neededPx = Math.max(1, naturalLen) * charWidth + CELL_HORIZONTAL_PADDING;
+    const neededPx =
+      Math.max(1, naturalLen) * charWidth + CELL_HORIZONTAL_PADDING;
 
     if (neededPx <= fairSharePx) {
       // Fits naturally without truncation; leave result[idx] as null so multi-line cells
@@ -262,7 +290,10 @@ export function calculateColumnMaxChars (
       allocatedCount += 1;
     } else {
       const availTextPx = Math.max(0, fairSharePx - CELL_HORIZONTAL_PADDING);
-      sharedMaxChars = Math.max(MIN_TRUNCATE_CHARS, Math.floor(availTextPx / charWidth));
+      sharedMaxChars = Math.max(
+        MIN_TRUNCATE_CHARS,
+        Math.floor(availTextPx / charWidth),
+      );
       break;
     }
   }

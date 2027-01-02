@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { RiCheckLine, RiFileCopyLine } from "@remixicon/react";
 import React from "react";
-import { RiFileCopyLine, RiCheckLine } from "@remixicon/react";
 import { copyToClipboard } from "../lib/utils";
 import { Button } from "./tremor/Button";
 
@@ -9,7 +9,7 @@ interface ErrorComponentProps {
   error: any;
 }
 
-export function ErrorComponent ({ error }: ErrorComponentProps) {
+export function ErrorComponent({ error }: ErrorComponentProps) {
   const [copied, setCopied] = React.useState(false);
 
   const handleCopy = async () => {
@@ -30,10 +30,7 @@ export function ErrorComponent ({ error }: ErrorComponentProps) {
         {error instanceof Error ? error.message : String(error)}
       </p>
       <div className="mt-6 flex items-center gap-3">
-        <Button
-          variant="secondary"
-          onClick={() => window.location.reload()}
-        >
+        <Button variant="secondary" onClick={() => window.location.reload()}>
           Reload page
         </Button>
         <Button

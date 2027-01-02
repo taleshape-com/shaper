@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { Dashboard } from "./dashboard";
-import { useCallback, useEffect, useState, useRef } from "react";
-import { parseJwt, VarsParamSchema, cx, focusRing } from "../lib/utils";
-import { DarkModeProvider } from "./providers/DarkModeProvider";
 import { RiEyeLine, RiEyeOffLine } from "@remixicon/react";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./tremor/Dialog";
-import { Button } from "./tremor/Button";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { translate } from "../lib/translate";
+import { cx, focusRing, parseJwt, type VarsParamSchema } from "../lib/utils";
+import { Dashboard } from "./dashboard";
+import { DarkModeProvider } from "./providers/DarkModeProvider";
+import { Button } from "./tremor/Button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "./tremor/Dialog";
 
 export type EmbedProps = {
   baseUrl?: string;
@@ -16,9 +23,13 @@ export type EmbedProps = {
   vars?: VarsParamSchema;
   onVarsChanged?: (newVars: VarsParamSchema) => void;
   onTitleChanged?: (title: string) => void;
-}
+};
 
-const getPublicJwt = async (baseUrl: string, dashboardId: string, password?: string): Promise<string | null> => {
+const getPublicJwt = async (
+  baseUrl: string,
+  dashboardId: string,
+  password?: string,
+): Promise<string | null> => {
   return fetch(`${baseUrl}api/auth/public`, {
     method: "POST",
     headers: {
@@ -37,7 +48,10 @@ const getPublicJwt = async (baseUrl: string, dashboardId: string, password?: str
   });
 };
 
-const getVisibility = async (baseUrl: string, dashboardId: string): Promise<string> => {
+const getVisibility = async (
+  baseUrl: string,
+  dashboardId: string,
+): Promise<string> => {
   return fetch(`${baseUrl}api/public/${dashboardId}/status`, {
     method: "GET",
     headers: {
@@ -77,7 +91,9 @@ const PasswordDialog = ({
         <DialogHeader>
           <DialogTitle>{translate("Password Required")}</DialogTitle>
           <DialogDescription>
-            {translate("This dashboard is password protected. Please enter the password to continue.")}
+            {translate(
+              "This dashboard is password protected. Please enter the password to continue.",
+            )}
           </DialogDescription>
         </DialogHeader>
 
@@ -104,14 +120,16 @@ const PasswordDialog = ({
                 onClick={() => setShowPassword(!showPassword)}
                 className="p-1.5"
               >
-                {showPassword ? <RiEyeOffLine className="size-4" /> : <RiEyeLine className="size-4" />}
+                {showPassword ? (
+                  <RiEyeOffLine className="size-4" />
+                ) : (
+                  <RiEyeLine className="size-4" />
+                )}
               </Button>
             </div>
           </div>
           {error && (
-            <div className="text-sm text-cerr dark:text-derr">
-              {error}
-            </div>
+            <div className="text-sm text-cerr dark:text-derr">{error}</div>
           )}
         </form>
 
@@ -129,7 +147,7 @@ const PasswordDialog = ({
   );
 };
 
-export function EmbedComponent ({
+export function EmbedComponent({
   initialProps,
   updateSubscriber,
   container,
@@ -147,7 +165,11 @@ export function EmbedComponent ({
   const waitingForJwtCallbackRef = useRef<((jwt: string) => void) | null>(null);
 
   let baseUrl = props.baseUrl ?? window.shaper.defaultBaseUrl;
-  if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://") && baseUrl[0] !== "/") {
+  if (
+    !baseUrl.startsWith("http://") &&
+    !baseUrl.startsWith("https://") &&
+    baseUrl[0] !== "/"
+  ) {
     baseUrl = "/" + baseUrl;
   }
   if (baseUrl[baseUrl.length - 1] !== "/") {
@@ -156,7 +178,7 @@ export function EmbedComponent ({
 
   useEffect(() => {
     updateSubscriber((newProps: Partial<EmbedProps>) => {
-      setProps(prevProps => ({ ...prevProps, ...newProps }));
+      setProps((prevProps) => ({ ...prevProps, ...newProps }));
     });
   }, [updateSubscriber]);
 
@@ -170,18 +192,24 @@ export function EmbedComponent ({
     return waitingForPasswordPromiseRef.current;
   }, []);
 
-  const handleVarsChanged = useCallback((vars: VarsParamSchema) => {
-    setProps(prevProps => ({ ...prevProps, vars }));
-    if (onVarsChanged) {
-      onVarsChanged(vars);
-    }
-  }, [onVarsChanged]);
+  const handleVarsChanged = useCallback(
+    (vars: VarsParamSchema) => {
+      setProps((prevProps) => ({ ...prevProps, vars }));
+      if (onVarsChanged) {
+        onVarsChanged(vars);
+      }
+    },
+    [onVarsChanged],
+  );
 
-  const handleDataChanged = useCallback(({ name }: { name: string }) => {
-    if (onTitleChanged) {
-      onTitleChanged(name);
-    }
-  }, [onTitleChanged]);
+  const handleDataChanged = useCallback(
+    ({ name }: { name: string }) => {
+      if (onTitleChanged) {
+        onTitleChanged(name);
+      }
+    },
+    [onTitleChanged],
+  );
 
   const handleError = useCallback(() => {
     jwtRef.current = null;
@@ -205,44 +233,51 @@ export function EmbedComponent ({
     }
   };
 
-  const handleGetJwt = useCallback(async (force = false) => {
-    if (jwtRef.current != null && !force) {
-      try {
-        const claims = parseJwt(jwtRef.current);
-        // Check if the JWT is still valid for at least 30 seconds to prevent race conditions
-        if (claims && claims.exp && (Date.now() / 1000) + 30 < claims.exp) {
-          return jwtRef.current;
+  const handleGetJwt = useCallback(
+    async (force = false) => {
+      if (jwtRef.current != null && !force) {
+        try {
+          const claims = parseJwt(jwtRef.current);
+          // Check if the JWT is still valid for at least 30 seconds to prevent race conditions
+          if (claims && claims.exp && Date.now() / 1000 + 30 < claims.exp) {
+            return jwtRef.current;
+          }
+        } catch {
+          // Ignore invalid JWT format
         }
-      } catch {
-        // Ignore invalid JWT format
       }
-    }
-    jwtRef.current = null;
+      jwtRef.current = null;
 
-    if (!getJwt) {
-      const visibility = await getVisibility(baseUrl, props.dashboardId);
-      if (visibility === "private") {
-        throw new Error(translate("Dashboard is not public"));
-      }
-      if (visibility === "password-protected") {
-        await waitForPassword();
-        const jwt = jwtRef.current;
-        if (!jwt) {
-          throw new Error(translate("Failed to get JWT for password-protected dashboard"));
+      if (!getJwt) {
+        const visibility = await getVisibility(baseUrl, props.dashboardId);
+        if (visibility === "private") {
+          throw new Error(translate("Dashboard is not public"));
         }
-        return jwt;
+        if (visibility === "password-protected") {
+          await waitForPassword();
+          const jwt = jwtRef.current;
+          if (!jwt) {
+            throw new Error(
+              translate("Failed to get JWT for password-protected dashboard"),
+            );
+          }
+          return jwt;
+        }
+        const newJwt = await getPublicJwt(baseUrl, props.dashboardId);
+        if (newJwt == null) {
+          throw new Error(
+            translate("Failed to retrieve JWT for public dashboard"),
+          );
+        }
+        jwtRef.current = newJwt;
+        return newJwt;
       }
-      const newJwt = await getPublicJwt(baseUrl, props.dashboardId);
-      if (newJwt == null) {
-        throw new Error(translate("Failed to retrieve JWT for public dashboard"));
-      }
+      const newJwt = await getJwt();
       jwtRef.current = newJwt;
       return newJwt;
-    }
-    const newJwt = await getJwt();
-    jwtRef.current = newJwt;
-    return newJwt;
-  }, [baseUrl, getJwt, props.dashboardId, waitForPassword]);
+    },
+    [baseUrl, getJwt, props.dashboardId, waitForPassword],
+  );
 
   const dialogContainer =
     container &&

@@ -1,40 +1,43 @@
 // Tremor Date Picker [v1.0.4]
-/* eslint-disable react-hooks/set-state-in-effect */
 
 "use client";
 
-import * as React from "react";
 import { Time } from "@internationalized/date";
 import * as PopoverPrimitives from "@radix-ui/react-popover";
 import {
-  AriaTimeFieldProps,
-  TimeValue,
+  type AriaTimeFieldProps,
+  type TimeValue,
   useDateSegment,
   useTimeField,
 } from "@react-aria/datepicker";
 import {
-  useTimeFieldState,
   type DateFieldState,
   type DateSegment,
+  useTimeFieldState,
 } from "@react-stately/datepicker";
 import { RiCalendar2Fill, RiSubtractFill } from "@remixicon/react";
-import { formatDate } from "../../lib/dateUtils";
+import * as React from "react";
 import { tv, type VariantProps } from "tailwind-variants/lite";
-
-import { cx, focusInput, focusRing, getUTCDate, hasErrorInput } from "../../lib/utils";
-
-import { Calendar as CalendarPrimitive, type Matcher } from "./Calendar";
-import { Button } from "./Button";
-import { formatValue } from "../../lib/render";
 import { useDateFormats } from "../../contexts/DateFormatContext";
+import { formatDate } from "../../lib/dateUtils";
+import { formatValue } from "../../lib/render";
+import {
+  cx,
+  focusInput,
+  focusRing,
+  getUTCDate,
+  hasErrorInput,
+} from "../../lib/utils";
+import { Button } from "./Button";
+import { Calendar as CalendarPrimitive, type Matcher } from "./Calendar";
 
 //#region TimeInput
 // ============================================================================
 
 type TimeSegmentProps = {
-  segment: DateSegment
-  state: DateFieldState
-}
+  segment: DateSegment;
+  state: DateFieldState;
+};
 
 const TimeSegment = ({ segment, state }: TimeSegmentProps) => {
   const ref = React.useRef<HTMLDivElement>(null);
@@ -93,7 +96,7 @@ const TimeSegment = ({ segment, state }: TimeSegmentProps) => {
 type TimeInputProps = Omit<
   AriaTimeFieldProps<TimeValue>,
   "label" | "shouldForceLeadingZeros" | "description" | "errorMessage"
->
+>;
 
 const TimeInput = React.forwardRef<HTMLDivElement, TimeInputProps>(
   ({ hourCycle, ...props }: TimeInputProps, ref) => {
@@ -174,14 +177,21 @@ const triggerStyles = tv({
 
 interface TriggerProps
   extends React.ComponentProps<"button">,
-  VariantProps<typeof triggerStyles> {
-  placeholder?: string
-  isDefaultValue?: boolean
+    VariantProps<typeof triggerStyles> {
+  placeholder?: string;
+  isDefaultValue?: boolean;
 }
 
 const Trigger = React.forwardRef<HTMLButtonElement, TriggerProps>(
   (
-    { className, children, placeholder, hasError, isDefaultValue, ...props }: TriggerProps,
+    {
+      className,
+      children,
+      placeholder,
+      hasError,
+      isDefaultValue,
+      ...props
+    }: TriggerProps,
     forwardedRef,
   ) => {
     return (
@@ -191,10 +201,12 @@ const Trigger = React.forwardRef<HTMLButtonElement, TriggerProps>(
           className={cx(triggerStyles({ hasError }), className)}
           {...props}
         >
-          <span className={cx({
-            "flex-1 font-normal overflow-hidden text-ellipsis whitespace-nowrap text-left text-ctext dark:text-dtext": true,
-            "text-ctext2 dark:text-dtext2": isDefaultValue,
-          })}>
+          <span
+            className={cx({
+              "flex-1 font-normal overflow-hidden text-ellipsis whitespace-nowrap text-left text-ctext dark:text-dtext": true,
+              "text-ctext2 dark:text-dtext2": isDefaultValue,
+            })}
+          >
             {children ? (
               children
             ) : placeholder ? (
@@ -261,27 +273,27 @@ CalendarPopover.displayName = "DatePicker.CalendarPopover";
 // ============================================================================
 
 type DateRange = {
-  from: Date | undefined
-  to?: Date | undefined
-}
+  from: Date | undefined;
+  to?: Date | undefined;
+};
 
 interface Preset {
-  label: string
+  label: string;
 }
 
 interface DatePreset extends Preset {
-  date: Date
+  date: Date;
 }
 
 interface DateRangePreset extends Preset {
-  dateRange: DateRange
+  dateRange: DateRange;
 }
 
 type PresetContainerProps<TPreset extends Preset, TValue> = {
-  presets: TPreset[]
-  onSelect: (value: TValue) => void
-  currentValue?: TValue
-}
+  presets: TPreset[];
+  onSelect: (value: TValue) => void;
+  currentValue?: TValue;
+};
 
 const PresetContainer = <TPreset extends Preset, TValue>({
   // Available preset configurations
@@ -364,6 +376,7 @@ const PresetContainer = <TPreset extends Preset, TValue>({
         return (
           <li key={index} className="sm:w-full sm:py-px">
             <button
+              type="button"
               title={preset.label}
               className={cx(
                 // base
@@ -399,53 +412,53 @@ PresetContainer.displayName = "DatePicker.PresetContainer";
 // ============================================================================
 
 type CalendarProps = {
-  fromYear?: number
-  toYear?: number
-  fromMonth?: Date
-  toMonth?: Date
-  fromDay?: Date
-  toDay?: Date
-  fromDate?: Date
-  toDate?: Date
-}
+  fromYear?: number;
+  toYear?: number;
+  fromMonth?: Date;
+  toMonth?: Date;
+  fromDay?: Date;
+  toDay?: Date;
+  fromDate?: Date;
+  toDate?: Date;
+};
 
 type Translations = {
-  cancel?: string
-  apply?: string
-  start?: string
-  end?: string
-  range?: string
-}
+  cancel?: string;
+  apply?: string;
+  start?: string;
+  end?: string;
+  range?: string;
+};
 
 interface PickerProps extends CalendarProps {
-  className?: string
-  disabled?: boolean
-  disabledDays?: Matcher | Matcher[] | undefined
-  required?: boolean
-  showTimePicker?: boolean
-  placeholder?: string
-  enableYearNavigation?: boolean
-  disableNavigation?: boolean
-  hasError?: boolean
-  id?: string
+  className?: string;
+  disabled?: boolean;
+  disabledDays?: Matcher | Matcher[] | undefined;
+  required?: boolean;
+  showTimePicker?: boolean;
+  placeholder?: string;
+  enableYearNavigation?: boolean;
+  disableNavigation?: boolean;
+  hasError?: boolean;
+  id?: string;
   // Customize the date picker for different languages.
-  translations?: Translations
-  align?: "center" | "end" | "start"
-  "aria-invalid"?: boolean
-  "aria-label"?: string
-  "aria-labelledby"?: string
-  "aria-required"?: boolean
+  translations?: Translations;
+  align?: "center" | "end" | "start";
+  "aria-invalid"?: boolean;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
+  "aria-required"?: boolean;
 }
 
 //#region Single Date Picker
 // ============================================================================
 
 interface SingleProps extends Omit<PickerProps, "translations"> {
-  presets?: DatePreset[]
-  defaultValue?: Date
-  value?: Date
-  onChange?: (date: Date | undefined) => void
-  translations?: Omit<Translations, "range">
+  presets?: DatePreset[];
+  defaultValue?: Date;
+  value?: Date;
+  onChange?: (date: Date | undefined) => void;
+  translations?: Omit<Translations, "range">;
 }
 
 const SingleDatePicker = ({
@@ -478,9 +491,9 @@ const SingleDatePicker = ({
         : new Time(0, 0),
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: capture date snapshot only when popover open state toggles
   const initialDate = React.useMemo(() => {
     return date;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   React.useEffect(() => {
@@ -493,11 +506,11 @@ const SingleDatePicker = ({
     }
   }, [date]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset visible month to current date only when popover closes
   React.useEffect(() => {
     if (!open) {
       setMonth(date);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const onCancel = () => {
@@ -559,7 +572,13 @@ const SingleDatePicker = ({
       return null;
     }
 
-    return formatValue(getUTCDate(date).getTime(), showTimePicker ? "timestamp" : "date", false, true, dateFormats);
+    return formatValue(
+      getUTCDate(date).getTime(),
+      showTimePicker ? "timestamp" : "date",
+      false,
+      true,
+      dateFormats,
+    );
   }, [date, showTimePicker, dateFormats]);
 
   React.useEffect(() => {
@@ -648,10 +667,10 @@ const SingleDatePicker = ({
 // ============================================================================
 
 interface RangeProps extends PickerProps {
-  presets?: DateRangePreset[]
-  defaultValue?: DateRange
-  value?: DateRange
-  onChange?: (dateRange: DateRange | undefined) => void
+  presets?: DateRangePreset[];
+  defaultValue?: DateRange;
+  value?: DateRange;
+  onChange?: (dateRange: DateRange | undefined) => void;
 }
 
 const RangeDatePicker = ({
@@ -692,9 +711,9 @@ const RangeDatePicker = ({
         : new Time(0, 0),
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: capture range snapshot only when popover open state toggles
   const initialRange = React.useMemo(() => {
     return range;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   React.useEffect(() => {
@@ -707,11 +726,11 @@ const RangeDatePicker = ({
     }
   }, [range]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset visible month to range start only when popover closes
   React.useEffect(() => {
     if (!open) {
       setMonth(range?.from);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const onRangeChange = (range: DateRange | undefined) => {
@@ -784,12 +803,12 @@ const RangeDatePicker = ({
     }
 
     switch (pos) {
-    case "start":
-      setStartTime(time);
-      break;
-    case "end":
-      setEndTime(time);
-      break;
+      case "start":
+        setStartTime(time);
+        break;
+      case "end":
+        setEndTime(time);
+        break;
     }
 
     if (!range) {
@@ -837,9 +856,9 @@ const RangeDatePicker = ({
         ? new Time(value.from.getHours(), value.from.getMinutes())
         : defaultValue?.from
           ? new Time(
-            defaultValue.from.getHours(),
-            defaultValue.from.getMinutes(),
-          )
+              defaultValue.from.getHours(),
+              defaultValue.from.getMinutes(),
+            )
           : new Time(0, 0),
     );
     setEndTime(
@@ -857,7 +876,16 @@ const RangeDatePicker = ({
       return null;
     }
 
-    return `${range.from ? formatValue(getUTCDate(range.from).getTime(), showTimePicker ? "timestamp" : "date", false, true, dateFormats) : ""} - ${range.to ? formatValue(getUTCDate(range.to).getTime(), showTimePicker ? "timestamp" : "date", false, true, dateFormats) : ""
+    return `${range.from ? formatValue(getUTCDate(range.from).getTime(), showTimePicker ? "timestamp" : "date", false, true, dateFormats) : ""} - ${
+      range.to
+        ? formatValue(
+            getUTCDate(range.to).getTime(),
+            showTimePicker ? "timestamp" : "date",
+            false,
+            true,
+            dateFormats,
+          )
+        : ""
     }`;
   }, [range, showTimePicker, dateFormats]);
 
@@ -1096,7 +1124,8 @@ const validatePresets = (
 
           if (presetDay && presetDay < fromDay.getDate()) {
             throw new Error(
-              `Preset ${preset.dateRange.from
+              `Preset ${
+                preset.dateRange.from
               }'s 'from' is before fromDay ${formatDate(fromDay, "MMM dd, yyyy")}.`,
             );
           }
@@ -1123,11 +1152,11 @@ const validatePresets = (
 // ============================================================================
 
 type SingleDatePickerProps = {
-  presets?: DatePreset[]
-  defaultValue?: Date
-  value?: Date
-  onChange?: (date: Date | undefined) => void
-} & PickerProps
+  presets?: DatePreset[];
+  defaultValue?: Date;
+  value?: Date;
+  onChange?: (date: Date | undefined) => void;
+} & PickerProps;
 
 const DatePicker = ({ presets, ...props }: SingleDatePickerProps) => {
   if (presets) {
@@ -1140,11 +1169,11 @@ const DatePicker = ({ presets, ...props }: SingleDatePickerProps) => {
 DatePicker.displayName = "DatePicker";
 
 type RangeDatePickerProps = {
-  presets?: DateRangePreset[]
-  defaultValue?: DateRange
-  value?: DateRange
-  onChange?: (dateRange: DateRange | undefined) => void
-} & PickerProps
+  presets?: DateRangePreset[];
+  defaultValue?: DateRange;
+  value?: DateRange;
+  onChange?: (dateRange: DateRange | undefined) => void;
+} & PickerProps;
 
 const DateRangePicker = ({ presets, ...props }: RangeDatePickerProps) => {
   if (presets) {
@@ -1158,8 +1187,8 @@ DateRangePicker.displayName = "DateRangePicker";
 
 export {
   DatePicker,
-  DateRangePicker,
   type DatePreset,
-  type DateRangePreset,
   type DateRange,
+  DateRangePicker,
+  type DateRangePreset,
 };

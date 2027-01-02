@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React from "react";
-import { RiFullscreenLine, RiFullscreenExitLine } from "@remixicon/react";
-import { cx } from "../../lib/utils";
+import { RiFullscreenExitLine, RiFullscreenLine } from "@remixicon/react";
+import type React from "react";
 import { translate } from "../../lib/translate";
+import { cx } from "../../lib/utils";
 
 interface FullscreenButtonProps {
   isFullscreen: boolean;
@@ -21,6 +21,7 @@ export const FullscreenButton: React.FC<FullscreenButtonProps> = ({
   return (
     <div className="absolute inset-0 pointer-events-none print:hidden">
       <button
+        type="button"
         className={cx(
           "absolute top-2 z-50",
           "p-1.5 rounded-md",
@@ -40,7 +41,9 @@ export const FullscreenButton: React.FC<FullscreenButtonProps> = ({
           e.stopPropagation();
           onToggle();
         }}
-        title={isFullscreen ? translate("Exit fullscreen") : translate("Fullscreen")}
+        title={
+          isFullscreen ? translate("Exit fullscreen") : translate("Fullscreen")
+        }
         id={id}
       >
         {isFullscreen ? (

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // @vitest-environment happy-dom
 
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   computeAutoScrollDelta,
   findDropTargetAtPoint,
@@ -10,7 +10,7 @@ import {
   normalizeFolderPath,
   validateDropTarget,
 } from "./folderDragUtils";
-import { IApp } from "./types";
+import type { IApp } from "./types";
 
 const makeApp = (overrides: Partial<IApp> = {}): IApp => ({
   id: "app-1",

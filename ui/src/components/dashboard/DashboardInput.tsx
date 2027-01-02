@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { Column } from "../../lib/types";
+import { useState } from "react";
+import { useThrottledCallback } from "use-debounce";
 import { formatValue, toCssId } from "../../lib/render";
+import type { Column } from "../../lib/types";
+import { cx } from "../../lib/utils";
 import { Input } from "../tremor/Input";
 import { Label } from "../tremor/Label";
-import { cx } from "../../lib/utils";
-import { useThrottledCallback } from "use-debounce";
-import { useState } from "react";
 
 type InputProps = {
   label?: string;
@@ -19,7 +19,7 @@ type InputProps = {
   className?: string;
 };
 
-function DashboardInput ({
+function DashboardInput({
   label,
   data,
   headers,
@@ -32,7 +32,8 @@ function DashboardInput ({
   const valueIndex = headers.findIndex((header) => header.tag === "hint");
   const varName = headers[valueIndex].name;
   const varField = (vars ?? {})[varName];
-  const externalValue = (Array.isArray(varField) ? varField[0] : varField) ?? defaultValue;
+  const externalValue =
+    (Array.isArray(varField) ? varField[0] : varField) ?? defaultValue;
 
   // Local state for immediate UI updates
   const [localValue, setLocalValue] = useState(externalValue || "");
@@ -45,9 +46,10 @@ function DashboardInput ({
   }
 
   // Get placeholder from data if available
-  const placeholder = data.length > 0 ?
-    formatValue(data[0][valueIndex], headers[valueIndex].type).toString() :
-    "";
+  const placeholder =
+    data.length > 0
+      ? formatValue(data[0][valueIndex], headers[valueIndex].type).toString()
+      : "";
 
   // Throttled onChange handler - calls at most every 300ms while user is typing
   const throttledOnChange = useThrottledCallback((value: string) => {
@@ -55,7 +57,9 @@ function DashboardInput ({
   }, 500);
 
   return (
-    <div className={cx("shaper-input flex items-center print:hidden", className)}>
+    <div
+      className={cx("shaper-input flex items-center print:hidden", className)}
+    >
       {label && (
         <Label htmlFor={label} className="ml-3 pr-1 shrink-0">
           {label}:

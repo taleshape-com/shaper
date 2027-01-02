@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import * as React from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import type * as React from "react";
 import { z } from "zod";
 import { Button } from "../components/tremor/Button";
 import { Input } from "../components/tremor/Input";
@@ -24,11 +24,14 @@ export const Route = createFileRoute("/signup")({
       return null;
     }
     try {
-      const response = await fetch(`${window.shaper.defaultBaseUrl}api/invites/${code}`, {
-        headers: {
-          "Content-Type": "application/json",
+      const response = await fetch(
+        `${window.shaper.defaultBaseUrl}api/invites/${code}`,
+        {
+          headers: {
+            "Content-Type": "application/json",
+          },
         },
-      });
+      );
       const data = await response.json();
       if (response.status !== 200) {
         return { error: data.error } as { invite?: Invite; error?: string };
@@ -42,7 +45,7 @@ export const Route = createFileRoute("/signup")({
   component: SignupComponent,
 });
 
-function SignupComponent () {
+function SignupComponent() {
   const auth = useAuth();
   const navigate = useNavigate({ from: "/signup" });
   const { toast } = useToast();
@@ -66,16 +69,19 @@ function SignupComponent () {
     }
 
     try {
-      const response = await fetch(`${window.shaper.defaultBaseUrl}api/invites/${code}/claim`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
+      const response = await fetch(
+        `${window.shaper.defaultBaseUrl}api/invites/${code}/claim`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: formData.get("name"),
+            password: password,
+          }),
         },
-        body: JSON.stringify({
-          name: formData.get("name"),
-          password: password,
-        }),
-      });
+      );
       const data = await response.json();
       if (response.status !== 200) {
         throw new Error(data.error);
@@ -95,9 +101,7 @@ function SignupComponent () {
       toast({
         title: "Error",
         description:
-          error instanceof Error
-            ? error.message
-            : "An error occurred",
+          error instanceof Error ? error.message : "An error occurred",
         variant: "error",
       });
     }
@@ -107,8 +111,12 @@ function SignupComponent () {
     return (
       <div className="flex min-h-screen items-center justify-center bg-cbg dark:bg-dbg">
         <div className="w-full max-w-md space-y-4 p-6">
-          <h1 className="text-2xl font-semibold text-center text-ctext dark:text-dtext">Invalid Invite</h1>
-          <p className="text-center text-ctext2 dark:text-dtext2">No invite code provided</p>
+          <h1 className="text-2xl font-semibold text-center text-ctext dark:text-dtext">
+            Invalid Invite
+          </h1>
+          <p className="text-center text-ctext2 dark:text-dtext2">
+            No invite code provided
+          </p>
           <div className="text-center">
             <Button asChild>
               <a href="/login">Go to Login</a>
@@ -123,11 +131,17 @@ function SignupComponent () {
     return (
       <div className="flex min-h-screen items-center justify-center bg-cbg dark:bg-dbg">
         <div className="w-full max-w-md space-y-4 p-6">
-          <h1 className="text-2xl font-semibold text-center text-ctext dark:text-dtext">Invalid Invite</h1>
+          <h1 className="text-2xl font-semibold text-center text-ctext dark:text-dtext">
+            Invalid Invite
+          </h1>
           {data.error === "invite has expired" ? (
-            <p className="text-center text-ctext2 dark:text-dtext2">This invite has expired</p>
+            <p className="text-center text-ctext2 dark:text-dtext2">
+              This invite has expired
+            </p>
           ) : (
-            <p className="text-center text-ctext2 dark:text-dtext2">This invite code is invalid or has already been used</p>
+            <p className="text-center text-ctext2 dark:text-dtext2">
+              This invite code is invalid or has already been used
+            </p>
           )}
           <div className="text-center">
             <Button asChild>
@@ -149,7 +163,8 @@ function SignupComponent () {
             Create Account
           </h1>
           <p className="mt-2 text-center text-ctext2 dark:text-dtext2">
-            Sign up with invite for <span className="font-semibold">{data?.invite?.email}</span>
+            Sign up with invite for{" "}
+            <span className="font-semibold">{data?.invite?.email}</span>
           </p>
         </div>
 
@@ -200,14 +215,20 @@ function SignupComponent () {
           </div>
 
           <div>
-            <Button type="submit" className="w-full">Create Account</Button>
+            <Button type="submit" className="w-full">
+              Create Account
+            </Button>
           </div>
         </form>
 
         <p className="text-center text-sm text-ctext2 dark:text-dtext2">
-          Already have an account?{" "}
-          <br />
-          <a href="/login" className="text-cpri dark:text-dpri underline hover:font-semibold">Sign in</a>
+          Already have an account? <br />
+          <a
+            href="/login"
+            className="text-cpri dark:text-dpri underline hover:font-semibold"
+          >
+            Sign in
+          </a>
         </p>
       </div>
     </div>

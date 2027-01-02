@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useRef } from "react";
-import { TabOption } from "../../lib/types";
+import type React from "react";
+import { useRef } from "react";
 import { toCssId } from "../../lib/render";
-import { cx, getRenderMode, VarsParamSchema } from "../../lib/utils";
+import type { TabOption } from "../../lib/types";
+import { cx, getRenderMode, type VarsParamSchema } from "../../lib/utils";
 import DashboardTooltip from "./DashboardTooltip";
 
 type DashboardTabsProps = {
@@ -17,7 +18,7 @@ type DashboardTabsProps = {
   children: React.ReactNode;
 };
 
-function DashboardTabs ({
+function DashboardTabs({
   idPrefix,
   variable,
   activeTab,
@@ -34,9 +35,10 @@ function DashboardTabs ({
   }
 
   const isPdf = getRenderMode() === "pdf";
-  const activeOption = activeTab !== undefined
-    ? tabs.find((t) => t.value === activeTab)
-    : undefined;
+  const activeOption =
+    activeTab !== undefined
+      ? tabs.find((t) => t.value === activeTab)
+      : undefined;
   const resolvedActive = activeOption?.value;
 
   const handleSelect = (nextValue: string) => {
@@ -46,7 +48,10 @@ function DashboardTabs ({
     onChange({ ...vars, [variable]: nextValue });
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+  const handleKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
     let nextIndex: number | null = null;
     if (e.key === "ArrowRight") {
       nextIndex = (index + 1) % tabs.length;
@@ -124,15 +129,15 @@ function DashboardTabs ({
                     "has-[>.shaper-tab:focus-visible]:outline has-[>.shaper-tab:focus-visible]:outline-2 has-[>.shaper-tab:focus-visible]:outline-offset-[-2px] has-[>.shaper-tab:focus-visible]:outline-cprimary dark:has-[>.shaper-tab:focus-visible]:outline-dprimary",
                     isTopLevel
                       ? cx(
-                        "relative z-10 rounded-t-sm border-b-2",
-                        isActive
-                          ? "border-cprimary dark:border-dprimary"
-                          : "border-transparent hover:border-cb dark:hover:border-db",
-                      )
+                          "relative z-10 rounded-t-sm border-b-2",
+                          isActive
+                            ? "border-cprimary dark:border-dprimary"
+                            : "border-transparent hover:border-cb dark:hover:border-db",
+                        )
                       : cx(
-                        "rounded-sm",
-                        isActive && "bg-cbg dark:bg-dbg shadow-xs",
-                      ),
+                          "rounded-sm",
+                          isActive && "bg-cbg dark:bg-dbg shadow-xs",
+                        ),
                     tab.class,
                   )}
                 >
@@ -152,19 +157,19 @@ function DashboardTabs ({
                       isActive && "shaper-tab-active",
                       isTopLevel
                         ? cx(
-                          "py-2.5",
-                          tab.tooltip ? "pl-3.5 pr-1.5" : "px-3.5",
-                          isActive
-                            ? "text-cprimary dark:text-dprimary font-semibold"
-                            : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext font-medium",
-                        )
+                            "py-2.5",
+                            tab.tooltip ? "pl-3.5 pr-1.5" : "px-3.5",
+                            isActive
+                              ? "text-cprimary dark:text-dprimary font-semibold"
+                              : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext font-medium",
+                          )
                         : cx(
-                          "py-1 rounded-sm font-medium",
-                          tab.tooltip ? "pl-3 pr-1.5" : "px-3",
-                          isActive
-                            ? "text-ctext dark:text-dtext"
-                            : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
-                        ),
+                            "py-1 rounded-sm font-medium",
+                            tab.tooltip ? "pl-3 pr-1.5" : "px-3",
+                            isActive
+                              ? "text-ctext dark:text-dtext"
+                              : "text-ctext2 dark:text-dtext2 hover:text-ctext dark:hover:text-dtext",
+                          ),
                     )}
                   >
                     <span>{tab.label}</span>
@@ -197,7 +202,11 @@ function DashboardTabs ({
 
       <div
         role="tabpanel"
-        aria-labelledby={resolvedActive !== undefined ? toCssId(`${idPrefix}${variable}-${resolvedActive}`) : undefined}
+        aria-labelledby={
+          resolvedActive !== undefined
+            ? toCssId(`${idPrefix}${variable}-${resolvedActive}`)
+            : undefined
+        }
         className="shaper-tab-panel outline-hidden"
       >
         {children}

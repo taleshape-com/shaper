@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, it, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
-  isSafeUrl,
   isRelativeOrQueryUrl,
+  isSafeUrl,
   parseLinkAttributes,
-  trimBareUrl,
   splitTextAndUrls,
+  trimBareUrl,
 } from "./linkUtils";
 
 describe("isSafeUrl", () => {
@@ -38,7 +38,9 @@ describe("isSafeUrl", () => {
     expect(isSafeUrl("http://")).toBe(false);
     expect(isSafeUrl("https://")).toBe(false);
     expect(isSafeUrl("https:// example.com")).toBe(false);
-    expect(isSafeUrl("https://trusted.example@attacker.example/path")).toBe(false);
+    expect(isSafeUrl("https://trusted.example@attacker.example/path")).toBe(
+      false,
+    );
     expect(isSafeUrl("https://user:pass@example.com")).toBe(false);
     expect(isSafeUrl("javascript:void(0)")).toBe(false);
   });
@@ -69,19 +71,19 @@ describe("parseLinkAttributes", () => {
   });
 
   it("parses valid target and rel attributes", () => {
-    expect(parseLinkAttributes("target=\"_blank\"")).toEqual({
+    expect(parseLinkAttributes('target="_blank"')).toEqual({
       target: "_blank",
       rel: "noopener noreferrer",
     });
-    expect(parseLinkAttributes("target=\"_self\"")).toEqual({
+    expect(parseLinkAttributes('target="_self"')).toEqual({
       target: "_self",
       rel: undefined,
     });
-    expect(parseLinkAttributes("target=\"_self\" rel=\"nofollow\"")).toEqual({
+    expect(parseLinkAttributes('target="_self" rel="nofollow"')).toEqual({
       target: "_self",
       rel: "nofollow",
     });
-    expect(parseLinkAttributes("rel=\"noopener\" target=\"_top\"")).toEqual({
+    expect(parseLinkAttributes('rel="noopener" target="_top"')).toEqual({
       target: "_top",
       rel: "noopener",
     });
@@ -92,7 +94,8 @@ describe("parseLinkAttributes", () => {
   });
 
   it("ignores any attribute other than target and rel", () => {
-    const malicious = "target=\"_blank\" onclick=\"alert(1)\" class=\"dangerous\" id=\"pwn\" style=\"display:none\"";
+    const malicious =
+      'target="_blank" onclick="alert(1)" class="dangerous" id="pwn" style="display:none"';
     expect(parseLinkAttributes(malicious)).toEqual({
       target: "_blank",
       rel: "noopener noreferrer",
@@ -100,34 +103,38 @@ describe("parseLinkAttributes", () => {
   });
 
   it("rejects invalid or unsafe target and rel values", () => {
-    expect(parseLinkAttributes("target=\"javascript:alert(1)\"")).toEqual({
+    expect(parseLinkAttributes('target="javascript:alert(1)"')).toEqual({
       target: undefined,
       rel: undefined,
     });
-    expect(parseLinkAttributes("rel=\"<script>alert(1)</script>\" target=\"_self\"")).toEqual({
+    expect(
+      parseLinkAttributes('rel="<script>alert(1)</script>" target="_self"'),
+    ).toEqual({
       target: "_self",
       rel: undefined,
     });
   });
 
   it("prevents reverse tabnabbing by stripping rel=opener and enforcing noopener noreferrer on new-context targets", () => {
-    expect(parseLinkAttributes("target=\"_blank\" rel=\"opener\"")).toEqual({
+    expect(parseLinkAttributes('target="_blank" rel="opener"')).toEqual({
       target: "_blank",
       rel: "noopener noreferrer",
     });
-    expect(parseLinkAttributes("target=\"_blank\" rel=\"OPENER nofollow\"")).toEqual({
+    expect(
+      parseLinkAttributes('target="_blank" rel="OPENER nofollow"'),
+    ).toEqual({
       target: "_blank",
       rel: "nofollow noopener noreferrer",
     });
-    expect(parseLinkAttributes("target=\"customTab\" rel=\"opener\"")).toEqual({
+    expect(parseLinkAttributes('target="customTab" rel="opener"')).toEqual({
       target: "customTab",
       rel: "noopener noreferrer",
     });
-    expect(parseLinkAttributes("target=\"customTab\"")).toEqual({
+    expect(parseLinkAttributes('target="customTab"')).toEqual({
       target: "customTab",
       rel: "noopener noreferrer",
     });
-    expect(parseLinkAttributes("target=\"_self\" rel=\"opener\"")).toEqual({
+    expect(parseLinkAttributes('target="_self" rel="opener"')).toEqual({
       target: "_self",
       rel: undefined,
     });
@@ -159,11 +166,15 @@ describe("trimBareUrl", () => {
       url: "https://example.com/path",
       trailing: ").",
     });
-    expect(trimBareUrl("https://en.wikipedia.org/wiki/Go_(programming_language)")).toEqual({
+    expect(
+      trimBareUrl("https://en.wikipedia.org/wiki/Go_(programming_language)"),
+    ).toEqual({
       url: "https://en.wikipedia.org/wiki/Go_(programming_language)",
       trailing: "",
     });
-    expect(trimBareUrl("https://en.wikipedia.org/wiki/Go_(programming_language))")).toEqual({
+    expect(
+      trimBareUrl("https://en.wikipedia.org/wiki/Go_(programming_language))"),
+    ).toEqual({
       url: "https://en.wikipedia.org/wiki/Go_(programming_language)",
       trailing: ")",
     });
@@ -182,7 +193,9 @@ describe("splitTextAndUrls", () => {
   });
 
   it("extracts bare URLs cleanly with surrounding punctuation and displays URL as is", () => {
-    const result = splitTextAndUrls("Check documentation at https://example.com/docs.");
+    const result = splitTextAndUrls(
+      "Check documentation at https://example.com/docs.",
+    );
     expect(result).toEqual([
       { type: "text", content: "Check documentation at " },
       {
@@ -197,7 +210,9 @@ describe("splitTextAndUrls", () => {
   });
 
   it("extracts markdown links with custom labels", () => {
-    const result = splitTextAndUrls("See [our docs](https://example.com/docs) for details!");
+    const result = splitTextAndUrls(
+      "See [our docs](https://example.com/docs) for details!",
+    );
     expect(result).toEqual([
       { type: "text", content: "See " },
       {
@@ -226,7 +241,7 @@ describe("splitTextAndUrls", () => {
 
   it("supports extended attribute syntax for target and rel", () => {
     const result = splitTextAndUrls(
-      "Open [in same tab](https://example.com){target=\"_self\"} or [in new](https://example.com){target=\"_blank\" rel=\"nofollow\"}",
+      'Open [in same tab](https://example.com){target="_self"} or [in new](https://example.com){target="_blank" rel="nofollow"}',
     );
     expect(result).toEqual([
       { type: "text", content: "Open " },
@@ -250,7 +265,7 @@ describe("splitTextAndUrls", () => {
 
   it("ignores non-target/rel attributes in extended syntax to prevent injection", () => {
     const result = splitTextAndUrls(
-      "Click [safe](https://example.com){target=\"_blank\" onclick=\"alert(1)\" class=\"evil\"}",
+      'Click [safe](https://example.com){target="_blank" onclick="alert(1)" class="evil"}',
     );
     expect(result).toEqual([
       { type: "text", content: "Click " },
@@ -266,7 +281,7 @@ describe("splitTextAndUrls", () => {
 
   it("supports hashes and query params in markdown links", () => {
     const result = splitTextAndUrls(
-      "Jump to [Top](#top){target=\"_self\"} or filter [30 days](?range=30d){target=\"_self\"}",
+      'Jump to [Top](#top){target="_self"} or filter [30 days](?range=30d){target="_self"}',
     );
     expect(result).toEqual([
       { type: "text", content: "Jump to " },
@@ -290,7 +305,7 @@ describe("splitTextAndUrls", () => {
 
   it("supports relative paths in markdown links", () => {
     const result = splitTextAndUrls(
-      "Go to [Sales](/dashboards/sales){target=\"_self\"} or [Sibling](./other)",
+      'Go to [Sales](/dashboards/sales){target="_self"} or [Sibling](./other)',
     );
     expect(result).toEqual([
       { type: "text", content: "Go to " },
@@ -313,7 +328,9 @@ describe("splitTextAndUrls", () => {
   });
 
   it("supports mailto links in markdown syntax", () => {
-    const result = splitTextAndUrls("Please [email us](mailto:team@taleshape.com).");
+    const result = splitTextAndUrls(
+      "Please [email us](mailto:team@taleshape.com).",
+    );
     expect(result).toEqual([
       { type: "text", content: "Please " },
       {
@@ -329,18 +346,20 @@ describe("splitTextAndUrls", () => {
 
   it("leaves unsafe markdown links as plain text", () => {
     const result = splitTextAndUrls(
-      "Click [here](javascript:alert(1)){target=\"_blank\"} and [evil](//evil.com)",
+      'Click [here](javascript:alert(1)){target="_blank"} and [evil](//evil.com)',
     );
     expect(result).toEqual([
       {
         type: "text",
-        content: "Click [here](javascript:alert(1)){target=\"_blank\"} and [evil](//evil.com)",
+        content:
+          'Click [here](javascript:alert(1)){target="_blank"} and [evil](//evil.com)',
       },
     ]);
   });
 
   it("handles line breaks alongside links", () => {
-    const input = "First line: https://first.com\nSecond line: [second](https://second.com)";
+    const input =
+      "First line: https://first.com\nSecond line: [second](https://second.com)";
     const result = splitTextAndUrls(input);
     expect(result).toEqual([
       { type: "text", content: "First line: " },

@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { useEffect, useState } from "react";
-import { useThrottledCallback } from "use-debounce";
 import * as SelectPrimitives from "@radix-ui/react-select";
 import { RiExpandUpDownLine } from "@remixicon/react";
-import { Column } from "../../lib/types";
+import { useEffect, useState } from "react";
+import { useThrottledCallback } from "use-debounce";
+import { useDateFormats } from "../../contexts/DateFormatContext";
+import { formatValue, toCssId } from "../../lib/render";
+import { translate } from "../../lib/translate";
+import type { Column } from "../../lib/types";
+import { cx } from "../../lib/utils";
 import { Button } from "../tremor/Button";
 import {
   DropdownMenu,
@@ -12,14 +16,10 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "../tremor/DropdownMenu";
-import { formatValue, toCssId } from "../../lib/render";
-import { useDateFormats } from "../../contexts/DateFormatContext";
-import { translate } from "../../lib/translate";
-import { cx } from "../../lib/utils";
 
 const THROTTLE_MS = 3000;
 
-function arraysEqual (a: string[], b: string[]): boolean {
+function arraysEqual(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
@@ -34,7 +34,7 @@ type DropdownProps = {
   className?: string;
 };
 
-function DashboardDropdownMulti ({
+function DashboardDropdownMulti({
   label,
   data,
   headers,
@@ -51,10 +51,7 @@ function DashboardDropdownMulti ({
   const selectedVal = (vars ?? {})[varName];
   const isDefaultState = selectedVal === undefined || selectedVal === null;
   const allValues = data.map((row) =>
-    formatValue(
-      row[valueIndex],
-      headers[valueIndex].type,
-    ).toString(),
+    formatValue(row[valueIndex], headers[valueIndex].type).toString(),
   );
   const externalValArr = !isDefaultState
     ? Array.isArray(selectedVal)
@@ -65,10 +62,14 @@ function DashboardDropdownMulti ({
       : allValues;
 
   // Local state for immediate UI updates while throttling dashboard reloads
-  const [selectedValArr, setSelectedValArr] = useState<string[]>(externalValArr);
-  const [prevExternalValArr, setPrevExternalValArr] = useState<string[]>(externalValArr);
+  const [selectedValArr, setSelectedValArr] =
+    useState<string[]>(externalValArr);
+  const [prevExternalValArr, setPrevExternalValArr] =
+    useState<string[]>(externalValArr);
   const [prevVarName, setPrevVarName] = useState<string>(varName);
-  const [lastEmittedValArr, setLastEmittedValArr] = useState<string[] | null>(null);
+  const [lastEmittedValArr, setLastEmittedValArr] = useState<string[] | null>(
+    null,
+  );
   const [externalSyncCount, setExternalSyncCount] = useState(0);
 
   if (varName !== prevVarName) {
@@ -104,9 +105,12 @@ function DashboardDropdownMulti ({
     }
   }, [externalSyncCount, throttledOnChange]);
 
-  useEffect(() => () => {
-    throttledOnChange.cancel();
-  }, [throttledOnChange]);
+  useEffect(
+    () => () => {
+      throttledOnChange.cancel();
+    },
+    [throttledOnChange],
+  );
 
   const handleSelectionChange = (newValArr: string[]) => {
     setSelectedValArr(newValArr);
@@ -120,7 +124,12 @@ function DashboardDropdownMulti ({
   const [isOpen, setIsOpen] = useState(false);
 
   return (
-    <div className={cx("shaper-dropdownmulti ml-2 select-none print:hidden", className)}>
+    <div
+      className={cx(
+        "shaper-dropdownmulti ml-2 select-none print:hidden",
+        className,
+      )}
+    >
       <DropdownMenu open={isOpen} onOpenChange={setIsOpen}>
         <DropdownMenuTrigger asChild>
           <Button
@@ -128,8 +137,7 @@ function DashboardDropdownMulti ({
             className="flex w-full items-center justify-between my-1 data-[state=open]:bg-cbga data-[state=open]:dark:bg-dbga"
             id={toCssId(`${idPrefix}${varName}`)}
           >
-            {label ?? varName} (
-            {selectedValArr.length})
+            {label ?? varName} ({selectedValArr.length})
             <SelectPrimitives.Icon asChild>
               <RiExpandUpDownLine className="ml-2 size-4 shrink-0 text-ctext2 dark:text-dtext2" />
             </SelectPrimitives.Icon>
@@ -160,12 +168,12 @@ function DashboardDropdownMulti ({
                 hint={
                   hintIndex !== -1
                     ? formatValue(
-                      row[hintIndex],
-                      headers[hintIndex].type,
-                      true,
-                      undefined,
-                      dateFormats,
-                    ).toString()
+                        row[hintIndex],
+                        headers[hintIndex].type,
+                        true,
+                        undefined,
+                        dateFormats,
+                      ).toString()
                     : undefined
                 }
               >
@@ -187,7 +195,9 @@ function DashboardDropdownMulti ({
                 }
               }}
             >
-              {allSelected && !noneSelected ? translate("Unselect all") : translate("Select all")}
+              {allSelected && !noneSelected
+                ? translate("Unselect all")
+                : translate("Select all")}
             </Button>
           </div>
         </DropdownMenuContent>

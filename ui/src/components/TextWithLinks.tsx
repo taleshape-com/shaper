@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React from "react";
-import { splitTextAndUrls, FAST_CHECK_REGEX, isRelativeOrQueryUrl, isSafeUrl, type TextPart } from "../lib/linkUtils";
+import type React from "react";
+import {
+  FAST_CHECK_REGEX,
+  isRelativeOrQueryUrl,
+  isSafeUrl,
+  splitTextAndUrls,
+  type TextPart,
+} from "../lib/linkUtils";
 import { getRenderMode } from "../lib/utils";
 
-export const TextParts: React.FC<{ parts: TextPart[]; className?: string }> = ({ parts, className }) => {
+export const TextParts: React.FC<{ parts: TextPart[]; className?: string }> = ({
+  parts,
+  className,
+}) => {
   const isPdf = getRenderMode() === "pdf";
 
   return (
@@ -39,7 +48,10 @@ export const TextParts: React.FC<{ parts: TextPart[]; className?: string }> = ({
 };
 
 // Component to render text with clickable links and line breaks
-export const TextWithLinks: React.FC<{ text?: string | null; className?: string }> = ({ text, className }) => {
+export const TextWithLinks: React.FC<{
+  text?: string | null;
+  className?: string;
+}> = ({ text, className }) => {
   if (!text) {
     return null;
   }

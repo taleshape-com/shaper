@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 // @vitest-environment happy-dom
 
-import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
-import { DatePicker, DateRangePicker } from "./DatePicker";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DateFormatContext } from "../../contexts/DateFormatContext";
+import { DatePicker, DateRangePicker } from "./DatePicker";
 
-function getDayButtons (dayNumber: number): HTMLButtonElement[] {
+function getDayButtons(dayNumber: number): HTMLButtonElement[] {
   return Array.from(document.querySelectorAll("button")).filter(
     (btn) => btn.textContent?.trim() === String(dayNumber),
   );
 }
 
-function getMonthCaptions (): HTMLElement[] {
+function getMonthCaptions(): HTMLElement[] {
   return Array.from(document.querySelectorAll("[aria-live='polite']"));
 }
 
-function renderWithFormats (ui: React.ReactElement) {
+function renderWithFormats(ui: React.ReactElement) {
   return render(
     <div className="shaper-scope">
       <DateFormatContext.Provider value={{ dateFormat: "YYYY-MM-DD" }}>
@@ -31,9 +31,9 @@ describe("DatePicker and Calendar", () => {
     // Radix Popover relies on ResizeObserver which may not exist in all DOM environments
     if (typeof globalThis.ResizeObserver === "undefined") {
       globalThis.ResizeObserver = class {
-        observe () {}
-        unobserve () {}
-        disconnect () {}
+        observe() {}
+        unobserve() {}
+        disconnect() {}
       };
     }
   });
@@ -43,7 +43,9 @@ describe("DatePicker and Calendar", () => {
   });
 
   it("renders placeholder and displays formatted date when value is provided", () => {
-    const { rerender } = renderWithFormats(<DatePicker placeholder="Pick a date" />);
+    const { rerender } = renderWithFormats(
+      <DatePicker placeholder="Pick a date" />,
+    );
     expect(screen.getByRole("button").textContent).toContain("Pick a date");
 
     rerender(
@@ -59,10 +61,7 @@ describe("DatePicker and Calendar", () => {
   it("opens calendar popover, selects a day, calls onChange, and closes", () => {
     const onChange = vi.fn();
     renderWithFormats(
-      <DatePicker
-        value={new Date(2025, 4, 10)}
-        onChange={onChange}
-      />,
+      <DatePicker value={new Date(2025, 4, 10)} onChange={onChange} />,
     );
 
     // Open popover
@@ -86,10 +85,7 @@ describe("DatePicker and Calendar", () => {
 
   it("navigates months and years when enableYearNavigation is set", () => {
     renderWithFormats(
-      <DatePicker
-        value={new Date(2025, 4, 15)}
-        enableYearNavigation
-      />,
+      <DatePicker value={new Date(2025, 4, 15)} enableYearNavigation />,
     );
 
     fireEvent.click(screen.getByRole("button", { name: /2025-05-15/i }));
@@ -160,7 +156,9 @@ describe("DatePicker and Calendar", () => {
 
     fireEvent.click(screen.getByRole("button"));
     const todayButtons = getDayButtons(today.getDate());
-    const hasIndicator = todayButtons.some((btn) => btn.querySelector("span") !== null);
+    const hasIndicator = todayButtons.some(
+      (btn) => btn.querySelector("span") !== null,
+    );
     expect(hasIndicator).toBe(true);
   });
 });
@@ -169,9 +167,9 @@ describe("DateRangePicker", () => {
   beforeEach(() => {
     if (typeof globalThis.ResizeObserver === "undefined") {
       globalThis.ResizeObserver = class {
-        observe () {}
-        unobserve () {}
-        disconnect () {}
+        observe() {}
+        unobserve() {}
+        disconnect() {}
       };
     }
   });
@@ -191,7 +189,9 @@ describe("DateRangePicker", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /2025-05-05 - 2025-05-12/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /2025-05-05 - 2025-05-12/i }),
+    );
 
     // 2 months rendered, but only 1 set of outer prev/next buttons
     expect(getMonthCaptions()).toHaveLength(2);
@@ -205,7 +205,9 @@ describe("DateRangePicker", () => {
     expect(onChange).not.toHaveBeenCalled();
 
     // Reopen and click Confirm -> calls onChange with current range
-    fireEvent.click(screen.getByRole("button", { name: /2025-05-05 - 2025-05-12/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /2025-05-05 - 2025-05-12/i }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange.mock.calls[0][0].from.getDate()).toBe(5);
@@ -216,7 +218,10 @@ describe("DateRangePicker", () => {
     const onChange = vi.fn();
     renderWithFormats(
       <DateRangePicker
-        value={{ from: new Date(2025, 4, 5, 8, 0), to: new Date(2025, 4, 12, 17, 0) }}
+        value={{
+          from: new Date(2025, 4, 5, 8, 0),
+          to: new Date(2025, 4, 12, 17, 0),
+        }}
         showTimePicker
         onChange={onChange}
       />,
@@ -243,17 +248,24 @@ describe("DateRangePicker", () => {
       <DateRangePicker
         placeholder="Select range"
         presets={[
-          { label: "First week of May", dateRange: { from: presetFrom, to: presetTo } },
+          {
+            label: "First week of May",
+            dateRange: { from: presetFrom, to: presetTo },
+          },
         ]}
         onChange={onChange}
       />,
     );
 
     fireEvent.click(screen.getByRole("button", { name: /Select range/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Select First week of May" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Select First week of May" }),
+    );
 
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith({ from: presetFrom, to: presetTo });
-    expect(screen.queryByRole("button", { name: "Select First week of May" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Select First week of May" }),
+    ).toBeNull();
   });
 });

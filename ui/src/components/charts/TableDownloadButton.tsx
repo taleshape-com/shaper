@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useEffect, useRef, useState } from "react";
 import {
   RiCodeSSlashLine,
   RiDownload2Line,
   RiFileExcel2Line,
   RiFileTextLine,
 } from "@remixicon/react";
-import { cx } from "../../lib/utils";
-import { translate } from "../../lib/translate";
-import { Column } from "../../lib/types";
+import React, { useEffect, useRef, useState } from "react";
 import {
   downloadTable,
   type TableCellValue,
   type TableExportFormat,
 } from "../../lib/tableExport";
+import { translate } from "../../lib/translate";
+import type { Column } from "../../lib/types";
+import { cx } from "../../lib/utils";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -49,7 +49,9 @@ export const TableDownloadButton: React.FC<TableDownloadButtonProps> = ({
 }) => {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const isExportingRef = useRef(false);
-  const [portalContainer, setPortalContainer] = useState<HTMLElement | null | undefined>(undefined);
+  const [portalContainer, setPortalContainer] = useState<
+    HTMLElement | null | undefined
+  >(undefined);
 
   useEffect(() => {
     const node = wrapperRef.current;
@@ -79,7 +81,10 @@ export const TableDownloadButton: React.FC<TableDownloadButtonProps> = ({
   );
 
   return (
-    <div ref={wrapperRef} className="absolute inset-0 pointer-events-none print:hidden">
+    <div
+      ref={wrapperRef}
+      className="absolute inset-0 pointer-events-none print:hidden"
+    >
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button

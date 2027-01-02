@@ -6,9 +6,16 @@ import zlib from "node:zlib";
 
 const DIST_DIR = path.resolve(import.meta.dirname, "../dist");
 const TARGET_DIRS = ["assets", "embed"];
-const COMPRESSIBLE_EXTS = new Set([".js", ".css", ".ttf", ".svg", ".json", ".map"]);
+const COMPRESSIBLE_EXTS = new Set([
+  ".js",
+  ".css",
+  ".ttf",
+  ".svg",
+  ".json",
+  ".map",
+]);
 
-function compressDir (dir) {
+function compressDir(dir) {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);

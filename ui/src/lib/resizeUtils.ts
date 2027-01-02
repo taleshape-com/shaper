@@ -6,7 +6,7 @@ export const MAX_EDITOR_HEIGHT_PERCENT = 90;
 export const KEYBOARD_RESIZE_STEP_PERCENT = 5;
 export const KEYBOARD_RESIZE_LARGE_STEP_PERCENT = 10;
 
-function normalizeBounds (
+function normalizeBounds(
   minPercent: number,
   maxPercent: number,
 ): [number, number] {
@@ -19,7 +19,7 @@ function normalizeBounds (
   return safeMin <= safeMax ? [safeMin, safeMax] : [safeMax, safeMin];
 }
 
-export function clampHeightPercent (
+export function clampHeightPercent(
   percent: number,
   minPercent = MIN_EDITOR_HEIGHT_PERCENT,
   maxPercent = MAX_EDITOR_HEIGHT_PERCENT,
@@ -31,7 +31,7 @@ export function clampHeightPercent (
   return Math.min(max, Math.max(min, percent));
 }
 
-export function computeResizedHeightPercent (
+export function computeResizedHeightPercent(
   startHeightPx: number,
   deltaY: number,
   containerHeightPx: number,
@@ -44,14 +44,18 @@ export function computeResizedHeightPercent (
     !Number.isFinite(containerHeightPx) ||
     containerHeightPx <= 0
   ) {
-    return clampHeightPercent(DEFAULT_EDITOR_HEIGHT_PERCENT, minPercent, maxPercent);
+    return clampHeightPercent(
+      DEFAULT_EDITOR_HEIGHT_PERCENT,
+      minPercent,
+      maxPercent,
+    );
   }
   const nextHeightPx = startHeightPx + deltaY;
   const nextPercent = (nextHeightPx / containerHeightPx) * 100;
   return clampHeightPercent(nextPercent, minPercent, maxPercent);
 }
 
-export function computeKeyboardResizedHeightPercent (
+export function computeKeyboardResizedHeightPercent(
   currentPercent: number,
   key: string,
   shiftKey = false,
@@ -61,20 +65,22 @@ export function computeKeyboardResizedHeightPercent (
 ): number | null {
   const [min, max] = normalizeBounds(minPercent, maxPercent);
   const safeCurrent = clampHeightPercent(currentPercent, min, max);
-  const step = shiftKey ? KEYBOARD_RESIZE_LARGE_STEP_PERCENT : KEYBOARD_RESIZE_STEP_PERCENT;
+  const step = shiftKey
+    ? KEYBOARD_RESIZE_LARGE_STEP_PERCENT
+    : KEYBOARD_RESIZE_STEP_PERCENT;
   switch (key) {
-  case "ArrowUp":
-    return clampHeightPercent(safeCurrent - step, min, max);
-  case "ArrowDown":
-    return clampHeightPercent(safeCurrent + step, min, max);
-  case "Home":
-    return min;
-  case "End":
-    return max;
-  case "Enter":
-  case "0":
-    return clampHeightPercent(defaultPercent, min, max);
-  default:
-    return null;
+    case "ArrowUp":
+      return clampHeightPercent(safeCurrent - step, min, max);
+    case "ArrowDown":
+      return clampHeightPercent(safeCurrent + step, min, max);
+    case "Home":
+      return min;
+    case "End":
+      return max;
+    case "Enter":
+    case "0":
+      return clampHeightPercent(defaultPercent, min, max);
+    default:
+      return null;
   }
 }

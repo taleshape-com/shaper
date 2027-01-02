@@ -1,40 +1,69 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import {
+  RiCheckLine,
+  RiFileCopyLine,
+  RiLayoutFill,
+  RiLoader3Fill,
+} from "@remixicon/react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ErrorBoundary } from "react-error-boundary";
-import { ContentSection, DashboardSection, HeaderSection, Result } from "../../lib/types";
-import { queryTypeToCardCssClass, toCssId, scopeDashboardCSS, getComputedDateFormats, type DateFormatOptions } from "../../lib/render";
-import { ChartHoverProvider } from "../providers/ChartHoverProvider";
-import { ChartExportProvider } from "../providers/ChartExportProvider";
 import { DateFormatContext } from "../../contexts/DateFormatContext";
-import { cx, VarsParamSchema, getRenderMode, copyToClipboard } from "../../lib/utils";
 import { fetchDashboard } from "../../lib/dashboardFetch";
-import DashboardDropdown from "./DashboardDropdown";
-import DashboardDropdownMulti from "./DashboardDropdownMulti";
+import { isRelativeOrQueryUrl, isSafeUrl } from "../../lib/linkUtils";
+import {
+  type DateFormatOptions,
+  getComputedDateFormats,
+  queryTypeToCardCssClass,
+  scopeDashboardCSS,
+  toCssId,
+} from "../../lib/render";
+import { translate } from "../../lib/translate";
+import type {
+  ContentSection,
+  DashboardSection,
+  HeaderSection,
+  Result,
+} from "../../lib/types";
+import {
+  copyToClipboard,
+  cx,
+  getRenderMode,
+  type VarsParamSchema,
+} from "../../lib/utils";
+import { ChartDownloadButton } from "../charts/ChartDownloadButton";
+import { TableDownloadButton } from "../charts/TableDownloadButton";
+import { ChartExportProvider } from "../providers/ChartExportProvider";
+import { ChartHoverProvider } from "../providers/ChartHoverProvider";
+import TextWithLinks from "../TextWithLinks";
+import { Card } from "../tremor/Card";
+import DashboardBarChart from "./DashboardBarChart";
+import DashboardBoxplot from "./DashboardBoxplot";
 import DashboardButton from "./DashboardButton";
 import DashboardDatePicker from "./DashboardDatePicker";
 import DashboardDateRangePicker from "./DashboardDateRangePicker";
-import DashboardInput from "./DashboardInput";
-import DashboardTabs from "./DashboardTabs";
-import { Card } from "../tremor/Card";
-import { translate } from "../../lib/translate";
-import DashboardLineChart from "./DashboardLineChart";
-import DashboardScatterplot from "./DashboardScatterplot";
-import DashboardBarChart from "./DashboardBarChart";
-import DashboardBoxplot from "./DashboardBoxplot";
-import DashboardValue from "./DashboardValue";
-import DashboardTable from "./DashboardTable";
-import { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo, useId } from "react";
-import { RiCheckLine, RiFileCopyLine, RiLayoutFill, RiLoader3Fill } from "@remixicon/react";
+import DashboardDropdown from "./DashboardDropdown";
+import DashboardDropdownMulti from "./DashboardDropdownMulti";
 import DashboardGauge from "./DashboardGauge";
+import DashboardInput from "./DashboardInput";
+import DashboardLineChart from "./DashboardLineChart";
 import DashboardPieChart from "./DashboardPieChart";
-import { ChartDownloadButton } from "../charts/ChartDownloadButton";
-import { TableDownloadButton } from "../charts/TableDownloadButton";
-import { FullscreenButton } from "./FullscreenButton";
-import TextWithLinks from "../TextWithLinks";
-import { isSafeUrl, isRelativeOrQueryUrl } from "../../lib/linkUtils";
+import DashboardScatterplot from "./DashboardScatterplot";
+import DashboardTable from "./DashboardTable";
+import DashboardTabs from "./DashboardTabs";
 import DashboardTooltip from "./DashboardTooltip";
+import DashboardValue from "./DashboardValue";
+import { FullscreenButton } from "./FullscreenButton";
 
-function measureTextWidth (text: string, font: string): number {
+function measureTextWidth(text: string, font: string): number {
   if (typeof document === "undefined") return text.length * 9;
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d");
@@ -65,12 +94,12 @@ interface ErrorDisplayProps {
   menuButton?: React.ReactNode;
 }
 
-const ErrorDisplay = function ({
+const ErrorDisplay = ({
   error,
   resetErrorBoundary,
   errResetRef,
   menuButton,
-}: ErrorDisplayProps) {
+}: ErrorDisplayProps) => {
   useEffect(() => {
     if (errResetRef) {
       errResetRef.current = resetErrorBoundary;
@@ -92,9 +121,13 @@ const ErrorDisplay = function ({
       {menuButton}
       <div>
         <div className="p-4 z-50 flex justify-center items-center">
-          <div id="shaper-error-message" className="p-4 bg-red-100 text-red-700 h-fit rounded-sm flex items-start gap-4">
+          <div
+            id="shaper-error-message"
+            className="p-4 bg-red-100 text-red-700 h-fit rounded-sm flex items-start gap-4"
+          >
             <span>{error.message}</span>
             <button
+              type="button"
               onClick={handleCopy}
               className="shrink-0 text-red-500 hover:text-red-700 transition-colors"
               title="Copy error message"
@@ -112,7 +145,7 @@ const ErrorDisplay = function ({
   );
 };
 
-export function Dashboard ({
+export function Dashboard({
   id,
   vars,
   getJwt,
@@ -158,12 +191,21 @@ export function Dashboard ({
     const startTime = Date.now();
 
     try {
-      const d = await fetchDashboard(id, vars, baseUrl, getJwt, abortController.signal);
+      const d = await fetchDashboard(
+        id,
+        vars,
+        baseUrl,
+        getJwt,
+        abortController.signal,
+      );
       const duration = Date.now() - startTime;
-      await new Promise<void>(resolve => {
-        setTimeout(() => {
-          resolve();
-        }, Math.max(0, MIN_SHOW_LOADING - duration));
+      await new Promise<void>((resolve) => {
+        setTimeout(
+          () => {
+            resolve();
+          },
+          Math.max(0, MIN_SHOW_LOADING - duration),
+        );
       });
 
       // Only apply the results if this request is still the latest
@@ -200,8 +242,8 @@ export function Dashboard ({
   }, [fetchData]);
 
   // Initial fetch and cleanup
+  // biome-ignore lint/correctness/useExhaustiveDependencies: hash triggers a refetch when the caller forces a reload
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchData();
     return () => {
       // Clear timeouts on cleanup
@@ -215,6 +257,7 @@ export function Dashboard ({
     };
   }, [fetchData, hash]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: loading resets the error boundary when a new load starts
   useEffect(() => {
     if (errResetRef.current) {
       errResetRef.current();
@@ -242,7 +285,7 @@ export function Dashboard ({
         />
       )}
     >
-      <DataView
+      <DashboardDataView
         data={fetchedData}
         onVarsChanged={onVarsChanged}
         menuButton={menuButton}
@@ -264,7 +307,11 @@ export function Dashboard ({
 
 const getScrollParent = (node: HTMLElement | null): HTMLElement | null => {
   let parent = node?.parentElement;
-  while (parent && parent !== document.body && parent !== document.documentElement) {
+  while (
+    parent &&
+    parent !== document.body &&
+    parent !== document.documentElement
+  ) {
     const { overflowY } = window.getComputedStyle(parent);
     if (overflowY === "auto" || overflowY === "scroll") {
       return parent;
@@ -274,7 +321,7 @@ const getScrollParent = (node: HTMLElement | null): HTMLElement | null => {
   return null;
 };
 
-const DataView = ({
+const DashboardDataView = ({
   data,
   onVarsChanged,
   menuButton,
@@ -283,7 +330,10 @@ const DataView = ({
   getJwt,
   onError,
   loading,
-}: (Pick<DashboardProps, "onVarsChanged" | "menuButton" | "vars" | "baseUrl" | "getJwt" | "onError">) & { data: Result; loading: boolean }) => {
+}: Pick<
+  DashboardProps,
+  "onVarsChanged" | "menuButton" | "vars" | "baseUrl" | "getJwt" | "onError"
+> & { data: Result; loading: boolean }) => {
   const [fullscreenId, setFullscreenId] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const savedScrollRef = useRef<{
@@ -294,29 +344,44 @@ const DataView = ({
     windowScrollX: number;
   } | null>(null);
 
-  const handleToggleFullscreen = useCallback((id: string | null) => {
-    if (id && !fullscreenId) {
-      const container = getScrollParent(containerRef.current);
-      savedScrollRef.current = {
-        container,
-        scrollTop: container ? container.scrollTop : 0,
-        scrollLeft: container ? container.scrollLeft : 0,
-        windowScrollY: window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0,
-        windowScrollX: window.scrollX || document.documentElement.scrollLeft || document.body.scrollLeft || 0,
-      };
-      setFullscreenId(id);
-    } else {
-      setFullscreenId(null);
-    }
-  }, [fullscreenId]);
+  const handleToggleFullscreen = useCallback(
+    (id: string | null) => {
+      if (id && !fullscreenId) {
+        const container = getScrollParent(containerRef.current);
+        savedScrollRef.current = {
+          container,
+          scrollTop: container ? container.scrollTop : 0,
+          scrollLeft: container ? container.scrollLeft : 0,
+          windowScrollY:
+            window.scrollY ||
+            document.documentElement.scrollTop ||
+            document.body.scrollTop ||
+            0,
+          windowScrollX:
+            window.scrollX ||
+            document.documentElement.scrollLeft ||
+            document.body.scrollLeft ||
+            0,
+        };
+        setFullscreenId(id);
+      } else {
+        setFullscreenId(null);
+      }
+    },
+    [fullscreenId],
+  );
 
   useLayoutEffect(() => {
     if (!fullscreenId && savedScrollRef.current) {
-      const { container, scrollTop, scrollLeft, windowScrollY, windowScrollX } = savedScrollRef.current;
+      const { container, scrollTop, scrollLeft, windowScrollY, windowScrollX } =
+        savedScrollRef.current;
       savedScrollRef.current = null;
 
       const restore = () => {
-        if (container && (!("isConnected" in container) || container.isConnected)) {
+        if (
+          container &&
+          (!("isConnected" in container) || container.isConnected)
+        ) {
           container.scrollTop = scrollTop;
           container.scrollLeft = scrollLeft;
         }
@@ -352,27 +417,31 @@ const DataView = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [fullscreenId, handleToggleFullscreen]);
 
-  const sections: DashboardSection[] = data.sections.length > 0 && data.sections[0].type === "header"
-    ? data.sections
-    : [
-      {
-        type: "header",
-        queries: [],
-      },
-      ...data.sections,
-    ];
+  const sections: DashboardSection[] =
+    data.sections.length > 0 && data.sections[0].type === "header"
+      ? data.sections
+      : [
+          {
+            type: "header",
+            queries: [],
+          },
+          ...data.sections,
+        ];
 
   const countContentSections = (list: DashboardSection[]): number =>
     list.reduce((acc, s) => {
       if (s.type === "content") return acc + 1;
-      if (s.type === "tabs") return acc + countContentSections(s.sections ?? []);
+      if (s.type === "tabs")
+        return acc + countContentSections(s.sections ?? []);
       return acc;
     }, 0);
 
   const countContentQueries = (list: DashboardSection[]): number =>
     list.reduce((acc, s) => {
       if (s.type === "content") {
-        return acc + s.queries.filter(q => q.render.type !== "placeholder").length;
+        return (
+          acc + s.queries.filter((q) => q.render.type !== "placeholder").length
+        );
       }
       if (s.type === "tabs") return acc + countContentQueries(s.sections ?? []);
       return acc;
@@ -395,7 +464,9 @@ const DataView = ({
       }
       const lastGroup = groups[groups.length - 1];
       const lastGroupHasSubstantialContent = lastGroup?.sections.some(
-        (s) => (s.section.type === "content" && s.section.queries.length > 0) || s.section.type === "tabs",
+        (s) =>
+          (s.section.type === "content" && s.section.queries.length > 0) ||
+          s.section.type === "tabs",
       );
 
       if (section.type === "header") {
@@ -407,7 +478,10 @@ const DataView = ({
           lastGroup.sections.push({ section, index });
         }
       } else {
-        if (lastGroup && !lastGroup.sections.some((s) => s.section.type === "tabs")) {
+        if (
+          lastGroup &&
+          !lastGroup.sections.some((s) => s.section.type === "tabs")
+        ) {
           lastGroup.sections.push({ section, index });
         } else {
           groups.push({
@@ -446,17 +520,19 @@ const DataView = ({
     typeof CSSStyleSheet.prototype.replaceSync === "function";
 
   const useAdoptedStyleSheet =
-    supportsAdoptedStyleSheets &&
-    !(safeCSS && /^\s*@import\b/i.test(safeCSS));
+    supportsAdoptedStyleSheets && !(safeCSS && /^\s*@import\b/i.test(safeCSS));
 
   const adoptedSheetRef = useRef<CSSStyleSheet | null>(null);
 
-  const [dateFormats, setDateFormats] = useState<DateFormatOptions>(() => getComputedDateFormats());
+  const [dateFormats, setDateFormats] = useState<DateFormatOptions>(() =>
+    getComputedDateFormats(),
+  );
 
   const refreshDateFormats = useCallback(() => {
     const next = getComputedDateFormats(containerRef.current);
     setDateFormats((prev) =>
-      prev.dateFormat === next.dateFormat && prev.datetimeFormat === next.datetimeFormat
+      prev.dateFormat === next.dateFormat &&
+      prev.datetimeFormat === next.datetimeFormat
         ? prev
         : next,
     );
@@ -465,6 +541,7 @@ const DataView = ({
   // Inject scoped dashboard CSS via Constructable Stylesheets (root.adoptedStyleSheets)
   // when available so no inline <style> tag is inserted into the DOM. Uses the
   // container's root node (Document or ShadowRoot) so Shadow DOM embeds work too.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scopeClass ensures scoped CSS and date format tokens refresh when dashboard scope changes
   useLayoutEffect(() => {
     if (!useAdoptedStyleSheet) {
       refreshDateFormats();
@@ -479,7 +556,9 @@ const DataView = ({
     if (!safeCSS) {
       if (adoptedSheetRef.current) {
         const sheet = adoptedSheetRef.current;
-        targetRoot.adoptedStyleSheets = targetRoot.adoptedStyleSheets.filter((s) => s !== sheet);
+        targetRoot.adoptedStyleSheets = targetRoot.adoptedStyleSheets.filter(
+          (s) => s !== sheet,
+        );
       }
       refreshDateFormats();
       return;
@@ -492,7 +571,10 @@ const DataView = ({
       const sheet = adoptedSheetRef.current;
       sheet.replaceSync(safeCSS);
       if (!targetRoot.adoptedStyleSheets.includes(sheet)) {
-        targetRoot.adoptedStyleSheets = [...targetRoot.adoptedStyleSheets, sheet];
+        targetRoot.adoptedStyleSheets = [
+          ...targetRoot.adoptedStyleSheets,
+          sheet,
+        ];
       }
     } catch {
       if (containerRef.current) {
@@ -508,7 +590,9 @@ const DataView = ({
         fallbackEl.remove();
       }
       if (sheet) {
-        targetRoot.adoptedStyleSheets = targetRoot.adoptedStyleSheets.filter((s) => s !== sheet);
+        targetRoot.adoptedStyleSheets = targetRoot.adoptedStyleSheets.filter(
+          (s) => s !== sheet,
+        );
       }
     };
   }, [safeCSS, scopeClass, useAdoptedStyleSheet, refreshDateFormats]);
@@ -528,7 +612,9 @@ const DataView = ({
     window.addEventListener("beforeprint", handleChange);
     window.addEventListener("afterprint", handleChange);
 
-    const customCssLink = document.getElementById("shaper-custom-css") as HTMLLinkElement | null;
+    const customCssLink = document.getElementById(
+      "shaper-custom-css",
+    ) as HTMLLinkElement | null;
     if (customCssLink) {
       if (customCssLink.sheet) {
         refreshDateFormats();
@@ -553,10 +639,17 @@ const DataView = ({
     };
   }, [refreshDateFormats]);
 
-  const renderSections = (list: DashboardSection[], keyPrefix: string, isRoot: boolean): React.ReactNode => {
+  const renderSections = (
+    list: DashboardSection[],
+    keyPrefix: string,
+    isRoot: boolean,
+  ): React.ReactNode => {
     const groups = groupSectionList(list);
     return groups.map((group, groupIndex) => {
-      if (group.sections.length === 1 && group.sections[0].section.type === "tabs") {
+      if (
+        group.sections.length === 1 &&
+        group.sections[0].section.type === "tabs"
+      ) {
         const { section: tabSection, index: sectionIndex } = group.sections[0];
         const tabKey = `${keyPrefix}tab${sectionIndex}-`;
         return (
@@ -580,7 +673,10 @@ const DataView = ({
         .filter(Boolean)
         .join(" ");
       return (
-        <section key={`${keyPrefix}g${groupIndex}`} className={cx("shaper-section break-inside-avoid", sectionClasses)}>
+        <section
+          key={`${keyPrefix}g${groupIndex}`}
+          className={cx("shaper-section break-inside-avoid", sectionClasses)}
+        >
           {group.sections.map(({ section, index: sectionIndex }) => {
             const sectionKey = `${keyPrefix}${sectionIndex}`;
             if (section.type === "tabs") {
@@ -596,16 +692,31 @@ const DataView = ({
                 <div
                   key={sectionIndex}
                   id={toCssId(`${keyPrefix}header${sectionIndex}`)}
-                  className={cx("shaper-section-header flex flex-wrap items-center ml-2 mr-4", {
-                    "mt-3 mb-3": header.queries.length > 0 || header.title || header.subtitle || header.tooltip,
-                    "mt-8": (header.title || header.subtitle || header.tooltip) && sectionIndex !== 0,
-                    "my-2": header.queries.length === 0 && !header.title && !header.subtitle && !header.tooltip && isRootFirst,
-                    "pb-4": isRoot && sectionIndex === list.length - 1,
-                  })}
+                  className={cx(
+                    "shaper-section-header flex flex-wrap items-center ml-2 mr-4",
+                    {
+                      "mt-3 mb-3":
+                        header.queries.length > 0 ||
+                        header.title ||
+                        header.subtitle ||
+                        header.tooltip,
+                      "mt-8":
+                        (header.title || header.subtitle || header.tooltip) &&
+                        sectionIndex !== 0,
+                      "my-2":
+                        header.queries.length === 0 &&
+                        !header.title &&
+                        !header.subtitle &&
+                        !header.tooltip &&
+                        isRootFirst,
+                      "pb-4": isRoot && sectionIndex === list.length - 1,
+                    },
+                  )}
                 >
                   <div
                     className={cx("@sm:grow flex items-center ml-1", {
-                      "w-full @sm:w-fit": header.title || header.subtitle || header.tooltip,
+                      "w-full @sm:w-fit":
+                        header.title || header.subtitle || header.tooltip,
                     })}
                   >
                     {isRootFirst ? (
@@ -619,12 +730,18 @@ const DataView = ({
                                   {header.title}
                                 </h1>
                                 {header.tooltip ? (
-                                  <DashboardTooltip content={header.tooltip} size="md" />
+                                  <DashboardTooltip
+                                    content={header.tooltip}
+                                    size="md"
+                                  />
                                 ) : null}
                               </div>
                             ) : header.tooltip ? (
                               <div className="py-1">
-                                <DashboardTooltip content={header.tooltip} size="md" />
+                                <DashboardTooltip
+                                  content={header.tooltip}
+                                  size="md"
+                                />
                               </div>
                             ) : null}
                             {header.subtitle ? (
@@ -643,12 +760,18 @@ const DataView = ({
                               {header.title}
                             </h2>
                             {header.tooltip ? (
-                              <DashboardTooltip content={header.tooltip} size="md" />
+                              <DashboardTooltip
+                                content={header.tooltip}
+                                size="md"
+                              />
                             ) : null}
                           </div>
                         ) : header.tooltip ? (
                           <div className="py-1">
-                            <DashboardTooltip content={header.tooltip} size="md" />
+                            <DashboardTooltip
+                              content={header.tooltip}
+                              size="md"
+                            />
                           </div>
                         ) : null}
                         {header.subtitle ? (
@@ -667,7 +790,11 @@ const DataView = ({
                           idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
                           label={render.label}
                           className={render.class}
-                          defaultValue={typeof render.defaultValue === "string" ? render.defaultValue : undefined}
+                          defaultValue={
+                            typeof render.defaultValue === "string"
+                              ? render.defaultValue
+                              : undefined
+                          }
                           headers={columns}
                           data={rows as (string | number | boolean)[][]}
                           vars={vars}
@@ -682,7 +809,11 @@ const DataView = ({
                           idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
                           label={render.label}
                           className={render.class}
-                          defaultValue={Array.isArray(render.defaultValue) ? render.defaultValue : undefined}
+                          defaultValue={
+                            Array.isArray(render.defaultValue)
+                              ? render.defaultValue
+                              : undefined
+                          }
                           headers={columns}
                           data={rows as (string | number | boolean)[][]}
                           vars={vars}
@@ -740,7 +871,11 @@ const DataView = ({
                           idPrefix={`${keyPrefix}header${sectionIndex}-${render.type}-`}
                           label={render.label}
                           className={render.class}
-                          defaultValue={typeof render.defaultValue === "string" ? render.defaultValue : undefined}
+                          defaultValue={
+                            typeof render.defaultValue === "string"
+                              ? render.defaultValue
+                              : undefined
+                          }
                           headers={columns}
                           data={rows as (string | number | boolean)[][]}
                           vars={vars}
@@ -748,6 +883,7 @@ const DataView = ({
                         />
                       );
                     }
+                    return null;
                   })}
                 </div>
               );
@@ -759,107 +895,213 @@ const DataView = ({
               <div
                 key={sectionIndex}
                 id={toCssId(`${keyPrefix}content${sectionIndex}`)}
-                className={cx("shaper-section-content grid grid-cols-1 ml-4 transition-opacity duration-200", {
-                  "opacity-50 print:opacity-100": loading && !fullscreenId,
-                  "@sm:grid-cols-2 print:grid-cols-2": numQueriesInSection > 1,
-                  "@sm:grid-cols-3 print:grid-cols-3":
-                    numQueriesInSection === 3 && section.queries.every(q => q.render.type === "value"),
-                  "@lg:grid-cols-2 print:grid-cols-2":
-                    numQueriesInSection === 2 ||
-                    (numContentSections === 1 && numQueriesInSection === 4),
-                  "@lg:grid-cols-3":
-                    numQueriesInSection > 4 ||
-                    numQueriesInSection === 3 ||
-                    (numQueriesInSection === 4 && numContentSections > 1),
-                  "@xl:grid-cols-4":
-                    (numQueriesInSection === 4 && numContentSections > 1) ||
-                    numQueriesInSection === 7 ||
-                    numQueriesInSection === 8 ||
-                    numQueriesInSection > 9,
-                  "@4xl:grid-cols-5":
-                    (numQueriesInSection === 5 && numContentSections > 1) ||
-                    numQueriesInSection >= 9,
-                })}
+                className={cx(
+                  "shaper-section-content grid grid-cols-1 ml-4 transition-opacity duration-200",
+                  {
+                    "opacity-50 print:opacity-100": loading && !fullscreenId,
+                    "@sm:grid-cols-2 print:grid-cols-2":
+                      numQueriesInSection > 1,
+                    "@sm:grid-cols-3 print:grid-cols-3":
+                      numQueriesInSection === 3 &&
+                      section.queries.every((q) => q.render.type === "value"),
+                    "@lg:grid-cols-2 print:grid-cols-2":
+                      numQueriesInSection === 2 ||
+                      (numContentSections === 1 && numQueriesInSection === 4),
+                    "@lg:grid-cols-3":
+                      numQueriesInSection > 4 ||
+                      numQueriesInSection === 3 ||
+                      (numQueriesInSection === 4 && numContentSections > 1),
+                    "@xl:grid-cols-4":
+                      (numQueriesInSection === 4 && numContentSections > 1) ||
+                      numQueriesInSection === 7 ||
+                      numQueriesInSection === 8 ||
+                      numQueriesInSection > 9,
+                    "@4xl:grid-cols-5":
+                      (numQueriesInSection === 5 && numContentSections > 1) ||
+                      numQueriesInSection >= 9,
+                  },
+                )}
               >
                 {section.queries.map((query, queryIndex) => {
                   if (query.render.type === "placeholder") {
-                    return <div key={queryIndex} className={cx("shaper-placeholder", query.render.class)}></div>;
+                    return (
+                      <div
+                        key={queryIndex}
+                        className={cx("shaper-placeholder", query.render.class)}
+                      ></div>
+                    );
                   }
                   const currentId = `${sectionKey}-${queryIndex}`;
                   const isFullscreen = fullscreenId === currentId;
-                  const isBigChartQuery = query.render.type === "linechart" || query.render.type === "scatterplot" || query.render.type.startsWith("barchart") || query.render.type.startsWith("boxplot");
-                  const isChartQuery = isBigChartQuery || query.render.type === "gauge" || query.render.type === "piechart" || query.render.type === "donutchart";
-                  const singleTable = numQueriesInSection === 1 && query.render.type === "table";
-                  const sectionHasBigChart = section.queries.some(q => q.render.type !== "table" && q.render.type !== "value" && q.render.type !== "gauge" && q.render.type !== "piechart" && q.render.type !== "donutchart");
-                  const sectionHasChart = section.queries.some(q => q.render.type !== "table" && q.render.type !== "value");
-                  const cardCssId = query.render.label || `${query.render.type}${queryIndex}`;
+                  const isBigChartQuery =
+                    query.render.type === "linechart" ||
+                    query.render.type === "scatterplot" ||
+                    query.render.type.startsWith("barchart") ||
+                    query.render.type.startsWith("boxplot");
+                  const isChartQuery =
+                    isBigChartQuery ||
+                    query.render.type === "gauge" ||
+                    query.render.type === "piechart" ||
+                    query.render.type === "donutchart";
+                  const singleTable =
+                    numQueriesInSection === 1 && query.render.type === "table";
+                  const sectionHasBigChart = section.queries.some(
+                    (q) =>
+                      q.render.type !== "table" &&
+                      q.render.type !== "value" &&
+                      q.render.type !== "gauge" &&
+                      q.render.type !== "piechart" &&
+                      q.render.type !== "donutchart",
+                  );
+                  const sectionHasChart = section.queries.some(
+                    (q) =>
+                      q.render.type !== "table" && q.render.type !== "value",
+                  );
+                  const cardCssId =
+                    query.render.label || `${query.render.type}${queryIndex}`;
                   const isPdf = getRenderMode() === "pdf";
-                  const cardLink = !isFullscreen && query.render.link && isSafeUrl(query.render.link) && (!isPdf || !isRelativeOrQueryUrl(query.render.link)) ? query.render.link : undefined;
+                  const cardLink =
+                    !isFullscreen &&
+                    query.render.link &&
+                    isSafeUrl(query.render.link) &&
+                    (!isPdf || !isRelativeOrQueryUrl(query.render.link))
+                      ? query.render.link
+                      : undefined;
                   return (
                     <Card
                       key={queryIndex}
                       as={cardLink ? "a" : "div"}
                       href={cardLink}
-                      target={cardLink && query.render.linkNewTab ? "_blank" : undefined}
-                      rel={cardLink && query.render.linkNewTab ? "noopener noreferrer" : undefined}
-                      id={toCssId(`${keyPrefix}content${sectionIndex}-${cardCssId}`)}
+                      target={
+                        cardLink && query.render.linkNewTab
+                          ? "_blank"
+                          : undefined
+                      }
+                      rel={
+                        cardLink && query.render.linkNewTab
+                          ? "noopener noreferrer"
+                          : undefined
+                      }
+                      id={toCssId(
+                        `${keyPrefix}content${sectionIndex}-${cardCssId}`,
+                      )}
                       className={cx(
                         "shaper-card",
-                        cardLink && "cursor-pointer [&_*]:cursor-pointer no-underline text-inherit transition-all duration-150 hover:border-cprimary dark:hover:border-dprimary hover:shadow-xs",
+                        cardLink &&
+                          "cursor-pointer [&_*]:cursor-pointer no-underline text-inherit transition-all duration-150 hover:border-cprimary dark:hover:border-dprimary hover:shadow-xs",
                         queryTypeToCardCssClass(query.render.type),
                         query.render.class,
                         "mr-4 mb-4 bg-cbg dark:bg-dbg border border-cbga rounded-sm flex flex-col group",
-                        isFullscreen ? cx(
-                          "shaper-fullscreen-card visible absolute inset-0 z-[100] m-0 h-full w-full overflow-auto p-8 border-none",
-                          query.render.type === "table" && !query.render.label && !query.render.subtitle && !query.render.tooltip && "pt-16",
-                        ) : {
-                          "break-inside-avoid": !singleTable,
-                          "min-h-[240px]": isChartQuery,
-                          "@sm:min-h-[240px]": numQueriesInSection > 1 && (sectionHasBigChart || section.queries.some(q => q.render.type === "table")),
-                          "h-[360px]": getRenderMode() !== "pdf" && isBigChartQuery || (numQueriesInSection > 1 && query.render.type === "table"),
-                          "h-[240px]": isChartQuery && !isBigChartQuery,
-                          "@sm:h-[360px]": getRenderMode() !== "pdf" && numQueriesInSection > 1 && sectionHasBigChart,
-                          // single table
-                          "max-h-[calc(100cqh-5.2rem)] print:max-h-none": getRenderMode() !== "pdf" && singleTable,
-                          // pdf
-                          "h-[340px]": getRenderMode() === "pdf" && sectionHasBigChart && (numContentSections > 1 || numQueriesInSection > 1),
-                          // single chart in pdf should be higher.
-                          "h-[400px]": getRenderMode() === "pdf" && isChartQuery && numContentSections === 1 && numQueriesInSection === 1,
-                          // fill screen height if only 2 sections
-                          "@sm:h-[calc(50cqh-3.1rem)]": getRenderMode() !== "pdf" && sectionHasBigChart && numContentSections === 2,
-                          // single chart and not table
-                          "@sm:h-[calc(70cqh-5.2rem)] @md:h-[calc(85cqh-5.2rem)] @lg:h-[calc(100cqh-5.2rem)]": getRenderMode() !== "pdf" && section.queries.some(q => q.render.type !== "table") && numContentSections === 1 && numQueriesInSection <= 2,
-                          // max heights:
-                          // 1 or 2 cols
-                          "max-h-[calc(82cqw)] @sm:max-h-[calc(37cqw)] @lg:max-h-[calc(33cqw)]": sectionHasChart && (numContentSections > 1 || numQueriesInSection > 1),
-                          // 3 cols
-                          "@lg:max-h-[calc(24cqw)]": sectionHasChart && (
-                            numQueriesInSection > 4 ||
-                            numQueriesInSection === 3 ||
-                            (numQueriesInSection === 4 && numContentSections > 1)),
-                          // 4 cols
-                          "@xl:max-h-[calc(16cqw)]": sectionHasChart && (
-                            (numQueriesInSection === 4 && numContentSections > 1) ||
-                            numQueriesInSection === 7 ||
-                            numQueriesInSection === 8 ||
-                            numQueriesInSection > 9),
-                          // 5 cols
-                          "@4xl:max-h-[calc(13cqw)]": sectionHasChart && (numQueriesInSection === 5 && numContentSections > 1) ||
-                            numQueriesInSection >= 9,
-                          // not height related:
-                          "break-before-avoid": singleTable,
-                          "p-4": !isChartQuery,
-                          "pt-10 print:pt-4": !isPdf && query.render.type === "table" && !query.render.label && !query.render.subtitle && !query.render.tooltip,
-                        },
+                        isFullscreen
+                          ? cx(
+                              "shaper-fullscreen-card visible absolute inset-0 z-[100] m-0 h-full w-full overflow-auto p-8 border-none",
+                              query.render.type === "table" &&
+                                !query.render.label &&
+                                !query.render.subtitle &&
+                                !query.render.tooltip &&
+                                "pt-16",
+                            )
+                          : {
+                              "break-inside-avoid": !singleTable,
+                              "min-h-[240px]": isChartQuery,
+                              "@sm:min-h-[240px]":
+                                numQueriesInSection > 1 &&
+                                (sectionHasBigChart ||
+                                  section.queries.some(
+                                    (q) => q.render.type === "table",
+                                  )),
+                              "h-[360px]":
+                                (getRenderMode() !== "pdf" &&
+                                  isBigChartQuery) ||
+                                (numQueriesInSection > 1 &&
+                                  query.render.type === "table"),
+                              "h-[240px]": isChartQuery && !isBigChartQuery,
+                              "@sm:h-[360px]":
+                                getRenderMode() !== "pdf" &&
+                                numQueriesInSection > 1 &&
+                                sectionHasBigChart,
+                              // single table
+                              "max-h-[calc(100cqh-5.2rem)] print:max-h-none":
+                                getRenderMode() !== "pdf" && singleTable,
+                              // pdf
+                              "h-[340px]":
+                                getRenderMode() === "pdf" &&
+                                sectionHasBigChart &&
+                                (numContentSections > 1 ||
+                                  numQueriesInSection > 1),
+                              // single chart in pdf should be higher.
+                              "h-[400px]":
+                                getRenderMode() === "pdf" &&
+                                isChartQuery &&
+                                numContentSections === 1 &&
+                                numQueriesInSection === 1,
+                              // fill screen height if only 2 sections
+                              "@sm:h-[calc(50cqh-3.1rem)]":
+                                getRenderMode() !== "pdf" &&
+                                sectionHasBigChart &&
+                                numContentSections === 2,
+                              // single chart and not table
+                              "@sm:h-[calc(70cqh-5.2rem)] @md:h-[calc(85cqh-5.2rem)] @lg:h-[calc(100cqh-5.2rem)]":
+                                getRenderMode() !== "pdf" &&
+                                section.queries.some(
+                                  (q) => q.render.type !== "table",
+                                ) &&
+                                numContentSections === 1 &&
+                                numQueriesInSection <= 2,
+                              // max heights:
+                              // 1 or 2 cols
+                              "max-h-[calc(82cqw)] @sm:max-h-[calc(37cqw)] @lg:max-h-[calc(33cqw)]":
+                                sectionHasChart &&
+                                (numContentSections > 1 ||
+                                  numQueriesInSection > 1),
+                              // 3 cols
+                              "@lg:max-h-[calc(24cqw)]":
+                                sectionHasChart &&
+                                (numQueriesInSection > 4 ||
+                                  numQueriesInSection === 3 ||
+                                  (numQueriesInSection === 4 &&
+                                    numContentSections > 1)),
+                              // 4 cols
+                              "@xl:max-h-[calc(16cqw)]":
+                                sectionHasChart &&
+                                ((numQueriesInSection === 4 &&
+                                  numContentSections > 1) ||
+                                  numQueriesInSection === 7 ||
+                                  numQueriesInSection === 8 ||
+                                  numQueriesInSection > 9),
+                              // 5 cols
+                              "@4xl:max-h-[calc(13cqw)]":
+                                (sectionHasChart &&
+                                  numQueriesInSection === 5 &&
+                                  numContentSections > 1) ||
+                                numQueriesInSection >= 9,
+                              // not height related:
+                              "break-before-avoid": singleTable,
+                              "p-4": !isChartQuery,
+                              "pt-10 print:pt-4":
+                                !isPdf &&
+                                query.render.type === "table" &&
+                                !query.render.label &&
+                                !query.render.subtitle &&
+                                !query.render.tooltip,
+                            },
                       )}
                     >
-                      {(isChartQuery || query.render.type === "table") && totalContentQueries > 1 && (
-                        <FullscreenButton
-                          isFullscreen={isFullscreen}
-                          onToggle={() => handleToggleFullscreen(isFullscreen ? null : currentId)}
-                          className={cx("right-2", isFullscreen && "top-8 right-8")}
-                        />
-                      )}
+                      {(isChartQuery || query.render.type === "table") &&
+                        totalContentQueries > 1 && (
+                          <FullscreenButton
+                            isFullscreen={isFullscreen}
+                            onToggle={() =>
+                              handleToggleFullscreen(
+                                isFullscreen ? null : currentId,
+                              )
+                            }
+                            className={cx(
+                              "right-2",
+                              isFullscreen && "top-8 right-8",
+                            )}
+                          />
+                        )}
                       {isChartQuery ? (
                         <>
                           {query.render.tooltip && (
@@ -868,34 +1110,54 @@ const DataView = ({
                               style={
                                 query.render.label
                                   ? {
-                                    top: isFullscreen ? "47px" : "15px",
-                                    left: `${(isFullscreen ? 48 : 16) + Math.round(measureTextWidth(query.render.label, "600 15px Geist, system-ui, -apple-system, sans-serif")) + 6}px`,
-                                  }
+                                      top: isFullscreen ? "47px" : "15px",
+                                      left: `${(isFullscreen ? 48 : 16) + Math.round(measureTextWidth(query.render.label, "600 15px Geist, system-ui, -apple-system, sans-serif")) + 6}px`,
+                                    }
                                   : {
-                                    top: isFullscreen ? "36px" : "13px",
-                                    right: isFullscreen
-                                      ? "104px"
-                                      : totalContentQueries > 1
-                                        ? "74px"
-                                        : "42px",
-                                  }
+                                      top: isFullscreen ? "36px" : "13px",
+                                      right: isFullscreen
+                                        ? "104px"
+                                        : totalContentQueries > 1
+                                          ? "74px"
+                                          : "42px",
+                                    }
                               }
                             >
-                              <DashboardTooltip content={query.render.tooltip} size="sm" />
+                              <DashboardTooltip
+                                content={query.render.tooltip}
+                                size="sm"
+                              />
                             </div>
                           )}
                           <ChartDownloadButton
                             chartId={currentId}
                             label={query.render.label}
-                            className={cx("absolute top-2 right-2 z-40", { "top-8 right-16": isFullscreen, "right-10": totalContentQueries > 1 && !isFullscreen })}
-                            id={toCssId(`${keyPrefix}content${sectionIndex}-${cardCssId}-download-button`)}
+                            className={cx("absolute top-2 right-2 z-40", {
+                              "top-8 right-16": isFullscreen,
+                              "right-10":
+                                totalContentQueries > 1 && !isFullscreen,
+                            })}
+                            id={toCssId(
+                              `${keyPrefix}content${sectionIndex}-${cardCssId}-download-button`,
+                            )}
                           />
                         </>
                       ) : (
                         <>
                           {query.render.label ? (
-                            <div className={cx("flex items-center gap-1.5", { "pb-2": !query.render.subtitle, "pb-0.5": !!query.render.subtitle })}>
-                              <h2 className={cx("text-[15px] font-semibold font-display", cardLink && "group-hover:text-cprimary dark:group-hover:text-dprimary transition-colors")}>
+                            <div
+                              className={cx("flex items-center gap-1.5", {
+                                "pb-2": !query.render.subtitle,
+                                "pb-0.5": !!query.render.subtitle,
+                              })}
+                            >
+                              <h2
+                                className={cx(
+                                  "text-[15px] font-semibold font-display",
+                                  cardLink &&
+                                    "group-hover:text-cprimary dark:group-hover:text-dprimary transition-colors",
+                                )}
+                              >
                                 {query.render.label}
                               </h2>
                               {query.render.tooltip ? (
@@ -909,8 +1171,11 @@ const DataView = ({
                             <div
                               className={cx(
                                 "flex items-center pb-2",
-                                query.render.subtitle ? "justify-between gap-2" : "justify-end",
-                                query.render.type === "table" && (totalContentQueries > 1 ? "pr-16" : "pr-8"),
+                                query.render.subtitle
+                                  ? "justify-between gap-2"
+                                  : "justify-end",
+                                query.render.type === "table" &&
+                                  (totalContentQueries > 1 ? "pr-16" : "pr-8"),
                               )}
                             >
                               {query.render.subtitle ? (
@@ -918,34 +1183,42 @@ const DataView = ({
                                   <TextWithLinks text={query.render.subtitle} />
                                 </p>
                               ) : null}
-                              <DashboardTooltip content={query.render.tooltip} size="sm" />
+                              <DashboardTooltip
+                                content={query.render.tooltip}
+                                size="sm"
+                              />
                             </div>
                           ) : null}
-                          {query.render.subtitle && (query.render.label || !query.render.tooltip) && (
-                            <p className="text-sm text-ctext2 dark:text-dtext2 pb-2">
-                              <TextWithLinks text={query.render.subtitle} />
-                            </p>
-                          )}
+                          {query.render.subtitle &&
+                            (query.render.label || !query.render.tooltip) && (
+                              <p className="text-sm text-ctext2 dark:text-dtext2 pb-2">
+                                <TextWithLinks text={query.render.subtitle} />
+                              </p>
+                            )}
                           {query.render.type === "table" && (
                             <TableDownloadButton
                               headers={query.columns}
                               data={query.rows}
                               label={query.render.label}
-                              className={cx({ "top-8 right-16": isFullscreen, "right-10": totalContentQueries > 1 && !isFullscreen })}
-                              id={toCssId(`${keyPrefix}content${sectionIndex}-${cardCssId}-download-button`)}
+                              className={cx({
+                                "top-8 right-16": isFullscreen,
+                                "right-10":
+                                  totalContentQueries > 1 && !isFullscreen,
+                              })}
+                              id={toCssId(
+                                `${keyPrefix}content${sectionIndex}-${cardCssId}-download-button`,
+                              )}
                             />
                           )}
                         </>
                       )}
-                      {
-                        renderContent(
-                          query,
-                          sectionKey,
-                          queryIndex,
-                          data.minTimeValue,
-                          data.maxTimeValue,
-                        )
-                      }
+                      {renderContent(
+                        query,
+                        sectionKey,
+                        queryIndex,
+                        data.minTimeValue,
+                        data.maxTimeValue,
+                      )}
                     </Card>
                   );
                 })}
@@ -957,78 +1230,102 @@ const DataView = ({
     });
   };
 
-  return (<DateFormatContext.Provider value={dateFormats}><ChartExportProvider><ChartHoverProvider>
-    <div ref={containerRef} className={cx("relative w-full h-full shaper-scope min-h-0", scopeClass, { "shaper-fullscreen-active invisible overflow-hidden max-h-screen": !!fullscreenId })}>
-      {safeCSS && !useAdoptedStyleSheet && (
-        <style>{safeCSS}</style>
-      )}
-      <div className="min-h-full">
-        {loading && (
+  return (
+    <DateFormatContext.Provider value={dateFormats}>
+      <ChartExportProvider>
+        <ChartHoverProvider>
           <div
-            aria-hidden="true"
-            className="shaper-loading-bar sticky top-0 z-[45] h-0 pointer-events-none print:hidden"
+            ref={containerRef}
+            className={cx(
+              "relative w-full h-full shaper-scope min-h-0",
+              scopeClass,
+              {
+                "shaper-fullscreen-active invisible overflow-hidden max-h-screen":
+                  !!fullscreenId,
+              },
+            )}
           >
-            <div className="h-1 w-full overflow-hidden bg-cbga dark:bg-dbga">
-              <div className="h-full w-1/3 rounded-full bg-cprimary dark:bg-dprimary animate-loadingBar" />
+            {safeCSS && !useAdoptedStyleSheet && <style>{safeCSS}</style>}
+            <div className="min-h-full">
+              {loading && (
+                <div
+                  aria-hidden="true"
+                  className="shaper-loading-bar sticky top-0 z-[45] h-0 pointer-events-none print:hidden"
+                >
+                  <div className="h-1 w-full overflow-hidden bg-cbga dark:bg-dbga">
+                    <div className="h-full w-1/3 rounded-full bg-cprimary dark:bg-dprimary animate-loadingBar" />
+                  </div>
+                </div>
+              )}
+              <div
+                className={cx("shaper-custom-dashboard-header", {
+                  "mx-4 mt-6 mb-6": !!data.headerImage,
+                })}
+                data-header-image={data.headerImage}
+              >
+                {data.headerImage && (
+                  <img
+                    src={data.headerImage}
+                    alt="Dashboard header"
+                    className="max-h-16 object-contain"
+                  />
+                )}
+              </div>
+              {renderSections(sections, "", true)}
+              {numContentSections === 0 &&
+              !sections.some((s) => s.type === "tabs") ? (
+                <div className="mt-32 flex flex-col items-center justify-center text-ctext2 dark:text-dtext2">
+                  <RiLayoutFill className="mx-auto size-9" aria-hidden={true} />
+                  <p className="mt-3 font-medium">
+                    {translate("Nothing to show yet")}
+                  </p>
+                </div>
+              ) : null}
+              <div
+                className={cx("shaper-custom-dashboard-footer", {
+                  "grow mx-4 mt-14 pb-4 flex items-end": !!data.footerLink,
+                })}
+                data-footer-link={data.footerLink}
+                data-footer-link-text={data.footerLinkText}
+              >
+                {data.footerLink &&
+                  (/^(https?:|mailto:)/i.test(data.footerLink) ? (
+                    <a
+                      href={data.footerLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="no-underline text-ctext2 dark:text-dtext2 text-xs"
+                    >
+                      {data.footerLinkText ||
+                        data.footerLink.replace(/^(https?:\/\/)|(mailto:)/, "")}
+                    </a>
+                  ) : (
+                    <span className="text-ctext2 dark:text-dtext2 text-xs">
+                      {data.footerLinkText || data.footerLink}
+                    </span>
+                  ))}
+              </div>
+              {loading && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="shaper-loading-indicator sticky bottom-0 h-0 z-[45] pointer-events-none w-full flex justify-center print:hidden"
+                >
+                  <div className="absolute bottom-6 flex items-center gap-2.5 px-4 py-2 rounded-full bg-cbgi dark:bg-dbgi text-ctexti dark:text-dtexti shadow-lg text-sm font-medium whitespace-nowrap">
+                    <RiLoader3Fill
+                      className="size-5 fill-ctexti dark:fill-dtexti animate-spin shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>{translate("Loading...")}</span>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
-        )}
-        <div className={cx("shaper-custom-dashboard-header", { "mx-4 mt-6 mb-6": !!data.headerImage })} data-header-image={data.headerImage}>
-          {data.headerImage && (
-            <img
-              src={data.headerImage}
-              alt="Header Image"
-              className="max-h-16 object-contain"
-            />
-          )}
-        </div>
-        {renderSections(sections, "", true)}
-        {
-          numContentSections === 0 && !sections.some((s) => s.type === "tabs") ? (
-            <div className="mt-32 flex flex-col items-center justify-center text-ctext2 dark:text-dtext2">
-              <RiLayoutFill
-                className="mx-auto size-9"
-                aria-hidden={true}
-              />
-              <p className="mt-3 font-medium">
-                {translate("Nothing to show yet")}
-              </p>
-            </div>
-          ) : null
-        }
-        <div
-          className={cx("shaper-custom-dashboard-footer", {
-            "grow mx-4 mt-14 pb-4 flex items-end": !!data.footerLink,
-          })}
-          data-footer-link={data.footerLink}
-          data-footer-link-text={data.footerLinkText}
-        >
-          {data.footerLink && (/^(https?:|mailto:)/i.test(data.footerLink) ? (
-            <a
-              href={data.footerLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="no-underline text-ctext2 dark:text-dtext2 text-xs"
-            >{data.footerLinkText || data.footerLink.replace(/^(https?:\/\/)|(mailto:)/, "")}</a>
-          ) : (
-            <span className="text-ctext2 dark:text-dtext2 text-xs">{data.footerLinkText || data.footerLink}</span>
-          ))}
-        </div>
-        {loading && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="shaper-loading-indicator sticky bottom-0 h-0 z-[45] pointer-events-none w-full flex justify-center print:hidden"
-          >
-            <div className="absolute bottom-6 flex items-center gap-2.5 px-4 py-2 rounded-full bg-cbgi dark:bg-dbgi text-ctexti dark:text-dtexti shadow-lg text-sm font-medium whitespace-nowrap">
-              <RiLoader3Fill className="size-5 fill-ctexti dark:fill-dtexti animate-spin shrink-0" aria-hidden="true" />
-              <span>{translate("Loading...")}</span>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  </ChartHoverProvider></ChartExportProvider></DateFormatContext.Provider>);
+        </ChartHoverProvider>
+      </ChartExportProvider>
+    </DateFormatContext.Provider>
+  );
 };
 
 const renderContent = (

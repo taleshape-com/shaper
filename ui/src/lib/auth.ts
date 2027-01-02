@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { z } from "zod";
 import * as React from "react";
-import { goToLoginPage, parseJwt } from "./utils";
+import { z } from "zod";
 import {
-  ISystemConfig,
-  loadSystemConfig,
   getSystemConfig,
+  type ISystemConfig,
+  loadSystemConfig,
   reloadSystemConfig,
 } from "./system";
+import { goToLoginPage, parseJwt } from "./utils";
 
 export interface IAuthContext {
   login: (
@@ -45,17 +45,20 @@ export const isCompactJwt = (token: string) =>
 
 const httpSchemeRegex = /^https?:\/\//i;
 const validHeaderValueRegex = /^[\x21-\x7e ]+$/;
-const strictCompactJwtRegex = /^ey[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const strictCompactJwtRegex =
+  /^ey[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 /**
  * Resolves a redirect target to an allowed same-origin URL within Shaper's configured base path,
  * preventing cross-origin open redirects, subpath escapes (e.g. `/shaper/../other-app`), and
  * token smuggling via `?token=` / `#token=` / `#ey...` in the redirect URL.
  */
-export function getFinalSSORedirectUrl (
+export function getFinalSSORedirectUrl(
   redirectTarget?: string,
   origin = typeof window !== "undefined" ? window.location.origin : "",
-  baseUrl = typeof window !== "undefined" ? (window.shaper.defaultBaseUrl || "/") : "/",
+  baseUrl = typeof window !== "undefined"
+    ? window.shaper.defaultBaseUrl || "/"
+    : "/",
 ): string {
   let basePath = baseUrl;
   if (httpSchemeRegex.test(baseUrl)) {
@@ -86,7 +89,11 @@ export function getFinalSSORedirectUrl (
     if (!isAllowedUrl(url)) {
       return fallbackUrl;
     }
-    const { cleanUrl } = extractAndClearTokenFromUrl(url.search, url.hash, url.pathname);
+    const { cleanUrl } = extractAndClearTokenFromUrl(
+      url.search,
+      url.hash,
+      url.pathname,
+    );
     try {
       const sanitized = new URL(cleanUrl, origin);
       return isAllowedUrl(sanitized) ? sanitized.toString() : fallbackUrl;
@@ -121,7 +128,9 @@ export function getFinalSSORedirectUrl (
     }
   }
 
-  const cleanTarget = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
+  const cleanTarget = pathAndQuery.startsWith("/")
+    ? pathAndQuery
+    : "/" + pathAndQuery;
   const fullPath = `${cleanBase}${cleanTarget}`;
   try {
     return finalizeAllowedUrl(new URL(fullPath, origin));
@@ -134,12 +143,16 @@ export function getFinalSSORedirectUrl (
  * Resolves a redirect target to a safe same-origin path (pathname + search + hash)
  * within Shaper's configured base path, with any smuggled token parameters stripped.
  */
-export function getSafeRedirectPath (
+export function getSafeRedirectPath(
   redirectTarget?: string,
   origin = typeof window !== "undefined" ? window.location.origin : "",
-  baseUrl = typeof window !== "undefined" ? (window.shaper.defaultBaseUrl || "/") : "/",
+  baseUrl = typeof window !== "undefined"
+    ? window.shaper.defaultBaseUrl || "/"
+    : "/",
 ): string {
-  const safeUrl = new URL(getFinalSSORedirectUrl(redirectTarget, origin, baseUrl));
+  const safeUrl = new URL(
+    getFinalSSORedirectUrl(redirectTarget, origin, baseUrl),
+  );
   return safeUrl.pathname + safeUrl.search + safeUrl.hash;
 }
 
@@ -156,7 +169,7 @@ export function getSafeRedirectPath (
  *
  * Returns the extracted token (if any) and the clean URL with token removed from both search and hash.
  */
-export function extractAndClearTokenFromUrl (
+export function extractAndClearTokenFromUrl(
   search = typeof window !== "undefined" ? window.location.search : "",
   hash = typeof window !== "undefined" ? window.location.hash : "",
   pathname = typeof window !== "undefined" ? window.location.pathname : "",
@@ -172,7 +185,9 @@ export function extractAndClearTokenFromUrl (
   const isDirectJwt = isCompactJwt(rawHash);
   const hashParams = new URLSearchParams(rawHash);
 
-  const tokenFromHash = isDirectJwt ? rawHash : (hashParams.getAll("token").find(Boolean) ?? null);
+  const tokenFromHash = isDirectJwt
+    ? rawHash
+    : (hashParams.getAll("token").find(Boolean) ?? null);
   const tokenFromSearch = urlParams.getAll("token").find(Boolean) ?? null;
 
   // Prefer hash token (secure) over search query param (legacy)
@@ -186,7 +201,9 @@ export function extractAndClearTokenFromUrl (
       hashParams.delete("token");
       const remainingHash = hashParams.toString();
       newHash = remainingHash
-        ? (startsWithQuestion ? "#?" + remainingHash : "#" + remainingHash)
+        ? startsWithQuestion
+          ? "#?" + remainingHash
+          : "#" + remainingHash
         : "";
     }
   }
@@ -212,7 +229,7 @@ export function extractAndClearTokenFromUrl (
  * - Never overwrites an active existing session (verified via testLogin; fails closed on transient errors).
  * - Validates the candidate token with the server (/api/auth/token) before storing anything in localStorage.
  */
-export async function applyUrlToken (token: string): Promise<boolean> {
+export async function applyUrlToken(token: string): Promise<boolean> {
   if (typeof window === "undefined" || !token) {
     return false;
   }
@@ -222,7 +239,10 @@ export async function applyUrlToken (token: string): Promise<boolean> {
   } catch {
     return false;
   }
-  if (!config.loginRequired || (!config.ssoLoginUrl && !config.jwtSecretStatic)) {
+  if (
+    !config.loginRequired ||
+    (!config.ssoLoginUrl && !config.jwtSecretStatic)
+  ) {
     return false;
   }
   if (!strictCompactJwtRegex.test(token)) {
@@ -244,7 +264,10 @@ export async function applyUrlToken (token: string): Promise<boolean> {
   ) {
     return false;
   }
-  const hasSessionId = Object.prototype.hasOwnProperty.call(claims, "sessionId");
+  const hasSessionId = Object.prototype.hasOwnProperty.call(
+    claims,
+    "sessionId",
+  );
   const hasPwdRev = Object.prototype.hasOwnProperty.call(claims, "pwdRev");
   if ((!config.ssoLoginUrl && hasSessionId) || (hasSessionId && hasPwdRev)) {
     return false;
@@ -265,26 +288,36 @@ export async function applyUrlToken (token: string): Promise<boolean> {
     }
     // If testLogin left credentials in place (e.g. transient 5xx or network error),
     // keep the existing session intact rather than clobbering it.
-    if (localStorage.getItem(localStorageJwtKey) || localStorage.getItem(localStorageTokenKey)) {
+    if (
+      localStorage.getItem(localStorageJwtKey) ||
+      localStorage.getItem(localStorageTokenKey)
+    ) {
       return false;
     }
   }
 
   // Validate the candidate token server-side before writing it to localStorage.
   try {
-    const response = await fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+    const response = await fetch(
+      `${window.shaper.defaultBaseUrl}api/auth/token`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
       },
-      body: JSON.stringify({}),
-    });
+    );
     if (response.status !== 200) {
       return false;
     }
     const res = await response.json().catch(() => null);
-    if (!res || typeof res.jwt !== "string" || !strictCompactJwtRegex.test(res.jwt)) {
+    if (
+      !res ||
+      typeof res.jwt !== "string" ||
+      !strictCompactJwtRegex.test(res.jwt)
+    ) {
       return false;
     }
     localStorage.setItem(localStorageJwtKey, res.jwt);
@@ -298,7 +331,7 @@ export async function applyUrlToken (token: string): Promise<boolean> {
 
 export const AuthContext = React.createContext<IAuthContext | null>(null);
 
-export function useAuth () {
+export function useAuth() {
   const context = React.useContext(AuthContext);
   if (!context) {
     throw new Error("useAuth must be used within an AuthProvider");
@@ -306,7 +339,7 @@ export function useAuth () {
   return context;
 }
 
-export async function logout () {
+export async function logout() {
   const jwt = localStorage.getItem(localStorageJwtKey);
   if (jwt) {
     await fetch(`${window.shaper.defaultBaseUrl}api/logout`, {
@@ -324,7 +357,9 @@ export async function logout () {
 
 const ssoVariablesEditableClaim = "shaperVariablesEditable";
 
-export const parseJwtSafe = (jwt: string | null | undefined): Record<string, unknown> | null => {
+export const parseJwtSafe = (
+  jwt: string | null | undefined,
+): Record<string, unknown> | null => {
   if (!jwt) {
     return null;
   }
@@ -339,7 +374,9 @@ export const parseJwtSafe = (jwt: string | null | undefined): Record<string, unk
   return null;
 };
 
-const parseVariablesFromClaims = (claims: Record<string, unknown> | null): Variables | null => {
+const parseVariablesFromClaims = (
+  claims: Record<string, unknown> | null,
+): Variables | null => {
   if (
     claims &&
     claims.variables &&
@@ -355,22 +392,30 @@ const parseVariablesFromClaims = (claims: Record<string, unknown> | null): Varia
   return null;
 };
 
-const areClaimsVariablesLocked = (claims: Record<string, unknown> | null): boolean => {
+const areClaimsVariablesLocked = (
+  claims: Record<string, unknown> | null,
+): boolean => {
   if (!claims) {
     return false;
   }
-  let config;
+  let config: ReturnType<typeof getSystemConfig>;
   try {
     config = getSystemConfig();
   } catch {
     return false;
   }
-  const hasUserId = typeof claims.userId === "string" && claims.userId.length > 0;
+  const hasUserId =
+    typeof claims.userId === "string" && claims.userId.length > 0;
   if (!hasUserId) {
     return false;
   }
-  const hasSessionId = Object.prototype.hasOwnProperty.call(claims, "sessionId");
-  const isExternalUser = Boolean(config.ssoLoginUrl) || (Boolean(config.jwtSecretStatic) && !hasSessionId);
+  const hasSessionId = Object.prototype.hasOwnProperty.call(
+    claims,
+    "sessionId",
+  );
+  const isExternalUser =
+    Boolean(config.ssoLoginUrl) ||
+    (Boolean(config.jwtSecretStatic) && !hasSessionId);
   if (!isExternalUser) {
     return false;
   }
@@ -388,7 +433,8 @@ export const areVariablesLocked = (jwt?: string | null): boolean => {
   if (typeof window === "undefined") {
     return false;
   }
-  const token = jwt !== undefined ? jwt : localStorage.getItem(localStorageJwtKey);
+  const token =
+    jwt !== undefined ? jwt : localStorage.getItem(localStorageJwtKey);
   return areClaimsVariablesLocked(parseJwtSafe(token));
 };
 
@@ -455,12 +501,15 @@ const claimsForExchange = (
   }
   const headerUsed =
     bodyToken === "" ||
-    (Boolean(getSystemConfig().ssoLoginUrl) && bodyToken.startsWith(sessionTokenPrefix));
+    (Boolean(getSystemConfig().ssoLoginUrl) &&
+      bodyToken.startsWith(sessionTokenPrefix));
   return headerUsed ? parseJwtSafe(headerJwt) : null;
 };
 
 const isExchangingSessionToken = (bodyToken: string) =>
-  bodyToken !== "" && !isCompactJwt(bodyToken) && !getSystemConfig().ssoLoginUrl;
+  bodyToken !== "" &&
+  !isCompactJwt(bodyToken) &&
+  !getSystemConfig().ssoLoginUrl;
 
 export const refreshJwt = async (token: string, vars?: Variables) => {
   const headers: Record<string, string> = {
@@ -471,7 +520,9 @@ export const refreshJwt = async (token: string, vars?: Variables) => {
   let headerJwt: string | null = null;
   if (getSystemConfig().loginRequired && jwt && claims) {
     if (typeof claims.exp === "number" && Date.now() / 1000 < claims.exp) {
-      headers["Authorization"] = jwt.startsWith("Bearer ") ? jwt : `Bearer ${jwt}`;
+      headers["Authorization"] = jwt.startsWith("Bearer ")
+        ? jwt
+        : `Bearer ${jwt}`;
       headerJwt = jwt;
     }
   }
@@ -510,7 +561,12 @@ export const getJwt = async (force = false) => {
     return (await refreshJwt("", getStoredVariables())) ?? "";
   }
   const token = localStorage.getItem(localStorageTokenKey) || "";
-  const headerValid = Boolean(jwt && claims && typeof claims.exp === "number" && Date.now() / 1000 < claims.exp);
+  const headerValid = Boolean(
+    jwt &&
+      claims &&
+      typeof claims.exp === "number" &&
+      Date.now() / 1000 < claims.exp,
+  );
   if (token === "" && !headerValid) {
     localStorage.removeItem(localStorageJwtKey);
     throw goToLoginPage();
@@ -547,9 +603,13 @@ export const testLogin = async (options?: { skipConfigReload?: boolean }) => {
     }
   }
   const locked = areClaimsVariablesLocked(claimsForExchange(token, usableJwt));
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
   if (usableJwt) {
-    headers["Authorization"] = usableJwt.startsWith("Bearer ") ? usableJwt : `Bearer ${usableJwt}`;
+    headers["Authorization"] = usableJwt.startsWith("Bearer ")
+      ? usableJwt
+      : `Bearer ${usableJwt}`;
   }
   const exchange = (vars: Variables | undefined) =>
     fetch(`${window.shaper.defaultBaseUrl}api/auth/token`, {
@@ -581,7 +641,11 @@ export const testLogin = async (options?: { skipConfigReload?: boolean }) => {
       }
       return true;
     }
-    if (response.status === 400 || response.status === 401 || response.status === 403) {
+    if (
+      response.status === 400 ||
+      response.status === 401 ||
+      response.status === 403
+    ) {
       localStorage.removeItem(localStorageJwtKey);
       localStorage.removeItem(localStorageTokenKey);
     }

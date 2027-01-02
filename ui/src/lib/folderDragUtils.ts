@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { IApp } from "./types";
+import type { IApp } from "./types";
 
 export const TOUCH_LONG_PRESS_MS = 300;
 export const TOUCH_MOVE_CANCEL_PX = 8;
@@ -15,10 +15,9 @@ export interface DropTargetInfo {
 }
 
 export type DropValidationResult =
-  | { valid: true }
-  | { valid: false; reason: string };
+  { valid: true } | { valid: false; reason: string };
 
-export function normalizeFolderPath (path?: string): string {
+export function normalizeFolderPath(path?: string): string {
   if (!path || path === "/") {
     return "/";
   }
@@ -26,14 +25,12 @@ export function normalizeFolderPath (path?: string): string {
   return withLeading.endsWith("/") ? withLeading : `${withLeading}/`;
 }
 
-export function getFolderTargetPath (
-  app: Pick<IApp, "path" | "name">,
-): string {
+export function getFolderTargetPath(app: Pick<IApp, "path" | "name">): string {
   const normalizedBase = normalizeFolderPath(app.path);
   return `${normalizedBase}${app.name}/`;
 }
 
-export function validateDropTarget (
+export function validateDropTarget(
   draggedItem: IApp,
   target: DropTargetInfo,
 ): DropValidationResult {
@@ -68,7 +65,7 @@ export function validateDropTarget (
   return { valid: true };
 }
 
-export function findDropTargetAtPoint (
+export function findDropTargetAtPoint(
   x: number,
   y: number,
 ): DropTargetInfo | null {
@@ -100,7 +97,7 @@ export function findDropTargetAtPoint (
   return { path, itemId, itemType };
 }
 
-export function computeAutoScrollDelta (
+export function computeAutoScrollDelta(
   clientY: number,
   containerRect: { top: number; bottom: number },
   edgeZonePx: number = AUTO_SCROLL_EDGE_PX,
@@ -110,7 +107,10 @@ export function computeAutoScrollDelta (
     return 0;
   }
 
-  if (clientY >= containerRect.top && clientY < containerRect.top + edgeZonePx) {
+  if (
+    clientY >= containerRect.top &&
+    clientY < containerRect.top + edgeZonePx
+  ) {
     const ratio = (containerRect.top + edgeZonePx - clientY) / edgeZonePx;
     return -Math.max(1, Math.round(ratio * maxSpeedPx));
   }
@@ -126,7 +126,7 @@ export function computeAutoScrollDelta (
   return 0;
 }
 
-export function getTouchGhostTransform (
+export function getTouchGhostTransform(
   clientX: number,
   clientY: number,
   viewportWidth: number,

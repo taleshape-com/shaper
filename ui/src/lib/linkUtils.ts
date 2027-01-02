@@ -69,12 +69,12 @@ export const parseLinkAttributes = (
     return {};
   }
 
-  const ATTR_REGEX = /\b(target|rel)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+  const ATTR_REGEX =
+    /\b(target|rel)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
   let target: string | undefined;
   let rel: string | undefined;
-  let match: RegExpExecArray | null;
 
-  while ((match = ATTR_REGEX.exec(attrsString)) !== null) {
+  for (const match of attrsString.matchAll(ATTR_REGEX)) {
     const key = match[1].toLowerCase();
     const rawVal = match[2] ?? match[3] ?? match[4] ?? "";
     if (key === "target") {
@@ -90,8 +90,8 @@ export const parseLinkAttributes = (
 
   const relTokens = rel
     ? rel
-      .split(/\s+/)
-      .filter((t) => t.length > 0 && t.toLowerCase() !== "opener")
+        .split(/\s+/)
+        .filter((t) => t.length > 0 && t.toLowerCase() !== "opener")
     : [];
 
   const lowerTarget = target?.toLowerCase();
@@ -117,7 +117,9 @@ export const parseLinkAttributes = (
 };
 
 // Strips common trailing punctuation and unbalanced closing brackets from bare URLs
-export const trimBareUrl = (rawUrl: string): { url: string; trailing: string } => {
+export const trimBareUrl = (
+  rawUrl: string,
+): { url: string; trailing: string } => {
   let url = rawUrl;
   let trailing = "";
   const trailingPunctuation = /[.,:;!?'"”’>]$/;
@@ -162,7 +164,8 @@ export const trimBareUrl = (rawUrl: string): { url: string; trailing: string } =
 
 // Tokenizer pattern: newlines, markdown links [text](url){attrs}, or bare URLs
 // Handles balanced single-level parens inside markdown URLs like (https://en.wikipedia.org/wiki/Go_(programming_language))
-const TOKEN_REGEX = /(\n)|\[([^\]]*)\]\(((?:[^\s()]|\([^\s()]+\))+)\)(?:\{([^{}]+)\})?|(https?:\/\/[^\s<]+)/g;
+const TOKEN_REGEX =
+  /(\n)|\[([^\]]*)\]\(((?:[^\s()]|\([^\s()]+\))+)\)(?:\{([^{}]+)\})?|(https?:\/\/[^\s<]+)/g;
 
 // Strictly O(N) linear pre-check to avoid quadratic backtracking on malformed `[...](...` inputs.
 export const FAST_CHECK_REGEX = /https?:\/\/|\]\([^\s)]|\n/;
@@ -178,7 +181,6 @@ export interface TextPart {
 export const splitTextAndUrls = (text: string): TextPart[] => {
   const parts: TextPart[] = [];
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
 
   const appendText = (content: string) => {
     if (!content) return;
@@ -190,9 +192,7 @@ export const splitTextAndUrls = (text: string): TextPart[] => {
     }
   };
 
-  TOKEN_REGEX.lastIndex = 0;
-
-  while ((match = TOKEN_REGEX.exec(text)) !== null) {
+  for (const match of text.matchAll(TOKEN_REGEX)) {
     if (match.index > lastIndex) {
       appendText(text.slice(lastIndex, match.index));
     }

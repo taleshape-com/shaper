@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { createFileRoute, Link, Outlet, redirect, useLocation } from "@tanstack/react-router";
-import { Tabs, TabsList, TabsTrigger } from "../components/tremor/Tabs";
-import { MenuProvider } from "../components/providers/MenuProvider";
-import { MenuTrigger } from "../components/MenuTrigger";
 import { RiSettings4Line } from "@remixicon/react";
-import { useQueryApi } from "../hooks/useQueryApi";
+import {
+  createFileRoute,
+  Link,
+  Outlet,
+  redirect,
+  useLocation,
+} from "@tanstack/react-router";
 import { useEffect, useState } from "react";
+import { MenuTrigger } from "../components/MenuTrigger";
+import { MenuProvider } from "../components/providers/MenuProvider";
+import { Tabs, TabsList, TabsTrigger } from "../components/tremor/Tabs";
+import { useQueryApi } from "../hooks/useQueryApi";
 import { getSystemConfig } from "../lib/system";
 
 export const Route = createFileRoute("/admin")({
   loader: () => {
     const config = getSystemConfig();
-    if (config.ssoLoginUrl && !config.apiKeysEnabled && config.jwtSecretStatic) {
+    if (
+      config.ssoLoginUrl &&
+      !config.apiKeysEnabled &&
+      config.jwtSecretStatic
+    ) {
       throw redirect({
         to: "/",
       });
@@ -21,7 +31,7 @@ export const Route = createFileRoute("/admin")({
   component: Admin,
 });
 
-function Admin () {
+function Admin() {
   const location = useLocation();
   const queryApi = useQueryApi();
   const [version, setVersion] = useState<string | null>(null);
@@ -44,7 +54,7 @@ function Admin () {
   useEffect(() => {
     const fetchVersion = async () => {
       try {
-        const data = await queryApi("version") as { version: string };
+        const data = (await queryApi("version")) as { version: string };
         setVersion(data.version);
       } catch (error) {
         // Silently fail - version is not critical
@@ -99,14 +109,17 @@ function Admin () {
         {version && (
           <div className="text-right mt-3 text-sm text-ctext/60 dark:text-dtext/60">
             <a
-              href={version === "dev"
-                ? "https://github.com/taleshape-com/shaper"
-                : `https://github.com/taleshape-com/shaper/releases/tag/v${version}`
+              href={
+                version === "dev"
+                  ? "https://github.com/taleshape-com/shaper"
+                  : `https://github.com/taleshape-com/shaper/releases/tag/v${version}`
               }
               className="hover:underline"
               target="shaper-version"
               rel="noopener noreferrer"
-            >Shaper {version === "dev" ? "dev" : `v${version}`}</a>
+            >
+              Shaper {version === "dev" ? "dev" : `v${version}`}
+            </a>
           </div>
         )}
       </div>

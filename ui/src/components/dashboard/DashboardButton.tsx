@@ -8,15 +8,15 @@ import {
   RiFileTextLine,
   RiLoader3Fill,
 } from "@remixicon/react";
-import { Column, HeaderSection } from "../../lib/types";
-import { Button } from "../tremor/Button";
-import { Label } from "../tremor/Label";
-import { useState } from "react";
 import { isRedirect } from "@tanstack/react-router";
-import { cx } from "../../lib/utils";
+import { useState } from "react";
+import { useToast } from "../../hooks/useToast";
 import { fetchDownloadWithJwtRetry } from "../../lib/dashboardFetch";
 import { toCssId } from "../../lib/render";
-import { useToast } from "../../hooks/useToast";
+import type { Column, HeaderSection } from "../../lib/types";
+import { cx } from "../../lib/utils";
+import { Button } from "../tremor/Button";
+import { Label } from "../tremor/Label";
 
 type ButtonProps = {
   label?: string;
@@ -29,7 +29,7 @@ type ButtonProps = {
   className?: string;
 };
 
-function getFilenameFromHeader (response: Response, fallback: string): string {
+function getFilenameFromHeader(response: Response, fallback: string): string {
   const disposition = response.headers.get("content-disposition");
   if (disposition) {
     const match = disposition.match(/filename=["']?([^"';]+)["']?/i);
@@ -40,7 +40,7 @@ function getFilenameFromHeader (response: Response, fallback: string): string {
   return fallback;
 }
 
-function DashboardButton ({
+function DashboardButton({
   label,
   data,
   headers,
@@ -92,8 +92,9 @@ function DashboardButton ({
         }
 
         try {
-
-          const fileHandle = await (window as any).showSaveFilePicker(pickerOptions);
+          const fileHandle = await (window as any).showSaveFilePicker(
+            pickerOptions,
+          );
           writableStream = await fileHandle.createWritable();
         } catch (err: unknown) {
           if ((err as DOMException)?.name === "AbortError") {
@@ -107,15 +108,22 @@ function DashboardButton ({
 
       let response: Response;
       try {
-        response = await fetchDownloadWithJwtRetry(`${baseUrl}${relativeUrl}`, getJwt);
+        response = await fetchDownloadWithJwtRetry(
+          `${baseUrl}${relativeUrl}`,
+          getJwt,
+        );
       } catch (authErr) {
         onError?.(authErr as Error);
         throw authErr;
       }
 
       if (!response.ok) {
-        const json = await response.json().catch(() => ({ error: response.statusText }));
-        const err = new Error(json.error || `Download failed: ${response.statusText}`);
+        const json = await response
+          .json()
+          .catch(() => ({ error: response.statusText }));
+        const err = new Error(
+          json.error || `Download failed: ${response.statusText}`,
+        );
         if (response.status === 401) {
           onError?.(err);
         }
@@ -146,11 +154,16 @@ function DashboardButton ({
           // Ignore abort error
         }
       }
-      if ((error as DOMException)?.name !== "AbortError" && !isRedirect(error)) {
+      if (
+        (error as DOMException)?.name !== "AbortError" &&
+        !isRedirect(error)
+      ) {
         console.error("Download error:", error);
         toast({
           title: "Download failed",
-          description: (error as Error).message || "An unexpected error occurred during download.",
+          description:
+            (error as Error).message ||
+            "An unexpected error occurred during download.",
           variant: "error",
         });
       }
@@ -162,12 +175,13 @@ function DashboardButton ({
   };
 
   return (
-    <div className={cx("shaper-downloadbutton flex items-center print:hidden", className)}>
-      {label && (
-        <Label className="ml-3 pr-1 shrink-0">
-          {label}:
-        </Label>
+    <div
+      className={cx(
+        "shaper-downloadbutton flex items-center print:hidden",
+        className,
       )}
+    >
+      {label && <Label className="ml-3 pr-1 shrink-0">{label}:</Label>}
       <Button
         onClick={handleDownload}
         disabled={isLoading}
@@ -193,7 +207,7 @@ function DashboardButton ({
             <RiFileDownloadLine className="ml-1.5 size-4 text-ctext2 dark:text-dtext2" />
           )}
         </span>
-      </Button >
+      </Button>
     </div>
   );
 }

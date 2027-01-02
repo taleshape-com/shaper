@@ -4,13 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import postcss, { type Node, type Root, type Rule } from "postcss";
-import { describe, it, expect, beforeAll } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 const DIST_DIR = path.resolve(import.meta.dirname, "../../dist");
 const DIST_ASSETS_DIR = path.join(DIST_DIR, "assets");
 const EMBED_BUNDLE_PATH = path.join(DIST_DIR, "embed/shaper.js");
 
-function readDistUtf8 (filePath: string): string {
+function readDistUtf8(filePath: string): string {
   if (fs.existsSync(filePath)) {
     return fs.readFileSync(filePath, "utf8");
   }
@@ -21,34 +21,45 @@ function readDistUtf8 (filePath: string): string {
   throw new Error(`Could not find ${filePath} or ${gzPath}`);
 }
 
-function findMainCssPath (): string {
+function findMainCssPath(): string {
   const files = fs.readdirSync(DIST_ASSETS_DIR);
-  const cssFile = files.find((f) => f.startsWith("index-") && (f.endsWith(".css") || f.endsWith(".css.gz")));
+  const cssFile = files.find(
+    (f) =>
+      f.startsWith("index-") && (f.endsWith(".css") || f.endsWith(".css.gz")),
+  );
   if (!cssFile) {
-    throw new Error(`Could not find main index-*.css(.gz) in ${DIST_ASSETS_DIR}`);
+    throw new Error(
+      `Could not find main index-*.css(.gz) in ${DIST_ASSETS_DIR}`,
+    );
   }
   const plainName = cssFile.endsWith(".gz") ? cssFile.slice(0, -3) : cssFile;
   return path.join(DIST_ASSETS_DIR, plainName);
 }
 
-function extractEmbedCss (bundleJs: string): string {
+function extractEmbedCss(bundleJs: string): string {
   // vite-plugin-css-injected-by-js injects document.createTextNode(`...`) or ("...")
-  const templateMatch = bundleJs.match(/document\.createTextNode\(`([\s\S]*?)`\)/);
+  const templateMatch = bundleJs.match(
+    /document\.createTextNode\(`([\s\S]*?)`\)/,
+  );
   if (templateMatch) {
     return templateMatch[1].replace(/\\`/g, "`").replace(/\\\\/g, "\\");
   }
-  const doubleQuoteMatch = bundleJs.match(/document\.createTextNode\("((?:[^"\\]|\\.)*)"\)/);
+  const doubleQuoteMatch = bundleJs.match(
+    /document\.createTextNode\("((?:[^"\\]|\\.)*)"\)/,
+  );
   if (doubleQuoteMatch) {
     return JSON.parse(`"${doubleQuoteMatch[1]}"`);
   }
-  const singleQuoteMatch = bundleJs.match(/document\.createTextNode\('((?:[^'\\]|\\.)*)'\)/);
+  const singleQuoteMatch = bundleJs.match(
+    /document\.createTextNode\('((?:[^'\\]|\\.)*)'\)/,
+  );
   if (singleQuoteMatch) {
     return singleQuoteMatch[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
   }
   throw new Error("Could not extract injected CSS from dist/embed/shaper.js");
 }
 
-function splitSelectors (selectorList: string): string[] {
+function splitSelectors(selectorList: string): string[] {
   const selectors: string[] = [];
   let current = "";
   let depth = 0;
@@ -66,10 +77,15 @@ function splitSelectors (selectorList: string): string[] {
   return selectors;
 }
 
-function isInsideKeyframes (rule: Rule): boolean {
+function isInsideKeyframes(rule: Rule): boolean {
   let parent: Node | undefined = rule.parent;
   while (parent) {
-    if (parent.type === "atrule" && "name" in parent && typeof parent.name === "string" && parent.name.endsWith("keyframes")) {
+    if (
+      parent.type === "atrule" &&
+      "name" in parent &&
+      typeof parent.name === "string" &&
+      parent.name.endsWith("keyframes")
+    ) {
       return true;
     }
     parent = parent.parent;
@@ -77,7 +93,7 @@ function isInsideKeyframes (rule: Rule): boolean {
   return false;
 }
 
-function hasOnlyCustomPropertyDecls (rule: Rule): boolean {
+function hasOnlyCustomPropertyDecls(rule: Rule): boolean {
   let hasAny = false;
   let allCustom = true;
   rule.walkDecls((decl) => {
@@ -115,7 +131,10 @@ describe("built CSS contracts (main + embed)", () => {
   it("unwraps theme/base/utilities layers in canonical source order so unlayered host CSS cannot beat utilities", () => {
     const remainingWrappedLayers: string[] = [];
     embedRoot.walkAtRules("layer", (atRule) => {
-      const names = atRule.params.split(",").map((s) => s.trim()).filter(Boolean);
+      const names = atRule.params
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
       for (const name of names) {
         if (["theme", "base", "components", "utilities"].includes(name)) {
           remainingWrappedLayers.push(name);
@@ -129,8 +148,12 @@ describe("built CSS contracts (main + embed)", () => {
     // (either appearing after it or having Lightning CSS prune the overridden inline-size rule).
     const preflightIdx = embedCss.indexOf("box-sizing:border-box");
     const utilityIdx = embedCss.indexOf(".shaper-scope .bg-cprimary");
-    const inlineSizeIdx = embedCss.indexOf(".shaper-scope .\\@container{container-type:inline-size}");
-    const sizeIdx = embedCss.indexOf(".shaper-scope .\\@container{container-type:size}");
+    const inlineSizeIdx = embedCss.indexOf(
+      ".shaper-scope .\\@container{container-type:inline-size}",
+    );
+    const sizeIdx = embedCss.indexOf(
+      ".shaper-scope .\\@container{container-type:size}",
+    );
 
     expect(preflightIdx).toBeGreaterThanOrEqual(0);
     expect(utilityIdx).toBeGreaterThan(preflightIdx);
@@ -160,14 +183,20 @@ describe("built CSS contracts (main + embed)", () => {
   it("defines only --shaper-* defaults on :root and scopes Tailwind theme tokens to .shaper-scope", () => {
     const rootProps = new Set<string>();
     embedRoot.walkRules((rule) => {
-      if (splitSelectors(rule.selector).some((s) => s === ":root" || s === ":host")) {
+      if (
+        splitSelectors(rule.selector).some(
+          (s) => s === ":root" || s === ":host",
+        )
+      ) {
         rule.walkDecls((decl) => {
           rootProps.add(decl.prop);
         });
       }
     });
 
-    const nonShaperRootProps = Array.from(rootProps).filter((p) => !p.startsWith("--shaper-"));
+    const nonShaperRootProps = Array.from(rootProps).filter(
+      (p) => !p.startsWith("--shaper-"),
+    );
     expect(nonShaperRootProps).toEqual([]);
 
     const requiredVars = [
@@ -191,14 +220,46 @@ describe("built CSS contracts (main + embed)", () => {
   it("binds color and font utilities directly to var(--shaper-*) for scoped dashboard theming", () => {
     // Utility rules must reference var(--shaper-...) directly (e.g. via @theme inline in Tailwind v4),
     // not an eagerly-resolved :root alias, so per-dashboard scoped CSS overrides continue working.
-    const expectedBindings: Array<{ classPattern: RegExp; prop: string; cssVar: string }> = [
-      { classPattern: /\.bg-cprimary(?![a-z0-9_-])/, prop: "background-color", cssVar: "var(--shaper-primary-color)" },
-      { classPattern: /\.text-ctext(?![a-z0-9_-])/, prop: "color", cssVar: "var(--shaper-text-color)" },
-      { classPattern: /\.bg-cbg(?![a-z0-9_-])/, prop: "background-color", cssVar: "var(--shaper-background-color)" },
-      { classPattern: /\.border-cb(?![a-z0-9_-])/, prop: "border-color", cssVar: "var(--shaper-border-color)" },
-      { classPattern: /\.dark\\:bg-dbg(?![a-z0-9_-])/, prop: "background-color", cssVar: "var(--shaper-dark-mode-background-color)" },
-      { classPattern: /\.dark\\:text-dtext(?![a-z0-9_-])/, prop: "color", cssVar: "var(--shaper-dark-mode-text-color)" },
-      { classPattern: /\.font-mono(?![a-z0-9_-])/, prop: "font-family", cssVar: "var(--shaper-mono-font)" },
+    const expectedBindings: Array<{
+      classPattern: RegExp;
+      prop: string;
+      cssVar: string;
+    }> = [
+      {
+        classPattern: /\.bg-cprimary(?![a-z0-9_-])/,
+        prop: "background-color",
+        cssVar: "var(--shaper-primary-color)",
+      },
+      {
+        classPattern: /\.text-ctext(?![a-z0-9_-])/,
+        prop: "color",
+        cssVar: "var(--shaper-text-color)",
+      },
+      {
+        classPattern: /\.bg-cbg(?![a-z0-9_-])/,
+        prop: "background-color",
+        cssVar: "var(--shaper-background-color)",
+      },
+      {
+        classPattern: /\.border-cb(?![a-z0-9_-])/,
+        prop: "border-color",
+        cssVar: "var(--shaper-border-color)",
+      },
+      {
+        classPattern: /\.dark\\:bg-dbg(?![a-z0-9_-])/,
+        prop: "background-color",
+        cssVar: "var(--shaper-dark-mode-background-color)",
+      },
+      {
+        classPattern: /\.dark\\:text-dtext(?![a-z0-9_-])/,
+        prop: "color",
+        cssVar: "var(--shaper-dark-mode-text-color)",
+      },
+      {
+        classPattern: /\.font-mono(?![a-z0-9_-])/,
+        prop: "font-family",
+        cssVar: "var(--shaper-mono-font)",
+      },
     ];
 
     for (const { classPattern, prop, cssVar } of expectedBindings) {
@@ -211,7 +272,10 @@ describe("built CSS contracts (main + embed)", () => {
           }
         });
       });
-      expect(matched, `expected ${classPattern} to set ${prop} using ${cssVar}`).toBe(true);
+      expect(
+        matched,
+        `expected ${classPattern} to set ${prop} using ${cssVar}`,
+      ).toBe(true);
     }
 
     // Main CSS uses font-display and font-sans as well
@@ -238,8 +302,18 @@ describe("built CSS contracts (main + embed)", () => {
       expect(joined, `expected @container breakpoint ${px}`).toContain(px);
     }
     // Guard against accidentally falling back to Tailwind v4 built-in container defaults (24rem=384px, 28rem=448px, 32rem=512px)
-    for (const wrong of ["24rem", "384px", "28rem", "448px", "32rem", "512px"]) {
-      expect(joined, `unexpected default @container size ${wrong}`).not.toContain(wrong);
+    for (const wrong of [
+      "24rem",
+      "384px",
+      "28rem",
+      "448px",
+      "32rem",
+      "512px",
+    ]) {
+      expect(
+        joined,
+        `unexpected default @container size ${wrong}`,
+      ).not.toContain(wrong);
     }
 
     // Ensure Tailwind v4's --container-md / max-w-md scale (28rem) was NOT clobbered by container query breakpoints (768px)
@@ -257,13 +331,22 @@ describe("built CSS contracts (main + embed)", () => {
 
     embedRoot.walkRules((rule) => {
       if (!rule.selector.includes("\\@container")) return;
-      const inPrint = rule.parent?.type === "atrule" && rule.parent.name === "media" && rule.parent.params.includes("print");
+      const inPrint =
+        rule.parent?.type === "atrule" &&
+        rule.parent.name === "media" &&
+        rule.parent.params.includes("print");
       rule.walkDecls("container-type", (decl) => {
         if (inPrint && decl.value === "unset") {
           hasPrintUnset = true;
-        } else if (rule.selector.includes("shaper-auto-height") && decl.value === "inline-size") {
+        } else if (
+          rule.selector.includes("shaper-auto-height") &&
+          decl.value === "inline-size"
+        ) {
           hasAutoHeightInlineSize = true;
-        } else if (!rule.selector.includes("shaper-auto-height") && decl.value === "size") {
+        } else if (
+          !rule.selector.includes("shaper-auto-height") &&
+          decl.value === "size"
+        ) {
           hasSize = true;
         }
       });

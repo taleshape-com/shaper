@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { describe, it, expect } from "vitest";
-import { Column } from "./types";
+import { describe, expect, it } from "vitest";
 import {
-  MIN_TRUNCATE_CHARS,
   calculateColumnMaxChars,
   isTruncatableColumn,
+  MIN_TRUNCATE_CHARS,
   measureVisibleText,
   truncateVisibleText,
 } from "./tableTruncate";
+import type { Column } from "./types";
 
-function col (name: string, type: Column["type"], tag: Column["tag"] = ""): Column {
+function col(
+  name: string,
+  type: Column["type"],
+  tag: Column["tag"] = "",
+): Column {
   return { name, type, nullable: true, tag };
 }
 
@@ -37,8 +41,15 @@ describe("tableTruncate", () => {
 
   describe("measureVisibleText", () => {
     it("measures plain text, markdown links, and multi-line text accurately", () => {
-      expect(measureVisibleText("hello")).toEqual({ totalLength: 5, maxLineLength: 5 });
-      expect(measureVisibleText("[Open](https://example.com/a/very/long/path?foo=bar)")).toEqual({
+      expect(measureVisibleText("hello")).toEqual({
+        totalLength: 5,
+        maxLineLength: 5,
+      });
+      expect(
+        measureVisibleText(
+          "[Open](https://example.com/a/very/long/path?foo=bar)",
+        ),
+      ).toEqual({
         totalLength: 4,
         maxLineLength: 4,
       });
@@ -69,8 +80,14 @@ describe("tableTruncate", () => {
     });
 
     it("respects very small maxChars <= 3", () => {
-      expect(truncateVisibleText("abcdef", 3)).toEqual({ truncated: true, plainText: "..." });
-      expect(truncateVisibleText("abcdef", 2)).toEqual({ truncated: true, plainText: ".." });
+      expect(truncateVisibleText("abcdef", 3)).toEqual({
+        truncated: true,
+        plainText: "...",
+      });
+      expect(truncateVisibleText("abcdef", 2)).toEqual({
+        truncated: true,
+        plainText: "..",
+      });
     });
 
     it("does not split emoji surrogate pairs", () => {
@@ -81,15 +98,19 @@ describe("tableTruncate", () => {
     });
 
     it("does not truncate markdown links whose visible label fits", () => {
-      const text = "[Open](https://example.com/very/long/url/that/exceeds/twenty/chars)";
+      const text =
+        "[Open](https://example.com/very/long/url/that/exceeds/twenty/chars)";
       const res = truncateVisibleText(text, 20);
       expect(res.truncated).toBe(false);
       expect(res.parts).toHaveLength(1);
-      expect(res.parts![0].href).toBe("https://example.com/very/long/url/that/exceeds/twenty/chars");
+      expect(res.parts![0].href).toBe(
+        "https://example.com/very/long/url/that/exceeds/twenty/chars",
+      );
     });
 
     it("truncates long bare URLs while preserving full href", () => {
-      const url = "https://example.com/very/long/resource/identifier/1234567890";
+      const url =
+        "https://example.com/very/long/resource/identifier/1234567890";
       const res = truncateVisibleText(url, 25);
       expect(res.truncated).toBe(true);
       expect(res.parts).toHaveLength(1);
@@ -103,7 +124,13 @@ describe("tableTruncate", () => {
       const res = truncateVisibleText(text, 8);
       expect(res.truncated).toBe(true);
       expect(res.parts).toEqual([
-        { type: "url", href: "https://a.com", content: "Go", target: undefined, rel: undefined },
+        {
+          type: "url",
+          href: "https://a.com",
+          content: "Go",
+          target: undefined,
+          rel: undefined,
+        },
         { type: "text", content: "..." },
       ]);
     });
@@ -113,7 +140,9 @@ describe("tableTruncate", () => {
       const res = truncateVisibleText(text, 17);
       expect(res.truncated).toBe(true);
       expect(res.parts![res.parts!.length - 1].type).not.toBe("linebreak");
-      expect(res.parts![res.parts!.length - 1].content.endsWith("...")).toBe(true);
+      expect(res.parts![res.parts!.length - 1].content.endsWith("...")).toBe(
+        true,
+      );
     });
 
     it("handles adversarial malformed markdown input without quadratic ReDoS and deep whitespace without stack overflow", () => {
@@ -145,9 +174,24 @@ describe("tableTruncate", () => {
         col("E", "string"),
       ];
 
-      const twoColsWide = calculateColumnMaxChars(twoCols, [200, 200], 1000, true);
-      const twoColsNarrow = calculateColumnMaxChars(twoCols, [200, 200], 500, true);
-      const fiveColsWide = calculateColumnMaxChars(fiveCols, [200, 200, 200, 200, 200], 1000, true);
+      const twoColsWide = calculateColumnMaxChars(
+        twoCols,
+        [200, 200],
+        1000,
+        true,
+      );
+      const twoColsNarrow = calculateColumnMaxChars(
+        twoCols,
+        [200, 200],
+        500,
+        true,
+      );
+      const fiveColsWide = calculateColumnMaxChars(
+        fiveCols,
+        [200, 200, 200, 200, 200],
+        1000,
+        true,
+      );
 
       expect(twoColsWide[0]!).toBeGreaterThan(twoColsNarrow[0]!);
       expect(twoColsWide[0]!).toBeGreaterThan(fiveColsWide[0]!);
@@ -171,7 +215,9 @@ describe("tableTruncate", () => {
     });
 
     it("enforces a readable minimum floor when many columns require horizontal scrolling", () => {
-      const headers = Array.from({ length: 12 }, (_, i) => col(`Col${i}`, "string"));
+      const headers = Array.from({ length: 12 }, (_, i) =>
+        col(`Col${i}`, "string"),
+      );
       const lengths = new Array(12).fill(200);
       const limits = calculateColumnMaxChars(headers, lengths, 600, true);
 

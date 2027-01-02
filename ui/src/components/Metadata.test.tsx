@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // @vitest-environment happy-dom
 
-import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, cleanup } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 describe("React 19 native document metadata hoisting", () => {
   afterEach(() => {
@@ -29,7 +29,10 @@ describe("React 19 native document metadata hoisting", () => {
     rerender(
       <div>
         <title>Browse</title>
-        <meta name="description" content="Show a list of all dashboards and tasks" />
+        <meta
+          name="description"
+          content="Show a list of all dashboards and tasks"
+        />
         <main>Content</main>
       </div>,
     );
